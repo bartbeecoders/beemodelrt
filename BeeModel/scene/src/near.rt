@@ -1,0 +1,232 @@
+//! How near two objects are: whether they meet, or leave a small gap.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::scene::{Object, Scene};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Near { Far, /** In metres. */ Gap(f32), /** They touch, cross, or one is in the other. */ Meets, /** It would take too long to say. */ Unknown }
+
+/// Objects with more faces than this aren't looked into.
+const MOST: usize = 60_000;
+
+/// A mesh cut in triangles, and those in a tree: what every object with that mesh has in common.
+pub struct Cut { triangles: Vec<[u32; 3]>, tree: Vec<Branch>, whole: bool }
+/// The triangles from `from` to `to`; and the first of the two branches that they are divided over, or 0.
+#[derive(Clone, Copy)]
+struct Branch { from: usize, to: usize, first: usize }
+const LEAF: usize = 4;
+impl Cut {
+    pub fn of(m: &Mesh) -> Cut {
+        let mut c = Cut { triangles: Vec::new(), tree: vec![Branch { from: 0, to: 0, first: 0 }], whole: m.count() <= MOST };
+        if !c.whole { return c; }
+        let mut cut = Vec::new();
+        for f in 0..m.count() {
+            let face = m.face(f);
+            m.cut(f, &mut cut);
+            for t in cut.iter() { let at = |i: usize| face[t[i] as usize]; c.triangles.push([at(0), at(1), at(2)]); }
+        }
+        c.tree[0].to = c.triangles.len();
+        let p = m.points();
+        let mut i = 0;
+        while i < c.tree.len() {
+            let Branch { from, to, .. } = c.tree[i];
+            if to - from > LEAF {
+                // In halves, along its longest side.
+                let (mut low, mut high) = (p[c.triangles[from][0] as usize], p[c.triangles[from][0] as usize]);
+                for t in c.triangles[from..to].iter() { for v in t.iter() { low = least(low, p[*v as usize]); high = most(high, p[*v as usize]); } }
+                let long = high.minus(low);
+                let axis = if long.x >= long.y && long.x >= long.z { 0 } else if long.y >= long.z { 1 } else { 2 };
+                let place = |t: &[u32; 3]| p[t[0] as usize].get(axis) + p[t[1] as usize].get(axis) + p[t[2] as usize].get(axis);
+                c.triangles[from..to].sort_by(|a, b| place(a).total_cmp(&place(b)));
+                let half = from + (to - from) / 2;
+                c.tree[i].first = c.tree.len();
+                c.tree.push(Branch { from, to: half, first: 0 });
+                c.tree.push(Branch { from: half, to, first: 0 });
+            }
+            i += 1;
+        }
+        c
+    }
+}
+/// An object as triangles in the scene, with the box around them.
+pub struct Solid { pub low: Vec3, pub high: Vec3, triangles: Vec<[Vec3; 3]>, whole: bool, boxes: Vec<Bound> }
+struct Bound { low: Vec3, high: Vec3, from: usize, to: usize, first: usize }
+impl Solid {
+    /// `cut` is of its mesh.
+    pub fn of(s: &Scene, o: &Object, cut: &Cut) -> Solid {
+        let (m, to) = (s.mesh(o), o.matrix());
+        let points: Vec<Vec3> = m.points().iter().map(|p| to.point(*p)).collect();
+        let (mut low, mut high) = match points.first() { Some(p) => (*p, *p), None => (o.at, o.at) };
+        for p in points.iter() { low = least(low, *p); high = most(high, *p); }
+        let triangles: Vec<[Vec3; 3]> = cut.triangles.iter().map(|t| [points[t[0] as usize], points[t[1] as usize], points[t[2] as usize]]).collect();
+        let mut boxes: Vec<Bound> = cut.tree.iter().map(|b| Bound { low, high, from: b.from, to: b.to, first: b.first }).collect();
+        // A branch comes before what is in it.
+        for i in (0..boxes.len()).rev() {
+            let Branch { from, to, first } = cut.tree[i];
+            if first != 0 { let (l, h) = (least(boxes[first].low, boxes[first + 1].low), most(boxes[first].high, boxes[first + 1].high)); boxes[i].low = l; boxes[i].high = h; continue; }
+            for (k, t) in triangles[from..to].iter().enumerate() {
+                let (l, h) = (least(least(t[0], t[1]), t[2]), most(most(t[0], t[1]), t[2]));
+                let b = &mut boxes[i];
+                if k == 0 { b.low = l; b.high = h; } else { b.low = least(b.low, l); b.high = most(b.high, h); }
+            }
+        }
+        Solid { low, high, triangles, whole: cut.whole, boxes }
+    }
+    /// The size of its box from corner to corner.
+    pub fn across(&self) -> f32 { self.high.minus(self.low).length() }
+    fn has(&self, p: Vec3) -> bool {
+        if apart(p, p, self.low, self.high) > 0.0 { return false; }
+        // Not along an axis, so that it seldom meets an edge.
+        let dir = Vec3::new(0.5377, 0.2871, 0.7927);
+        self.triangles.iter().filter(|t| pierced(p, dir, f32::INFINITY, t)).count() % 2 == 1
+    }
+}
+fn least(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+fn most(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+/// Between two boxes, squared.
+fn apart(al: Vec3, ah: Vec3, bl: Vec3, bh: Vec3) -> f32 {
+    let mut d = 0.0;
+    for i in 0..3 { let g = (bl.get(i) - ah.get(i)).max(al.get(i) - bh.get(i)).max(0.0); d += g * g; }
+    d
+}
+
+/// A gap wider than `most` is far. `left` is how much may still be compared, and goes down.
+pub fn near(a: &Solid, b: &Solid, most: f32, left: &mut usize) -> Near {
+    // Numbers of 32 bits are this coarse out there.
+    let mut far = 0.0f32;
+    for p in [a.low, a.high, b.low, b.high].iter() { for i in 0..3 { far = far.max(p.get(i).abs()); } }
+    let slack = 1.0e-4 + far * 1.0e-6;
+    let reach = most.max(slack);
+    if apart(a.low, a.high, b.low, b.high) > reach * reach { return Near::Far; }
+    if !a.whole || !b.whole { return Near::Unknown; }
+    if a.triangles.is_empty() || b.triangles.is_empty() { return Near::Far; }
+    let mut best = reach * reach;
+    let mut any = false;
+    // Pairs of boxes: those that are too far apart go with all that is in them.
+    let mut list = vec![(0usize, 0usize)];
+    while let Some((i, j)) = list.pop() {
+        if *left == 0 { return Near::Unknown; }
+        *left -= 1;
+        let (p, q) = (&a.boxes[i], &b.boxes[j]);
+        if apart(p.low, p.high, q.low, q.high) > best { continue; }
+        let long = |x: &Bound| if x.first == 0 { -1.0 } else { let d = x.high.minus(x.low); d.dot(d) };
+        if p.first == 0 && q.first == 0 {
+            for t in a.triangles[p.from..p.to].iter() {
+                for u in b.triangles[q.from..q.to].iter() {
+                    let d = between(t, u);
+                    if d <= slack * slack { return Near::Meets; }
+                    if d <= best { best = d; any = true; }
+                }
+            }
+            *left = left.saturating_sub(30);
+            continue;
+        }
+        let (c, d) = if long(p) >= long(q) { ((p.first, j), (p.first + 1, j)) } else { ((i, q.first), (i, q.first + 1)) };
+        // The nearer of the two first.
+        let far = |c: (usize, usize)| apart(a.boxes[c.0].low, a.boxes[c.0].high, b.boxes[c.1].low, b.boxes[c.1].high);
+        if far(c) <= far(d) { list.push(d); list.push(c); } else { list.push(c); list.push(d); }
+    }
+    let inside = |s: &Solid, o: &Solid| match s.triangles.first() { Some(t) => o.has(t[0]), None => false };
+    if inside(a, b) || inside(b, a) { return Near::Meets; }
+    if any { Near::Gap(best.sqrt()) } else { Near::Far }
+}
+
+/// Between two triangles, squared.
+fn between(a: &[Vec3; 3], b: &[Vec3; 3]) -> f32 {
+    let mut d = f32::INFINITY;
+    for i in 0..3 {
+        let (p, q) = (a[i], a[(i + 1) % 3]);
+        if pierced(p, q.minus(p), 1.0, b) { return 0.0; }
+        let (r, s) = (b[i], b[(i + 1) % 3]);
+        if pierced(r, s.minus(r), 1.0, a) { return 0.0; }
+        d = d.min(to_triangle(p, b)).min(to_triangle(r, a));
+        for j in 0..3 { d = d.min(lines(p, q, b[j], b[(j + 1) % 3])); }
+    }
+    d
+}
+/// A line from `from` over `dir`, up to `end` times that, goes through it.
+fn pierced(from: Vec3, dir: Vec3, end: f32, t: &[Vec3; 3]) -> bool {
+    let (e, g) = (t[1].minus(t[0]), t[2].minus(t[0]));
+    let p = dir.cross(g);
+    let det = e.dot(p);
+    if det == 0.0 { return false; }
+    let k = 1.0 / det;
+    let s = from.minus(t[0]);
+    let u = s.dot(p) * k;
+    if !(u >= 0.0 && u <= 1.0) { return false; }
+    let q = s.cross(e);
+    let v = dir.dot(q) * k;
+    if !(v >= 0.0 && u + v <= 1.0) { return false; }
+    let at = g.dot(q) * k;
+    at >= 0.0 && at <= end
+}
+fn square(v: Vec3) -> f32 { v.dot(v) }
+fn share(a: f32, b: f32) -> f32 { if b > 0.0 { (a / b).max(0.0).min(1.0) } else { 0.0 } }
+/// From a point to a triangle, squared. Its edges are left to `lines`.
+fn to_triangle(p: Vec3, t: &[Vec3; 3]) -> f32 {
+    let n = t[1].minus(t[0]).cross(t[2].minus(t[0]));
+    let long = square(n);
+    if !(long > 0.0) { return f32::INFINITY; }
+    for i in 0..3 { if n.cross(t[(i + 1) % 3].minus(t[i])).dot(p.minus(t[i])) < 0.0 { return f32::INFINITY; } }
+    let d = n.dot(p.minus(t[0]));
+    d * d / long
+}
+/// Between two pieces of line, squared.
+fn lines(p: Vec3, q: Vec3, r: Vec3, s: Vec3) -> f32 {
+    let (d, e, w) = (q.minus(p), s.minus(r), p.minus(r));
+    let (a, b, c, f, g) = (square(d), d.dot(e), square(e), d.dot(w), e.dot(w));
+    let k = a * c - b * b;
+    let mut i = if k > 1.0e-7 * a * c { share(b * g - c * f, k) } else { 0.0 };
+    let j = share(b * i + g, c);
+    i = share(b * j - f, a);
+    square(w.plus(d.times(i)).minus(e.times(j)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Mesh;
+    fn pair(a: Mesh, b: Mesh, set: fn(&mut Object)) -> Near {
+        let mut s = Scene::new();
+        let (a, b) = (s.add_mesh(a), s.add_mesh(b));
+        let (a, mut b) = (Object::new("a", a), Object::new("b", b));
+        set(&mut b);
+        let (a, b) = (s.add(a), s.add(b));
+        let solid = |i| { let o = s.get(i).unwrap(); Solid::of(&s, o, &Cut::of(s.mesh(o))) };
+        let mut left = 100_000_000;
+        let (n, m) = (near(&solid(a), &solid(b), 0.1, &mut left), near(&solid(b), &solid(a), 0.1, &mut left));
+        match (n, m) { (Near::Gap(x), Near::Gap(y)) => assert!((x - y).abs() < 1.0e-5), _ => assert_eq!(n, m) }
+        n
+    }
+    fn gap(n: Near) -> f32 { match n { Near::Gap(g) => g, _ => panic!("{:?}", n) } }
+    #[test]
+    fn boxes_meet_or_leave_a_gap() {
+        let c = || Mesh::cube(2.0);
+        assert_eq!(pair(c(), c(), |b| b.at.x = 2.0), Near::Meets);
+        assert!((gap(pair(c(), c(), |b| b.at.x = 2.03)) - 0.03).abs() < 1.0e-5);
+        assert_eq!(pair(c(), c(), |b| b.at.x = 2.2), Near::Far);
+        // One through the other, and one in the other.
+        assert_eq!(pair(c(), c(), |b| b.scale = Vec3::new(0.1, 0.1, 5.0)), Near::Meets);
+        assert_eq!(pair(c(), c(), |b| b.scale = Vec3::new(0.1, 0.1, 0.1)), Near::Meets);
+        // Corner to corner.
+        assert!((gap(pair(c(), c(), |b| b.at = Vec3::new(2.03, 2.04, 0.0))) - 0.05).abs() < 1.0e-5);
+        // Its edge above a face, turned.
+        assert!((gap(pair(c(), c(), |b| { b.turn.x = 45.0; b.at.z = 1.0 + 2.0f32.sqrt() + 0.02; })) - 0.02).abs() < 1.0e-4);
+        // Two edges that cross each other.
+        assert!((gap(pair(c(), c(), |b| { b.turn = Vec3::new(45.0, 0.0, 90.0); b.at.z = 1.0 + 2.0f32.sqrt() + 0.02; })) - 0.02).abs() < 1.0e-4);
+        assert_eq!(pair(c(), c(), |b| { b.at.z = 1.001; b.scale = Vec3::new(0.2, 0.2, 0.0); }), Near::Gap(1.001f32 - 1.0));
+    }
+    #[test]
+    fn a_box_around_isnt_a_shape() {
+        // In the hole of a ring, where the boxes do cross.
+        assert_eq!(pair(Mesh::torus(1.0, 0.2, 64, 16), Mesh::cube(1.0), |_| {}), Near::Gap(gap(pair(Mesh::torus(1.0, 0.2, 64, 16), Mesh::cube(1.0), |_| {}))));
+        assert_eq!(pair(Mesh::torus(1.0, 0.2, 64, 16), Mesh::cube(0.4), |_| {}), Near::Far);
+        assert!((gap(pair(Mesh::uv_sphere(1.0, 64, 32), Mesh::uv_sphere(1.0, 64, 32), |b| b.at.z = 2.05)) - 0.05).abs() < 1.0e-4);
+        let mut s = Scene::new();
+        let m = s.add_mesh(Mesh::uv_sphere(1.0, 64, 32));
+        let i = s.add(Object::new("a", m));
+        let o = s.get(i).unwrap();
+        let a = Solid::of(&s, o, &Cut::of(s.mesh(o)));
+        assert_eq!(near(&a, &a, 0.1, &mut 2), Near::Unknown);
+    }
+}

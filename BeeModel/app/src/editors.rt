@@ -2,6 +2,10 @@
 use crate::{BeeModel, HEAD};
 use bee_scene::{ObjectId, LIMIT};
 use bee_shell::{Area, Rect, Stats, Ui};
+use std::collections::HashMap;
+
+/// A line of the Outliner: a group with its parts, or an object, perhaps under its group.
+enum Line { Group(String, Vec<ObjectId>), One(ObjectId, bool) }
 
 /// What a panel's sections belong to, so that one stays folded whatever is active.
 const ALL: u64 = u64::MAX;
@@ -16,10 +20,61 @@ impl BeeModel {
         if text.is_empty() { return None; }
         let s = self.model.scene();
         if f.of.0 != s.version() || f.of.1 != text {
-            f.ids = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.name.to_lowercase().contains(text.as_str()), None => false }).map(|i| *i).collect();
+            f.ids = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.name.to_lowercase().contains(text.as_str()) || o.group.to_lowercase().contains(text.as_str()), None => false }).map(|i| *i).collect();
             f.of = (s.version(), text);
         }
         Some(&f.ids)
+    }
+    /// The lines of the list, and the objects in that order. A group stands where its first part would.
+    fn lines(&self, ids: &[ObjectId], flat: bool) -> (Vec<Line>, Vec<ObjectId>) {
+        let s = self.model.scene();
+        let mut lines = Vec::new();
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        for id in ids.iter() {
+            let g = match s.get(*id) { Some(o) if !flat => o.group.as_str(), _ => "" };
+            if g.is_empty() { lines.push(Line::One(*id, false)); continue; }
+            match at.get(g) { Some(i) => if let Line::Group(_, parts) = &mut lines[*i] { parts.push(*id); }, None => { at.insert(g, lines.len()); lines.push(Line::Group(g.to_string(), vec![*id])); } }
+        }
+        let (mut out, mut order) = (Vec::with_capacity(lines.len()), Vec::with_capacity(ids.len()));
+        for l in lines.into_iter() {
+            match l {
+                Line::One(i, x) => { order.push(i); out.push(Line::One(i, x)); }
+                Line::Group(g, parts) => {
+                    order.extend(parts.iter().map(|i| *i));
+                    let open: Vec<ObjectId> = if self.opened.contains(&g) { parts.clone() } else { Vec::new() };
+                    out.push(Line::Group(g, parts));
+                    for i in open.iter() { out.push(Line::One(*i, true)); }
+                }
+            }
+        }
+        (out, order)
+    }
+    fn group_line(&mut self, ui: &mut Ui, area: u32, name: &str, parts: &[ObjectId], row: f32) {
+        ui.about(ALL - 1);
+        let r = ui.row(row);
+        let open = self.opened.contains(name);
+        if ui.fold_in(Rect::new(r.x, r.y, 18.0, r.h), &format!("Open {}", name), open) { if open { self.opened.remove(name); } else { self.opened.insert(name.to_string()); } ui.again = true; }
+        let place = Rect::new(r.x + 18.0, r.y, (r.w - 44.0).max(0.0), r.h);
+        let typed = match &self.renaming_group { Some((g, n, fresh)) if g.as_str() == name && self.renaming_in == area => Some((n.clone(), *fresh)), _ => None };
+        if let Some((mut new, fresh)) = typed {
+            if fresh { ui.type_into("New name"); }
+            if ui.field_in(place, "New name", &mut new, "", false) { let was = self.opened.remove(name); self.model.rename_group(name, new.trim()); if was { self.opened.insert(if self.model.said.1 { name.to_string() } else { new.trim().to_string() }); } }
+            self.renaming_group = if ui.types() { Some((name.to_string(), new, false)) } else { None };
+            return;
+        }
+        let s = self.model.scene();
+        let (mut all, mut any, mut visible) = (true, false, false);
+        for i in parts.iter() { if let Some(o) = s.get(*i) { if o.visible { visible = true; if s.is_selected(*i) { any = true; } else { all = false; } } } }
+        let (all, first) = (all && any, match s.active() { Some(a) if parts.contains(&a) => a, _ => parts[0] });
+        // Some of its parts are selected, unseen: Delete would take those.
+        if any && !all { let c = ui.theme.accent.fade(0.4); let round = ui.theme.radius; ui.draw.rect(place, round, c); }
+        if ui.choice_in(place, &format!("{}##group", name), all) { self.model.choose_all(first, parts, ui.input.ctrl || ui.input.shift); }
+        let (dim, count) = (if all { ui.theme.bright.fade(0.7) } else { ui.theme.dim }, parts.len().to_string());
+        let wide = ui.text_width(&count);
+        ui.text_fit(Rect::new(place.x + place.w - wide - 8.0, r.y, wide + 2.0, r.h), &count, dim);
+        if ui.twice() && !ui.input.shift && !ui.input.ctrl { self.renaming_group = Some((name.to_string(), name.to_string(), true)); self.renaming_in = area; ui.again = true; }
+        if ui.second() { if !all { self.model.choose_all(first, parts, false); } if visible { ui.open_popup("object"); } }
+        if ui.eye_in(Rect::new(r.x + r.w - 24.0, r.y, 20.0, r.h), &format!("Show {}", name), visible) { self.model.set_visible(parts, !visible); }
     }
     pub fn outliner(&mut self, ui: &mut Ui, a: &Area) {
         ui.panel(&format!("outliner{}", a.id), body(a));
@@ -32,16 +87,19 @@ impl BeeModel {
             let unseen = s.selected().len() - f.iter().filter(|i| s.is_selected(**i)).count();
             let text = if unseen > 0 { format!("{} of {} objects; {} selected out of sight", f.len(), every, unseen) } else { format!("{} of {} objects", f.len(), every) };
             let dim = ui.theme.dim; let r = ui.row(16.0); ui.text_fit(r, &text, dim); }
+        let flat = some.is_some();
         let ids: Vec<ObjectId> = match some { Some(f) => f, None => self.model.scene().ids().to_vec() };
-        let n = ids.len();
+        let (rows, ids) = self.lines(&ids, flat);
+        let n = rows.len();
         let seen = ui.rows(n, row);
         for i in seen.0..seen.1 {
-            let id = match ids.get(i) { Some(i) => *i, None => break };
+            let (id, inset) = match rows.get(i) { Some(Line::One(i, inset)) => (*i, *inset), Some(Line::Group(name, parts)) => { self.group_line(ui, a.id, name, parts, row); continue; } None => break };
             let (name, visible) = match self.model.scene().get(id) { Some(o) => (o.name.clone(), o.visible), None => continue };
             ui.about(id.number());
             let r = ui.row(row);
+            let in_ = if inset { 30.0 } else { 0.0 };
             let selected = self.model.scene().is_selected(id);
-            let place = Rect::new(r.x, r.y, (r.w - 26.0).max(0.0), r.h);
+            let place = Rect::new(r.x + in_, r.y, (r.w - 26.0 - in_).max(0.0), r.h);
             // In its place in the list, unless it is asked for in a window of its own.
             if self.name_field(ui, id, a.id, place) { continue; }
             if ui.choice_in(place, &format!("{}##row", name), selected) {
@@ -49,7 +107,7 @@ impl BeeModel {
             }
             if ui.twice() && !ui.input.shift && !ui.input.ctrl { self.renaming = Some((id, name.clone(), true)); self.renaming_in = a.id; ui.again = true; }
             if ui.second() { if !selected { self.model.choose(id, false); } if self.model.scene().is_selected(id) { ui.open_popup("object"); } }
-            if ui.eye_in(Rect::new(r.x + r.w - 24.0, r.y, 20.0, r.h), &format!("Show {}", name), visible) { self.model.set_visible(id, !visible); }
+            if ui.eye_in(Rect::new(r.x + r.w - 24.0, r.y, 20.0, r.h), &format!("Show {}", name), visible) { self.model.set_visible(&[id], !visible); }
         }
         ui.about(ALL);
         ui.end_rows(n, row, seen);
@@ -66,7 +124,13 @@ impl BeeModel {
             let far = LIMIT;
             ui.about(id.number());
             let mut name = o.name.clone();
-            if ui.field("Name", &mut name, "", false) { self.model.rename(id, &name); }
+            let mut called = |ui: &mut Ui, what: &str| { let r = ui.row(ui.theme.row); let dim = ui.theme.dim; ui.text_fit(Rect::new(r.x + 4.0, r.y, 48.0, r.h), what, dim); Rect::new(r.x + 54.0, r.y, (r.w - 54.0).max(0.0), r.h) };
+            let r = called(ui, "Name");
+            if ui.field_in(r, "Name", &mut name, "", false) { self.model.rename(id, &name); }
+            let mut group = o.group.clone();
+            let r = called(ui, "Group");
+            if ui.field_in(r, "Group", &mut group, "None", false) { self.model.put_in_group(id, &group); }
+            ui.tip("A click in the view takes all of a group. An empty name takes it out.");
             ui.about(ALL);
             if ui.section("Transform") {
                 ui.about(id.number());
@@ -163,7 +227,7 @@ impl BeeModel {
         let place = |order: &str| if ["object.", "select.", "transform.", "view."].iter().any(|p| order.starts_with(*p)) { "3D View" } else { "" };
         if self.commands.key_editor(ui, &["3D View", "Outliner"], place) { self.model.said = ("The keys are as they came".to_string(), false); }
         if ui.section("Mouse") {
-            for (what, how) in [("Select", "Click, or drag a box"), ("Add to it, take from it", "Shift, Ctrl"), ("Object menu", "Right click"), ("Orbit, pan, zoom", "Middle, + Shift, + Ctrl"),
+            for (what, how) in [("Select", "Click, or drag a box"), ("Add to it, take from it", "Shift, Ctrl"), ("One part of a group", "Alt"), ("Object menu", "Right click"), ("Orbit, pan, zoom", "Middle, + Shift, + Ctrl"),
                 ("Split an area", "Drag a corner inward"), ("Join two areas", "Drag a corner outward"), ("Swap two areas", "The same with Ctrl")].iter() { ui.fact(what, how); }
         }
         ui.end_panel();

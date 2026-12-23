@@ -1,18 +1,78 @@
-//! What an AI does: several commands as one step, whole or not at all, on objects by their names.
+//! What an AI does: several commands as one step, whole or not at all, on objects by their names. What it made
+//! itself it may change at once. Anything else is a proposal, until the user has seen it and agrees.
 use crate::command::Run;
-use crate::model::{Doc, Model};
+use crate::model::{Doc, Eye, Model};
 use crate::table::{named, COMMANDS};
 use bee_commands::{parted, About, Given, Order, Touches};
 use bee_scene::{Object, ObjectId, Scene, Vec3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// What came of it.
+/// What came of it, or would.
 #[derive(Clone, Debug)]
-pub struct Done { /** What each command had to say. */ pub said: Vec<String>, pub added: Vec<ObjectId>, pub changed: Vec<ObjectId>, pub removed: Vec<String>, /** It went on with the step before it. */ pub joined: bool }
+pub struct Done {
+    /// What each command had to say.
+    pub said: Vec<String>,
+    pub added: Vec<ObjectId>,
+    pub changed: Vec<ObjectId>,
+    pub removed: Vec<String>,
+    /// It went on with the step before it.
+    pub joined: bool,
+    /// Nothing is done yet: `Model::proposal` has it, for the user to decide on.
+    pub proposed: bool,
+}
+impl Done { fn is_nothing(&self) -> bool { self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty() } }
+
+/// What the AI would do to things that aren't its own.
+pub struct Proposal {
+    /// As the undo history would have it.
+    pub step: String,
+    /// The scene as it would be, with what would be new or different in it selected.
+    pub scene: Scene,
+    pub done: Done,
+    /// Differs from any that was shown before it.
+    pub number: u64,
+    orders: Vec<Order>,
+    /// What was selected, and how it was seen, when the AI asked: its commands may be about that.
+    selected: Vec<ObjectId>,
+    active: Option<ObjectId>,
+    eye: Eye,
+    /// The state of the document that it was tried on.
+    on: u64,
+}
+/// What the user said to it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict { Accepted, Rejected, /** It doesn't fit any more, and why. */ Fell(String) }
 
 /// What the AI did, so that it takes back nothing of the user's.
-pub(crate) struct Agent { step: String, /** The states that its steps ended in, the last hundred. */ mine: Vec<u64>, /** When it looked or did something last. */ seen: Option<u64> }
-impl Agent { pub(crate) fn new() -> Agent { Agent { step: String::new(), mine: Vec::new(), seen: None } } }
+pub(crate) struct Agent {
+    step: String,
+    /// The states that its steps ended in, the last hundred; and whether that step changed the user's things,
+    /// which only the user can take back.
+    mine: Vec<(u64, bool)>,
+    /// When it looked or did something last.
+    seen: Option<u64>,
+    /// What it made, as it left that: once the user changes one, it isn't the AI's any more.
+    made: HashMap<u64, (ObjectId, Object, u64)>,
+    proposal: Option<Proposal>,
+    verdict: Option<(String, Verdict)>,
+    numbers: u64,
+}
+impl Agent {
+    pub(crate) fn new() -> Agent { Agent { step: String::new(), mine: Vec::new(), seen: None, made: HashMap::new(), proposal: None, verdict: None, numbers: 0 } }
+    /// Another document is open: nothing in it is the AI's.
+    pub(crate) fn elsewhere(&mut self) {
+        self.step = String::new(); self.mine.clear(); self.made.clear();
+        if let Some(p) = self.proposal.take() { self.verdict = Some((p.step, Verdict::Fell("the user has another scene open now".to_string()))); }
+    }
+    /// Groups with something in them that isn't its own: to put more in those changes them.
+    fn others(&self, s: &Scene) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for id in s.ids().iter() { if let Some(o) = s.get(*id) { if !o.group.is_empty() && !out.contains(&o.group) && !self.owns(s, *id) { out.insert(o.group.clone()); } } }
+        out
+    }
+    fn owns(&self, s: &Scene, id: ObjectId) -> bool { match (self.made.get(&id.number()), s.get(id)) { (Some((i, o, stamp)), Some(now)) => *i == id && now.is_like(o) && s.mesh(now).stamp() == *stamp, _ => false } }
+    fn keeps(&mut self, s: &Scene, id: ObjectId) { if let Some(o) = s.get(id) { self.made.insert(id.number(), (id, o.clone(), s.mesh(o).stamp())); } }
+}
 
 /// Those that an AI may give, by what they are declared to touch. It looks with tools of its own.
 pub fn for_agents() -> Vec<About> { COMMANDS.iter().map(|c| c.declared()).filter(|a| a.touches == Touches::View || a.touches == Touches::Document).collect() }
@@ -28,51 +88,77 @@ pub fn reach(s: &Scene, o: &Object) -> (Vec3, Vec3) {
     (a.unwrap_or(o.at), if a.is_some() { b } else { o.at })
 }
 
+/// What is different, and which of that `after` had no more or had changed.
+fn compare(before: &Scene, after: &Scene, said: Vec<String>) -> (Done, Vec<ObjectId>) {
+    let mut done = Done { said, added: Vec::new(), changed: Vec::new(), removed: Vec::new(), joined: false, proposed: false };
+    let mut touched = Vec::new();
+    for id in after.ids().iter() {
+        let o = match after.get(*id) { Some(o) => o, None => continue };
+        match before.get(*id) { None => done.added.push(*id), Some(p) => if !o.is_like(p) || after.mesh(o).stamp() != before.mesh(p).stamp() { done.changed.push(*id); touched.push(*id); } }
+    }
+    for id in before.ids().iter() { if after.get(*id).is_none() { if let Some(o) = before.get(*id) { done.removed.push(o.name.clone()); touched.push(*id); } } }
+    (done, touched)
+}
+
 impl Model {
     /// The user changed something since the AI was here last. Selecting doesn't count.
     pub fn changed_since(&self) -> bool { match self.agent.seen { Some(s) => s != self.history().settled().0, None => false } }
     /// The AI knows how it is now.
     pub fn agent_saw(&mut self) { self.agent.seen = Some(self.history().settled().0); }
+
     /// All of the orders, as one step to undo. With the same `step` as the last time, and nothing in between, it
     /// goes on with that one. What an order selects is for the orders after it; then the user's selection is back.
+    /// If it would change or delete what isn't the AI's own, it becomes a proposal, whole; and so does what comes
+    /// under the same name while that waits.
     pub fn agent(&mut self, step: &str, orders: &[Order]) -> Result<Done, String> {
         if self.transform.is_some() { return Err("the user is moving something".to_string()); }
-        let step: String = step.chars().filter(|c| (*c as u32) >= 32).take(80).collect();
+        let step: String = step.split_whitespace().collect::<Vec<&str>>().join(" ").chars().filter(|c| !c.is_control()).take(80).collect();
         let step = if step.trim().is_empty() { "AI".to_string() } else { format!("AI: {}", step.trim()) };
         self.end_tweak();
+        self.refresh_proposal();
+        if let Some(p) = &self.agent.proposal { if p.step != step { return Err("Your proposal is still waiting for the user's answer. Wait for that, take the proposal back with undo, or go on with it under the same \"step\". Nothing was changed.".to_string()); } }
         let before = self.doc.scene.clone();
-        let (was, active) = (before.selected(), before.active());
-        let (last, clicks) = self.history().settled();
-        let mut eye = self.eye.clone();
-        let mut said = Vec::new();
-        for (i, o) in orders.iter().enumerate() {
-            let r = self.one(o, &mut eye);
-            match r { Ok(s) => said.push(s), Err(e) => { self.doc.scene.roll_back(); return Err(format!("Command {}, {}: {}. Nothing was changed, by the commands before it neither.", i + 1, parted(&o.text).0, e)); } }
-        }
-        give_back(&mut self.doc, &was, active);
-        let any = self.keep(&step)?;
-        self.eye = eye;
-        let mut joined = false;
-        if any {
-            joined = self.agent.step == step && self.agent.mine.last() == Some(&last);
-            // With what the user selected in between, or else undo would stop halfway.
-            if joined { for _ in 0..clicks + 1 { self.join(); } self.agent.mine.pop(); }
-            let now = self.history().state();
-            self.agent.mine.push(now);
-            if self.agent.mine.len() > 100 { self.agent.mine.remove(0); }
-            self.agent.step = step;
-        }
+        let (all, selected, active, mut eye, waits, skip) = match &self.agent.proposal {
+            Some(p) => (p.orders.iter().chain(orders.iter()).map(|o| o.clone()).collect::<Vec<Order>>(), p.selected.clone(), p.active, p.eye.clone(), true, p.orders.len()),
+            None => (orders.to_vec(), before.selected(), before.active(), self.eye.clone(), false, 0),
+        };
+        if all.len() > 20_000 { return Err("that is too much for one proposal".to_string()); }
+        let from = eye.clone();
+        let mut said = self.attempt(&all, &mut eye, &selected, active, skip)?;
+        said.drain(..skip.min(said.len()));
+        let (mut done, touched) = compare(&before, &self.doc.scene, said);
+        let others = self.agent.others(&before);
+        let joins = |i: &ObjectId| match self.doc.scene.get(*i) { Some(o) => others.contains(&o.group) && before.get(*i).map(|p| p.group == o.group) != Some(true), None => false };
+        if waits || touched.iter().any(|i| !self.agent.owns(&before, *i)) || done.added.iter().chain(done.changed.iter()).any(joins) {
+            done.proposed = true;
+            self.propose(step, all, selected, active, from, done.clone())?;
+        } else { done.joined = self.keep_step(&step, &done, false)?; self.eye = eye; }
         self.agent_saw();
-        let mut done = Done { said, added: Vec::new(), changed: Vec::new(), removed: Vec::new(), joined };
-        let after = self.scene();
-        for id in after.ids().iter() {
-            let o = match after.get(*id) { Some(o) => o, None => continue };
-            match before.get(*id) { None => done.added.push(*id), Some(p) => if !o.is_like(p) || after.mesh(o).stamp() != before.mesh(p).stamp() { done.changed.push(*id); } }
-        }
-        for id in before.ids().iter() { if after.get(*id).is_none() { if let Some(o) = before.get(*id) { done.removed.push(o.name.clone()); } } }
         Ok(done)
     }
-    fn one(&mut self, o: &Order, eye: &mut crate::model::Eye) -> Result<String, String> {
+    /// Runs them, and leaves the transaction open. If one fails nothing is changed. The first `skip` came in an
+    /// earlier call.
+    fn attempt(&mut self, orders: &[Order], eye: &mut Eye, selected: &[ObjectId], active: Option<ObjectId>, skip: usize) -> Result<Vec<String>, String> {
+        let (was, had) = (self.doc.scene.selected(), self.doc.scene.active());
+        if was.as_slice() != selected || had != active {
+            let there: Vec<ObjectId> = selected.iter().filter(|i| self.doc.scene.get(**i).is_some()).map(|i| *i).collect();
+            self.doc.scene.select_only(&there);
+            self.doc.scene.set_active(active);
+        }
+        self.doc.in_a_row = true;
+        let mut said = Vec::new();
+        let mut wrong = None;
+        for (i, o) in orders.iter().enumerate() {
+            match self.one(o, eye) { Ok(s) => said.push(s), Err(e) => { wrong = Some(format!("Command {}, {}: {}. Nothing was changed, by the commands before it neither.", (i + 1).saturating_sub(skip).max(1), parted(&o.text).0, e)); break; } }
+        }
+        self.doc.in_a_row = false;
+        self.doc.names = None;
+        if wrong.is_none() && !self.doc.scene.is_sound() { wrong = Some("that is too large or too far away: nothing was changed".to_string()); }
+        if let Some(e) = wrong { self.doc.scene.roll_back(); return Err(e); }
+        give_back(&mut self.doc, &was, had);
+        Ok(said)
+    }
+    fn one(&mut self, o: &Order, eye: &mut Eye) -> Result<String, String> {
         let (id, rest) = parted(&o.text);
         let c = match COMMANDS.iter().find(|c| c.id == id) { Some(c) => c, None => return Err("there is no such command".to_string()) };
         let given = Given::read(c.id, c.args, rest)?;
@@ -82,6 +168,8 @@ impl Model {
             if ids.is_empty() { return Err("\"on\" has no names".to_string()); }
             s.select_only(&ids);
         }
+        // Only this one keeps the names that are known up to date.
+        if c.id != "object.add" { self.doc.names = None; }
         match &c.run {
             // The compiler sees to it that these reach no further than they declare.
             Run::View(f) => f(eye, &self.doc.scene, &given),
@@ -89,27 +177,136 @@ impl Model {
             _ => Err("only the user can do that".to_string()),
         }
     }
-    /// Takes back its own last step, and what the user selected since.
+    /// Ends the transaction as a step of the AI's. `true` if it went on with the one before it.
+    fn keep_step(&mut self, step: &str, done: &Done, users: bool) -> Result<bool, String> {
+        let (last, clicks) = self.history().settled();
+        let own: Vec<ObjectId> = { let before = self.doc.scene.before(); done.changed.iter().filter(|i| self.agent.owns(&before, **i)).map(|i| *i).collect() };
+        if !self.keep(step)? { return Ok(false); }
+        for id in own.iter().chain(done.added.iter()) { self.agent.keeps(&self.doc.scene, *id); }
+        let joined = self.agent.step == step && self.agent.mine.last().map(|m| m.0) == Some(last);
+        let users = users || joined && self.agent.mine.last().map(|m| m.1) == Some(true);
+        // With what the user selected in between, or else undo would stop halfway.
+        if joined { for _ in 0..clicks + 1 { self.join(); } self.agent.mine.pop(); }
+        self.is_mine(step, users);
+        Ok(joined)
+    }
+    /// What the user undid isn't the last of its steps any more.
+    fn drop_undone(&mut self) {
+        while let Some((n, _)) = self.agent.mine.last() { let n = *n; if self.history().done().iter().rev().any(|c| c.number() == n) { return; } self.agent.mine.pop(); self.agent.step = String::new(); }
+    }
+    fn is_mine(&mut self, step: &str, users: bool) {
+        let now = self.history().state();
+        self.agent.mine.push((now, users));
+        if self.agent.mine.len() > 100 { self.agent.mine.remove(0); }
+        self.agent.step = step.to_string();
+    }
+    /// What was just brought from a file, and is selected, was brought for the AI.
+    pub fn agent_brought(&mut self) {
+        for id in self.doc.scene.selected().iter() { self.agent.keeps(&self.doc.scene, *id); }
+        self.is_mine("", false);
+        self.agent_saw();
+    }
+
+    // ---- proposals
+    /// The AI isn't let in any more: the next one owns nothing, and what this one proposed is gone.
+    pub fn agent_leaves(&mut self) { let n = self.agent.numbers; self.agent = Agent::new(); self.agent.numbers = n; }
+    /// It may only look now.
+    pub fn agent_looks(&mut self) { if let Some(p) = self.agent.proposal.take() { self.agent.verdict = Some((p.step, Verdict::Fell("the user lets you only look now".to_string()))); } }
+    pub fn proposal(&self) -> Option<&Proposal> { self.agent.proposal.as_ref() }
+    /// From the open transaction, which ends with it: the document stays as it was.
+    fn propose(&mut self, step: String, orders: Vec<Order>, selected: Vec<ObjectId>, active: Option<ObjectId>, eye: Eye, done: Done) -> Result<(), String> {
+        let mut scene = self.doc.scene.clone();
+        self.doc.scene.roll_back();
+        let mut marked = done.added.clone();
+        marked.extend(done.changed.iter().map(|i| *i));
+        marked.retain(|i| scene.get(*i).map(|o| o.visible) == Some(true));
+        scene.select_only(&marked);
+        scene.commit("");
+        self.doc.scene.pass(&scene);
+        self.agent.numbers += 1;
+        self.agent.verdict = None;
+        self.agent.proposal = Some(Proposal { step, scene, done, number: self.agent.numbers, orders, selected, active, eye, on: self.history().settled().0 });
+        Ok(())
+    }
+    /// If the user changed the document since, what the proposal would do is worked out anew: what is accepted is
+    /// what was shown. Call it before it is.
+    pub fn refresh_proposal(&mut self) {
+        if self.transform.is_some() || self.tweaks() || self.agent.proposal.as_ref().map(|p| p.on == self.history().settled().0) != Some(false) { return; }
+        let p = match self.agent.proposal.take() { Some(p) => p, None => return };
+        let before = self.doc.scene.clone();
+        let mut eye = p.eye.clone();
+        let r = match self.attempt(&p.orders, &mut eye, &p.selected, p.active, 0) {
+            Err(e) => Err(e),
+            Ok(said) => { let (mut done, _) = compare(&before, &self.doc.scene, said); done.proposed = true; if done.is_nothing() { self.doc.scene.roll_back(); Err("nothing is left to change".to_string()) } else { self.propose(p.step.clone(), p.orders, p.selected, p.active, p.eye, done) } }
+        };
+        if let Err(e) = r { self.fell(p.step, e); }
+    }
+    /// Moves the view to what it is about; to what would be gone, if that is all.
+    pub fn show_proposal(&mut self) -> Result<String, String> {
+        let p = match &self.agent.proposal { Some(p) => p, None => return Err("there is no proposal".to_string()) };
+        let ids: Vec<ObjectId> = p.done.added.iter().chain(p.done.changed.iter()).map(|i| *i).collect();
+        if !ids.is_empty() { if let Ok(s) = self.eye.frame_these(&p.scene, &ids) { return Ok(s); } }
+        let gone: Vec<ObjectId> = self.doc.scene.ids().iter().filter(|i| p.scene.get(**i).is_none() || ids.contains(i)).map(|i| *i).collect();
+        self.eye.frame_these(&self.doc.scene, &gone)
+    }
+    fn fell(&mut self, step: String, why: String) {
+        self.said = (format!("What the AI proposed doesn't fit any more: {}", why), true);
+        self.agent.verdict = Some((step, Verdict::Fell(why)));
+    }
+    /// It becomes a step like the AI's others.
+    pub fn accept(&mut self) -> Result<String, String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.end_tweak();
+        self.refresh_proposal();
+        let p = match self.agent.proposal.take() { Some(p) => p, None => return Err("there is no proposal".to_string()) };
+        let before = self.doc.scene.clone();
+        let mut eye = p.eye.clone();
+        let r = match self.attempt(&p.orders, &mut eye, &p.selected, p.active, 0) { Ok(said) => { let done = compare(&before, &self.doc.scene, said).0; self.keep_step(&p.step, &done, true) } Err(e) => Err(e) };
+        if let Err(e) = r { self.fell(p.step, e.clone()); return Err(e); }
+        self.agent_saw();
+        let said = format!("Accepted: {}", p.step);
+        self.agent.verdict = Some((p.step, Verdict::Accepted));
+        Ok(said)
+    }
+    pub fn reject(&mut self) -> Result<String, String> {
+        let p = match self.agent.proposal.take() { Some(p) => p, None => return Err("there is no proposal".to_string()) };
+        let said = format!("Rejected: {}", p.step);
+        self.agent.verdict = Some((p.step, Verdict::Rejected));
+        Ok(said)
+    }
+    /// What came of the last one, once: then the AI knows.
+    pub fn verdict(&mut self) -> Option<(String, Verdict)> { self.agent.verdict.take() }
+
+    /// Takes back its own last step, and what the user selected since. A proposal goes first.
     pub fn agent_undo(&mut self) -> Result<String, String> {
+        if self.agent.proposal.take().is_some() { return Ok("Took the proposal back. Nothing was changed.".to_string()); }
         if self.transform.is_some() { return Err("the user is moving something".to_string()); }
         self.end_tweak();
+        self.drop_undone();
         let (now, clicks) = self.history().settled();
-        if self.agent.mine.last() != Some(&now) { return Err(if self.agent.mine.is_empty() { "there is nothing of yours to take back".to_string() } else { "the last change isn't yours but the user's, so only the user can take it back".to_string() }); }
+        if self.agent.mine.last().map(|m| m.0) == Some(now) && self.agent.mine.last().map(|m| m.1) == Some(true) { return Err("that step changed things of the user's, who accepted it: only the user can take it back".to_string()); }
+        if self.agent.mine.last().map(|m| m.0) != Some(now) { return Err(if self.agent.mine.is_empty() { "there is nothing of yours to take back".to_string() } else { "the last change isn't yours but the user's, so only the user can take it back".to_string() }); }
         self.agent.mine.pop();
         self.agent.step = String::new();
+        let own: Vec<ObjectId> = self.agent.made.values().map(|m| m.0).filter(|i| self.agent.owns(&self.doc.scene, *i)).collect();
         for _ in 0..clicks { let _ = self.undo(); }
         let r = match self.undo() { Some(n) => Ok(format!("Took back: {}", n)), None => Err("there is nothing to take back".to_string()) };
+        // They are its own as they were before that step too.
+        for id in own.iter() { self.agent.keeps(&self.doc.scene, *id); }
         self.agent_saw();
         r
     }
 }
-/// The objects with these names.
+/// The objects with these names, and all that is in groups with these names.
 pub fn named_all(s: &Scene, names: &[String]) -> Result<Vec<ObjectId>, String> {
-    if names.len() < 8 { return names.iter().map(|n| named(s, n)).collect(); }
     let mut all: HashMap<&str, ObjectId> = HashMap::new();
-    for id in s.ids().iter() { if let Some(o) = s.get(*id) { all.insert(o.name.as_str(), *id); } }
+    let many = names.len() >= 8;
+    if many { for id in s.ids().iter() { if let Some(o) = s.get(*id) { all.insert(o.name.as_str(), *id); } } }
     let mut out = Vec::new();
-    for n in names.iter() { match all.get(n.as_str()) { Some(i) => out.push(*i), None => return Err(format!("no object \"{}\"", n)) } }
+    for n in names.iter() {
+        let one = if many { all.get(n.as_str()).map(|i| *i) } else { named(s, n).ok() };
+        match one { Some(i) => out.push(i), None => { let m = s.members(n); if m.is_empty() { return Err(format!("no object or group \"{}\"", n)); } out.extend(m); } }
+    }
     out.sort_by_key(|i| i.number());
     out.dedup();
     Ok(out)
