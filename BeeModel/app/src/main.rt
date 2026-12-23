@@ -9,7 +9,7 @@ mod view_3d;
 
 use crate::exchange::{Exchange, Traded};
 use crate::view_3d::Drag;
-use bee_ops::{in_a_mode, Model};
+use bee_ops::{Way, in_a_mode, Model};
 use bee_scene::ObjectId;
 use bee_shell::{chord, full, quoted, App, Area, Areas, Called, Color, Commands, Event, Files, Rect, Stats, Ui, Window, LATEST};
 use bee_view::{Editing, View};
@@ -68,14 +68,18 @@ struct BeeModel {
     ai: ai::Ai,
     /// The panel with what was done last is open.
     adjusts: bool,
+    /// How far the wheel has turned towards its next step, for a tool.
+    rolled: f32,
     /// What it said before a value was dragged in it: Escape brings that back.
     adjusted: String,
     /// As the line at the bottom shows it.
     version: String,
 }
 
-/// The step of the plan, and which delivery of it: 0.7.1 is step 7a. It goes up with each one.
-pub const VERSION: &str = "0.7.1";
+/// In a view that isn't this wide, the header has short names.
+const TIGHT: f32 = 600.0;
+/// The step of the plan, and which delivery of it: 0.7.2 is step 7b. It goes up with each one.
+pub const VERSION: &str = "0.7.2";
 /// With the commit it was built from, if run.sh started it; a + says that there were changes since that commit.
 fn version() -> String {
     match std::env::var("BEEMODEL_COMMIT") { Ok(c) if !c.is_empty() && c.len() <= 41 && c.chars().all(|c| c.is_ascii_hexdigit() || c == '+') => format!("{} ({})", VERSION, c), _ => VERSION.to_string() }
@@ -93,7 +97,7 @@ fn standard(four: bool, wide: f32) -> String {
 
 impl BeeModel {
     fn new() -> BeeModel {
-        BeeModel { adjusts: true, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new() }
+        BeeModel { adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new() }
     }
     /// A name that is typed in the dialog counts when it ends, as one in a panel does.
     fn keep_name(&mut self, ui: &Ui) { if self.renaming_in == 0 && ui.has_popup("rename") { if let Some((id, name, _)) = self.renaming.take() { self.model.rename(id, &name); } } }
@@ -165,7 +169,7 @@ impl BeeModel {
         let me = if a.kind == 0 { BeeModel::inner(a) } else { self.area };
         if a.kind == 0 {
             let id = a.id;
-            self.mode_items(ui);
+            self.mode_items(ui, a.rect.w < TIGHT);
             if ui.menu("View") {
                 self.focus(id, me);
                 for (label, order) in [("Show all", "view.all"), ("Show selected", "view.selected"), ("", ""), ("Front", "view.front"), ("Back", "view.back"), ("Right", "view.right"), ("Left", "view.left"), ("Top", "view.top"), ("Bottom", "view.bottom"), ("", "")].iter() {
@@ -181,6 +185,7 @@ impl BeeModel {
         if editing {
             if ui.menu("Select") { self.focus(a.id, me); self.mesh_select_items(ui); ui.end_menu(); }
             if ui.menu("Mesh") { self.focus(a.id, me); self.mesh_items(ui); ui.end_menu(); }
+            self.wide_item(ui, a.rect.w < TIGHT);
         } else if a.kind == 0 || a.kind == 1 {
             if ui.menu("Select") {
                 for (label, order) in [("All", "select.all"), ("None", "select.none"), ("Invert", "select.invert")].iter() { if self.commands.item(ui, label, order) { self.order_in(ui, a.id, order); } }
@@ -225,7 +230,17 @@ impl BeeModel {
             if rest > 0.0 { ui.wake_in(rest as f32 + 0.01); } else { self.model.said.0.clear(); }
         }
         if let Some(x) = &self.model.transform {
-            let says = format!("{}      Click or Enter: keep    Right click or Esc: cancel    X Y Z: lock    0-9: exact    Ctrl: snap    Shift: slow", x.says());
+            let how = match x.way {
+                Way::Ring if self.model.said.1 && !self.model.said.0.is_empty() => "Move to another edge    Right click or Esc: cancel",
+                Way::Ring => "Click: cut across this edge    Wheel: more cuts    Right click or Esc: cancel",
+                Way::Slide => "Click or Enter: keep    Right click: in the middle    Esc: cancel    Wheel: more cuts    0-9: exact    Ctrl: snap    Shift: slow",
+                Way::Knife => "Click: draw the line on    Enter: cut    Right click: another line    Ctrl Z: one click back    Esc: cancel    Ctrl: the middle of an edge    Middle drag, wheel: look",
+                Way::Bevel => "Click or Enter: keep    Right click or Esc: cancel    Wheel: rounder    0-9: exact    Ctrl: snap    Shift: slow",
+                Way::Inset => "Click or Enter: keep    Right click or Esc: cancel    Tab: depth    0-9: exact    Ctrl: snap    Shift: slow",
+                _ if x.reach.is_some() => "Click or Enter: keep    Right click or Esc: cancel    Wheel: reach    X Y Z: lock    0-9: exact    Ctrl: snap    Shift: slow",
+                _ => "Click or Enter: keep    Right click or Esc: cancel    X Y Z: lock    0-9: exact    Ctrl: snap    Shift: slow",
+            };
+            let says = if self.model.said.1 && !self.model.said.0.is_empty() && (x.way == Way::Ring || x.way == Way::Slide) { format!("{}: {}      {}", x.says(), self.model.said.0, how) } else { format!("{}      {}", x.says(), how) };
             ui.text_fit(at, &says, t.text);
         } else if self.commands.asks_key() {
             ui.text_fit(at, "Press the new key, with Ctrl, Alt or Shift if you like    Esc: leave it", t.text);
@@ -236,7 +251,7 @@ impl BeeModel {
             ui.text_fit(at, &text, if bad { warn } else { t.text });
         } else {
             let k = |order: &str| self.commands.keys.of(order);
-            let mesh = format!("{} {} {}: vertices, edges, faces    Alt click: a loop    {}: extrude    {}: inset    {} {} {}: move, rotate, scale    {}: delete    {}: see through    {}: leave edit mode", k("mesh.level kind=Vertices"), k("mesh.level kind=Edges"), k("mesh.level kind=Faces"), k("mesh.extrude_move"), k("mesh.inset_move"), k("transform.move"), k("transform.rotate"), k("transform.scale"), k("app.delete_menu"), k("mesh.through"), k("mesh.edit"));
+            let mesh = format!("{} {} {}: vertices, edges, faces    Alt click: a loop    {}: extrude    {}: inset    {}: bevel    {}: loop cut    {}: knife    {} {} {}: move, rotate, scale    {}: delete    {}: see through    {}: leave edit mode", k("mesh.level kind=Vertices"), k("mesh.level kind=Edges"), k("mesh.level kind=Faces"), k("mesh.extrude_move"), k("mesh.inset_move"), k("mesh.bevel_move"), k("mesh.loop_cut_move"), k("mesh.knife"), k("transform.move"), k("transform.rotate"), k("transform.scale"), k("app.delete_menu"), k("mesh.through"), k("mesh.edit"));
             let find = self.commands.keys.of("app.search");
             let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: fill the window    Drag a corner: split or join", find, self.commands.keys.of("app.add"), self.commands.keys.of("app.fill"));
             let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: write it    Ctrl F: search    Alt Up: folder above    Ctrl D: favourite    Ctrl N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt Up: folder above    Alt Left: back    Ctrl D: favourite    Right click: more    Esc: leave" } } else { match self.place() {
@@ -292,9 +307,10 @@ impl App for BeeModel {
         self.top(ui, c.w);
         if ui.popup("object") { self.object_items(ui); ui.end_menu(); }
         if ui.popup("mesh") { self.mesh_items(ui); ui.end_menu(); }
+        if ui.popup("merge") { ui.group("Merge"); self.mesh_merge_items(ui); ui.end_menu(); }
         if ui.popup("delete") { ui.group("Delete"); self.mesh_delete_items(ui); ui.end_menu(); }
         if ui.popup("add") { ui.group("Add"); self.add_items(ui); ui.end_menu(); }
-        self.commands.useless = if self.model.editing() { |o| o.starts_with("object.") || o.starts_with("select.") || o == "app.add" } else { |o| o.starts_with("mesh.") && o != "mesh.edit" || o == "app.delete_menu" };
+        self.commands.useless = if self.model.editing() { |o| o.starts_with("object.") || o.starts_with("select.") || o == "app.add" } else { |o| o.starts_with("mesh.") && o != "mesh.edit" || o == "app.delete_menu" || o == "app.merge_menu" };
         if let Some(o) = self.commands.show(ui) {
             let r = self.give(ui, &o);
             self.commands.ran(ui, r, &self.model.said.0);
@@ -316,7 +332,8 @@ impl App for BeeModel {
         }
         if let Event::Button(_, true, _) = event { self.model.said.0.clear(); }
         match event {
-            Event::Button(b, true, _) if self.model.transform.is_some() => { if b == 0 { self.model.finish(true); } if b == 1 { self.model.finish(false); } }
+            Event::Button(2, true, _) if self.model.may_look() => self.view_event(event, ui),
+            Event::Button(b, true, _) if self.model.transform.is_some() => { if b == 0 { self.model.press(); } if b == 1 { self.model.back(); } }
             Event::Key(sym, down, mods) => {
                 let c = chord(sym, mods);
                 if self.model.transform.is_some() { self.model.transform_key(&c, sym, down); return; }

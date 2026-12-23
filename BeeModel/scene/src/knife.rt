@@ -1,0 +1,284 @@
+//! The knife: a line drawn over the view cuts the faces that show under it.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::seen::Sight;
+use crate::tools::{cross, inside, with_edges, Made};
+use crate::topo::{Level, Topo};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// What of the mesh is under a place in the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Under { Point(u32), /** An edge, and how far along it. */ Edge(u32, f32), Face(u32), Nothing, /** Where the line began, inside a face: it goes round. */ Start }
+#[derive(Clone, Copy, Debug)]
+pub struct Mark { pub under: Under, /** Pixels of the view: on what it snapped to. */ pub at: (f32, f32), pub point: Vec3 }
+
+#[derive(Clone, Copy)]
+enum Knot { At(u32), In(Vec3) }
+
+/// A cut in the making.
+#[derive(Clone)]
+pub struct Knife {
+    pub mesh: Mesh,
+    topo: Arc<Topo>,
+    /// Since the last edge or vertex: places inside a face.
+    chain: Vec<Knot>,
+    pub last: Option<Mark>,
+    /// The new edges by their points, and points that the knife put on an edge.
+    ends: Vec<(u32, u32)>,
+    put: Vec<u32>,
+    /// A part of the line ended inside a face, so it cut nothing.
+    lost: bool,
+}
+
+/// Snaps to a vertex this close, and to an edge.
+const NEAR: (f32, f32) = (10.0, 7.0);
+fn far(a: (f32, f32), b: (f32, f32)) -> f32 { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
+
+impl Knife {
+    pub fn new(m: &Mesh) -> Knife { Knife { mesh: m.clone(), topo: Arc::new(Topo::of(m)), lost: false, chain: Vec::new(), last: None, ends: Vec::new(), put: Vec::new() } }
+    pub fn has_cut(&self) -> bool { !self.ends.is_empty() }
+    /// Whether a part of the line was left out, or would be if it ended now.
+    pub fn has_lost(&self) -> bool { self.lost || self.chain.iter().any(|k| if let Knot::In(_) = k { true } else { false }) }
+    /// The next click begins another line.
+    pub fn rest(&mut self) { self.lost = self.has_lost(); self.chain.clear(); self.last = None; }
+    /// `middle`: the middle of an edge, not the closest place on it.
+    pub fn mark(&self, s: &Sight, at: (f32, f32), middle: bool) -> Mark {
+        let m = &self.mesh;
+        if self.chain.len() > 2 && self.chain.iter().all(|k| if let Knot::In(_) = k { true } else { false }) { if let Knot::In(p) = self.chain[0] { if let Some(q) = s.pixel(p) { if far(q, at) <= NEAR.0 { return Mark { under: Under::Start, at: q, point: p }; } } } }
+        if !middle { if let Some(p) = s.pick(m, &self.topo, Level::Vertex, at, NEAR.0, false) {
+            let point = m.points()[p as usize];
+            if let Some(q) = s.pixel(point) { return Mark { under: Under::Point(p), at: q, point }; }
+        } }
+        if let Some(e) = s.pick(m, &self.topo, Level::Edge, at, if middle { 40.0 } else { NEAR.1 }, false) {
+            let [a, b] = self.topo.edges[e as usize];
+            let (p, q) = (m.points()[a as usize], m.points()[b as usize]);
+            if let Some(k) = if middle { Some(0.5) } else { s.along(p, q, at) } {
+                let point = p.plus(q.minus(p).times(k));
+                if let Some(at) = s.pixel(point) { return Mark { under: Under::Edge(e, k), at, point }; }
+            }
+        }
+        match s.face_at(m, at) { Some((f, point)) => Mark { under: Under::Face(f), at, point }, None => Mark { under: Under::Nothing, at, point: s.beside(at).unwrap_or(Vec3::zero()) } }
+    }
+    /// The line goes on to here, and cuts what it has crossed.
+    pub fn to(&mut self, s: &Sight, mark: Mark) {
+        if mark.under == Under::Start { self.round(s); return; }
+        // The view may have turned since.
+        let from = self.last.map(|l| Mark { at: s.pixel(l.point).unwrap_or(l.at), ..l });
+        self.last = Some(mark);
+        let mut knots: Vec<(f32, Under)> = Vec::new();
+        if let Some(a) = from { if far(a.at, mark.at) > 0.5 { knots = s.crossed(&self.mesh, &self.topo, a.at, mark.at); } }
+        knots.push((2.0, mark.under));
+        // New points on the edges first, and all faces with them.
+        let mut on: HashMap<u32, Vec<(f32, u32)>> = HashMap::new();
+        let mut made = Made::of(&self.mesh);
+        let mut line: Vec<Knot> = Vec::new();
+        for (_, u) in knots.iter() {
+            match u {
+                Under::Point(p) => line.push(Knot::At(*p)),
+                Under::Edge(e, k) => {
+                    let [a, b] = self.topo.edges[*e as usize];
+                    let (p, q) = (self.mesh.points()[a as usize], self.mesh.points()[b as usize]);
+                    let new = made.point(p.plus(q.minus(p).times(*k)));
+                    on.entry(*e).or_insert_with(Vec::new).push((*k, new));
+                    self.put.push(new);
+                    line.push(Knot::At(new));
+                }
+                Under::Face(_) => line.push(Knot::In(mark.point)),
+                Under::Nothing | Under::Start => {}
+            }
+        }
+        for l in on.values_mut() { l.sort_by(|a, b| a.0.total_cmp(&b.0)); }
+        let mut faces: Vec<Vec<Vec<u32>>> = Vec::with_capacity(self.mesh.count());
+        let mut at: HashMap<u32, Vec<u32>> = HashMap::new();
+        for k in self.chain.iter().chain(line.iter()) { if let Knot::At(p) = k { at.insert(*p, Vec::new()); } }
+        for f in 0..self.mesh.count() {
+            let mut ring = Vec::new();
+            for c in self.topo.corners(f) {
+                let (a, b) = self.topo.ends(c);
+                ring.push(a);
+                if let Some(l) = on.get(&self.topo.of[c as usize]) { if a < b { ring.extend(l.iter().map(|p| p.1)); } else { ring.extend(l.iter().rev().map(|p| p.1)); } }
+            }
+            for p in ring.iter() { if let Some(l) = at.get_mut(p) { l.push(f as u32); } }
+            faces.push(vec![ring]);
+        }
+        for k in line.into_iter() {
+            let q = match k { Knot::At(q) => q, _ => { self.chain.push(k); continue; } };
+            let chain = std::mem::take(&mut self.chain);
+            self.chain.push(k);
+            let inner = chain.iter().any(|k| if let Knot::In(_) = k { true } else { false });
+            let p = match chain.first() { Some(Knot::At(p)) if *p != q => *p, _ => { if inner { self.lost = true; } continue; } };
+            let through: Vec<((f32, f32), Vec3)> = chain[1..].iter().filter_map(|k| match k { Knot::In(p) => s.pixel(*p).map(|a| (a, *p)), _ => None }).collect();
+            // A line that crosses itself before it leaves the face can't be the border of two.
+            if inner {
+                let mut line: Vec<(f32, f32)> = through.iter().map(|t| t.0).collect();
+                if let Some(a) = s.pixel(made.points[p as usize]) { line.insert(0, a); }
+                if let Some(a) = s.pixel(made.points[q as usize]) { line.push(a); }
+                if (1..line.len()).any(|i| (i + 2..line.len()).any(|j| cross(line[i - 1], line[i], line[j - 1], line[j]))) { self.lost = true; continue; }
+            }
+            let near = at.get(&q).cloned().unwrap_or(Vec::new());
+            let both: Vec<u32> = at.get(&p).cloned().unwrap_or(Vec::new()).into_iter().filter(|f| near.contains(f)).collect();
+            let mut found = None;
+            for f in both.iter() { for (n, ring) in faces[*f as usize].iter().enumerate() {
+                let (i, j) = match (ring.iter().position(|c| *c == p), ring.iter().position(|c| *c == q)) { (Some(i), Some(j)) => (i, j), _ => continue };
+                let gap = (j + ring.len() - i) % ring.len();
+                if through.is_empty() && (gap == 1 || gap == ring.len() - 1) { continue; }
+                let mut flat = Vec::new();
+                for c in ring.iter() { if let Some(x) = s.pixel(made.points[*c as usize]) { flat.push(x); } }
+                if flat.len() != ring.len() || !s.faces_us(&flat) { continue; }
+                let middle = ((flat[i].0 + flat[j].0) * 0.5, (flat[i].1 + flat[j].1) * 0.5);
+                if if through.is_empty() { inside(middle, &flat) } else { through.iter().all(|t| inside(t.0, &flat)) } { found = Some((*f as usize, n, i, j)); break; }
+            } if found.is_some() { break; } }
+            let (f, n, i, j) = match found { Some(x) => x, None => { if inner { self.lost = true; } continue; } };
+            let ring = faces[f][n].clone();
+            let new: Vec<u32> = through.iter().map(|t| made.point(t.1)).collect();
+            let run = |a: usize, b: usize| -> Vec<u32> { let mut out = vec![ring[a]]; let mut i = a; while i != b { i = (i + 1) % ring.len(); out.push(ring[i]); } out };
+            let (mut a, mut b) = (run(i, j), run(j, i));
+            a.extend(new.iter().rev().map(|p| *p));
+            b.extend(new.iter().map(|p| *p));
+            faces[f][n] = a;
+            faces[f].push(b);
+            let mut p = p;
+            for x in new.iter().chain([q].iter()) { self.ends.push((p, *x)); p = *x; }
+        }
+        // The first piece keeps the number of its face, and the others come after all of them.
+        for f in faces.iter() { made.face(&f[0]); }
+        for f in faces.iter() { for r in f[1..].iter() { made.face(r); } }
+        self.mesh = made.whole();
+        self.topo = Arc::new(Topo::of(&self.mesh));
+        if mark.under == Under::Nothing { self.lost = self.has_lost(); self.chain.clear(); }
+    }
+    /// A line that came back to where it began inside a face: that part becomes a face, and two edges join it to the border.
+    fn round(&mut self, s: &Sight) {
+        let chain = std::mem::take(&mut self.chain);
+        self.last = None;
+        self.lost = !self.cut_out(s, &chain) || self.lost;
+    }
+    fn cut_out(&mut self, s: &Sight, chain: &[Knot]) -> bool {
+        let mut new: Vec<((f32, f32), Vec3)> = chain.iter().filter_map(|k| match k { Knot::In(p) => s.pixel(*p).map(|a| (a, *p)), _ => None }).collect();
+        if new.len() < 3 { return false; }
+        let f = match s.face_at(&self.mesh, new[0].0) { Some((f, _)) => f as usize, None => return false };
+        let ring = self.mesh.face(f).to_vec();
+        let flat: Vec<(f32, f32)> = ring.iter().filter_map(|c| s.pixel(self.mesh.points()[*c as usize])).collect();
+        if flat.len() != ring.len() || !new.iter().all(|p| inside(p.0, &flat)) { return false; }
+        // It has to go round the same way as the face.
+        let area = |r: &[(f32, f32)]| { let mut a = 0.0; for i in 0..r.len() { let (p, q) = (r[i], r[(i + 1) % r.len()]); a += p.0 * q.1 - p.1 * q.0; } a };
+        let line = |n: &Vec<((f32, f32), Vec3)>| n.iter().map(|p| p.0).collect::<Vec<(f32, f32)>>();
+        if area(&line(&new)) * area(&flat) < 0.0 { new.reverse(); }
+        let inner = line(&new);
+        let (n, k) = (inner.len(), ring.len());
+        for i in 0..n {
+            for j in 0..n { if cross(inner[i], inner[(i + 1) % n], inner[j], inner[(j + 1) % n]) { return false; } }
+            for j in 0..k { if cross(inner[i], inner[(i + 1) % n], flat[j], flat[(j + 1) % k]) { return false; } }
+        }
+        // The two shortest ways to the border that cross nothing.
+        let mut ways: Vec<(f32, usize, usize)> = Vec::new();
+        for i in 0..n { for j in 0..k { ways.push((far(inner[i], flat[j]), i, j)); } }
+        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let free = |i: usize, j: usize| {
+            let (a, b) = (inner[i], flat[j]);
+            let middle = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+            inside(middle, &flat) && !inside(middle, &inner) && !(0..n).any(|x| cross(a, b, inner[x], inner[(x + 1) % n])) && !(0..k).any(|x| cross(a, b, flat[x], flat[(x + 1) % k]))
+        };
+        let first = match ways.iter().find(|w| free(w.1, w.2)) { Some(w) => (w.1, w.2), None => return false };
+        let other = match ways.iter().find(|w| w.1 != first.0 && w.2 != first.1 && !cross(inner[w.1], flat[w.2], inner[first.0], flat[first.1]) && free(w.1, w.2)) { Some(w) => (w.1, w.2), None => return false };
+        let mut made = Made::of(&self.mesh);
+        let ids: Vec<u32> = new.iter().map(|p| made.point(p.1)).collect();
+        // Along the border from one to the other, and back along the new face.
+        let part = |a: (usize, usize), b: (usize, usize)| {
+            let mut out = vec![ring[a.1]];
+            let mut j = a.1;
+            while j != b.1 { j = (j + 1) % k; out.push(ring[j]); }
+            let mut i = b.0;
+            out.push(ids[i]);
+            while i != a.0 { i = (i + n - 1) % n; out.push(ids[i]); }
+            out
+        };
+        let (a, b) = (part(first, other), part(other, first));
+        for g in 0..self.mesh.count() { if g == f { made.face(&a); } else { made.face(self.mesh.face(g)); } }
+        made.face(&b);
+        made.face(&ids);
+        for i in 0..n { self.ends.push((ids[i], ids[(i + 1) % n])); }
+        for w in [first, other].iter() { self.ends.push((ids[w.0], ring[w.1])); }
+        self.mesh = made.whole();
+        self.topo = Arc::new(Topo::of(&self.mesh));
+        true
+    }
+    /// What it made, with the new edges chosen. Points on an edge that no cut goes through aren't kept.
+    pub fn done(self) -> Mesh {
+        let cut: Vec<u32> = self.ends.iter().flat_map(|e| [e.0, e.1]).collect();
+        let loose: std::collections::HashSet<u32> = self.put.iter().filter(|p| !cut.contains(p)).map(|p| *p).collect();
+        let mut made = Made::of(&self.mesh);
+        // Those that go are last in no particular order: renumber by leaving them out of every face.
+        for f in 0..self.mesh.count() { made.face(&self.mesh.face(f).iter().filter(|c| !loose.contains(c)).map(|c| *c).collect::<Vec<u32>>()); }
+        let (mut mesh, to) = made.done();
+        let ends: Vec<(u32, u32)> = self.ends.iter().map(|e| (to[e.0 as usize], to[e.1 as usize])).collect();
+        with_edges(&mut mesh, &ends);
+        mesh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+    use crate::math::Mat4;
+    fn cut(m: &Mesh, flat: bool, path: &[(f32, f32)]) -> (Mesh, bool) {
+        let mut c = Camera::new();
+        c.flat = flat;
+        let s = Sight::new(&c, &Mat4::identity(), (800.0, 600.0));
+        let mut k = Knife::new(m);
+        for p in path.iter() { let at = k.mark(&s, *p, false); k.to(&s, at); }
+        let any = k.has_cut();
+        (k.done(), any)
+    }
+    fn pixel(flat: bool, p: Vec3) -> (f32, f32) { let mut c = Camera::new(); c.flat = flat; c.pixel(p, 800.0, 600.0).unwrap() }
+    #[test]
+    fn a_line_cuts_what_it_crosses() {
+        let m = Mesh::cube(2.0);
+        for flat in [false, true].iter() {
+            let at = |x: f32, y: f32, z: f32| pixel(*flat, Vec3::new(x, y, z));
+            // Right across all that shows: three faces at most, and it stays closed.
+            let (r, any) = cut(&m, *flat, &[(5.0, 310.0), (795.0, 290.0)]);
+            assert!(any && r.count() >= 8 && r.is_closed() && (r.volume() - 8.0).abs() < 1.0e-3);
+            // From edge to edge of the top.
+            let (r, _) = cut(&m, *flat, &[at(0.3, -1.0, 1.0), at(-0.2, 1.0, 1.0)]);
+            assert!(r.count() == 7 && r.points().len() == 10 && r.is_closed() && r.chosen().unwrap().on.len() == 1);
+            // With a corner within the face, and from one vertex to another.
+            let (r, _) = cut(&m, *flat, &[at(0.3, -1.0, 1.0), at(0.1, 0.2, 1.0), at(1.0, 0.4, 1.0)]);
+            assert!(r.count() == 7 && r.points().len() == 11 && r.is_closed() && (r.volume() - 8.0).abs() < 1.0e-3, "{} {}", r.count(), r.points().len());
+            let (r, _) = cut(&m, *flat, &[at(-1.0, -1.0, 1.0), at(1.0, 1.0, 1.0)]);
+            assert!(r.count() == 7 && r.points().len() == 8 && r.is_closed());
+            // What ends inside a face leaves nothing.
+            let (r, any) = cut(&m, *flat, &[at(0.3, -1.0, 1.0), at(0.1, 0.2, 1.0)]);
+            assert!(!any && r.count() == 6 && r.points().len() == 8);
+            // One that crosses itself within the face cuts nothing.
+            let (r, _) = cut(&m, *flat, &[at(0.3, -1.0, 1.0), at(-0.3, 0.6, 1.0), at(-0.5, -0.2, 1.0), at(1.0, 0.0, 1.0)]);
+            assert!(r.is_closed() && r.count() == 6, "{}", r.count());
+            // A shape within the face, drawn either way round: it, and two parts around it.
+            let mut shape = [at(-0.5, -0.4, 1.0), at(0.4, -0.5, 1.0), at(0.5, 0.4, 1.0), at(-0.3, 0.5, 1.0), at(-0.5, -0.4, 1.0)];
+            for _ in 0..2 {
+                let (r, _) = cut(&m, *flat, &shape);
+                assert!(r.count() == 8 && r.points().len() == 12 && r.is_closed() && (r.volume() - 8.0).abs() < 1.0e-3, "{} {}", r.count(), r.points().len());
+                for f in 0..8 { assert!(r.normal(f).z.abs() > 0.99 || r.normal(f).z.abs() < 0.01); }
+                shape.reverse();
+            }
+            // Lines that cross each other.
+            let (r, _) = cut(&m, *flat, &[at(0.0, -1.0, 1.0), at(0.0, 1.0, 1.0), at(-1.0, 0.5, 1.0), at(1.0, -0.5, 1.0)]);
+            assert!(r.is_closed() && r.count() >= 9 && (r.volume() - 8.0).abs() < 1.0e-3);
+        }
+    }
+    #[test]
+    fn wild_lines_keep_it_closed() {
+        let mut n = 7u32;
+        let mut next = |most: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % most };
+        for m in [Mesh::cube(2.0), Mesh::uv_sphere(1.0, 12, 6), Mesh::torus(1.0, 0.4, 14, 8), Mesh::cylinder(16, 0.5)].iter() {
+            for i in 0..30 {
+                let path: Vec<(f32, f32)> = (0..2 + next(8)).map(|_| (250.0 + next(300) as f32, 150.0 + next(300) as f32)).collect();
+                let (r, _) = cut(m, i % 2 == 0, &path);
+                assert!(r.is_closed(), "{} {:?}", i, path);
+                assert!((r.volume() - m.volume()).abs() < 0.05 * m.volume(), "{} {:?} {} {}", i, path, r.volume(), m.volume());
+            }
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! What of a mesh the pointer means: its vertices, edges and faces as they lie in a view, without those
 //! that are hidden behind it.
 use crate::camera::Camera;
+use crate::knife::Under;
 use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::pick::first_face;
@@ -13,9 +14,12 @@ const DOT: f32 = 8.0;
 struct Spot { x: f32, y: f32, z: f32 }
 
 /// A mesh as it lies in a view of `size` pixels.
-pub struct Sight { m: Mat4, size: (f32, f32), /** What still counts as in front: times this, and this more. */ slack: (f32, f32) }
+pub struct Sight { m: Mat4, size: (f32, f32), /** What still counts as in front: times this, and this more. */ slack: (f32, f32), /** Below 0 if the object is mirrored. */ sign: f32 }
 
 fn times(m: &Mat4, p: Vec3) -> [f32; 4] { let m = &m.m; let r = |i: usize| m[i] * p.x + m[i + 4] * p.y + m[i + 8] * p.z + m[i + 12]; [r(0), r(1), r(2), r(3)] }
+
+/// From how far along an edge in the picture to how far along it in the mesh.
+fn within(a: [f32; 4], b: [f32; 4], k: f32) -> f32 { let d = b[3] + k * (a[3] - b[3]); if d > 0.0 { (k * a[3] / d).max(0.0).min(1.0) } else { k } }
 
 /// How deep the mesh is, for a part of the view.
 struct Depths { x: i32, y: i32, w: i32, h: i32, deep: Vec<f32> }
@@ -23,7 +27,7 @@ struct Depths { x: i32, y: i32, w: i32, h: i32, deep: Vec<f32> }
 impl Sight {
     pub fn new(camera: &Camera, to: &Mat4, size: (f32, f32)) -> Sight {
         let slack = if camera.flat { (1.0, 0.003 * camera.distance / (2.0 * camera.depth_scale())) } else { (1.003, 0.0) };
-        Sight { m: camera.view_projection(size.0 / size.1.max(1.0)).times(to), size, slack }
+        Sight { m: camera.view_projection(size.0 / size.1.max(1.0)).times(to), size, slack, sign: crate::topo::sign(to) }
     }
     /// `None` if it is behind the eye.
     fn spot(&self, c: [f32; 4]) -> Option<Spot> {
@@ -80,6 +84,74 @@ impl Sight {
         let mut sum = Vec3::zero();
         for p in c.iter() { sum = sum.plus(m.points()[*p as usize]); }
         self.spot(times(&self.m, sum.times(1.0 / c.len() as f32)))
+    }
+
+    /// Where a point is in the view, in pixels.
+    pub fn pixel(&self, p: Vec3) -> Option<(f32, f32)> { self.spot(times(&self.m, p)).map(|s| (s.x, s.y)) }
+    /// How far along an edge the closest place to `at` is, in the mesh and not in the picture.
+    pub fn along(&self, a: Vec3, b: Vec3, at: (f32, f32)) -> Option<f32> {
+        let (p, q) = (times(&self.m, a), times(&self.m, b));
+        let (s, e) = (self.spot(p)?, self.spot(q)?);
+        let (dx, dy) = (e.x - s.x, e.y - s.y);
+        let long = dx * dx + dy * dy;
+        if !(long > 0.0) { return None; }
+        Some(within(p, q, (((at.0 - s.x) * dx + (at.1 - s.y) * dy) / long).max(0.0).min(1.0)))
+    }
+    /// A place in the mesh's space that is seen there, where nothing is.
+    pub fn beside(&self, at: (f32, f32)) -> Option<Vec3> {
+        let (a, d) = self.ray(at)?;
+        Some(a.minus(d.times(a.dot(d) / d.dot(d))))
+    }
+    fn ray(&self, at: (f32, f32)) -> Option<(Vec3, Vec3)> {
+        let back = self.m.inverse()?;
+        let (x, y) = (at.0 / self.size.0 * 2.0 - 1.0, 1.0 - at.1 / self.size.1 * 2.0);
+        let un = |z: f32| { let c = times(&back, Vec3::new(x, y, z)); Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]) };
+        let (a, b) = (un(1.0), un(0.001));
+        Some((a, b.minus(a)))
+    }
+    /// The face under a place, and where on it.
+    pub fn face_at(&self, m: &Mesh, at: (f32, f32)) -> Option<(u32, Vec3)> {
+        let (a, d) = self.ray(at)?;
+        let f = first_face(m, a, d)?;
+        let n = m.normal(f);
+        let k = d.dot(n);
+        if k == 0.0 { return None; }
+        Some((f as u32, a.plus(d.times(m.points()[m.face(f)[0] as usize].minus(a).dot(n) / k))))
+    }
+    /// Whether the front of a face shows, whose corners are here: in the order of the face.
+    pub fn faces_us(&self, ring: &[(f32, f32)]) -> bool {
+        let mut area = 0.0;
+        for i in 0..ring.len() { let (a, b) = (ring[i], ring[(i + 1) % ring.len()]); area += a.0 * b.1 - a.1 * b.0; }
+        area * self.sign < -1.0e-3
+    }
+    /// What shows of the edges and vertices that a line crosses, from its start to its end, without what is right there.
+    pub fn crossed(&self, m: &Mesh, t: &Topo, a: (f32, f32), b: (f32, f32)) -> Vec<(f32, Under)> {
+        let deep = Some(self.depths(m, (a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1))));
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let long = (dx * dx + dy * dy).sqrt();
+        let mut out: Vec<(f32, Under)> = Vec::new();
+        let all: Vec<[f32; 4]> = m.points().iter().map(|p| times(&self.m, *p)).collect();
+        for (i, e) in t.edges.iter().enumerate() {
+            let (p, q) = (all[e[0] as usize], all[e[1] as usize]);
+            let (s, r) = match (self.spot(p), self.spot(q)) { (Some(s), Some(r)) => (s, r), _ => continue };
+            // On which side of the line its ends are.
+            let (u, v) = (((s.x - a.0) * dy - (s.y - a.1) * dx) / long, ((r.x - a.0) * dy - (r.y - a.1) * dx) / long);
+            let near = |x: f32| x.abs() < 0.5;
+            let mut add = |under: Under, x: Spot| {
+                let k = ((x.x - a.0) * dx + (x.y - a.1) * dy) / long;
+                if k > 1.0 && k < long - 1.0 && self.shows(&deep, x) { out.push((k / long, under)); }
+            };
+            if near(u) { add(Under::Point(e[0]), s); }
+            if near(v) { add(Under::Point(e[1]), r); }
+            if near(u) || near(v) || (u < 0.0) == (v < 0.0) { continue; }
+            let k = u / (u - v);
+            add(Under::Edge(i as u32, within(p, q, k)), Spot { x: s.x + (r.x - s.x) * k, y: s.y + (r.y - s.y) * k, z: s.z + (r.z - s.z) * k });
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A vertex comes with each of its edges.
+        let mut had: Vec<u32> = Vec::new();
+        out.retain(|o| match o.1 { Under::Point(p) => if had.contains(&p) { false } else { had.push(p); true }, _ => true });
+        out
     }
 
     /// What is under the pointer or closest to it, within `far` pixels. `through`: also what is hidden.
