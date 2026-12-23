@@ -3,6 +3,7 @@
 # wayland-scanner, libxkbcommon and the Vulkan loader.
 #
 #   ./run.sh                 BeeModel
+#   ./run.sh app FILE.bee    BeeModel, with a scene
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
 #   ./run.sh test            every test
 #   ./run.sh rust            the proved crates with plain rustc, to keep that way out open
@@ -11,6 +12,7 @@
 #   ./run.sh shot OUT.png    BeeModel without a window, drawn into a file
 # Anything after the first word goes to the program, as in: ./run.sh app --do "click Add; click Torus; dump"
 set -euo pipefail
+from="$PWD"
 cd "$(dirname "$0")"
 if [[ ! -x third_party/rattle/rattle/build/rattle ]]; then
     echo "run.sh: third_party/rattle must lead to a Rattle checkout with rattle/build/rattle (see Docs/plan.html)" >&2
@@ -19,17 +21,17 @@ fi
 bazel_in() { (cd "$1" && shift && bazel "$@" --noshow_progress --show_result=0 --ui_event_filters=-info,-warning); }
 what="${1:-app}"; shift || true
 case "$what" in
-    app) bazel_in BeeModel build //app:beemodel; exec BeeModel/bazel-bin/app/beemodel "$@" ;;
+    app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
-    test) bazel_in BeeUi test //calc:test //text:test //ui:test & a=$!; bazel_in BeeModel test //scene:test //ops:test & b=$!; wait $a; wait $b ;;
-    prove) bazel_in BeeUi build //calc:bee_calc //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //scene:bee_scene //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_text bee_ui bee_scene bee_ops" ;;
+    test) bazel_in BeeUi test //calc:test //text:test //ui:test & a=$!; bazel_in BeeModel test //files_test:test //scene:test //ops:test & b=$!; wait $a; wait $b ;;
+    prove) bazel_in BeeUi build //calc:bee_calc //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //scene:bee_scene //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_text bee_ui bee_files (which also never panics) bee_scene bee_ops" ;;
     bench) bazel_in BeeModel build //bench; exec BeeModel/bazel-bin/bench/bench ;;
     rust)
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         libs=()
-        for c in BeeUi/calc BeeUi/text BeeUi/ui BeeModel/scene BeeModel/ops; do
+        for c in BeeUi/calc BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/scene BeeModel/ops; do
             n="bee_$(basename "$c")"; mkdir "$tmp/$n"
-            for f in "$c"/src/*.rt; do sed '/^#!\[dialect(Rust)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
+            for f in "$c"/src/*.rt; do sed '/^#!\[\(dialect(Rust)\|never_panics\)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
             rustc --edition 2024 -O -Awarnings --crate-type rlib --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -o "$tmp/lib$n.rlib"
             rustc --edition 2024 -O -Awarnings --test --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -L "$tmp" -o "$tmp/$n.test"
             echo "$n:$("$tmp/$n.test" -q | grep 'test result')"

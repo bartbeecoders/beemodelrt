@@ -51,7 +51,7 @@ impl Object {
 struct Shared { mesh: Mesh, users: u32, ball: (Vec3, f32) }
 
 /// What a transaction replaced. Applying it swaps that with what is there, so it undoes and redoes.
-pub struct Change { pub name: String, active: Option<ObjectId>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize }
+pub struct Change { pub name: String, active: Option<ObjectId>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64 }
 
 #[derive(Clone)]
 pub struct Scene {
@@ -105,7 +105,7 @@ impl Scene {
         let objects = self.objects.commit(|a, b| a == b);
         let meshes = self.meshes.commit(|a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp);
         if objects.is_none() && meshes.is_none() && active == self.active { return None; }
-        let mut c = Change { name: name.to_string(), active, objects, meshes, bytes: 0 };
+        let mut c = Change { name: name.to_string(), active, objects, meshes, bytes: 0, number: 0 };
         c.bytes = self.cost(&c);
         Some(c)
     }
@@ -132,6 +132,13 @@ impl Scene {
             self.version += 1;
             self.list();
         }
+    }
+    /// A copy, as it was before the open transaction.
+    pub fn before(&self) -> Scene {
+        let active = match self.open { Some(a) => a, None => self.active };
+        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), active, ids: Vec::new(), version: self.version, stamp: self.stamp, open: None };
+        s.list();
+        s
     }
     fn list(&mut self) { self.ids = self.objects.ids().iter().map(|i| ObjectId(*i)).collect(); }
     /// Undoes a change, or redoes it if it is undone. The changes after it must be undone.
@@ -248,11 +255,17 @@ impl Names {
 }
 
 /// The changes made, and those undone, newest last.
-pub struct History { done: Vec<Change>, undone: Vec<Change>, bytes: usize, pub limit: usize }
+pub struct History { done: Vec<Change>, undone: Vec<Change>, bytes: usize, pub limit: usize, /** The last number that a change got, and that of the last one dropped. */ count: u64, dropped: u64 }
 impl History {
-    pub fn new() -> History { History { done: Vec::new(), undone: Vec::new(), bytes: 0, limit: 1 << 30 } }
+    pub fn new() -> History { History { done: Vec::new(), undone: Vec::new(), bytes: 0, limit: 1 << 30, count: 0, dropped: 0 } }
+    /// Empty, for another document.
+    pub fn fresh(&self) -> History { History { done: Vec::new(), undone: Vec::new(), bytes: 0, limit: self.limit, count: self.count + 1, dropped: self.count + 1 } }
+    /// Tells the states of the document apart: the same again after undoing back to it.
+    pub fn state(&self) -> u64 { match self.done.last() { Some(c) => c.number, None => self.dropped } }
     pub fn push(&mut self, c: Option<Change>) {
-        let c = match c { Some(c) => c, None => return };
+        let mut c = match c { Some(c) => c, None => return };
+        self.count += 1;
+        c.number = self.count;
         for u in self.undone.iter() { self.bytes = self.bytes.saturating_sub(u.bytes); }
         self.undone.clear();
         self.bytes += c.bytes;
@@ -260,7 +273,7 @@ impl History {
         // The newest always stays, whatever it costs.
         let mut drop = 0;
         while self.bytes > self.limit && drop + 1 < self.done.len() { self.bytes = self.bytes.saturating_sub(self.done[drop].bytes); drop += 1; }
-        if drop > 0 { self.done.drain(..drop); }
+        if drop > 0 { self.dropped = self.done[drop - 1].number; self.done.drain(..drop); }
     }
     /// Swaps it, and counts again: what the history alone keeps is now the other side.
     fn swap(&mut self, scene: &mut Scene, c: &mut Change) {
@@ -293,6 +306,7 @@ impl History {
             a.objects = match (a.objects.take(), b.objects) { (Some(x), Some(y)) => Some(Table::join(x, y)), (Some(x), None) => Some(x), (None, y) => y };
             a.meshes = match (a.meshes.take(), b.meshes) { (Some(x), Some(y)) => Some(Table::join(x, y)), (Some(x), None) => Some(x), (None, y) => y };
             a.bytes += b.bytes;
+            a.number = b.number;
             self.done.push(a);
         }
     }
@@ -380,6 +394,17 @@ mod tests {
             assert!(h.undo(&mut s).is_none());
             if round == 0 { for i in 1..1001 { assert!(h.redo(&mut s).is_some()); assert!(s == was[i]); } }
         }
+        // The same state has the same number, and no other has it.
+        let at = h.state();
+        put(&mut s, "w");
+        h.push(s.commit("add"));
+        let other = h.state();
+        h.undo(&mut s);
+        assert!(h.state() == at && other != at);
+        put(&mut s, "v");
+        h.push(s.commit("add"));
+        assert!(h.state() != other && h.state() != at);
+        h.undo(&mut s);
         // A new edit drops what was undone.
         put(&mut s, "z");
         h.push(s.commit("add"));

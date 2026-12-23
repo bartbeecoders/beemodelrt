@@ -2,13 +2,15 @@
 //! BeeModel: the window, its menus, and who gets each key.
 mod actions;
 mod editors;
+mod files;
 mod search;
 mod view_3d;
 
 use crate::actions::{about, APP_KEYS};
+use crate::files::Files;
 use crate::search::Search;
 use crate::view_3d::Drag;
-use bee_ops::{chord, Keys, Model, KEYS};
+use bee_ops::{chord, quoted, Given, Keys, Model, KEYS};
 use bee_scene::ObjectId;
 use bee_shell::{App, Area, Areas, Color, Event, Rect, Stats, Ui, Window};
 use bee_view::View;
@@ -65,6 +67,9 @@ struct BeeModel {
     filter_in: Option<u32>,
     /// Pixels in a point.
     scale: f32,
+    files: Files,
+    /// What the last file had that we can't keep.
+    lost: String,
 }
 
 /// The two that come with the program. The column on the right keeps a width that its values fit in.
@@ -76,7 +81,7 @@ fn standard(four: bool, wide: f32) -> String {
 
 impl BeeModel {
     fn new() -> BeeModel {
-        BeeModel { model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, quit: false, fov: 40.0, said: (String::new(), 0.0), keys: Keys::new(&[KEYS, APP_KEYS]), asking: None, key_menu: 0, key_filter: String::new(), search: Search::new(), renaming: None, renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0 }
+        BeeModel { model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, quit: false, fov: 40.0, said: (String::new(), 0.0), keys: Keys::new(&[KEYS, APP_KEYS]), asking: None, key_menu: 0, key_filter: String::new(), search: Search::new(), renaming: None, renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(), lost: String::new() }
     }
     /// A command as search shows it.
     fn called(&self, order: &str) -> String { match self.search.all.iter().find(|e| e.order.as_str() == order) { Some(e) => e.label.clone(), None => order.to_string() } }
@@ -95,6 +100,19 @@ impl BeeModel {
         ui.label("BeeModel");
         ui.space(8.0);
         if ui.menu("File") {
+            self.item(ui, "New", "file.new");
+            self.item(ui, "Open…", "file.open");
+            let recent = self.files.recent.clone();
+            if !recent.is_empty() { ui.group("Opened lately"); }
+            for (i, r) in recent.iter().enumerate() {
+                let name = match r.rfind('/') { Some(i) => &r[i + 1..], None => r.as_str() };
+                if ui.item(&format!("{}##recent{}", name, i), "") { self.order(ui, &format!("file.open path={}", quoted(r))); }
+                ui.tip(r);
+            }
+            ui.group("");
+            self.item(ui, "Save", "file.save");
+            self.item(ui, "Save as…", "file.save_as");
+            ui.group("");
             self.item(ui, "Quit", "app.quit");
             ui.end_menu();
         }
@@ -115,17 +133,13 @@ impl BeeModel {
             self.item(ui, "Four views", "app.layout kind=\"Four views\"");
             ui.end_menu();
         }
+        ui.space(12.0);
+        let (label, t) = (self.file_label(), ui.theme);
+        let wide = ui.text_width(&label) + 4.0;
+        let r = ui.slot(wide);
+        ui.text_fit(r, &label, t.dim);
         ui.end_panel();
-        if ui.popup("quit") {
-            ui.group("Nothing can be saved yet (that is step 5).");
-            if ui.item("Quit and lose this scene", "") { self.quit = true; }
-            ui.item("Stay", "Esc");
-            ui.end_menu();
-        }
     }
-    fn asked(&self, ui: &Ui) -> bool { ui.has_popup("quit") }
-    fn leave(&mut self, ui: &mut Ui) { if self.model.history().done().is_empty() { self.quit = true; } else { ui.open_popup("quit"); } }
-
     fn head(&mut self, ui: &mut Ui, a: &Area) {
         ui.bar(&format!("head{}", a.id), Rect::new(a.rect.x, a.rect.y, a.rect.w, HEAD.min(a.rect.h)));
         ui.space(8.0);
@@ -199,13 +213,13 @@ impl BeeModel {
         } else {
             let find = self.keys.of("app.search");
             let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: fill the window    Drag a corner: split or join", find, self.keys.of("app.add"), self.keys.of("app.fill"));
-            let hint = match self.place() {
+            let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: save    Ctrl F: search    Alt Up: folder above    Ctrl D: favourite    Ctrl N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt Up: folder above    Alt Left: back    Ctrl D: favourite    Right click: more    Esc: leave" } } else { match self.place() {
                 "Outliner" => "Click: select    Shift: up to here    Ctrl: one more    Double click: rename    Right click: menu    Eye: show or hide",
                 "Properties" => "Drag a value sideways, with Shift for small steps    Click it to type, sums too: 2*1.5, 10cm    Tab: the next one",
                 "Keys" => "Click a key to change it    Right click: more",
                 "History" => "Click a change to go back or forward to it",
                 _ => view.as_str(),
-            };
+            } };
             ui.text_fit(at, hint, t.dim);
         }
     }
@@ -222,6 +236,15 @@ impl App for BeeModel {
         // A press anywhere is something else than the new key.
         if ui.input.pressed.iter().any(|p| *p) { self.asking = None; }
         if let Some((w, _)) = &self.fitted { if *w != c.w { let text = standard(false, c.w); let full = if *w > 0.0 { self.areas.filled() } else { None }; self.arrange(&text); if let Some(id) = full { self.areas.toggle_full(id); } self.fitted = Some((c.w, self.areas.write(EDITORS))); } }
+        if self.files.browser.is_open() {
+            // It takes the place of everything but the line at the bottom.
+            self.shown.clear();
+            self.browse(ui, Rect::new(0.0, 0.0, c.w, (c.h - STATUS - 1.0).max(1.0)));
+            self.file_popups(ui);
+            ui.draw.rect(Rect::new(0.0, c.h - STATUS - 1.0, c.w, 1.0), 0.0, ui.theme.outline);
+            self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
+            return;
+        }
         let body = Rect::new(0.0, TOP + 1.0, c.w, (c.h - TOP - STATUS - 2.0).max(1.0));
         ui.draw.rect(Rect::new(0.0, TOP, c.w, 1.0), 0.0, ui.theme.outline);
         ui.draw.rect(Rect::new(0.0, c.h - STATUS - 1.0, c.w, 1.0), 0.0, ui.theme.outline);
@@ -244,6 +267,7 @@ impl App for BeeModel {
         if ui.popup("object") { self.object_items(ui); ui.end_menu(); }
         if ui.popup("add") { ui.group("Add"); self.add_items(ui); ui.end_menu(); }
         self.search_popups(ui);
+        self.file_popups(ui);
         self.other_popups(ui);
         self.told = match &self.view { Some(v) => v.left_out, None => 0 };
         self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
@@ -252,6 +276,7 @@ impl App for BeeModel {
         if self.drag == Drag::Orbit || self.drag == Drag::Pan || self.drag == Drag::Zoom || self.model.transform.is_some() { ui.cursor = 4; }
     }
     fn event(&mut self, event: Event, ui: &mut Ui) {
+        if self.files.browser.is_open() { return; }
         // While a widget held the pointer, its moves didn't come here.
         if let Event::Button(_, _, _) | Event::Key(_, _, _) | Event::Scroll(_, _, _) = event {
             if ui.input.inside && self.model.transform.is_none() { self.x = ui.input.x; self.y = ui.input.y; self.model.pointer = self.local(); self.hover(); }
@@ -311,8 +336,24 @@ impl App for BeeModel {
         self.shown.iter().any(|a| a.kind == 0 && match self.model.eye_of(a.id) { Some(e) => e.spin, None => false }) || match &self.view { Some(v) => v.unfinished() || v.left_out != self.told, None => false }
     }
     fn done(&self) -> bool { self.quit }
+    fn start(&mut self, live: bool) { self.file_start(live); }
+    fn argument(&mut self, word: &str) -> bool { if self.file_works() { return false; } self.start_open(&crate::files::full(word)); true }
+    fn tick(&mut self, ui: &mut Ui) -> Option<f32> { let next = self.file_tick(ui); if self.quit { self.file_end(); } next }
+    fn working(&self) -> bool { self.file_works() }
+    fn outcome(&mut self) -> Option<Result<String, String>> { self.file_ended() }
+    fn title(&self) -> String { self.window_title() }
     /// Closing again while the question is there is an answer too.
-    fn close(&mut self, ui: &mut Ui) -> bool { if self.asked(ui) { return true; } self.leave(ui); self.quit }
+    fn close(&mut self, ui: &mut Ui) -> bool {
+        // The move that goes on would take every answer to a question.
+        self.model.finish(false);
+        self.model.end_tweak();
+        // A name that is typed in the dialog counts, as one in a panel does.
+        if self.renaming_in == 0 && ui.has_popup("rename") { if let Some((id, name, _)) = self.renaming.take() { self.model.rename(id, &name); } }
+        let _ = self.leave(ui, false);
+        if self.quit { self.file_end(); }
+        self.quit
+    }
+    fn ending(&mut self) { self.file_ending(); }
     /// The areas, and which way each view looks.
     fn layout(&self) -> String {
         if self.fitted.is_some() { return String::new(); }
@@ -326,8 +367,12 @@ impl App for BeeModel {
         out
     }
     /// The keys that the user changed.
-    fn preferences(&self) -> String { self.keys.write() }
-    fn prefer(&mut self, line: &str) -> bool { self.keys.read(line) }
+    fn preferences(&self) -> String { let mut out = self.keys.write(); for r in self.files.recent.iter() { if !r.contains("\n") { out.push_str(&format!("recent {}\n", r)); } } out.push_str(&self.files.browser.write()); out }
+    fn latest(&self) -> &'static str { "recent " }
+    fn prefer(&mut self, line: &str) -> bool {
+        if line.starts_with("recent /") { if self.files.recent.len() < 10 { self.files.recent.push(line[7..].to_string()); } return true; }
+        self.files.browser.read(line) || self.keys.read(line)
+    }
     fn restore(&mut self, text: &str) {
         let mut lines = text.lines();
         if lines.next() != Some("BeeModel layout 1") { return; }

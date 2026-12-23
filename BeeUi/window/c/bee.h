@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <wayland-client.h>
 
-enum { EV_NONE, EV_CLOSE, EV_RESIZE, EV_MOVE, EV_BUTTON, EV_SCROLL, EV_KEY, EV_TEXT, EV_LEAVE, EV_PASTE, EV_COMPOSE }; // EV_COMPOSE: how many bytes of `bee_given` are its own
+enum { EV_NONE, EV_CLOSE, EV_RESIZE, EV_MOVE, EV_BUTTON, EV_SCROLL, EV_KEY, EV_TEXT, EV_LEAVE, EV_PASTE, EV_COMPOSE, EV_WAKE }; // EV_COMPOSE: how many bytes of `bee_given` are its own
 
 // window.c
 extern struct wl_display *bee_display;

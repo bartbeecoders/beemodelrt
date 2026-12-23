@@ -1,0 +1,882 @@
+//! A page for choosing a file: to open, or to save as. On the left the user's favourites, the disks, and the
+//! folders as a tree; in the middle what is in a folder, or what was found below it. What is typed searches,
+//! and Enter takes what is marked, so it can be used without the mouse.
+use crate::disk::{ago, home, look, short, Look};
+use crate::folders::{branches, key, list, places, Entry, Place, Sort, Walk};
+use crate::job::{soon, Job};
+use bee_ui::{Icon, Rect, Ui};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+/// What became of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Picked { No, Yes(PathBuf), /** To save over: the user agreed. */ Over(PathBuf), Left }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By { Name, Size, When }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Types { Find, Name }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Of { Here, Below, Ahead }
+/// Where one was, to go back to.
+#[derive(Clone, Debug)]
+struct Been { folder: PathBuf, find: String, mark: String }
+/// What the menu that is open is about.
+#[derive(Clone, Debug)]
+struct About { path: PathBuf, folder: bool, favourite: Option<usize> }
+
+pub struct Browser {
+    saving: bool,
+    on: bool,
+    sort: Sort,
+    by: By,
+    /// The largest, the newest or the last letter first.
+    down: bool,
+    /// The search looks in the folders below too.
+    inside: bool,
+    pub favourites: Vec<PathBuf>,
+    /// Those whose folder isn't there.
+    gone: Vec<PathBuf>,
+    /// Files that were used lately.
+    recent: Vec<PathBuf>,
+    folder: PathBuf,
+    back: Vec<Been>,
+    forward: Vec<Been>,
+    find: String,
+    /// When that was changed: a mark that we put moves only for a moment after it.
+    typed_at: Instant,
+    /// While searching, the best comes first, until a column is chosen.
+    best: bool,
+    name: String,
+    /// As the user typed it, for when a file was only looked at.
+    own_name: String,
+    /// The field that the keys go to.
+    types: Types,
+    /// Its text was changed by us, or another has the keys now: typing begins anew.
+    anew: bool,
+    /// And at its end, with nothing selected.
+    end: bool,
+    list: Vec<Entry>,
+    why: String,
+    job: Option<Job<Result<Vec<Entry>, String>>>,
+    walk: Option<Walk>,
+    deep: Vec<Entry>,
+    /// What is in the folder of a path that is being typed.
+    ahead: Vec<Entry>,
+    ahead_of: PathBuf,
+    ahead_job: Option<Job<Result<Vec<Entry>, String>>>,
+    /// What is shown, in order: of which list, and which.
+    rows: Vec<(Of, u32)>,
+    /// How high the upper part of the left side is, all of it.
+    tall: f32,
+    stale: bool,
+    /// The search below had more to give when it was last asked.
+    fuller: bool,
+    /// The row that Enter takes; whether the user put it there; and whether it has to come into view.
+    at: Option<usize>,
+    moved: bool,
+    follow: bool,
+    /// The one to mark once the folder is read.
+    land: String,
+    /// Whether the user had put the mark there.
+    land_moved: bool,
+    /// What was marked when the page closed.
+    kept: (String, bool),
+    own: Vec<Place>,
+    disks: Vec<Place>,
+    finding: Option<Job<(Vec<Place>, Vec<Place>, Vec<PathBuf>)>>,
+    // ---- the tree
+    kids: HashMap<PathBuf, Vec<String>>,
+    asked: HashSet<PathBuf>,
+    asking: Vec<Job<(PathBuf, Vec<String>)>>,
+    open: HashSet<PathBuf>,
+    tree_follows: bool,
+    // ---- questions
+    menu: Option<About>,
+    /// A menu was there in the last pass: the key that closed it isn't ours.
+    had_menu: bool,
+    making: String,
+    fresh: bool,
+    says: String,
+    over: Option<PathBuf>,
+    /// What was typed last as a path, the file that it means, and what is there.
+    looked: Option<(PathBuf, PathBuf, Look)>,
+}
+
+fn size(n: u64) -> String { if n < 1000 { format!("{} B", n) } else if n < 1000000 { format!("{} kB", n / 1000) } else if n < 1000000000 { format!("{:.1} MB", n as f64 / 1.0e6) } else { format!("{:.1} GB", n as f64 / 1.0e9) } }
+fn called(p: &Path) -> String { match p.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => "/".to_string() } }
+/// What comes after a last ## isn't shown, so a name that has one gets another.
+fn label(name: &str) -> String { if name.contains("##") { format!("{}##it", name) } else { name.to_string() } }
+/// Without `..` and `.`.
+fn clean(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() { match c { Component::ParentDir => { out.pop(); } Component::CurDir => {} c => out.push(c.as_os_str()) } }
+    out
+}
+/// The place where we are, less loudly than what is chosen. Always `true`.
+fn soft(ui: &mut Ui, r: Rect, here: bool) -> bool { let t = ui.theme; if here { ui.draw.rect(r, t.radius, t.widget); } true }
+fn seed(s: &str) -> u64 { let mut h = 0xcbf29ce484222325u64; for b in s.bytes() { h = (h ^ b as u64).wrapping_mul(0x100000001b3); } h }
+fn is_path(t: &str) -> bool { t.contains("/") || t == "~" || t == ".." || t == "." }
+
+impl Browser {
+    /// `ends`: as in ".bee". Other files aren't shown, and a name to save as gets it.
+    pub fn new(ends: &str) -> Browser {
+        Browser {
+            saving: false, on: false, sort: Sort { ends: ends.to_string(), backups: false, hidden: false }, by: By::Name, down: false, inside: true, favourites: Vec::new(), gone: Vec::new(), recent: Vec::new(),
+            folder: PathBuf::new(), back: Vec::new(), forward: Vec::new(), find: String::new(), typed_at: Instant::now(), best: true, name: String::new(), own_name: String::new(), types: Types::Find, anew: false, end: false, list: Vec::new(), why: String::new(), job: None, walk: None, deep: Vec::new(),
+            ahead: Vec::new(), ahead_of: PathBuf::new(), ahead_job: None, rows: Vec::new(), tall: 0.0, stale: true, fuller: true, at: None, moved: false, follow: false, land: String::new(), land_moved: false, kept: (String::new(), false), own: Vec::new(), disks: Vec::new(), finding: None,
+            kids: HashMap::new(), asked: HashSet::new(), asking: Vec::new(), open: HashSet::new(), tree_follows: false, menu: None, had_menu: false, making: String::new(), fresh: false, says: String::new(), over: None, looked: None,
+        }
+    }
+    /// `name`: what it may be saved as, or the one to mark. `recent`: files that were used lately, for their folders.
+    pub fn open(&mut self, ui: &mut Ui, saving: bool, folder: &Path, name: &str, recent: &[String]) {
+        self.saving = saving;
+        self.name = if saving { name.to_string() } else { String::new() };
+        self.own_name = self.name.clone();
+        self.types = if saving { Types::Name } else { Types::Find };
+        self.anew = true;
+        self.over = None;
+        self.looked = None;
+        self.back.clear();
+        self.forward.clear();
+        self.recent.clear();
+        for r in recent.iter().take(6) { self.recent.push(PathBuf::from(r.as_str())); }
+        self.kids.clear();
+        self.asked.clear();
+        self.open.clear();
+        self.finding = {
+            let f = self.favourites.clone();
+            Some(Job::start(move || { let (own, disks) = places(); (own, disks, f.into_iter().filter(|p| look(p) == Look::Nothing).collect()) }))
+        };
+        self.on = true;
+        self.had_menu = true;
+        self.folder = PathBuf::new();
+        let d = if look(folder) == Look::Folder { folder.to_path_buf() } else { home().unwrap_or(PathBuf::from("/")) };
+        self.load(d);
+        self.land = name.to_string();
+        ui.again = true;
+    }
+    /// What was chosen didn't work out: the page as it was, with the reason.
+    pub fn again(&mut self, ui: &mut Ui, why: &str) {
+        self.on = true;
+        self.had_menu = true;
+        self.anew = true;
+        self.looked = None;
+        self.reload();
+        self.land = self.kept.0.clone();
+        self.land_moved = self.kept.1;
+        self.says = why.to_string();
+        ui.again = true;
+    }
+    pub fn is_open(&self) -> bool { self.on }
+    /// It asks for a file to save as, not for one to open.
+    pub fn saves(&self) -> bool { self.saving }
+    /// Something is being read or looked for.
+    pub fn busy(&self) -> bool { self.on && (self.job.is_some() || self.ahead_job.is_some() || self.finding.is_some() || !self.asking.is_empty() || match &self.walk { Some(w) => !w.is_over(), None => false }) }
+    pub fn close(&mut self) { self.kept = (self.marked(), self.moved); self.on = false; self.stop_walk(); }
+    fn stop_walk(&mut self) { if let Some(w) = self.walk.take() { w.stop(); } self.deep.clear(); }
+
+    /// What the user prefers, a line each. `read` takes them back.
+    pub fn write(&self) -> String {
+        let mut out = String::new();
+        for f in self.favourites.iter() { let p = f.to_string_lossy(); if !p.contains("\n") { out.push_str(&format!("browser favourite {}\n", p)); } }
+        // Always, so that these win from what another window wrote.
+        out.push_str(&format!("browser sort {}{}\nbrowser inside {}\n", match self.by { By::Name => "name", By::Size => "size", By::When => "changed" }, if self.down { " down" } else { "" }, if self.inside { "yes" } else { "no" }));
+        out
+    }
+    pub fn read(&mut self, line: &str) -> bool {
+        let l = match line.strip_prefix("browser ") { Some(l) => l, None => return false };
+        if let Some(p) = l.strip_prefix("favourite /") { let p = PathBuf::from(format!("/{}", p)); if self.favourites.len() < 1000 && !self.favourites.contains(&p) { self.favourites.push(p); } return true; }
+        if l == "inside no" || l == "inside yes" { self.inside = l == "inside yes"; return true; }
+        if let Some(s) = l.strip_prefix("sort ") {
+            let (what, down) = match s.strip_suffix(" down") { Some(w) => (w, true), None => (s, false) };
+            self.by = match what { "name" => By::Name, "size" => By::Size, "changed" => By::When, _ => return false };
+            self.down = down;
+            return true;
+        }
+        false
+    }
+
+    // ---- going about
+    fn go(&mut self, to: PathBuf) {
+        let to = clean(&to);
+        if to == self.folder { self.load(to); return; }
+        // Going up, the folder that was left is marked.
+        let from = self.been();
+        self.back.push(from.clone());
+        self.forward.clear();
+        self.load(to);
+        self.come_from(&from.folder);
+    }
+    fn marked(&self) -> String { match self.at { Some(i) => match self.entry(i) { Some(e) => e.name.clone(), None => String::new() }, None => String::new() } }
+    fn keep_mark(&mut self) { self.land = self.marked(); self.land_moved = self.moved; }
+    fn been(&self) -> Been { Been { folder: self.folder.clone(), find: self.find.clone(), mark: self.marked() } }
+    fn come_from(&mut self, from: &Path) { if from.parent() == Some(self.folder.as_path()) { self.land = called(from); } }
+    fn step(&mut self, on: bool) {
+        let to = if on { self.forward.pop() } else { self.back.pop() };
+        if let Some(to) = to {
+            let from = self.been();
+            if on { self.back.push(from.clone()); } else { self.forward.push(from.clone()); }
+            self.load(to.folder);
+            // Saving, a mark would bring its name along.
+            if !self.saving { self.land = to.mark; }
+            // What was found comes back too.
+            if to.find.is_empty() { self.come_from(&from.folder); } else { self.find = to.find; self.end = true; }
+        }
+    }
+    fn up(&mut self) { if let Some(p) = self.folder.parent() { let p = p.to_path_buf(); self.go(p); } }
+    fn load(&mut self, folder: PathBuf) {
+        self.stop_walk();
+        self.folder = folder;
+        self.find.clear();
+        self.best = true;
+        self.typed_at = Instant::now();
+        // The name is what was typed: one that was only looked at stays behind, and so does the way to it.
+        if self.saving {
+            if is_path(self.own_name.trim()) { let t = self.own_name.trim(); self.own_name = if t.ends_with("/") { String::new() } else { match Path::new(t).file_name() { Some(n) if t != "~" => n.to_string_lossy().into_owned(), _ => String::new() } }; }
+            self.name = self.own_name.clone();
+        }
+        self.anew = true;
+        self.says.clear();
+        self.looked = None;
+        self.land.clear();
+        self.land_moved = false;
+        self.at = None;
+        self.moved = false;
+        self.follow = true;
+        self.reload();
+        self.open_way();
+    }
+    fn reload(&mut self) {
+        self.stop_walk();
+        self.list.clear();
+        self.stale = true;
+        self.why = "Reading…".to_string();
+        let (f, s) = (self.folder.clone(), self.sort.clone());
+        self.job = Some(Job::start(move || list(&f, &s)));
+        self.asked.remove(&self.folder);
+        self.ahead.clear();
+        self.ahead_of = PathBuf::new();
+    }
+    /// The tree begins at the user's own folder or at a disk, whichever holds this one.
+    fn root(&self) -> PathBuf {
+        let mut best = PathBuf::from("/");
+        for p in self.disks.iter().map(|d| d.path.clone()).chain(home().into_iter()) { if self.folder.starts_with(&p) && p.components().count() > best.components().count() { best = p; } }
+        best
+    }
+    fn open_way(&mut self) {
+        let root = self.root();
+        for a in self.folder.ancestors() { if !a.starts_with(&root) { break; } self.open.insert(a.to_path_buf()); }
+        self.tree_follows = true;
+    }
+    fn toggle_favourite(&mut self, p: &Path) { match self.favourites.iter().position(|f| f == p) { Some(i) => { self.favourites.remove(i); } None => if self.favourites.len() < 1000 { self.favourites.push(p.to_path_buf()); } } }
+
+    // ---- what is typed
+    fn typed(&self, text: &str) -> PathBuf {
+        let t = text.trim();
+        if t == "~" || t.starts_with("~/") { if let Some(h) = home() { return h.join(t[1..].trim_start_matches('/')); } }
+        self.folder.join(t)
+    }
+    /// To open, its ending may be left out. The disk is asked once for each path.
+    fn see(&mut self, p: PathBuf) -> (PathBuf, Look) {
+        if let Some((asked, means, l)) = &self.looked { if *asked == p { return (means.clone(), *l); } }
+        let mut found = (p.clone(), look(&p));
+        if !self.saving && found.1 == Look::Nothing {
+            if let Some(n) = p.file_name() { let q = p.with_file_name(format!("{}{}", n.to_string_lossy(), self.sort.ends)); if look(&q) == Look::Other { found = (q, Look::Other); } }
+        }
+        self.looked = Some((p, found.0.clone(), found.1));
+        found
+    }
+    /// What a typed path or name means: a folder to go to, a file, or why it is neither.
+    fn means(&mut self, text: &str) -> Result<(PathBuf, bool), &'static str> {
+        let t = text.trim().to_string();
+        if t.is_empty() { return Err(if self.saving { "Type a name" } else { "" }); }
+        let path = is_path(&t);
+        let (p, there) = if path { self.see(self.typed(&t)) } else { (self.folder.join(&t), Look::Nothing) };
+        if there == Look::Silent { return Err("The disk doesn't answer"); }
+        if there == Look::Folder { return Ok((p, true)); }
+        if t.ends_with("/") { return Err("There is no such folder"); }
+        if self.saving && called(&p).starts_with(".") { return Err("A name can't begin with a dot"); }
+        if !self.saving && there == Look::Nothing { return Err("There is no such file or folder"); }
+        Ok((p, false))
+    }
+    /// What Enter does, and the button.
+    fn enter(&mut self) -> Picked {
+        let (find, name) = (self.find.clone(), self.name.clone());
+        if self.moved { if let Some(i) = self.at { return self.take_row(i); } }
+        if self.saving && self.types == Types::Name { return self.follow_text(&name); }
+        if is_path(find.trim()) && (self.at.is_none() || self.means(&find).is_ok()) {
+            if self.saving { if let Ok((p, false)) = self.means(&find) {
+                // A search doesn't save: it only fills in where and what.
+                match p.parent() { Some(d) if look(d) == Look::Folder => self.go(d.to_path_buf()), _ => { self.says = "There is no such folder".to_string(); return Picked::No; } }
+                self.name = called(&p);
+                self.own_name = self.name.clone();
+                self.types = Types::Name;
+                self.anew = true;
+                return Picked::No;
+            } }
+            return self.follow_text(&find);
+        }
+        match self.at { Some(i) => self.take_row(i), None => Picked::No }
+    }
+    fn follow_text(&mut self, text: &str) -> Picked {
+        match self.means(text) {
+            Ok((p, true)) => { if self.saving && self.types == Types::Name { self.name.clear(); self.own_name.clear(); } self.go(p); Picked::No }
+            Ok((p, false)) => self.take(p),
+            Err(why) => { self.says = why.to_string(); Picked::No }
+        }
+    }
+    /// A file was chosen.
+    fn take(&mut self, f: PathBuf) -> Picked {
+        if !self.saving { self.close(); return Picked::Yes(f); }
+        let name = called(&f);
+        let f = if name.to_lowercase().ends_with(self.sort.ends.as_str()) { f } else { f.with_file_name(format!("{}{}", name, self.sort.ends)) };
+        if let Some(d) = f.parent() { match look(d) { Look::Folder => {} Look::Silent => { self.says = "The disk doesn't answer".to_string(); return Picked::No; } _ => { self.says = "There is no such folder".to_string(); return Picked::No; } } }
+        match look(&f) {
+            Look::Nothing => { self.close(); return Picked::Yes(f); }
+            Look::Folder => { self.says = format!("{} is a folder", called(&f)); return Picked::No; }
+            Look::Silent => { self.says = "The disk doesn't answer".to_string(); return Picked::No; }
+            _ => {}
+        }
+        self.over = Some(f);
+        self.fresh = true;
+        Picked::No
+    }
+    fn entry(&self, i: usize) -> Option<&Entry> { let (of, k) = self.rows.get(i)?; match of { Of::Here => self.list.get(*k as usize), Of::Below => self.deep.get(*k as usize), Of::Ahead => self.ahead.get(*k as usize) } }
+    fn path_of(&self, i: usize) -> PathBuf { match (self.rows.get(i), self.entry(i)) { (Some((Of::Ahead, _)), Some(e)) => self.ahead_of.join(&e.name), (_, Some(e)) => self.folder.join(&e.name), _ => self.folder.clone() } }
+    /// Of a path that is typed: the folder in it, and the beginning of a name after that.
+    fn halves(&self) -> Option<(PathBuf, String)> {
+        let t = self.find.trim();
+        let i = t.rfind('/')?;
+        if self.saving { return None; }
+        Some((clean(&self.typed(&t[..i + 1])), t[i + 1..].to_lowercase()))
+    }
+    fn take_row(&mut self, i: usize) -> Picked {
+        let (p, folder) = match self.entry(i) { Some(e) => (self.path_of(i), e.folder), None => return Picked::No };
+        if folder { self.go(p); Picked::No } else { self.take(p) }
+    }
+
+    // ---- what is shown
+    /// Takes what the other threads have.
+    fn hear(&mut self, ui: &mut Ui) {
+        let read = match &self.job { Some(j) => j.take(), None => None };
+        if let Some(r) = read { self.job = None; self.stale = true; match r { Ok(l) => { self.list = l; self.why.clear(); } Err(w) => self.why = w } }
+        let found = match &self.finding { Some(j) => j.take(), None => None };
+        if let Some((own, disks, gone)) = found { self.finding = None; self.gone = gone; self.own = own; self.disks = disks; self.open_way(); ui.again = true; }
+        let mut i = 0;
+        while i < self.asking.len() { match self.asking[i].take() { Some((p, k)) => { self.kids.insert(p, k); self.asking.remove(i); ui.again = true; } None => i += 1 } }
+        // The search below begins with the first letter, and then only its result is sifted.
+        let wanted = self.inside && !self.find.trim().is_empty() && !is_path(self.find.trim());
+        if wanted && self.walk.is_none() { self.walk = Some(Walk::start(&self.folder, &self.sort)); }
+        if let Some((d, _)) = self.halves() { if d != self.ahead_of { self.ahead.clear(); self.ahead_of = d.clone(); let s = self.sort.clone(); self.ahead_job = Some(Job::start(move || list(&d, &s))); } }
+        let read = match &self.ahead_job { Some(j) => j.take(), None => None };
+        if let Some(r) = read { self.ahead_job = None; self.ahead = r.unwrap_or_default(); self.stale = true; }
+        if let Some(w) = &self.walk {
+            let over = w.is_over();
+            let mut new = w.since(self.deep.len());
+            self.fuller = !over || !new.is_empty();
+            if !new.is_empty() { self.deep.append(&mut new); self.stale = true; }
+            if !self.fuller && !self.land.is_empty() { self.stale = true; }
+            if !over { ui.wake_in(0.1); }
+        }
+    }
+    fn arrange(&mut self) {
+        if !self.stale { return; }
+        self.stale = false;
+        let marked = match self.at { Some(i) => match self.entry(i) { Some(e) => Some(e.name.clone()), None => None }, None => None };
+        let text = self.find.trim().to_lowercase();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut all: Vec<((u8, u32, bool), (u64, String), (Of, u32))> = Vec::new();
+        let old = SystemTime::UNIX_EPOCH;
+        let below = self.inside && !words.is_empty();
+        let ahead = self.halves();
+        let best = self.best && !words.is_empty();
+        {
+            for (of, l) in [(Of::Here, &self.list), (Of::Below, &self.deep), (Of::Ahead, &self.ahead)].iter() {
+                if match of { Of::Here => is_path(&text) && !self.saving, Of::Below => !below || is_path(&text), Of::Ahead => ahead.is_none() } { continue; }
+                let deep = *of == Of::Below;
+                for (i, e) in l.iter().enumerate() {
+                    if deep && e.depth == 0 { continue; }
+                    let way = e.name.to_lowercase();
+                    let base = match way.rfind('/') { Some(i) => &way[i + 1..], None => way.as_str() };
+                    let fits = if let (Of::Ahead, Some((_, start))) = (of, &ahead) { if base.starts_with(start.as_str()) { 1 } else { continue } } else if words.is_empty() { 3 } else if base == text || (!e.folder && base.strip_suffix(self.sort.ends.as_str()) == Some(text.as_str())) { 0 } else if base.starts_with(text.as_str()) { 1 } else if base.contains(text.as_str()) { 2 }
+                        else if words.iter().all(|w| way.contains(*w)) && words.iter().any(|w| base.contains(*w)) { 3 } else { continue };
+                    let n = match self.by { By::Name => 0, By::Size => e.size, By::When => match e.when { Some(w) => match w.duration_since(old) { Ok(d) => d.as_millis() as u64, Err(_) => 0 }, None => 0 } };
+                    // Folders have no size of their own.
+                    let n = if e.folder && self.by == By::Size { 0 } else { n };
+                    all.push((if best { (fits, e.depth, !e.folder) } else { (0, 0, !e.folder) }, (n, key(base)), (*of, i as u32)));
+                }
+            }
+        }
+        let down = self.down;
+        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| { let o = a.1.cmp(&b.1); if down { o.reverse() } else { o } }));
+        self.rows = all.into_iter().map(|a| a.2).collect();
+        // One that the user can have seen stays marked, though a better one may be found later.
+        let was = self.at;
+        let land = !self.land.is_empty();
+        let keep = if land { Some(self.land.clone()) } else if self.moved || (self.saving && self.name != self.own_name) || self.typed_at.elapsed().as_millis() > 300 { marked } else { None };
+        self.at = match keep { Some(m) => (0..self.rows.len()).find(|i| match self.entry(*i) { Some(e) => e.name == m, None => false }), None => None };
+        let looking = self.job.is_some() || (below && match &self.walk { Some(w) => !w.is_over() || self.fuller, None => true });
+        let found = self.at.is_some();
+        if land {
+            if found { self.land.clear(); self.follow = true; self.moved = !self.saving || self.land_moved; }
+            else if !looking { self.land.clear(); }
+        } else if self.at.is_some() && self.at != was && !self.moved { self.follow = true; }
+        // The name of a file that is no longer marked goes too.
+        if !found && self.land.is_empty() && self.saving && self.name != self.own_name { self.name = self.own_name.clone(); if self.types == Types::Name { self.anew = true; } }
+        // While the marked one is looked for again, no other takes its place.
+        if !found { self.moved = false; if self.land.is_empty() && !words.is_empty() && !self.rows.is_empty() { self.at = Some(0); } }
+    }
+    fn sifted(&mut self) { self.stale = true; self.moved = false; self.at = None; self.land.clear(); self.typed_at = Instant::now(); self.follow = true; self.says.clear(); self.name_it(); }
+
+    /// The page, in `r`. Its keys go before those of the rest.
+    pub fn show(&mut self, ui: &mut Ui, r: Rect) -> Picked {
+        if !self.on { return Picked::No; }
+        ui.take_keys();
+        if self.anew { ui.again = true; }
+        // The keys are about what was drawn, and not about what is found since.
+        self.arrange();
+        let mut picked = self.keys(ui);
+        if !self.on { ui.again = true; return picked; }
+        self.hear(ui);
+        self.arrange();
+        let t = ui.theme;
+        let line = |ui: &mut Ui, x: f32, y: f32, w: f32, h: f32| ui.draw.rect(Rect::new(x, y, w, h), 0.0, t.outline);
+        let (top, foot) = (r.y + 66.0, 40.0f32);
+        let low = (r.h - 66.0 - foot).max(1.0);
+        let side = if r.w < 420.0 { 0.0 } else { (r.w * 0.24).max(150.0).min(260.0) };
+        self.head(ui, Rect::new(r.x, r.y, r.w, 33.0));
+        self.tools(ui, Rect::new(r.x, r.y + 33.0, r.w, 33.0), side <= 0.0);
+        if side > 0.0 {
+            // The favourites stay where they are while the tree scrolls.
+            let up = self.tall.min((low * 0.56).max(low - 260.0)).floor();
+            let p = self.side(ui, Rect::new(r.x, top, side, up));
+            if p != Picked::No { picked = p; }
+            line(ui, r.x, top + up, side, 1.0);
+            self.tree(ui, Rect::new(r.x, top + up + 1.0, side, (low - up - 1.0).max(1.0)));
+        }
+        let middle = Rect::new(r.x + side + 1.0, top, (r.w - side - 1.0).max(1.0), low);
+        let p = self.middle(ui, middle);
+        if p != Picked::No { picked = p; }
+        line(ui, r.x, top - 1.0, r.w, 1.0);
+        line(ui, r.x + side, top, 1.0, low);
+        line(ui, r.x, top + low, r.w, 1.0);
+        let p = self.foot(ui, Rect::new(r.x, top + low + 1.0, r.w, foot - 1.0));
+        if p != Picked::No { picked = p; }
+        let p = self.questions(ui);
+        if p != Picked::No { picked = p; }
+        self.had_menu = ui.has_menu();
+        if !self.on { ui.again = true; }
+        picked
+    }
+    fn keys(&mut self, ui: &mut Ui) -> Picked {
+        if ui.has_menu() || self.had_menu || self.over.is_some() { return Picked::No; }
+        let (ctrl, alt) = (ui.input.ctrl, ui.input.alt);
+        let key = if ui.input.key >= 65 && ui.input.key <= 90 { ui.input.key + 32 } else { ui.input.key };
+        let n = self.rows.len();
+        let mut to: Option<usize> = None;
+        let mut picked = Picked::No;
+        match key {
+            0xff1b => if self.saving && self.at.is_some() && self.name != self.own_name { self.name = self.own_name.clone(); self.at = None; self.moved = false; self.anew = true; } else if !self.find.is_empty() { self.find.clear(); self.anew = true; self.sifted(); } else { self.close(); picked = Picked::Left; },
+            0xff0d => {
+                picked = self.enter();
+                // Or the key that answers the question would reach the field too.
+                if self.over.is_some() { ui.end_typing(true); }
+            }
+            // As a shell does: what is typed goes on to the end of what is marked.
+            0xff09 if self.types == Types::Find && !self.saving && is_path(self.find.trim()) => {
+                let find = self.find.clone();
+                if let Some(i) = self.at {
+                    let more = match self.entry(i) { Some(e) => format!("{}{}", e.name, if e.folder { "/" } else { "" }), None => String::new() };
+                    if let Some(k) = self.find.rfind('/') { self.find.truncate(k + 1); self.find.push_str(&more); }
+                } else if let Ok((_, true)) = self.means(&find) { if !find.ends_with("/") { self.find.push('/'); } }
+                if self.find != find { self.anew = true; self.end = true; self.sifted(); }
+            }
+            0xff52 if alt => self.up(),
+            0xff51 if alt => self.step(false),
+            0xff53 if alt => self.step(true),
+            0xff54 => to = Some(match self.at { Some(i) => i + 1, None => 0 }),
+            0xff52 => to = Some(match self.at { Some(i) => i.saturating_sub(1), None => 0 }),
+            0xff56 => to = Some(match self.at { Some(i) => i + 12, None => 0 }),
+            0xff55 => to = Some(match self.at { Some(i) => i.saturating_sub(12), None => 0 }),
+            0xffc2 => self.forget(),
+            0x31..=0x39 if ctrl => if let Some(f) = self.favourites.get(key as usize - 0x31).cloned() { self.go(f); },
+            0x66 if ctrl => { self.types = Types::Find; self.anew = true; }
+            0x64 if ctrl => { let f = self.folder.clone(); self.toggle_favourite(&f); }
+            0x68 if ctrl => { self.sort.hidden = !self.sort.hidden; self.forget(); }
+            0x6e if ctrl => { self.make(ui); ui.end_typing(true); }
+            _ => return Picked::No,
+        }
+        if let Some(i) = to { if n > 0 { self.at = Some(i.min(n - 1)); self.moved = true; self.follow = true; self.land.clear(); self.name_it(); } }
+        if ui.input.key != 0xf0000001 { ui.input.key = 0; }
+        picked
+    }
+    /// Saving, the name is that of the file that is marked, or else what was typed.
+    fn name_it(&mut self) {
+        if !self.saving { return; }
+        let name = match self.at { Some(i) => match self.entry(i) { Some(e) if !e.folder => e.name.clone(), _ => self.own_name.clone() }, None => self.own_name.clone() };
+        if name != self.name { self.name = name; if self.types == Types::Name { self.anew = true; } }
+    }
+    fn forget(&mut self) { self.keep_mark(); self.kids.clear(); self.asked.clear(); self.reload(); }
+    fn make(&mut self, ui: &mut Ui) { self.making = "New folder".to_string(); self.fresh = true; self.says.clear(); ui.open_dialog("browser make", 380.0); }
+
+    /// Where we are, a button for each folder on the way.
+    fn head(&mut self, ui: &mut Ui, r: Rect) {
+        let right = 118.0f32.min(r.w * 0.4);
+        ui.bar("browser way", Rect::new(r.x, r.y, r.w - right, r.h));
+        if ui.icon_button("Back", Icon::Back, !self.back.is_empty()) { self.step(false); }
+        ui.tip("The folder before this one    Alt Left");
+        if ui.icon_button("Forward", Icon::Forward, !self.forward.is_empty()) { self.step(true); }
+        ui.tip("Alt Right");
+        if ui.icon_button("Folder above", Icon::Up, self.folder.parent().is_some()) { self.up(); }
+        ui.tip("Alt Up");
+        if ui.icon_button("Read again", Icon::Again, true) { self.forget(); }
+        ui.tip("F5");
+        ui.space(8.0);
+        let root = self.root();
+        let mut way: Vec<(String, PathBuf)> = Vec::new();
+        for a in self.folder.ancestors() {
+            if !a.starts_with(&root) { break; }
+            let name = if Some(a) == home().as_deref() { "Home".to_string() } else if a == Path::new("/") { "This computer".to_string() } else { called(a) };
+            way.push((name, a.to_path_buf()));
+        }
+        way.reverse();
+        // The last ones, as many as there is room for.
+        let mut room = r.w - right - 130.0;
+        let mut first = way.len();
+        while first > 0 { let w = ui.text_width(&way[first - 1].0) + 32.0; if w > room && first < way.len() { break; } room -= w; first -= 1; }
+        let (last, dim) = (way.len().saturating_sub(1), ui.theme.dim);
+        if first > 0 { let s = ui.slot(12.0); ui.text_fit(s, "…", dim); }
+        let mut to = None;
+        for (i, (name, p)) in way.iter().enumerate().skip(first) {
+            if i > first { let s = ui.slot(6.0); ui.icon(s, Icon::Forward, dim); }
+            ui.about(i as u64);
+            let wide = ui.text_width(name) + 14.0;
+            let s = ui.slot(wide);
+            if ui.choice_in(s, &label(name), i == last) { to = Some(p.clone()); }
+        }
+        ui.end_panel();
+        if let Some(p) = to { self.go(p); }
+        ui.bar("browser more", Rect::new(r.x + r.w - right, r.y, right, r.h));
+        let f = self.folder.clone();
+        let is = self.favourites.contains(&f);
+        if ui.icon_button("Favourite", if is { Icon::Star } else { Icon::Hollow }, true) { self.toggle_favourite(&f); }
+        ui.tip(if is { "Takes this folder out of your favourites    Ctrl D" } else { "Adds this folder to your favourites    Ctrl D" });
+        if ui.button("New folder") { self.make(ui); }
+        ui.tip("Ctrl N");
+        ui.end_panel();
+    }
+    /// The field that has the keys should begin to type.
+    fn wants(&mut self, ui: &Ui) -> bool {
+        if ui.has_menu() || self.over.is_some() || (ui.types() && !self.anew) { return false; }
+        self.anew = false;
+        true
+    }
+    fn tools(&mut self, ui: &mut Ui, r: Rect, narrow: bool) {
+        ui.bar("browser tools", r);
+        let mut to: Option<PathBuf> = None;
+        // There is no room for the left side then.
+        if narrow && ui.menu("Places") {
+            for (i, (p, more)) in self.favourites.iter().map(|f| (f, "Favourite")).chain(self.own.iter().chain(self.disks.iter()).map(|p| (&p.path, ""))).enumerate() {
+                if i < 40 && ui.item(&format!("{}##{}", if Some(p.as_path()) == home().as_deref() { "Home".to_string() } else { called(p) }, i), more) { to = Some(p.clone()); }
+            }
+            ui.end_menu();
+        }
+        let wide = if narrow { (r.w - 150.0).max(80.0) } else { (r.w - 250.0).min(420.0).max(100.0) };
+        // After a click elsewhere one types on, after what was there.
+        let lost = !self.anew;
+        let had = ui.types_in("Search");
+        if self.types == Types::Find && self.wants(ui) { if self.end || lost { self.end = false; ui.type_after("Search"); } else { ui.type_into("Search"); } }
+        let s = ui.slot(wide);
+        let mut find = self.find.clone();
+        ui.field_in(s, "Search", &mut find, if self.saving { "Search" } else { "Search, or type a path such as ~/Models" }, true);
+        if !had && ui.types_in("Search") { self.types = Types::Find; }
+        if find != self.find { if self.find.is_empty() { self.best = true; } self.find = find; self.sifted(); ui.again = true; }
+        if !self.find.is_empty() { let s = ui.slot(22.0); if ui.button_in(s, "×") { self.find.clear(); self.types = Types::Find; self.anew = true; self.sifted(); } ui.tip("Shows the whole folder again    Esc"); }
+        if !narrow && ui.checkbox("In subfolders", &mut self.inside) { self.stop_walk(); self.sifted(); }
+        if !narrow { ui.tip("The search looks in all folders below this one too"); }
+        if ui.menu("Show") {
+            if narrow && ui.item_if("Search in subfolders", "", true, self.inside) { self.inside = !self.inside; self.stop_walk(); self.sifted(); }
+            if ui.item_if("Hidden folders and files", "Ctrl H", true, self.sort.hidden) { self.sort.hidden = !self.sort.hidden; self.forget(); }
+            if ui.item_if(&format!("Backups ({}1)", self.sort.ends), "", true, self.sort.backups) { self.sort.backups = !self.sort.backups; self.keep_mark(); self.reload(); }
+            ui.end_menu();
+        }
+        ui.end_panel();
+        if let Some(p) = to { self.go(p); ui.again = true; }
+    }
+    fn side(&mut self, ui: &mut Ui, r: Rect) -> Picked {
+        ui.panel("browser side", r);
+        let row = ui.theme.row;
+        let (mut heads, mut lines) = (2, 0);
+        let (mut file, mut act) = (None, None);
+        let mut to: Option<PathBuf> = None;
+        let here = self.folder.clone();
+        if ui.section("Favourites") {
+            lines += self.favourites.len().max(1);
+            if self.favourites.is_empty() { let (s, dim) = (ui.row(row), ui.theme.dim); ui.text_fit(s, "The star adds a folder", dim); }
+            for (i, f) in self.favourites.clone().iter().enumerate() {
+                ui.about(1000 + i as u64);
+                let s = ui.row(row);
+                let gone = self.gone.contains(f);
+                let twin = self.favourites.iter().any(|g| g != f && called(g) == called(f));
+                let more = if gone { "not there".to_string() } else if twin { match f.parent() { Some(d) => called(d), None => String::new() } } else { String::new() };
+                if soft(ui, s, *f == here) && ui.entry_in(s, &label(&called(f)), &more, if gone { Icon::Hollow } else { Icon::Star }, false) { to = Some(f.clone()); }
+                if ui.second() { self.menu = Some(About { path: f.clone(), folder: true, favourite: Some(i) }); ui.open_popup("browser row"); }
+                let tip = if i < 9 { format!("{}    Ctrl {}", short(f), i + 1) } else { short(f) };
+                ui.tip(&tip);
+            }
+            ui.about(u64::MAX);
+        }
+        let own = if self.own.is_empty() { match home() { Some(h) => vec![Place { name: "Home".to_string(), path: h, icon: Icon::Home }], None => Vec::new() } } else { self.own.clone() };
+        for (title, all, base) in [("Places", own, 2000u64), ("Disks", self.disks.clone(), 3000)].iter() {
+            heads += 1;
+            if ui.section(title) {
+                lines += all.len();
+                for (i, p) in all.iter().enumerate() {
+                    ui.about(base + i as u64);
+                    let s = ui.row(row);
+                    if soft(ui, s, p.path == here) && ui.entry_in(s, &label(&p.name), "", p.icon, false) { to = Some(p.path.clone()); }
+                    if ui.second() { self.menu = Some(About { path: p.path.clone(), folder: true, favourite: None }); ui.open_popup("browser row"); }
+                    ui.tip(&short(&p.path));
+                }
+                ui.about(u64::MAX);
+            }
+        }
+        if !self.recent.is_empty() && ui.section("Used lately") {
+            lines += self.recent.len();
+            for (i, p) in self.recent.clone().iter().enumerate() {
+                ui.about(4000 + i as u64);
+                let s = ui.row(row);
+                let within = match p.parent() { Some(d) => called(d), None => String::new() };
+                if ui.entry_in(s, &label(&called(p)), &within, Icon::Clock, false) { file = Some(p.clone()); }
+                if ui.twice() && !self.saving { act = Some(p.clone()); }
+                if ui.second() { self.menu = Some(About { path: p.clone(), folder: false, favourite: None }); ui.open_popup("browser row"); }
+                ui.tip(&short(p));
+            }
+            ui.about(u64::MAX);
+        }
+        if self.recent.is_empty() { heads -= 1; }
+        let tall = heads as f32 * (row + 11.0) + lines as f32 * (row + 3.0) + ui.theme.pad * 2.0;
+        if tall != self.tall { self.tall = tall; ui.again = true; }
+        ui.end_panel();
+        if let Some(p) = to { self.go(p); ui.again = true; }
+        if let Some(f) = file {
+            if let Some(d) = f.parent() { self.go(d.to_path_buf()); }
+            self.land = called(&f);
+            if self.saving { self.name = called(&f); }
+            ui.again = true;
+        }
+        match act { Some(f) => { ui.let_go(); ui.again = true; self.take(f) } None => Picked::No }
+    }
+    fn tree(&mut self, ui: &mut Ui, r: Rect) {
+        ui.panel("browser tree", r);
+        let row = ui.theme.row;
+        let mut to: Option<PathBuf> = None;
+        let here = self.folder.clone();
+        {
+            let mut all: Vec<(PathBuf, usize)> = Vec::new();
+            let root = self.root();
+            self.branch(&root, 0, &mut all);
+            if self.tree_follows && self.asking.is_empty() && self.finding.is_none() { self.tree_follows = false; if let Some(i) = all.iter().position(|a| a.0 == here) { ui.show_row(i, row); } }
+            let seen = ui.rows(all.len(), row);
+            for i in seen.0..seen.1 {
+                let (p, deep) = match all.get(i) { Some(a) => a.clone(), None => break };
+                ui.about(5000 + i as u64);
+                let s = ui.row(row);
+                let x = (deep as f32 * 12.0).min(s.w * 0.6);
+                let name = if deep > 0 { called(&p) } else if Some(p.clone()) == home() { "Home".to_string() } else if p == Path::new("/") { "This computer".to_string() } else { called(&p) };
+                let open = self.open.contains(&p);
+                // Whether there is anything in it is known once it was opened.
+                let leaf = match self.kids.get(&p) { Some(k) => k.is_empty(), None => false };
+                if !leaf && ui.fold_in(Rect::new(s.x + x, s.y, 14.0, s.h), &format!("Fold {}", label(&name)), open) { if open { self.open.remove(&p); } else { self.open.insert(p.clone()); } ui.again = true; }
+                if ui.entry_in(Rect::new(s.x + x + 14.0, s.y, (s.w - x - 14.0).max(1.0), s.h), &label(&name), "", Icon::Folder, p == here) { to = Some(p.clone()); }
+                if ui.second() { self.menu = Some(About { path: p.clone(), folder: true, favourite: None }); ui.open_popup("browser row"); }
+            }
+            ui.about(u64::MAX);
+            ui.end_rows(all.len(), row, seen);
+        }
+        ui.end_panel();
+        if let Some(p) = to { self.go(p); ui.again = true; }
+    }
+    fn branch(&mut self, p: &Path, deep: usize, out: &mut Vec<(PathBuf, usize)>) {
+        if out.len() > 20000 || deep > 60 { return; }
+        out.push((p.to_path_buf(), deep));
+        if !self.open.contains(p) { return; }
+        if self.asked.insert(p.to_path_buf()) { let (q, hidden) = (p.to_path_buf(), self.sort.hidden); self.asking.push(Job::start(move || { let k = branches(&q, hidden); (q, k) })); }
+        let mut kids = match self.kids.get(p) { Some(k) => k.clone(), None => {
+            // The way to where we are is known already.
+            match self.folder.strip_prefix(p) { Ok(rest) => match rest.components().next() { Some(c) => vec![c.as_os_str().to_string_lossy().into_owned()], None => Vec::new() }, Err(_) => Vec::new() }
+        } };
+        // Of a very wide one only the first are known, but the way to where we are is always there.
+        if let Ok(rest) = self.folder.strip_prefix(p) { if let Some(c) = rest.components().next() { let c = c.as_os_str().to_string_lossy().into_owned(); if kids.len() >= 5000 && !kids.contains(&c) { kids.push(c); } } }
+        for k in kids.iter() { self.branch(&p.join(k), deep + 1, out); }
+    }
+    fn middle(&mut self, ui: &mut Ui, r: Rect) -> Picked {
+        let t = ui.theme;
+        let (row, mut picked) = (t.row, Picked::No);
+        // Narrow ones go without the columns.
+        let (sizes, whens) = (if r.w > 330.0 { 76.0f32 } else { 0.0 }, if r.w > 420.0 { 110.0f32 } else { 0.0 });
+        let head = Rect::new(r.x, r.y, r.w, 24.0);
+        ui.draw.rect(head, 0.0, t.header);
+        ui.cover(head);
+        let x = r.x + t.pad;
+        let names = r.w - t.pad * 2.0 - sizes - whens;
+        let best = self.best && !self.find.trim().is_empty() && !is_path(self.find.trim());
+        for (label, by, at, wide) in [("Name", By::Name, x, names), ("Size", By::Size, x + names, sizes), ("Changed", By::When, x + names + sizes, whens)].iter() {
+            if *wide <= 0.0 { continue; }
+            let s = Rect::new(*at, head.y + 2.0, *wide - 4.0, 20.0);
+            if ui.choice_in(s, label, false) {
+                // The newest and the largest are what one looks for.
+                if self.by == *by && !best { self.down = !self.down; } else { self.by = *by; self.down = *by != By::Name; }
+                self.best = false;
+                self.stale = true;
+                ui.again = true;
+            }
+            if self.by == *by && !best {
+                let (a, y, k) = (s.x + ui.text_width(label) + 16.0, s.y + 10.0, if self.down { 1.0f32 } else { -1.0 });
+                ui.draw.line((a - 3.5, y - 1.8 * k), (a, y + 1.8 * k), 1.5, t.text);
+                ui.draw.line((a, y + 1.8 * k), (a + 3.5, y - 1.8 * k), 1.5, t.text);
+            }
+        }
+        ui.panel("browser list", Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0)));
+        let find = self.find.trim().to_string();
+        let searching = match &self.walk { Some(w) => !w.is_over(), None => false };
+        let n = self.rows.len();
+        if is_path(&find) && !self.saving {
+            // The path itself comes first, if it leads somewhere already.
+            let (text, on) = match self.means(&find) { Ok((p, true)) => (format!("Go to {}", short(&p)), true), Ok((p, false)) => (format!("Open {}", short(&p)), true), Err(w) => (w.to_string(), false) };
+            if on { let s = ui.row(row); if ui.entry_in(s, &label(&text), "Enter", if text.starts_with("Go") { Icon::Folder } else { Icon::File }, !self.moved) { picked = self.follow_text(&find); } }
+            else if self.rows.is_empty() { let s = ui.row(row); ui.text_fit(s, if self.ahead_job.is_some() { "Reading…" } else { &text }, t.dim); }
+            // Then that is what Enter takes, and not the first of the others.
+            if on && !self.moved { self.at = None; }
+            else if self.at.is_none() && n > 0 { self.at = Some(0); ui.again = true; }
+        } else if self.rows.is_empty() {
+            let text = if !self.why.is_empty() { self.why.clone() } else if searching { "Searching…".to_string() } else if !find.is_empty() { format!("Nothing {} has \"{}\" in its name", if self.inside { "in here or below" } else { "in this folder" }, find) } else { format!("There are no folders or {} files here", self.sort.ends) };
+            let s = ui.row(row);
+            ui.text_fit(s, &text, t.dim);
+        }
+        if self.follow && self.job.is_none() { self.follow = false; ui.show_row(self.at.unwrap_or(0), row); }
+        let seen = ui.rows(n, row);
+        let (mut act, mut mark) = (None, None);
+        for i in seen.0..seen.1 {
+            let e = match self.entry(i) { Some(e) => e.clone(), None => break };
+            // By its name: the second press of a double click has to be on the same one.
+            ui.about(seed(&e.name));
+            let s = ui.row(row);
+            let (way, base) = match e.name.rfind('/') { Some(k) => (&e.name[..k], &e.name[k + 1..]), None => ("", e.name.as_str()) };
+            let chosen = self.at == Some(i);
+            // The whole row answers, and the rest is drawn over it.
+            if ui.entry_in(s, &label(base), "", if e.folder { Icon::Folder } else { Icon::File }, chosen) { mark = Some(i); }
+            if ui.twice() { act = Some(i); }
+            if ui.second() { mark = Some(i); self.menu = Some(About { path: self.path_of(i), folder: e.folder, favourite: None }); ui.open_popup("browser row"); }
+            let dim = if chosen { t.bright.fade(0.75) } else { t.dim };
+            let wide = ui.text_width(base) + 44.0;
+            if !way.is_empty() && wide + 30.0 < names { ui.text_fit(Rect::new(s.x + wide, s.y, names - wide - 8.0, s.h), way, dim.fade(0.8)); }
+            if sizes > 0.0 { let text = if e.folder { String::new() } else { size(e.size) }; ui.text_fit(Rect::new(x + names + 6.0, s.y, sizes - 8.0, s.h), &text, dim); }
+            if whens > 0.0 { if let Some(w) = e.when { ui.text_fit(Rect::new(x + names + sizes + 6.0, s.y, whens - 8.0, s.h), &ago(w), dim); } }
+        }
+        ui.about(u64::MAX);
+        ui.end_rows(n, row, seen);
+        ui.end_panel();
+        if let Some(i) = mark {
+            self.at = Some(i);
+            self.moved = true;
+            self.land.clear();
+            self.name_it();
+            if self.saving { if let Some(e) = self.entry(i) { if !e.folder { self.types = Types::Name; self.anew = true; self.moved = false; } } }
+            ui.again = true;
+        }
+        if let Some(i) = act { picked = self.take_row(i); ui.let_go(); ui.again = true; }
+        picked
+    }
+    fn foot(&mut self, ui: &mut Ui, r: Rect) -> Picked {
+        let t = ui.theme;
+        let mut picked = Picked::No;
+        let right = 176.0f32.min(r.w * 0.5);
+        ui.bar("browser foot", Rect::new(r.x, r.y, r.w - right, r.h));
+        ui.space(4.0);
+        let files = self.rows.iter().enumerate().filter(|(i, _)| match self.entry(*i) { Some(e) => !e.folder, None => false }).count();
+        let searching = match &self.walk { Some(w) => !w.is_over(), None => false };
+        let cut = match &self.walk { Some(w) => w.was_cut(), None => false };
+        let count = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
+        let said = if !self.says.is_empty() { self.says.clone() } else { format!("{}, {}{}", count(self.rows.len() - files, "folder"), count(files, "file"), if searching { "    Searching…" } else if cut { "    There are too many to look at all of them: go to a folder nearer to it" } else { "" }) };
+        let wide = ui.text_width(&said) + 8.0;
+        let mut room = r.w - right - 24.0;
+        if self.saving { room -= ui.text_width("Name") + 14.0; }
+        let field = if self.saving { (room - if self.says.is_empty() { 0.0 } else { wide + 8.0 }).min(420.0).max(80.0) } else { 0.0 };
+        if self.saving {
+            ui.label("Name");
+            let had = ui.types_in("File name");
+            let lost = !self.anew;
+            if self.types == Types::Name && self.wants(ui) { if lost { ui.type_after("File name"); } else { ui.type_into("File name"); } }
+            let s = ui.slot(field);
+            let mut name = self.name.clone();
+            ui.field_in(s, "File name", &mut name, "A name for it", true);
+            if !had && ui.types_in("File name") { self.types = Types::Name; }
+            if name != self.name { self.name = name; self.own_name = self.name.clone(); self.says.clear(); self.moved = false; self.at = None; ui.again = true; }
+        }
+        let left = (room - field - 8.0).min(wide);
+        // A message is worth less than nothing if it is only its beginning.
+        if left >= wide - 1.0 || left > 120.0 || !self.says.is_empty() { let s = ui.slot(left.max(1.0)); ui.text_fit(s, &said, if self.says.is_empty() { t.dim } else { t.text }); }
+        ui.end_panel();
+        ui.bar("browser end", Rect::new(r.x + r.w - right, r.y, right, r.h));
+        let half = (right - 16.0) * 0.5;
+        let s = ui.slot(half - 2.0);
+        if ui.button_in(s, "Cancel") { self.close(); picked = Picked::Left; }
+        let s = ui.slot(half - 2.0);
+        let into = self.saving && self.moved && match self.at { Some(i) => match self.entry(i) { Some(e) => e.folder, None => false }, None => false };
+        let (what, on) = if into { ("Open", true) } else if self.saving { ("Save", !self.name.trim().is_empty()) } else { ("Open", self.at.is_some() || is_path(self.find.trim())) };
+        if ui.main_button_in(s, what, on) {
+            if self.saving && !self.moved { self.types = Types::Name; }
+            picked = self.enter();
+        }
+        ui.end_panel();
+        picked
+    }
+    fn questions(&mut self, ui: &mut Ui) -> Picked {
+        let mut picked = Picked::No;
+        if ui.popup("browser row") {
+            if let Some(a) = self.menu.clone() {
+                let is = self.favourites.contains(&a.path);
+                if ui.item(if a.folder { "Open" } else if self.saving { "Save over it" } else { "Open" }, "Enter") { if a.folder { self.go(a.path.clone()); } else { picked = self.take(a.path.clone()); } }
+                if !a.folder && a.path.parent() != Some(self.folder.as_path()) && ui.item("Go to its folder", "") { if let Some(d) = a.path.parent() { self.go(d.to_path_buf()); self.land = called(&a.path); } }
+                if a.folder && ui.item(if is { "Take out of favourites" } else { "Add to favourites" }, "") { self.toggle_favourite(&a.path); }
+                if let Some(i) = a.favourite {
+                    let n = self.favourites.len();
+                    if ui.item_if("Move up", "", i > 0, false) && i < n { self.favourites.swap(i, i - 1); }
+                    if ui.item_if("Move down", "", i + 1 < n, false) { self.favourites.swap(i, i + 1); }
+                }
+                if ui.item("Copy its path", "") { ui.copied = Some(a.path.to_string_lossy().into_owned()); }
+            }
+            ui.end_menu();
+        }
+        if ui.popup("browser make") {
+            ui.group(&format!("In {}", short(&self.folder)));
+            if self.fresh { self.fresh = false; ui.type_into("Folder name"); }
+            ui.field("Folder name", &mut self.making, "A name for it", true);
+            let name = self.making.trim().to_string();
+            let good = !name.is_empty() && !name.contains("/") && !name.starts_with(".");
+            if ui.item_if("Make the folder", if good { "Enter" } else { "Not with / or a dot first" }, good, false) {
+                let p = self.folder.join(&name);
+                let q = p.clone();
+                match soon(move || std::fs::create_dir(q)) { Some(Ok(_)) => { self.kids.clear(); self.asked.clear(); self.go(p); } Some(Err(e)) => self.says = format!("{} can't be made: {}", name, e), None => self.says = "The disk doesn't answer".to_string() }
+            }
+            ui.first_item();
+            ui.end_menu();
+        }
+        if self.over.is_some() && self.fresh { self.fresh = false; ui.open_dialog("browser over", 420.0); }
+        else if let Some(f) = self.over.clone() {
+            if ui.popup("browser over") {
+                ui.group(&format!("{} is there already.", short(&f)));
+                let no = ui.item("Another name", "Esc");
+                let yes = ui.item("Replace it", "");
+                ui.end_menu();
+                if yes || no { self.anew = true; }
+                if yes { self.over = None; self.close(); return Picked::Over(f); }
+                if no { self.over = None; }
+            } else { self.over = None; self.anew = true; ui.again = true; }
+        }
+        picked
+    }
+}

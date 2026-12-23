@@ -4,12 +4,20 @@
 //!
 //!     --do "click Cube; click File; drag Location X 50; reveal Blue; key shift+A; orbit 40 10; dump; shot out.ppm" --size 1280x800
 
+mod browser;
+mod disk;
+mod folders;
+mod job;
+
+pub use browser::{Browser, Picked};
+pub use disk::{ago, home, look, short, write_whole, Look, Ready};
+pub use job::{soon, Job};
 pub use bee_text::{Atlas, Font};
-pub use bee_ui::{work_out, Area, Areas, Color, Draw, Input, Rect, Theme, Ui, Widget, SIZES, THEMES};
+pub use bee_ui::{work_out, Area, Areas, Color, Draw, Icon, Input, Rect, Theme, Ui, Widget, SIZES, THEMES};
 pub use bee_window::{Drawn, Event, Window, ALT, CTRL, SHIFT};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How long the last frame took, in milliseconds.
 #[derive(Clone, Copy, Debug)]
@@ -29,14 +37,32 @@ pub trait App {
     /// Something moves by itself, so draw at every chance.
     fn busy(&self) -> bool;
     fn done(&self) -> bool;
+    /// Once, before anything else. `live`: in a window, not from a script.
+    fn start(&mut self, _live: bool) {}
+    /// A word of the command line that isn't an option, as a file to open. `false`: the app has no use for it.
+    fn argument(&mut self, _word: &str) -> bool { false }
+    /// Whenever the window wakes, also while nobody sees it: for work on other threads, and for what is
+    /// due. Gives in how many seconds it wants to be called again, at the latest.
+    fn tick(&mut self, _ui: &mut Ui) -> Option<f32> { None }
+    /// Work goes on elsewhere that a script waits for.
+    fn working(&self) -> bool { false }
+    /// How that work ended, for the script.
+    fn outcome(&mut self) -> Option<Result<String, String>> { None }
+    /// What the window is called. "": the app's name.
+    fn title(&self) -> String { String::new() }
     /// Someone closes the window. `false` keeps it open, as for a question first.
     fn close(&mut self, _ui: &mut Ui) -> bool { true }
+    /// It ends now and there is no time for questions: the desktop, the GPU or the user's session is gone.
+    /// The last chance to keep something.
+    fn ending(&mut self) {}
     /// How the window is arranged, to be kept until the next start. "" if there is nothing to keep.
     fn layout(&self) -> String { String::new() }
     /// What `layout` gave once. The file may have been damaged since.
     fn restore(&mut self, _text: &str) {}
     /// What the user prefers, a line each, beside the theme and the size of the UI: those are kept already.
     fn preferences(&self) -> String { String::new() }
+    /// How the lines begin of a list with what was used lately, so that several windows can share it.
+    fn latest(&self) -> &'static str { "" }
     /// One of those lines. `false` if the app doesn't know it: then it stays in the file, for a version that does.
     fn prefer(&mut self, _line: &str) -> bool { false }
 }
@@ -57,23 +83,46 @@ struct Runner {
     zoom: f32,
     /// Fonts that were read, or tried.
     tried: HashSet<String>,
+    title: String,
 }
 
 /// A text in a file.
-struct Kept { file: Option<PathBuf>, text: String }
+struct Kept { file: Option<PathBuf>, text: String, /** Several windows write it. */ shared: bool }
 
 impl Kept {
-    fn read(&self) -> Option<String> { match &self.file { Some(f) => std::fs::read_to_string(f).ok(), None => None } }
+    fn read(&self) -> Option<String> { match &self.file { Some(f) => match std::fs::read(f) { Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()), Err(_) => None }, None => None } }
+    /// Lines that another window of the program added since stay, and what it took out goes.
+    /// Those that begin with `latest` are a list of ten, the newest first.
+    fn merged(&self, text: &str, latest: &str) -> String {
+        let there = match self.read() { Some(t) => t, None => return text.to_string() };
+        let (first, base): (Option<&str>, HashSet<&str>) = (text.lines().next(), self.text.lines().collect());
+        if there.lines().next() != first || self.text.is_empty() { return text.to_string(); }
+        let (ours, theirs): (HashSet<&str>, HashSet<&str>) = (text.lines().collect(), there.lines().collect());
+        let mut out: Vec<&str> = Vec::new();
+        for l in first.into_iter() { out.push(l); }
+        // Ours come last, so that of two that can't both be true ours counts.
+        let listed = |l: &str| !latest.is_empty() && l.starts_with(latest);
+        for l in there.lines().skip(1) { if listed(l) { continue; } if !base.contains(l) && !ours.contains(l) && !l.is_empty() { out.push(l); } }
+        for l in text.lines().skip(1) { if listed(l) { continue; } if !base.contains(l) || theirs.contains(l) { out.push(l); } }
+        let (mine, was): (Vec<&str>, Option<&str>) = (text.lines().filter(|l| listed(l)).collect(), self.text.lines().find(|l| listed(l)));
+        let mut list: Vec<&str> = Vec::new();
+        // What we added, or used again; then the others in the order that is there.
+        for (i, l) in mine.iter().enumerate() { if !base.contains(*l) || (i == 0 && was != Some(*l)) { list.push(*l); } }
+        for l in there.lines() { if listed(l) && !list.contains(&l) && (ours.contains(l) || !base.contains(l) || mine.len() >= 10) { list.push(l); } }
+        list.truncate(10);
+        out.append(&mut list);
+        format!("{}\n", out.join("\n"))
+    }
     /// Writes it if it is another than what is there; all of it, or not at all.
-    fn write(&mut self, text: String) {
+    fn write(&mut self, text: String, latest: &str) {
         let path = match &self.file { Some(p) => p.clone(), None => return };
         if text == self.text { return; }
         if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
-        // A link stays a link: what it leads to is written.
-        let path = std::fs::canonicalize(path.clone()).unwrap_or(path);
-        let part = path.with_extension("part");
-        let r = match std::fs::write(&part, text.as_bytes()) { Ok(_) => std::fs::rename(&part, &path), Err(e) => Err(e) };
-        if let Err(e) = r { let _ = std::fs::remove_file(&part); eprintln!("{} can't be kept: {}", path.display(), e); self.file = None; }
+        // One at a time, from reading it until it is written; but nobody waits long for another that hangs.
+        let lock = if self.shared { match path.parent() { Some(d) => std::fs::File::open(d).ok(), None => None } } else { None };
+        if let Some(l) = &lock { for _ in 0..50 { if l.try_lock().is_ok() { break; } std::thread::sleep(std::time::Duration::from_millis(5)); } }
+        let all = if self.shared { self.merged(&text, latest) } else { text.clone() };
+        if let Err(e) = write_whole(&path, all.as_bytes(), false) { eprintln!("{} can't be kept: {}", path.display(), e); self.file = None; }
         self.text = text;
     }
 }
@@ -142,7 +191,7 @@ impl Runner {
         // A press elsewhere ends the typing first: what was typed counts before what is pressed.
         if let Event::Button(_, true, _) = e { if self.ui.is_outside(self.ui.input.x, self.ui.input.y) { self.ui.end_typing(true); self.pass(app); } }
         // What is typed could be scrolled out of view.
-        if let Event::Scroll(_, _, _) = e { if self.ui.types() && !self.ui.has_menu() { self.ui.end_typing(true); self.pass(app); } }
+        if let Event::Scroll(_, _, _) = e { if self.ui.types() && !self.ui.has_menu() && !self.ui.has_page() { self.ui.end_typing(true); self.pass(app); } }
         let mine = match e {
             Event::Move(x, y) => self.ui.on_move(x, y),
             Event::Button(b, down, mods) => { self.modifiers(mods); self.ui.on_button(b, down) }
@@ -153,7 +202,7 @@ impl Runner {
                 if down && self.ui.passes_on(sym, mods & CTRL != 0) { self.ui.end_typing(true); self.pass(app); }
                 self.ui.on_key(sym, down)
             }
-            Event::Repeat(sym, mods) => (self.ui.has_menu() || self.ui.types()) && { self.modifiers(mods); self.ui.on_key(sym, true) },
+            Event::Repeat(sym, mods) => (self.ui.has_menu() || self.ui.types() || self.ui.has_page()) && { self.modifiers(mods); self.ui.on_key(sym, true) },
             Event::Text(c) => self.ui.on_text(c),
             Event::Paste => { let t = self.window.pasted(); self.ui.on_paste(&t); true }
             Event::Compose(_) => { let t = self.window.mark(); self.ui.on_compose(&given, &t); true }
@@ -163,7 +212,7 @@ impl Runner {
         if !mine { app.event(e, &mut self.ui); }
         if self.ui.input.needs_pass() { self.pass(app); }
     }
-    fn modifiers(&mut self, mods: i32) { self.ui.input.shift = mods & SHIFT != 0; self.ui.input.ctrl = mods & CTRL != 0; }
+    fn modifiers(&mut self, mods: i32) { self.ui.input.shift = mods & SHIFT != 0; self.ui.input.ctrl = mods & CTRL != 0; self.ui.input.alt = mods & ALT != 0; }
     fn draw<A: App>(&mut self, app: &mut A) -> Drawn {
         let start = Instant::now();
         self.pass(app);
@@ -186,15 +235,20 @@ impl Runner {
         // When the UI asked to be shown again, as for a tip.
         let mut due: Option<f64> = None;
         loop {
-            if !self.window.wait(wait) { return Err("the compositor went away".to_string()); }
+            if !self.window.wait(wait) { app.ending(); return Err("the compositor went away".to_string()); }
             while let Some(e) = self.window.next_event() {
                 // The app and the UI count in points.
                 let e = match e { Event::Move(x, y) => Event::Move(x / self.ui.zoom, y / self.ui.zoom), e => e };
-                if e == Event::Close { if app.close(&mut self.ui) { return Ok(()); } dirty = true; continue; }
+                if e == Event::Close { if self.ui.types() && !app.grabs() { self.ui.end_typing(true); self.pass(app); } if app.close(&mut self.ui) { return Ok(()); } dirty = true; continue; }
                 self.take(app, e);
                 dirty = true;
             }
+            if bee_window::told_to_end() { app.ending(); return Ok(()); }
             if let Some(d) = due { if self.now() >= d { dirty = true; due = None; } }
+            self.ui.now = self.now();
+            let next = app.tick(&mut self.ui);
+            let title = app.title();
+            if title != self.title { self.window.title(&title); self.title = title; }
             if app.done() { return Ok(()); }
             wait = -1;
             if (dirty || app.busy()) && self.window.frame_ready() {
@@ -212,16 +266,17 @@ impl Runner {
                         }
                     }
                     Drawn::Later => { dirty = true; wait = 4; }
-                    Drawn::Lost => return Err("the GPU was lost".to_string()),
+                    Drawn::Lost => { app.ending(); return Err("the GPU was lost".to_string()); }
                 }
             }
+            if let Some(s) = next { let ms = (s * 1000.0).max(1.0).min(60000.0) as i32; if wait < 0 || ms < wait { wait = ms; } }
             if let Some(d) = due { let ms = ((d - self.now()) * 1000.0).max(1.0).min(60000.0) as i32; if wait < 0 || ms < wait { wait = ms; } }
         }
     }
     fn keep<A: App>(&mut self, app: &A) {
-        self.layout.write(app.layout());
+        self.layout.write(app.layout(), "");
         let p = self.prefers(app);
-        self.preferences.write(p);
+        self.preferences.write(p, app.latest());
         self.kept_at = self.now();
     }
     fn prefers<A: App>(&self, app: &A) -> String { format!("{}\ntheme {}\nsize {}\n{}{}", PREFERENCES, self.ui.theme_name(), self.ui.size_name(), app.preferences(), self.unknown.join("\n")) }
@@ -246,6 +301,15 @@ impl Runner {
             let (verb, rest) = match step.find(' ') { Some(i) => (&step[..i], step[i + 1..].trim()), None => (step, "") };
             self.step(app, verb, rest)?;
             self.pass(app);
+            // What another thread does is waited for.
+            loop {
+                self.ui.now = self.now();
+                app.tick(&mut self.ui);
+                self.pass(app);
+                if !app.working() { break; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(r) = app.outcome() { let said = r?; if !said.is_empty() { println!("{}", said); } }
             // What the script pasted comes as an event.
             while let Some(e) = self.window.next_event() { if e == Event::Paste { self.take(app, e); } }
         }
@@ -391,7 +455,8 @@ fn config(folder: &str, name: &str) -> Option<PathBuf> {
 pub fn run<A: App>(title: &str, folder: &str, app: &mut A) -> u8 {
     let (mut script, mut file, mut likes): (Option<String>, Option<PathBuf>, Option<PathBuf>) = (None, None, None);
     let (mut w, mut h) = (1280, 800);
-    let mut args = std::env::args().skip(1);
+    let mut words: Vec<String> = Vec::new();
+    let mut args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
     while let Some(a) = args.next() {
         match a.as_str() {
             "--do" => match args.next() { Some(s) => script = Some(s), None => { eprintln!("--do needs a script"); return 2; } },
@@ -403,19 +468,22 @@ pub fn run<A: App>(title: &str, folder: &str, app: &mut A) -> u8 {
                 w = p.next().unwrap_or(0); h = p.next().unwrap_or(0);
                 if w < 1 || h < 1 || w > 8192 || h > 8192 { eprintln!("--size needs WxH"); return 2; }
             }
-            _ => { eprintln!("usage: [--do SCRIPT] [--size WxH] [--layout FILE] [--preferences FILE]"); return 2; }
+            _ if !a.starts_with("-") && words.len() < 100 => words.push(a),
+            _ => { eprintln!("usage: [FILE] [--do SCRIPT] [--size WxH] [--layout FILE] [--preferences FILE]"); return 2; }
         }
     }
     let font = match Font::parse(bee_window::font()) { Some(f) => f, None => { eprintln!("the font is broken"); return 1; } };
     let window = match Window::open(title, w, h, script.is_some()) { Ok(x) => x, Err(e) => { eprintln!("{}: {}", title, e); return 1; } };
     // A script starts from the same every time, unless it is given a file.
     let own = |given: Option<PathBuf>, name: &str| match given { Some(f) => Some(f), None => if script.is_some() { None } else { config(folder, name) } };
-    let (layout, preferences) = (Kept { file: own(file, "layout"), text: String::new() }, Kept { file: own(likes, "preferences"), text: String::new() });
-    let mut r = Runner { window, ui: Ui::new(Atlas::new(font, 512)), stats: Stats { cpu: 0.0, gpu: 0.0, frames: 0, shapes: 0 }, start: Instant::now(), skip: 0.0, layout, preferences, kept_at: -1.0, unknown: Vec::new(), zoom: 1.0, tried: HashSet::new() };
+    let (layout, preferences) = (Kept { file: own(file, "layout"), text: String::new(), shared: false }, Kept { file: own(likes, "preferences"), text: String::new(), shared: true });
+    let mut r = Runner { window, ui: Ui::new(Atlas::new(font, 512)), stats: Stats { cpu: 0.0, gpu: 0.0, frames: 0, shapes: 0 }, start: Instant::now(), skip: 0.0, layout, preferences, kept_at: -1.0, unknown: Vec::new(), zoom: 1.0, tried: HashSet::new(), title: String::new() };
     if let Some(text) = r.layout.read() { app.restore(&text); }
     r.prefer(app);
     r.layout.text = app.layout();
     r.preferences.text = r.prefers(app);
+    app.start(script.is_none());
+    for a in words.iter() { if !app.argument(a) { eprintln!("{}: \"{}\" isn't something to open", title, a); return 2; } }
     let end = match script { Some(s) => r.script(app, &s), None => r.live(app) };
     r.keep(app);
     match end { Ok(_) => 0, Err(e) => { eprintln!("{}: {}", title, e); 1 } }

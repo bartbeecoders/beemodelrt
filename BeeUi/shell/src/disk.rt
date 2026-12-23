@@ -1,0 +1,92 @@
+//! Files and folders.
+use crate::job::soon;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+/// Writes a file so that, whenever the power goes, there is all of the old one or all of the new one. A link
+/// stays a link: what it leads to is written. `sure`: it is on the disk when this returns.
+pub fn write_whole(path: &Path, data: &[u8], sure: bool) -> io::Result<()> { Ready::new(path, data, sure, false)?.place() }
+
+/// A new file that is whole, beside the one whose place it is to take. End it with `place` or `leave`.
+pub struct Ready { part: PathBuf, path: PathBuf, sure: bool }
+static COUNT: AtomicU64 = AtomicU64::new(0);
+
+impl Ready {
+    /// `private`: only its owner can read it. One that takes another's place may be read by whoever could read that.
+    pub fn new(path: &Path, data: &[u8], sure: bool, private: bool) -> io::Result<Ready> {
+        let is_link = match fs::symlink_metadata(path) { Ok(m) => m.file_type().is_symlink(), Err(_) => false };
+        let path = match fs::canonicalize(path.to_path_buf()) { Ok(p) => p, Err(_) if is_link => return Err(io::Error::other("it is a link to something that isn't there")), Err(_) => path.to_path_buf() };
+        let had = fs::metadata(&path).ok();
+        if let Some(m) = &had {
+            if !m.is_file() { return Err(io::Error::other("it isn't a file")); }
+            if m.permissions().readonly() { return Err(io::Error::other("it may only be read")); }
+        }
+        let name = match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => return Err(io::Error::other("it has no name")) };
+        let start = format!(".{}.", name.chars().take(60).collect::<String>());
+        sweep(&path, &start);
+        // Beside it, or it couldn't take its place at once. No other has its name, not even one of ours.
+        let part = path.with_file_name(format!("{}{}.{}.part", start, std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        match fill(&part, data, sure, private, &had) { Ok(_) => Ok(Ready { part, path, sure }), Err(e) => { let _ = fs::remove_file(&part); Err(e) } }
+    }
+    /// Where it goes, without links.
+    pub fn path(&self) -> &Path { &self.path }
+    pub fn leave(self) { let _ = fs::remove_file(&self.part); }
+    pub fn place(self) -> io::Result<()> {
+        let r = fs::rename(&self.part, &self.path);
+        if r.is_err() { let _ = fs::remove_file(&self.part); return r; }
+        // The folder too, or the name may still lead to the old one.
+        if self.sure { if let Some(d) = self.path.parent() { if let Ok(d) = File::open(d) { let _ = d.sync_all(); } } }
+        Ok(())
+    }
+}
+fn fill(part: &Path, data: &[u8], sure: bool, private: bool, had: &Option<fs::Metadata>) -> io::Result<()> {
+    let _ = fs::remove_file(part);
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    // Until it is whole and has the other's permissions, nobody else reads it.
+    if private || had.is_some() { o.mode(0o600); }
+    let mut f = o.open(part)?;
+    f.write_all(data)?;
+    if let Some(m) = had { f.set_permissions(m.permissions())?; }
+    if sure { f.sync_all()?; }
+    Ok(())
+}
+/// Removes what writing this same file left when a program was killed at it, an hour ago or more.
+fn sweep(path: &Path, start: &str) {
+    let all = match path.parent() { Some(d) => match fs::read_dir(d.to_path_buf()) { Ok(a) => a, Err(_) => return }, None => return };
+    for e in all {
+        let e = match e { Ok(e) => e, Err(_) => continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(start) || !name.ends_with(".part") { continue; }
+        let pid = name[start.len()..].split('.').next().unwrap_or("").to_string();
+        if pid.parse::<u32>().is_err() || Path::new(&format!("/proc/{}", pid)).exists() { continue; }
+        let old = match e.metadata() { Ok(m) => match m.modified() { Ok(t) => match SystemTime::now().duration_since(t) { Ok(d) => d.as_secs() > 3600, Err(_) => false }, Err(_) => false }, Err(_) => false };
+        if old { let _ = fs::remove_file(e.path()); }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Look { Nothing, Folder, Other, /** The disk is asleep, or gone. */ Silent }
+/// What is there. It never keeps the window waiting for long.
+pub fn look(path: &Path) -> Look {
+    let p = path.to_path_buf();
+    soon(move || match fs::metadata(&p) { Ok(m) => if m.is_dir() { Look::Folder } else { Look::Other }, Err(_) => Look::Nothing }).unwrap_or(Look::Silent)
+}
+
+pub fn home() -> Option<PathBuf> { match std::env::var("HOME") { Ok(h) if h.starts_with("/") => Some(PathBuf::from(h)), _ => None } }
+/// As people write it: `~/Models/x`.
+pub fn short(path: &Path) -> String {
+    let p = path.to_string_lossy().into_owned();
+    if let Some(h) = home() { let h = h.to_string_lossy().into_owned(); if p == h { return "~".to_string(); } if h.len() > 1 && p.starts_with(&format!("{}/", h)) { return format!("~{}", &p[h.len()..]); } }
+    p
+}
+/// How long ago something was, in one word or two.
+pub fn ago(then: SystemTime) -> String {
+    let s = match SystemTime::now().duration_since(then) { Ok(d) => d.as_secs(), Err(_) => return "just now".to_string() };
+    let many = |n: u64, what: &str| format!("{} {}{} ago", n, what, if n == 1 { "" } else { "s" });
+    if s < 60 { "just now".to_string() } else if s < 3600 { format!("{} min ago", s / 60) } else if s < 86400 { many(s / 3600, "hour") } else if s < 86400 * 60 { many(s / 86400, "day") } else if s < 86400 * 730 { many(s / (86400 * 30), "month") } else { many(s / (86400 * 365), "year") }
+}

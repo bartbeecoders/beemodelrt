@@ -1,0 +1,126 @@
+//! The Zig version's files (its bee.zig): objects, meshes and the view. There Y is up, and here Z is, as
+//! in Blender, so everything is turned: (x, y, z) becomes (x, -z, y).
+use crate::bytes::{part, real, three, word};
+use crate::new::{color, mesh};
+use crate::{far, FAR, lose, name, sound, File, Thing, View};
+
+const FOLD: u32 = 0x444c4f46;
+const IMGS: u32 = 0x53474d49;
+const MSHK: u32 = 0x4b48534d;
+const MWGT: u32 = 0x5447574d;
+const MRES: u32 = 0x5345524d;
+const CURV: u32 = 0x56525543;
+const TEXT: u32 = 0x54584554;
+const CADD: u32 = 0x44444143;
+const PSYS: u32 = 0x53595350;
+const WRLP: u32 = 0x504c5257;
+/// Not told of: the ones with names of their own below only if they are empty. UIDS, LCAM, NTRE, MGRF, RNDR, WRLD, ZCHK, IMGD, ILAY, SIMC, MPIN, PRBE, LMAP, VGEO, WSPC, THMB, ARMT, FLDS.
+const QUIET: [u32; 35] = [0x53444955, 0x4d41434c, 0x4552544e, 0x4652474d, 0x52444e52, 0x444c5257, 0x4b48435a, 0x44474d49, 0x59414c49, 0x434d4953, 0x4e49504d, 0x45425250, 0x50414d4c, 0x4f454756, 0x43505357, 0x424d4854, 0x544d5241, 0x53444c46, MODS, PRNT, FOLD, CADD, MUVS, MVCL, ANIM, LAND, SKCH, IMGS, MSHK, MWGT, MRES, CURV, TEXT, PSYS, WRLP];
+const fn tag(a: u8, b: u8, c: u8, d: u8) -> u32 { a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24 }
+const MESH: u32 = tag(b'M', b'E', b'S', b'H');
+const OBJS: u32 = tag(b'O', b'B', b'J', b'S');
+const OMAT: u32 = tag(b'O', b'M', b'A', b'T');
+const MATS: u32 = tag(b'M', b'A', b'T', b'S');
+const VIEW: u32 = tag(b'V', b'I', b'E', b'W');
+const MUVS: u32 = tag(b'M', b'U', b'V', b'S');
+const MVCL: u32 = tag(b'M', b'V', b'C', b'L');
+const ANIM: u32 = tag(b'A', b'N', b'I', b'M');
+const LAND: u32 = tag(b'L', b'A', b'N', b'D');
+const MODS: u32 = tag(b'M', b'O', b'D', b'S');
+const PRNT: u32 = tag(b'P', b'R', b'N', b'T');
+const SKCH: u32 = tag(b'S', b'K', b'C', b'H');
+
+fn up([x, y, z]: [f32; 3]) -> [f32; 3] { [x, 0.0 - z, y] }
+
+/// Radians in the old axes, as degrees in the new.
+fn turned([x, y, z]: [f32; 3]) -> [f32; 3] {
+    if x == 0.0 && y == 0.0 && z == 0.0 { return [0.0, 0.0, 0.0]; }
+    let ((sx, cx), (sy, cy), (sz, cz)) = (x.sin_cos(), y.sin_cos(), z.sin_cos());
+    // The turn as a matrix, its rows and columns in the new axes.
+    let (n00, n01, n10, n11) = (cy * cz, 0.0 - (cx * sy * cz + sx * sz), sy, cx * cy);
+    let (n20, n21, n22) = (cy * sz, sx * cz - cx * sy * sz, sx * sy * sz + cx * cz);
+    let deg = 57.29578f32;
+    let b = (0.0 - n20).max(-1.0).min(1.0).asin();
+    let (a, c) = if n20.abs() > 0.99999 { (0.0, (0.0 - n01).atan2(n11)) } else { (n21.atan2(n22), n10.atan2(n00)) };
+    [a * deg + 0.0, b * deg + 0.0, c * deg + 0.0]
+}
+
+/// Whether an object has something in this list, which begins with how many there are.
+fn any(c: &[u8]) -> bool { match c.get(4..) { Some(c) => c.iter().any(|b| *b != 0), None => false } }
+
+/// Light, as the screen shows it.
+fn shown([r, g, b]: [f32; 3]) -> [f32; 3] { let one = |v: f32| if v > 0.0 { v.powf(0.4545) } else { 0.0 }; color([one(r), one(g), one(b)]) }
+
+pub fn read(d: &[u8]) -> Option<File> {
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), active: None, view: None, of: String::new(), old: true, lost: Vec::new() };
+    // Which shapes have all their faces.
+    let mut sound_ones: Vec<bool> = Vec::new();
+    let mut at = 8usize;
+    let (mut objects, mut of, mut materials, mut view): (Option<&[u8]>, &[u8], &[u8], &[u8]) = (None, &[], &[], &[]);
+    while at < d.len() {
+        let (kind, size) = (word(d, at)?, word(d, at.checked_add(4)?)? as usize);
+        let from = at.checked_add(8)?;
+        let c = part(d, from, size)?;
+        at = from.checked_add(size)?;
+        match kind {
+            MESH => {
+                let (mut s, whole, near) = mesh(c)?;
+                if !near { lose(&mut f.lost, FAR); }
+                sound_ones.push(whole);
+                for p in s.points.iter_mut() { *p = up(*p); }
+                f.shapes.push(s);
+            }
+            OBJS => objects = Some(c),
+            OMAT => of = c,
+            MATS => materials = c,
+            VIEW => view = c,
+            MUVS if size > 8 => lose(&mut f.lost, "texture coordinates"),
+            MVCL if size > 8 => lose(&mut f.lost, "painted colours"),
+            ANIM if size > 8 => lose(&mut f.lost, "animation"),
+            LAND if size > 8 => lose(&mut f.lost, "landscapes"),
+            SKCH if size > 8 => lose(&mut f.lost, "sketches"),
+            MODS if any(c) => lose(&mut f.lost, "modifiers"),
+            PRNT if any(c) => lose(&mut f.lost, "parents (everything stays in its place)"),
+            FOLD if any(c) => lose(&mut f.lost, "folders"),
+            IMGS if size > 8 => lose(&mut f.lost, "images"),
+            MSHK if size > 8 => lose(&mut f.lost, "shape keys"),
+            MWGT if size > 8 => lose(&mut f.lost, "bones"),
+            MRES if size > 8 => lose(&mut f.lost, "sculpted detail"),
+            CURV | TEXT if size > 8 => lose(&mut f.lost, "curves and texts (only their shapes)"),
+            CADD if size > 20 => lose(&mut f.lost, "CAD parameters"),
+            PSYS if size > 8 => lose(&mut f.lost, "particles"),
+            WRLP if size > 4 => lose(&mut f.lost, "OBJECTS THAT ARE IN OTHER FILES (its world is in cells)"),
+            // They say nothing about the scene itself, or what does is told already.
+            _ if QUIET.contains(&kind) => {}
+            _ if size > 4 => lose(&mut f.lost, "other things"),
+            _ => {}
+        }
+    }
+    let c = objects?;
+    let n = word(c, 0)?;
+    let active = word(view, 0);
+    let mut at = 4usize;
+    for i in 0..n {
+        let r = part(c, at, 84)?;
+        at = at.checked_add(84)?;
+        // 0 a mesh, 1 a light, 2 a camera, 3 a sketch, 4 bones, 5 a field.
+        match word(r, 72)? { 0 | 3 => {} 1 | 2 => { lose(&mut f.lost, "lights and cameras"); continue; } 4 => { lose(&mut f.lost, "bones"); continue; } _ => { lose(&mut f.lost, "force fields"); continue; } }
+        let shape = word(r, 80)?;
+        if shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }
+        if sound_ones.get(shape as usize) == Some(&false) { lose(&mut f.lost, "faces that weren't whole"); }
+        let (marks, c) = (word(r, 76)?, word(r, 68)?);
+        let part_of = |shift: u32| (c >> shift & 255) as f32 / 255.0;
+        let mut color = [part_of(16), part_of(8), part_of(0)];
+        // Its material's colour, if it has one: that is what was seen.
+        let m = word(of, (i as usize).saturating_mul(4).saturating_add(4)).unwrap_or(0) as usize;
+        if m > 0 { lose(&mut f.lost, "materials (all but their colour)"); if let Some(b) = three(materials, (m - 1).saturating_mul(128).saturating_add(36)) { color = shown(b); } }
+        let called = r.get(..32)?.split(|b| *b == 0).next().unwrap_or(&[]);
+        let [sx, sy, sz] = sound(three(r, 56)?, 1.0);
+        if active == Some(i) { f.active = Some(f.things.len() as u32); }
+        f.things.push(Thing { name: name(called), shape, at: up(sound(three(r, 32)?, 0.0)), turn: turned(sound(three(r, 44)?, 0.0)), scale: [sx, sz, sy], color, selected: marks & 1 != 0, smooth: false, visible: marks & 0x200 == 0 });
+    }
+    if let (Some(yaw), Some(pitch), Some(distance), Some(target)) = (real(view, 12), real(view, 16), real(view, 20), three(view, 24)) {
+        f.view = View { target: up(sound(target, 0.0)), distance, yaw: (yaw * 57.29578 - 90.0) % 360.0, pitch: pitch * 57.29578, fov: 40.0, flat: false }.checked();
+    }
+    Some(f)
+}

@@ -1,0 +1,148 @@
+//! What the browser knows of the disks. All of it is read on other threads: a disk may be far away or asleep.
+use crate::disk::home;
+use bee_ui::Icon;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+/// As people sort: without capitals, and `part 2` before `part 10`.
+pub fn key(name: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    for c in name.chars() {
+        if c.is_ascii_digit() { digits.push(c); continue; }
+        if !digits.is_empty() { out.push_str(&format!("{:0>12}", digits)); digits.clear(); }
+        for l in c.to_lowercase() { out.push(l); }
+    }
+    if !digits.is_empty() { out.push_str(&format!("{:0>12}", digits)); }
+    out
+}
+/// `name` is the way to it from the folder that is shown.
+#[derive(Clone, Debug)]
+pub struct Entry { pub name: String, pub folder: bool, pub size: u64, pub when: Option<SystemTime>, /** Folders in between. */ pub depth: u32 }
+
+/// Which files are shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sort { /** As in ".bee", in small letters. */ pub ends: String, pub backups: bool, pub hidden: bool }
+impl Sort {
+    fn takes(&self, name: &str) -> bool {
+        let n = name.to_lowercase();
+        n.ends_with(self.ends.as_str()) || (self.backups && n.ends_with(&format!("{}1", self.ends)))
+    }
+}
+
+fn entry(e: &std::fs::DirEntry, way: &str, depth: u32, sort: &Sort) -> Option<Entry> {
+    let name = e.file_name().to_str()?.to_string();
+    if (!sort.hidden && name.starts_with(".")) || name.chars().any(|c| c < ' ') { return None; }
+    let kind = e.file_type().ok()?;
+    if kind.is_file() && !sort.takes(&name) { return None; }
+    // Through links; one that leads nowhere is left out.
+    let m = std::fs::metadata(e.path()).ok()?;
+    if !m.is_dir() && !(m.is_file() && sort.takes(&name)) { return None; }
+    Some(Entry { name: format!("{}{}", way, name), folder: m.is_dir(), size: m.len(), when: m.modified().ok(), depth })
+}
+
+pub fn list(folder: &Path, sort: &Sort) -> Result<Vec<Entry>, String> {
+    let all = match std::fs::read_dir(folder.to_path_buf()) { Ok(a) => a, Err(e) => return Err(if e.kind() == std::io::ErrorKind::NotFound { "this folder isn't there".to_string() } else { format!("this folder can't be read: {}", e) }) };
+    let mut out = Vec::new();
+    for e in all {
+        if let Ok(e) = e { if let Some(e) = entry(&e, "", 0, sort) { out.push(e); } }
+        if out.len() >= 100000 { break; }
+    }
+    Ok(out)
+}
+/// The names of the folders in it, for the tree.
+pub fn branches(folder: &Path, hidden: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(all) = std::fs::read_dir(folder.to_path_buf()) {
+        for e in all {
+            let e = match e { Ok(e) => e, Err(_) => continue };
+            let name = match e.file_name().to_str() { Some(n) => n.to_string(), None => continue };
+            if (!hidden && name.starts_with(".")) || name.chars().any(|c| c < ' ') { continue; }
+            let kind = match e.file_type() { Ok(k) => k, Err(_) => continue };
+            if kind.is_dir() || (kind.is_symlink() && e.path().is_dir()) { out.push(name); }
+            if out.len() >= 200000 { break; }
+        }
+    }
+    out.sort_by_cached_key(|n| key(n));
+    out.truncate(5000);
+    out
+}
+
+/// Everything below a folder, the nearest first, found while the user goes on typing.
+#[derive(Clone)]
+pub struct Walk { found: Arc<Mutex<Vec<Entry>>>, stop: Arc<AtomicBool>, over: Arc<AtomicBool>, cut: Arc<AtomicBool> }
+impl Walk {
+    pub fn start(folder: &Path, sort: &Sort) -> Walk {
+        let w = Walk { found: Arc::new(Mutex::new(Vec::new())), stop: Arc::new(AtomicBool::new(false)), over: Arc::new(AtomicBool::new(false)), cut: Arc::new(AtomicBool::new(false)) };
+        let (me, folder, sort) = (w.clone(), folder.to_path_buf(), sort.clone());
+        std::thread::spawn(move || { me.go(&folder, &sort); me.over.store(true, Ordering::SeqCst); bee_window::wake(); });
+        w
+    }
+    fn go(&self, folder: &Path, sort: &Sort) {
+        let began = Instant::now();
+        let mut level = vec![(folder.to_path_buf(), String::new())];
+        let (mut depth, mut looked) = (0u32, 0u64);
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for (d, way) in level.iter() {
+                if self.stop.load(Ordering::Relaxed) { return; }
+                let all = match std::fs::read_dir(d.clone()) { Ok(a) => a, Err(_) => continue };
+                let mut some = Vec::new();
+                for e in all {
+                    let e = match e { Ok(e) => e, Err(_) => continue };
+                    looked += 1;
+                    let link = match e.file_type() { Ok(k) => k.is_symlink(), Err(_) => continue };
+                    if let Some(x) = entry(&e, way, depth, sort) {
+                        // Not through links, which may lead round in circles, nor into what the kernel makes up.
+                        let p = e.path();
+                        if x.folder && !link && !["/proc", "/sys", "/dev"].iter().any(|s| p == Path::new(s)) { next.push((p, format!("{}/", x.name))); }
+                        some.push(x);
+                    }
+                }
+                if let Ok(mut f) = self.found.lock() { f.append(&mut some); if f.len() > 200000 { looked = u64::MAX; } }
+                if looked > 3000000 || began.elapsed().as_secs() > 20 { self.cut.store(true, Ordering::SeqCst); return; }
+            }
+            level = next;
+            depth += 1;
+        }
+    }
+    pub fn stop(&self) { self.stop.store(true, Ordering::Relaxed); }
+    pub fn is_over(&self) -> bool { self.over.load(Ordering::SeqCst) }
+    /// There was more than it looked at.
+    pub fn was_cut(&self) -> bool { self.cut.load(Ordering::SeqCst) }
+    /// What was found after the first `n`.
+    pub fn since(&self, n: usize) -> Vec<Entry> { match self.found.lock() { Ok(f) => match f.get(n..) { Some(s) => s.to_vec(), None => Vec::new() }, Err(_) => Vec::new() } }
+}
+
+#[derive(Clone, Debug)]
+pub struct Place { pub name: String, pub path: PathBuf, pub icon: Icon }
+
+/// The user's own folders, and the disks.
+pub fn places() -> (Vec<Place>, Vec<Place>) {
+    let mut own: Vec<Place> = Vec::new();
+    if let Some(h) = home() {
+        own.push(Place { name: "Home".to_string(), path: h.clone(), icon: Icon::Home });
+        let file = match std::env::var("XDG_CONFIG_HOME") { Ok(c) if c.starts_with("/") => PathBuf::from(c), _ => h.join(".config") }.join("user-dirs.dirs");
+        for l in std::fs::read_to_string(file).unwrap_or_default().lines() {
+            let v = match l.split_once('=') { Some((k, v)) if k.starts_with("XDG_") => v.trim().trim_matches('"').to_string(), _ => continue };
+            if ["TEMPLATES", "PUBLICSHARE", "MUSIC", "VIDEOS"].iter().any(|n| l.contains(n)) { continue; }
+            let p = match v.strip_prefix("$HOME/") { Some(r) => h.join(r.trim_end_matches('/')), None => PathBuf::from(v.clone()) };
+            let name = match p.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => continue };
+            if own.iter().any(|o| o.path == p) || p.components().eq(h.components()) || !p.is_dir() { continue; }
+            own.push(Place { name, path: p, icon: Icon::Folder });
+        }
+    }
+    let mut disks = Vec::new();
+    for l in std::fs::read_to_string("/proc/mounts").unwrap_or_default().lines() {
+        let p = match l.split(' ').nth(1) { Some(p) => p.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\"), None => continue };
+        if !["/run/media/", "/media/", "/mnt/"].iter().any(|s| p.starts_with(s)) && p != "/mnt" { continue; }
+        let path = PathBuf::from(p);
+        if disks.iter().any(|d: &Place| d.path == path) { continue; }
+        disks.push(Place { name: match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => continue }, path, icon: Icon::Drive });
+    }
+    disks.sort_by_key(|d| d.name.to_lowercase());
+    disks.push(Place { name: "This computer".to_string(), path: PathBuf::from("/"), icon: Icon::Drive });
+    (own, disks)
+}
