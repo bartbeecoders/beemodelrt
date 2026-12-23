@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 //! Keeps the GPU's copy of a scene up to date, over the C in `c/`.
-use bee_scene::{Camera, Mesh, Scene};
+use bee_scene::{Camera, Chosen, Level, Mat4, Mesh, Scene, Topo};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 unsafe extern "C" {
     safe fn bee_view_open() -> i32;
@@ -10,6 +11,7 @@ unsafe extern "C" {
     safe fn bee_view_patch(slot: u32, first: u32, vertices: &[u32]) -> i32;
     safe fn bee_view_scene(objects: &[f32], runs: &[u32]) -> i32;
     safe fn bee_view_camera(camera: &[f32]) -> i32;
+    safe fn bee_view_edit(how: &[f32], points: &[u32], lines: &[u32], tints: &[u32], dots: &[u32]) -> i32;
     safe fn bee_view_memory(out: &mut [u64]);
 }
 
@@ -29,7 +31,11 @@ pub struct View {
     retries: u32,
     /// Objects that aren't shown, for want of room.
     pub left_out: usize,
+    /// What of edit mode the GPU has.
+    edit: Option<(u64, Arc<Chosen>, Mat4, bool, f32)>,
 }
+/// A mesh in edit mode: what is chosen of it, where it is, whether its hidden parts show, and pixels in a point.
+pub struct Editing<'a> { pub mesh: &'a Mesh, pub topo: &'a Topo, pub chosen: &'a Arc<Chosen>, pub to: Mat4, pub through: bool, pub scale: f32 }
 
 /// Of each view: where it is in the window, and its camera.
 pub type Shown = (Camera, [f32; 4]);
@@ -40,7 +46,7 @@ impl View {
     /// `None` if the GPU can't. A window must be open.
     pub fn open() -> Option<View> {
         if bee_view_open() == 0 { return None; }
-        Some(View { slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0 })
+        Some(View { slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, edit: None })
     }
     fn slot(&mut self, mesh: &Mesh, smooth: bool) -> u32 {
         let have = match self.find.get(&(mesh.stamp(), smooth)) { Some(s) => Some(*s), None => None };
@@ -86,7 +92,8 @@ impl View {
             let o = match scene.get(id) { Some(o) if o.visible => o, _ => continue };
             let s = self.slot(scene.mesh(o), o.smooth);
             if let Some(l) = &mut self.slots[s as usize] { l.seen = self.round; if !l.fits { self.left_out += 1; continue; } }
-            list.push((s, scene.is_selected(id), i as u32));
+            // In edit mode its edges say enough.
+            list.push((s, scene.is_selected(id) && scene.editing() != Some(id), i as u32));
         }
         list.sort();
         let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 16), Vec::new());
@@ -120,8 +127,40 @@ impl View {
         }
         if bee_view_scene(&objects, &runs) == 0 { self.version = u64::MAX; }
     }
+    /// Draws the edges, vertices and what is chosen over the mesh in edit mode, from the next frame on.
+    pub fn edit(&mut self, e: Option<Editing>) {
+        let e = match e { Some(e) => e, None => { if self.edit.take().is_some() { let _ = bee_view_edit(&[], &[], &[], &[], &[]); } return; } };
+        let (m, level) = (e.mesh, e.chosen.level);
+        if let Some((stamp, chosen, to, through, scale)) = &self.edit { if *stamp == m.stamp() && Arc::ptr_eq(chosen, e.chosen) && to.m == e.to.m && *through == e.through && *scale == e.scale { return; } }
+        let (on, lit) = (e.chosen.points(m, e.topo), e.chosen.edges(m, e.topo));
+        let mut points: Vec<u32> = Vec::with_capacity(m.points().len() * 4);
+        for (i, p) in m.points().iter().enumerate() { points.extend_from_slice(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), on[i] as u32]); }
+        let mut lines: Vec<u32> = Vec::with_capacity(lit.len() * 2);
+        // The chosen ones last, over the others.
+        for last in [false, true].iter() { for (i, l) in e.topo.edges.iter().enumerate() { if lit[i] == *last { lines.extend_from_slice(&[l[0], l[1] | if lit[i] { 0x80000000 } else { 0 }]); } } }
+        let (mut tints, mut dots, mut cut) = (Vec::new(), Vec::new(), Vec::new());
+        let faces = e.chosen.faces(m, e.topo);
+        for f in 0..m.count() {
+            let c = m.face(f);
+            if faces[f] { m.cut(f, &mut cut); for t in cut.iter() { for k in t.iter() { tints.push(c[*k as usize]); } } }
+            if level == Level::Face && e.through {
+                // A dot in its middle, to click on.
+                let mut s = [0.0f32; 3];
+                for p in c.iter() { let p = m.points()[*p as usize]; s = [s[0] + p.x, s[1] + p.y, s[2] + p.z]; }
+                let n = c.len() as f32;
+                dots.push(points.len() as u32 / 4);
+                points.extend_from_slice(&[(s[0] / n).to_bits(), (s[1] / n).to_bits(), (s[2] / n).to_bits(), faces[f] as u32]);
+            }
+        }
+        if level == Level::Vertex { for last in [0u32, 1].iter() { for i in 0..m.points().len() { if on[i] as u32 == *last { dots.push(i as u32); } } } }
+        let t = &e.to.m;
+        let how = [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14], match level { Level::Vertex => 0.0, Level::Edge => 1.0, Level::Face => 2.0 }, e.scale, if e.through { 1.0 } else { 0.0 }];
+        let _ = bee_view_edit(&how, &points, &lines, &tints, &dots);
+        self.edit = Some((m.stamp(), e.chosen.clone(), e.to, e.through, e.scale));
+    }
     /// One look at the scene, as RGB bytes; the views of the window need `show` again after it.
     pub fn picture(&mut self, scene: &Scene, camera: &Camera, w: u32, h: u32, clear: [f32; 3]) -> Option<Vec<u8>> {
+        self.edit(None);
         self.show(scene, &[(*camera, [0.0, 0.0, w as f32, h as f32])]);
         bee_window::picture([clear[0], clear[1], clear[2], 1.0], w, h)
     }

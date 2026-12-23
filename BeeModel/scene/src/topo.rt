@@ -1,0 +1,552 @@
+//! The edges of a mesh, what is chosen of it, and the changes that edit mode makes. A closed mesh stays closed.
+use crate::math::{Mat4, Vec3};
+use crate::mesh::{Faces, Mesh};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// What is chosen: vertices, edges or faces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level { Vertex, Edge, Face }
+
+/// Of a mesh: the numbers of its points, of its `Topo`'s edges, or of its faces, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chosen { pub level: Level, pub on: Vec<u32> }
+
+/// The edges of some faces. The same faces always give the same edges, in the same order.
+pub struct Topo {
+    faces: Arc<Faces>,
+    /// Their two points, the lower number first.
+    pub edges: Vec<[u32; 2]>,
+    /// The edge from each corner to the next, and the face of each corner.
+    of: Vec<u32>,
+    face: Vec<u32>,
+    /// The corners that edge `e` begins at: from `starts[e]` to `starts[e + 1]` in `uses`.
+    starts: Vec<u32>,
+    uses: Vec<u32>,
+}
+
+fn chosen(flags: &[bool]) -> Vec<u32> { let mut out = Vec::new(); for i in 0..flags.len() { if flags[i] { out.push(i as u32); } } out }
+fn flags(n: usize, on: &[u32]) -> Vec<bool> { let mut out = vec![false; n]; for i in on.iter() { if (*i as usize) < n { out[*i as usize] = true; } } out }
+
+/// Which of many things belong together.
+struct Sets { up: Vec<u32> }
+impl Sets {
+    fn new(n: usize) -> Sets { Sets { up: (0..n as u32).collect() } }
+    fn of(&mut self, i: u32) -> u32 { let mut i = i; while self.up[i as usize] != i { let u = self.up[self.up[i as usize] as usize]; self.up[i as usize] = u; i = u; } i }
+    fn join(&mut self, a: u32, b: u32) { let (a, b) = (self.of(a), self.of(b)); if a != b { self.up[a.max(b) as usize] = a.min(b); } }
+}
+
+impl Topo {
+    pub fn of(m: &Mesh) -> Topo {
+        let f = &m.faces;
+        let n = f.corners.len();
+        let mut face = vec![0u32; n];
+        for i in 0..m.count() { for c in f.starts[i]..f.starts[i + 1] { face[c as usize] = i as u32; } }
+        let mut t = Topo { faces: m.faces.clone(), edges: Vec::new(), of: vec![0; n], face, starts: vec![0], uses: Vec::with_capacity(n) };
+        // By their lower point, and then by the other one.
+        let mut from = vec![0u32; m.points.len() + 1];
+        for c in 0..n { let (a, b) = t.ends(c as u32); from[a.min(b) as usize + 1] += 1; }
+        for i in 0..m.points.len() { from[i + 1] += from[i]; }
+        let mut list = vec![(0u32, 0u32); n];
+        let mut next = from.clone();
+        for c in 0..n { let (a, b) = t.ends(c as u32); let k = a.min(b) as usize; list[next[k] as usize] = (a.max(b), c as u32); next[k] += 1; }
+        for p in 0..m.points.len() {
+            let l = &mut list[from[p] as usize..from[p + 1] as usize];
+            l.sort();
+            for i in 0..l.len() {
+                if i == 0 || l[i].0 != l[i - 1].0 { if !t.edges.is_empty() { t.starts.push(t.uses.len() as u32); } t.edges.push([p as u32, l[i].0]); }
+                t.of[l[i].1 as usize] = t.edges.len() as u32 - 1;
+                t.uses.push(l[i].1);
+            }
+        }
+        if !t.edges.is_empty() { t.starts.push(n as u32); }
+        t
+    }
+    /// It was made from these faces. Points may have moved since.
+    pub fn fits(&self, m: &Mesh) -> bool { Arc::ptr_eq(&self.faces, &m.faces) }
+    fn next(&self, c: u32) -> u32 { let f = self.face[c as usize] as usize; if c + 1 == self.faces.starts[f + 1] { self.faces.starts[f] } else { c + 1 } }
+    fn last(&self, c: u32) -> u32 { let f = self.face[c as usize] as usize; if c == self.faces.starts[f] { self.faces.starts[f + 1] - 1 } else { c - 1 } }
+    /// From which point to which the edge at a corner goes.
+    fn ends(&self, c: u32) -> (u32, u32) { (self.faces.corners[c as usize], self.faces.corners[self.next(c) as usize]) }
+    fn uses(&self, e: u32) -> &[u32] { &self.uses[self.starts[e as usize] as usize..self.starts[e as usize + 1] as usize] }
+    fn count(&self) -> usize { self.faces.starts.len() - 1 }
+    fn corners(&self, f: usize) -> std::ops::Range<u32> { self.faces.starts[f]..self.faces.starts[f + 1] }
+    /// The edge between two points.
+    pub fn between(&self, a: u32, b: u32) -> Option<u32> { match self.edges.binary_search(&[a.min(b), a.max(b)]) { Ok(i) => Some(i as u32), Err(_) => None } }
+
+    // ---- loops
+    /// The other edge of the face of `c` at the point `p`, which its edge ends at: as a corner of that face.
+    fn turn(&self, c: u32, p: u32) -> u32 { if self.ends(c).0 == p { self.last(c) } else { self.next(c) } }
+    /// The same edge in the face across, if there is just one.
+    fn across(&self, c: u32) -> Option<u32> { let u = self.uses(self.of[c as usize]); if u.len() != 2 { None } else if u[0] == c { Some(u[1]) } else { Some(u[0]) } }
+    /// The edge that goes straight on from `e` at `p`: where four meet, or along the border of an open mesh.
+    fn straight(&self, e: u32, p: u32) -> Option<u32> {
+        let u = self.uses(e);
+        if u.len() == 1 {
+            let mut c = self.turn(u[0], p);
+            for _ in 0..1000 { match self.across(c) { Some(d) => c = self.turn(d, p), None => break } }
+            let n = self.of[c as usize];
+            return if self.uses(n).len() == 1 && n != e { Some(n) } else { None };
+        }
+        if u.len() != 2 { return None; }
+        let over = |c: u32| match self.across(self.turn(c, p)) { Some(d) => Some(self.of[self.turn(d, p) as usize]), None => None };
+        if let (Some(a), Some(b)) = (over(u[0]), over(u[1])) { if a == b && a != e { return Some(a); } }
+        // Around a cap with many corners, where only three edges meet.
+        for (cap, side) in [(u[0], u[1]), (u[1], u[0])].iter() {
+            if self.corners(self.face[*cap as usize] as usize).len() <= 4 || self.corners(self.face[*side as usize] as usize).len() > 4 { continue; }
+            let n = self.of[self.turn(*cap, p) as usize];
+            if over(*side) == Some(n) && n != e { return Some(n); }
+        }
+        None
+    }
+    /// The edges in line with this one, as far as that goes.
+    pub fn edge_loop(&self, e: u32) -> Vec<u32> {
+        let mut out = vec![e];
+        for k in 0..2 {
+            let (mut at, mut p) = (e, self.edges[e as usize][k]);
+            while let Some(n) = self.straight(at, p) {
+                if n == e || out.len() > self.edges.len() { break; }
+                out.push(n);
+                let ends = self.edges[n as usize];
+                p = if ends[0] == p { ends[1] } else { ends[0] };
+                at = n;
+            }
+            if out.len() > 1 && k == 0 && self.straight(at, p) == Some(e) { break; }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+    /// The faces with four corners in a row through this one, across its edge `e`.
+    pub fn face_loop(&self, f: u32, e: u32) -> Vec<u32> {
+        let mut had = vec![false; self.count()];
+        had[f as usize] = true;
+        let first = match self.corners(f as usize).find(|c| self.of[*c as usize] == e) { Some(c) => c, None => return vec![f] };
+        let square = |c: u32| self.corners(self.face[c as usize] as usize).len() == 4;
+        if !square(first) { return vec![f]; }
+        for start in [first, self.next(self.next(first))].iter() {
+            let mut c = *start;
+            while let Some(d) = self.across(c) {
+                if !square(d) || had[self.face[d as usize] as usize] { break; }
+                had[self.face[d as usize] as usize] = true;
+                c = self.next(self.next(d));
+            }
+        }
+        chosen(&had)
+    }
+}
+
+impl Chosen {
+    pub fn none(level: Level) -> Chosen { Chosen { level, on: Vec::new() } }
+    pub fn all(level: Level, m: &Mesh, t: &Topo) -> Chosen { Chosen { level, on: (0..Chosen::room(level, m, t) as u32).collect() } }
+    fn room(level: Level, m: &Mesh, t: &Topo) -> usize { match level { Level::Vertex => m.points.len(), Level::Edge => t.edges.len(), Level::Face => m.count() } }
+    pub fn from_faces(level: Level, m: &Mesh, t: &Topo, faces: &[u32]) -> Chosen { Chosen { level: Level::Face, on: faces.to_vec() }.to(level, m, t) }
+    pub fn points(&self, m: &Mesh, t: &Topo) -> Vec<bool> {
+        let mut out = flags(m.points.len(), if self.level == Level::Vertex { &self.on } else { &[] });
+        match self.level {
+            Level::Vertex => {}
+            Level::Edge => for e in self.on.iter() { if let Some(e) = t.edges.get(*e as usize) { out[e[0] as usize] = true; out[e[1] as usize] = true; } },
+            Level::Face => for f in self.on.iter() { if (*f as usize) < m.count() { for p in m.face(*f as usize).iter() { out[*p as usize] = true; } } },
+        }
+        out
+    }
+    pub fn edges(&self, m: &Mesh, t: &Topo) -> Vec<bool> {
+        match self.level {
+            Level::Vertex => { let p = self.points(m, t); t.edges.iter().map(|e| p[e[0] as usize] && p[e[1] as usize]).collect() }
+            Level::Edge => flags(t.edges.len(), &self.on),
+            Level::Face => { let mut out = vec![false; t.edges.len()]; for f in self.on.iter() { if (*f as usize) < m.count() { for c in t.corners(*f as usize) { out[t.of[c as usize] as usize] = true; } } } out }
+        }
+    }
+    pub fn faces(&self, m: &Mesh, t: &Topo) -> Vec<bool> {
+        match self.level {
+            Level::Vertex => { let p = self.points(m, t); (0..m.count()).map(|f| m.face(f).iter().all(|c| p[*c as usize])).collect() }
+            Level::Edge => { let e = self.edges(m, t); (0..m.count()).map(|f| t.corners(f).all(|c| e[t.of[c as usize] as usize])).collect() }
+            Level::Face => flags(m.count(), &self.on),
+        }
+    }
+    /// The same, as far as it can be said of the other.
+    pub fn to(&self, level: Level, m: &Mesh, t: &Topo) -> Chosen {
+        if level == self.level { return self.clone(); }
+        Chosen { level, on: chosen(&match level { Level::Vertex => self.points(m, t), Level::Edge => self.edges(m, t), Level::Face => self.faces(m, t) }) }
+    }
+    pub fn inverse(&self, m: &Mesh, t: &Topo) -> Chosen { let f = flags(Chosen::room(self.level, m, t), &self.on); Chosen { level: self.level, on: chosen(&f.iter().map(|b| !*b).collect::<Vec<bool>>()) } }
+    /// These more; or, with `off`, without them.
+    pub fn with(&self, these: &[u32], off: bool) -> Chosen {
+        let mut on = self.on.clone();
+        if off { let gone: std::collections::HashSet<u32> = these.iter().map(|i| *i).collect(); on.retain(|i| !gone.contains(i)); } else { on.extend_from_slice(these); on.sort(); on.dedup(); }
+        Chosen { level: self.level, on }
+    }
+    pub fn has(&self, i: u32) -> bool { self.on.binary_search(&i).is_ok() }
+    /// All that hangs together with any of it.
+    pub fn linked(&self, m: &Mesh, t: &Topo) -> Chosen {
+        let mut s = Sets::new(m.points.len());
+        for f in 0..m.count() { let c = m.face(f); for i in 1..c.len() { s.join(c[0], c[i]); } }
+        let on = self.points(m, t);
+        let mut hit = vec![false; m.points.len()];
+        for i in 0..on.len() { if on[i] { hit[s.of(i as u32) as usize] = true; } }
+        let mut all = vec![false; m.points.len()];
+        for i in 0..all.len() { all[i] = hit[s.of(i as u32) as usize]; }
+        Chosen { level: Level::Vertex, on: chosen(&all) }.to(self.level, m, t)
+    }
+    /// What is next to it too.
+    pub fn more(&self, m: &Mesh, t: &Topo) -> Chosen {
+        let p = self.points(m, t);
+        let near: Vec<bool> = (0..m.count()).map(|f| m.face(f).iter().any(|c| p[*c as usize])).collect();
+        let faces = Chosen { level: Level::Face, on: chosen(&near) };
+        if self.level == Level::Face { return faces; }
+        let wide = faces.to(self.level, m, t);
+        wide.with(&self.on, false)
+    }
+    /// Without what is at its border.
+    pub fn less(&self, m: &Mesh, t: &Topo) -> Chosen {
+        if self.level == Level::Face {
+            let f = self.faces(m, t);
+            let mut edge = vec![false; m.points.len()];
+            for i in 0..f.len() { if !f[i] { for c in m.face(i).iter() { edge[*c as usize] = true; } } }
+            return Chosen { level: Level::Face, on: self.on.iter().filter(|i| (**i as usize) < f.len() && !m.face(**i as usize).iter().any(|c| edge[*c as usize])).map(|i| *i).collect() };
+        }
+        let p = self.points(m, t);
+        let mut left = p.clone();
+        for f in 0..m.count() { if m.face(f).iter().any(|c| !p[*c as usize]) { for c in m.face(f).iter() { left[*c as usize] = false; } } }
+        let c = Chosen { level: Level::Vertex, on: chosen(&left) }.to(self.level, m, t);
+        Chosen { level: self.level, on: c.on.iter().filter(|i| self.has(**i)).map(|i| *i).collect() }
+    }
+}
+
+/// A point that a tool moves: from where, and which way for each of its two values, in the scene.
+#[derive(Clone, Copy, Debug)]
+pub struct Slid { pub point: u32, pub from: Vec3, pub along: Vec3, pub up: Vec3 }
+
+/// Faces that are loose from what is around them, with new faces along their border.
+pub struct Raised { pub mesh: Mesh, /** Of the faces themselves. Their numbers are what they were. */ pub slid: Vec<Slid>, /** Where they face together, one long, in the scene; 0 if that is nowhere. */ pub normal: Vec3 }
+
+fn normal(p: &[Vec3]) -> Vec3 {
+    let mut n = Vec3::zero();
+    // From its first point: far from the origin the differences would be lost.
+    for i in 1..p.len().max(2) - 1 { n = n.plus(p[i].minus(p[0]).cross(p[i + 1].minus(p[0]))); }
+    n
+}
+/// Below 0 if it turns things inside out.
+fn sign(m: &Mat4) -> f32 { let a = |i: usize| m.direction(Vec3::axis(i)); if a(0).cross(a(1)).dot(a(2)) < 0.0 { -1.0 } else { 1.0 } }
+
+/// One long, or nothing for what has no direction.
+fn way(v: Vec3) -> Vec3 { if v.length() > 1.0e-20 { v.unit() } else { Vec3::zero() } }
+/// Which way each face looks in the scene, one long. One without an area looks nowhere.
+pub fn looks(m: &Mesh, to: &Mat4) -> Vec<Vec3> {
+    let flip = sign(to);
+    (0..m.count()).map(|f| { let p: Vec<Vec3> = m.face(f).iter().map(|c| to.point(m.points[*c as usize])).collect(); way(normal(&p)).times(flip) }).collect()
+}
+
+/// Lifts these faces out, all together or `each` on its own. Points stay where they are until they are slid.
+/// `thick`: a sheet that is all lifted leaves its back behind, so that it becomes solid. `None` if they have no
+/// border: then there is nothing to lift them from.
+pub fn raise(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool], each: bool, thick: bool) -> Option<Raised> {
+    let n = m.faces.corners.len();
+    let corner = |c: u32| m.faces.corners[c as usize];
+    let lifted = |c: u32| on[t.face[c as usize] as usize];
+    // Corners at one point that stay together, and faces that do.
+    let (mut fans, mut parts) = (Sets::new(n), Sets::new(m.count()));
+    let mut border = vec![false; n];
+    let mut any = false;
+    for e in 0..t.edges.len() as u32 {
+        let u: Vec<u32> = t.uses(e).iter().filter(|c| lifted(**c)).map(|c| *c).collect();
+        if u.len() >= 2 && !each {
+            for c in u[1..].iter() {
+                let (a, b) = if corner(*c) == corner(u[0]) { (*c, t.next(*c)) } else { (t.next(*c), *c) };
+                fans.join(u[0], a);
+                fans.join(t.next(u[0]), b);
+                parts.join(t.face[u[0] as usize], t.face[*c as usize]);
+            }
+        } else { for c in u.iter() { border[*c as usize] = true; any = true; } }
+    }
+    if !any { return None; }
+    // A part is on its own if no other face has any of its border.
+    let mut alone = vec![true; m.count()];
+    for c in 0..n as u32 { if border[c as usize] { let mine = parts.of(t.face[c as usize]); if t.uses(t.of[c as usize]).iter().any(|d| parts.of(t.face[*d as usize]) != mine) { alone[mine as usize] = false; } } }
+    let mut bordered = vec![false; m.count()];
+    for c in 0..n as u32 { if border[c as usize] { let mine = parts.of(t.face[c as usize]); bordered[mine as usize] = true; } }
+    let stays: Vec<bool> = (0..m.count() as u32).map(|f| { let p = parts.of(f) as usize; on[f as usize] && thick && alone[p] && bordered[p] }).collect();
+    // A point is made anew if something else has it as well.
+    let mut fan_of: Vec<u32> = vec![u32::MAX; m.points.len()];
+    let mut shared = vec![false; m.points.len()];
+    for c in 0..n as u32 {
+        let p = corner(c) as usize;
+        if !lifted(c) { shared[p] = true; continue; }
+        if border[c as usize] || border[t.last(c) as usize] || stays[t.face[c as usize] as usize] { shared[p] = true; }
+        let f = fans.of(c);
+        if fan_of[p] == u32::MAX { fan_of[p] = f; } else if fan_of[p] != f { shared[p] = true; }
+    }
+    let mut points = m.points.to_vec();
+    let mut new_of: HashMap<u32, u32> = HashMap::new();
+    let mut corners = m.faces.corners.clone();
+    let mut order: Vec<(u32, u32)> = Vec::new();
+    for c in 0..n as u32 {
+        if !lifted(c) { continue; }
+        let (f, p) = (fans.of(c), corner(c));
+        let q = match new_of.get(&f) { Some(q) => *q, None => {
+            let q = if shared[p as usize] { points.push(m.points[p as usize]); points.len() as u32 - 1 } else { p };
+            new_of.insert(f, q);
+            order.push((f, q));
+            q
+        } };
+        corners[c as usize] = q;
+    }
+    let moved = corners.clone();
+    let mut starts = m.faces.starts.clone();
+    for c in 0..n as u32 {
+        if !border[c as usize] { continue; }
+        let (p, q) = t.ends(c);
+        corners.extend_from_slice(&[p, q, moved[t.next(c) as usize], moved[c as usize]]);
+        starts.push(corners.len() as u32);
+    }
+    // The back looks the other way.
+    for f in 0..m.count() { if stays[f] { corners.extend(m.face(f).iter().rev().map(|c| *c)); starts.push(corners.len() as u32); } }
+
+    // Which way each goes: inward from its two edges, as far as keeps the same distance to both.
+    let flip = sign(to);
+    let at = |p: u32| to.point(m.points[p as usize]);
+    let mut ways: HashMap<u32, (Option<Vec3>, Option<Vec3>, Vec3)> = HashMap::new();
+    let (mut all, mut area) = (Vec3::zero(), 0.0f32);
+    for f in 0..m.count() {
+        if !on[f] { continue; }
+        let p: Vec<Vec3> = m.face(f).iter().map(|c| at(*c)).collect();
+        let wide = normal(&p);
+        let up = way(wide);
+        all = all.plus(wide);
+        area += wide.length();
+        for c in t.corners(f) {
+            let k = fans.of(c);
+            { let w = ways.entry(k).or_insert((None, None, Vec3::zero())); w.2 = w.2.plus(up); }
+            if !border[c as usize] { continue; }
+            let (a, b) = t.ends(c);
+            let d = at(b).minus(at(a));
+            if d.length() < 1.0e-12 { continue; }
+            let inward = up.cross(d.unit());
+            if let Some(w) = ways.get_mut(&k) { w.1 = Some(inward); }
+            let k = fans.of(t.next(c));
+            ways.entry(k).or_insert((None, None, Vec3::zero())).0 = Some(inward);
+        }
+    }
+    let mut slid = Vec::with_capacity(order.len());
+    for (f, q) in order.iter() {
+        let (a, b, up) = match ways.get(f) { Some(w) => *w, None => (None, None, Vec3::zero()) };
+        let along = match (a, b) { (Some(a), Some(b)) => a.plus(b).times(1.0 / (1.0 + a.dot(b)).max(0.05)), (Some(a), None) | (None, Some(a)) => a, _ => Vec3::zero() };
+        slid.push(Slid { point: *q, from: points[*q as usize], along, up: if up.length() > 1.0e-12 { up.unit().times(flip) } else { Vec3::zero() } });
+    }
+    let mut mesh = Mesh::from_parts(points, starts, corners)?;
+    mesh.chosen = Some(Arc::new(Chosen { level: Level::Face, on: chosen(on) }));
+    // Faces that look in opposite directions leave only what rounding makes of it.
+    let normal = if all.length() > 1.0e-4 * area { way(all).times(flip) } else { Vec3::zero() };
+    Some(Raised { mesh, slid, normal })
+}
+
+/// A new face at each of these edges. The new edges are chosen, and nothing has moved.
+pub fn raise_edges(m: &Mesh, t: &Topo, on: &[bool]) -> Option<Mesh> {
+    let mut points = m.points.to_vec();
+    let (mut starts, mut corners) = (m.faces.starts.clone(), m.faces.corners.clone());
+    let mut new: HashMap<u32, u32> = HashMap::new();
+    let mut ends = Vec::new();
+    for e in 0..t.edges.len() {
+        if !on[e] { continue; }
+        // It runs the other way than in the face that it had.
+        let (b, a) = match t.uses(e as u32).first() { Some(c) => t.ends(*c), None => continue };
+        let mut get = |p: u32| *new.entry(p).or_insert_with(|| { points.push(m.points[p as usize]); points.len() as u32 - 1 });
+        let (c, d) = (get(a), get(b));
+        corners.extend_from_slice(&[a, b, d, c]);
+        starts.push(corners.len() as u32);
+        ends.push([c, d]);
+    }
+    if ends.is_empty() { return None; }
+    let mut out = Mesh::from_parts(points, starts, corners)?;
+    let t = Topo::of(&out);
+    let mut on: Vec<u32> = ends.iter().filter_map(|e| t.between(e[0], e[1])).collect();
+    on.sort();
+    out.chosen = Some(Arc::new(Chosen { level: Level::Edge, on }));
+    Some(out)
+}
+
+/// Without these faces, and without the points that only they had, or that are in `gone`.
+fn without(m: &Mesh, faces: &[bool], gone: &[bool]) -> Mesh {
+    let (mut was, mut is) = (vec![false; m.points.len()], vec![false; m.points.len()]);
+    for f in 0..m.count() { for c in m.face(f).iter() { was[*c as usize] = true; if !faces[f] { is[*c as usize] = true; } } }
+    let (mut points, mut to) = (Vec::new(), vec![0u32; m.points.len()]);
+    for i in 0..m.points.len() { if is[i] || !was[i] && !gone[i] { to[i] = points.len() as u32; points.push(m.points[i]); } }
+    let (mut starts, mut corners) = (vec![0u32], Vec::new());
+    for f in 0..m.count() { if !faces[f] { corners.extend(m.face(f).iter().map(|c| to[*c as usize])); starts.push(corners.len() as u32); } }
+    Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), stamp: 0, chosen: None }
+}
+/// Deletes what is chosen, as vertices, edges or faces: with every face that has any of them.
+pub fn delete(m: &Mesh, t: &Topo, c: &Chosen, what: Level) -> Mesh {
+    let none = vec![false; m.points.len()];
+    let mut out = match what {
+        Level::Vertex => { let p = c.points(m, t); let f: Vec<bool> = (0..m.count()).map(|f| m.face(f).iter().any(|c| p[*c as usize])).collect(); without(m, &f, &p) }
+        Level::Edge => { let e = c.edges(m, t); let f: Vec<bool> = (0..m.count()).map(|f| t.corners(f).any(|c| e[t.of[c as usize] as usize])).collect(); without(m, &f, &none) }
+        Level::Face => without(m, &c.faces(m, t), &none),
+    };
+    out.chosen = Some(Arc::new(Chosen::none(c.level)));
+    out
+}
+/// These faces look the other way.
+pub fn flip(m: &Mesh, on: &[bool]) -> Mesh {
+    let mut corners = m.faces.corners.clone();
+    for f in 0..m.count() { if on[f] { corners[m.faces.starts[f] as usize..m.faces.starts[f + 1] as usize].reverse(); } }
+    // The edges are the same ones, so what is chosen stays right.
+    Mesh { points: m.points.clone(), faces: Arc::new(Faces { starts: m.faces.starts.clone(), corners }), stamp: 0, chosen: m.chosen.clone() }
+}
+/// Copies of these faces, chosen, in the same place.
+pub fn double(m: &Mesh, on: &[bool]) -> Mesh {
+    let mut points = m.points.to_vec();
+    let (mut starts, mut corners) = (m.faces.starts.clone(), m.faces.corners.clone());
+    let mut to = vec![u32::MAX; m.points.len()];
+    for f in 0..m.count() {
+        if !on[f] { continue; }
+        for c in m.face(f).iter() { let k = *c as usize; if to[k] == u32::MAX { to[k] = points.len() as u32; points.push(m.points[k]); } corners.push(to[k]); }
+        starts.push(corners.len() as u32);
+    }
+    let n = m.count() as u32;
+    let on = (n..starts.len() as u32 - 1).collect();
+    Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), stamp: 0, chosen: Some(Arc::new(Chosen { level: Level::Face, on })) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn one() -> Mat4 { Mat4::identity() }
+    fn slide(r: &Raised, along: f32, up: f32) -> Mesh { let mut m = r.mesh.clone(); for s in r.slid.iter() { m.points_mut()[s.point as usize] = s.from.plus(s.along.times(along)).plus(s.up.times(up)); } m }
+    fn only(m: &Mesh, f: &[usize]) -> Vec<bool> { (0..m.count()).map(|i| f.contains(&i)).collect() }
+    #[test]
+    fn edges_are_found() {
+        let m = Mesh::cube(2.0);
+        let t = Topo::of(&m);
+        assert_eq!(t.edges.len(), 12);
+        for e in 0..12u32 { let u = t.uses(e); assert!(u.len() == 2 && u.iter().all(|c| t.of[*c as usize] == e)); let [a, b] = t.edges[e as usize]; assert_eq!(t.between(b, a), Some(e)); }
+        assert!(t.fits(&m) && !t.fits(&Mesh::cube(2.0)) && t.between(0, 7).is_none());
+        let m = Mesh::torus(1.0, 0.3, 24, 12);
+        assert_eq!(Topo::of(&m).edges.len(), 24 * 12 * 2);
+        assert!(Topo::of(&Mesh::empty()).edges.is_empty());
+    }
+    #[test]
+    fn loops_go_round() {
+        let m = Mesh::torus(1.0, 0.3, 24, 12);
+        let t = Topo::of(&m);
+        let mut long = 0;
+        for e in 0..t.edges.len() as u32 { let n = t.edge_loop(e).len(); assert!(n == 24 || n == 12); if n == 24 { long += 1; } }
+        assert_eq!(long, 24 * 12);
+        let n: Vec<usize> = t.corners(5).map(|c| t.face_loop(5, t.of[c as usize]).len()).collect();
+        assert!(n.contains(&24) && n.contains(&12));
+        // At a cube's corners three meet; the border of a sheet goes all round.
+        let m = Mesh::cube(1.0);
+        assert_eq!(Topo::of(&m).edge_loop(0), vec![0]);
+        assert_eq!(Topo::of(&m).face_loop(0, 0).len(), 4);
+        assert_eq!(Topo::of(&Mesh::plane(1.0)).edge_loop(0).len(), 4);
+        let m = Mesh::cylinder(16, 1.0);
+        let t = Topo::of(&m);
+        assert_eq!({ let (a, b) = (m.points()[0], m.points()[1]); assert!(a.z == b.z); t.edge_loop(t.between(0, 1).unwrap()).len() }, 16);
+    }
+    #[test]
+    fn choosing_goes_between_levels() {
+        let m = Mesh::cube(1.0);
+        let t = Topo::of(&m);
+        let c = Chosen { level: Level::Face, on: vec![1] };
+        let (p, e) = (c.to(Level::Vertex, &m, &t), c.to(Level::Edge, &m, &t));
+        assert!(p.on.len() == 4 && e.on.len() == 4 && p.to(Level::Face, &m, &t) == c && e.to(Level::Face, &m, &t) == c);
+        assert_eq!(p.with(&[p.on[0]], true).to(Level::Face, &m, &t).on.len(), 0);
+        assert_eq!(c.inverse(&m, &t).on.len(), 5);
+        assert_eq!((c.more(&m, &t).on.len(), c.linked(&m, &t).on.len()), (5, 6));
+        assert_eq!(c.more(&m, &t).less(&m, &t), c);
+        let m = double(&m, &only(&m, &[0, 1, 2, 3, 4, 5]));
+        let t = Topo::of(&m);
+        assert!(m.count() == 12 && m.is_closed() && c.linked(&m, &t).on.len() == 6);
+    }
+    #[test]
+    fn lifted_faces_keep_it_closed() {
+        let m = Mesh::cube(2.0);
+        let t = Topo::of(&m);
+        let r = raise(&m, &t, &one(), &only(&m, &[1]), false, true).unwrap();
+        let a = slide(&r, 0.0, 1.0);
+        assert!(a.is_closed() && (a.volume() - 12.0).abs() < 1.0e-4 && a.count() == 10 && r.normal.z > 0.999);
+        // Narrower at the top, the same on every side.
+        let b = slide(&r, 0.25, 0.0);
+        assert!(b.is_closed() && (b.volume() - 8.0).abs() < 1.0e-4);
+        for s in r.slid.iter() { let p = b.points()[s.point as usize]; assert!((p.x.abs() - 0.75).abs() < 1.0e-5 && (p.y.abs() - 0.75).abs() < 1.0e-5 && p.z == 1.0); }
+        // Two that meet at an edge: along that edge it slides on it.
+        let r = raise(&m, &t, &one(), &only(&m, &[1, 2]), false, true).unwrap();
+        let b = slide(&r, 0.25, 0.0);
+        assert!(b.is_closed() && r.slid.len() == 6 && b.points().iter().filter(|p| p.x.abs() == 0.75 && p.y == -1.0 && p.z == 1.0).count() == 2);
+        // Two that aren't neighbours, each on its own, and every one of them.
+        for (f, each) in [(vec![0usize, 1], false), (vec![1, 2], true), (vec![0, 1, 2, 3, 4, 5], true)].iter() { let r = raise(&m, &t, &one(), &only(&m, f), *each, true).unwrap(); let b = slide(&r, 0.2, 0.3); assert!(b.is_closed() && b.volume() > 8.0); }
+        assert!(raise(&m, &t, &one(), &[true; 6], false, true).is_none() && raise(&m, &t, &one(), &[false; 6], false, true).is_none());
+    }
+    #[test]
+    fn a_sheet_becomes_solid() {
+        let m = Mesh::plane(2.0);
+        let r = raise(&m, &Topo::of(&m), &one(), &[true], false, true).unwrap();
+        let a = slide(&r, 0.0, 0.5);
+        assert!(a.is_closed() && (a.volume() - 2.0).abs() < 1.0e-5 && a.count() == 6);
+        let r = raise(&m, &Topo::of(&m), &one(), &[true], false, false).unwrap();
+        assert_eq!(slide(&r, 0.5, 0.0).count(), 5);
+    }
+    #[test]
+    fn faces_that_touch_at_a_point_come_apart() {
+        // Two opposite squares of a grid on a block share only its middle.
+        let m = Mesh::torus(1.0, 0.3, 24, 12);
+        let t = Topo::of(&m);
+        let two = only(&m, &[0, 13]);
+        assert!(m.face(0).iter().filter(|c| m.face(13).contains(*c)).count() == 1);
+        let a = slide(&raise(&m, &t, &one(), &two, false, true).unwrap(), 0.01, 0.05);
+        assert!(a.is_closed() && a.volume() > m.volume());
+    }
+    #[test]
+    fn it_measures_in_the_scene() {
+        // Stretched, turned and mirrored: the border is still as wide everywhere, and up is outward.
+        for scale in [Vec3::new(3.0, 1.0, 2.0), Vec3::new(-3.0, 1.0, 2.0)].iter() {
+            let (m, to) = (Mesh::cube(2.0), Mat4::placed(Vec3::new(5.0, 6.0, 7.0), Vec3::new(20.0, 30.0, 40.0), *scale));
+            let back = to.inverse().unwrap();
+            let mut r = raise(&m, &Topo::of(&m), &to, &only(&m, &[1]), false, true).unwrap();
+            assert!(r.normal.minus(to.direction(Vec3::axis(2)).unit()).length() < 1.0e-4);
+            for s in r.slid.iter_mut() { s.along = back.direction(s.along); s.up = back.direction(s.up); }
+            let b = slide(&r, 0.1, 0.2);
+            for s in r.slid.iter() { let p = b.points()[s.point as usize]; assert!((p.x.abs() - (1.0 - 0.1 / 3.0)).abs() < 1.0e-4 && (p.y.abs() - 0.9).abs() < 1.0e-4 && (p.z - 1.1).abs() < 1.0e-4); }
+        }
+    }
+    #[test]
+    fn edges_are_lifted_and_things_deleted() {
+        let m = Mesh::plane(2.0);
+        let t = Topo::of(&m);
+        let a = raise_edges(&m, &t, &[true, true, false, false]).unwrap();
+        assert!(a.count() == 3 && a.points().len() == 7 && a.chosen().unwrap().on.len() == 2);
+        // Its neighbour runs along the edge the other way.
+        let u = Topo::of(&a);
+        for e in 0..u.edges.len() as u32 { if let [c, d] = u.uses(e) { assert!(u.ends(*c).0 == u.ends(*d).1); } }
+        let m = Mesh::cube(2.0);
+        let t = Topo::of(&m);
+        let c = Chosen { level: Level::Vertex, on: vec![0] };
+        let a = delete(&m, &t, &c, Level::Vertex);
+        assert!(a.count() == 3 && a.points().len() == 7);
+        let c = Chosen { level: Level::Edge, on: vec![0] };
+        assert_eq!(delete(&m, &t, &c, Level::Edge).count(), 4);
+        let c = Chosen::all(Level::Face, &m, &t);
+        let a = delete(&m, &t, &c, Level::Face);
+        assert!(a.count() == 0 && a.points().is_empty());
+    }
+    /// The plan's "done when": whatever is done, a closed mesh stays closed.
+    #[test]
+    fn many_random_changes_keep_it_closed() {
+        let mut seed = 4711u32;
+        let mut any = |n: usize| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as usize % n.max(1) };
+        for round in 0..40 {
+            let mut m = if round % 2 == 0 { Mesh::cube(2.0) } else { Mesh::torus(1.0, 0.4, 8, 6) };
+            for _ in 0..12 {
+                let t = Topo::of(&m);
+                let f = any(m.count()) as u32;
+                let mut c = Chosen { level: Level::Face, on: vec![f] };
+                for _ in 0..any(3) { c = c.with(&[any(m.count()) as u32], false); }
+                if any(3) == 0 { c = c.more(&m, &t); }
+                let on = c.faces(&m, &t);
+                if let Some(r) = raise(&m, &t, &one(), &on, any(3) == 0, true) { m = slide(&r, any(10) as f32 * 0.01, any(10) as f32 * 0.02); }
+                assert!(m.is_closed(), "round {}", round);
+                if m.count() > 3000 { break; }
+            }
+        }
+    }
+}

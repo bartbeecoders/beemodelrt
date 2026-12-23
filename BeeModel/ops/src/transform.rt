@@ -1,16 +1,18 @@
 //! Moving, turning and scaling that follows the pointer, with Blender's keys.
 use bee_calc::work_out;
-use bee_scene::{Camera, Mat4, Object, ObjectId, Ray, Scene, Vec3};
+use bee_scene::{Camera, Mat4, MeshId, Object, ObjectId, Ray, Scene, Slid, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Way { Move, Rotate, Scale }
-impl Way { pub fn name(self) -> &'static str { match self { Way::Move => "Move", Way::Rotate => "Rotate", Way::Scale => "Scale" } } }
+pub enum Way { Move, Rotate, Scale, /** Along ways of their own: how far, and how high. */ Inset }
+impl Way { pub fn name(self) -> &'static str { match self { Way::Move => "Move", Way::Rotate => "Rotate", Way::Scale => "Scale", Way::Inset => "Inset" } } }
 
 /// Along one axis, or along the other two.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Lock { None, Axis(usize), Plane(usize) }
 
 struct Item { id: ObjectId, at: Vec3, turn: Vec3, scale: Vec3 }
+/// What it moves: objects, or points of a mesh from where they were in it.
+enum Body { Objects(Vec<Item>), Points { mesh: MeshId, to: Mat4, back: Mat4, was: Vec<(u32, Vec3)> }, Slides { mesh: MeshId, back: Mat4, slid: Vec<Slid> } }
 
 pub struct Transform {
     pub way: Way,
@@ -22,7 +24,12 @@ pub struct Transform {
     pub ctrl: bool,
     /// It belongs with the change before it: they are undone as one.
     pub joins: bool,
-    items: Vec<Item>,
+    /// For the undo history; and the command that does the same with numbers, if there is one.
+    pub name: &'static str,
+    pub does: Option<&'static str>,
+    /// Its own axes, if it isn't the object's: Z is where the faces look.
+    frame: Option<[Vec3; 3]>,
+    body: Body,
     /// Where the object is whose axes the pointer follows, if they are its own.
     lead: usize,
     start: (f32, f32),
@@ -46,15 +53,50 @@ impl Transform {
                 items.push(Item { id: *id, at: o.at, turn: o.turn, scale: o.scale });
             }
         }
+        let does = match way { Way::Move => "object.move", Way::Rotate => "object.rotate", _ => "object.scale" };
+        Transform::with(way, Body::Objects(items), lead, does, middle, pointer)
+    }
+    /// Of a mesh that `to` puts in the scene. `None` if that squashes it flat.
+    pub fn points(way: Way, scene: &Scene, mesh: MeshId, to: Mat4, points: &[u32], pointer: (f32, f32)) -> Option<Transform> {
+        let (back, m) = (to.inverse()?, scene.shared(mesh)?);
+        let was: Vec<(u32, Vec3)> = points.iter().filter(|p| (**p as usize) < m.points().len()).map(|p| (*p, m.points()[*p as usize])).collect();
+        let mut middle = Vec3::zero();
+        for p in was.iter() { middle = middle.plus(to.point(p.1).times(1.0 / was.len() as f32)); }
+        let does = match way { Way::Move => "mesh.move", Way::Rotate => "mesh.rotate", _ => "mesh.scale" };
+        Some(Transform::with(way, Body::Points { mesh, to, back, was }, 0, does, middle, pointer))
+    }
+    /// Points with ways of their own.
+    pub fn slides(mesh: MeshId, to: &Mat4, slid: Vec<Slid>, does: &'static str, pointer: (f32, f32)) -> Option<Transform> {
+        let back = to.inverse()?;
+        let mut middle = Vec3::zero();
+        for s in slid.iter() { middle = middle.plus(to.point(s.from).times(1.0 / slid.len() as f32)); }
+        Some(Transform::with(Way::Inset, Body::Slides { mesh, back, slid }, 0, does, middle, pointer))
+    }
+    /// It starts along this direction, until another axis is chosen.
+    pub fn along(&mut self, z: Vec3) {
+        let x = if z.z.abs() < 0.9 { Vec3::axis(2).cross(z).unit() } else { Vec3::axis(1).cross(z).unit() };
+        self.frame = Some([x, z.cross(x), z]);
+        self.lock = Lock::Axis(2);
+        self.own = true;
+    }
+    fn with(way: Way, body: Body, lead: usize, does: &'static str, middle: Vec3, pointer: (f32, f32)) -> Transform {
         Transform {
-            way, lock: Lock::None, own: false, middle, shift: false, ctrl: false, joins: false, items, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
+            way, lock: Lock::None, own: false, middle, shift: false, ctrl: false, joins: false, name: way.name(), does: Some(does), frame: None, body, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
             typed: [String::new(), String::new(), String::new()], field: 0, value: rest(way),
         }
     }
     /// Another way, from the start again: what the first one did is dropped.
     pub fn become_(&mut self, way: Way, scene: &mut Scene) {
-        if way == self.way { return; }
-        for i in self.items.iter() { if let Some(o) = scene.edit(i.id) { o.at = i.at; o.turn = i.turn; o.scale = i.scale; } }
+        if way == self.way || self.way == Way::Inset { return; }
+        match &self.body {
+            Body::Objects(items) => for i in items.iter() { if let Some(o) = scene.edit(i.id) { o.at = i.at; o.turn = i.turn; o.scale = i.scale; } },
+            Body::Points { mesh, was, .. } => { scene.edit_mesh(*mesh, |m| { let p = m.points_mut(); for (i, at) in was.iter() { p[*i as usize] = *at; } }); }
+            Body::Slides { .. } => {}
+        }
+        // What is made of an extrusion that is turned has no numbers of its own.
+        self.does = match self.does { Some("object.move" | "object.rotate" | "object.scale") => Some(match way { Way::Move => "object.move", Way::Rotate => "object.rotate", _ => "object.scale" }), Some("mesh.move" | "mesh.rotate" | "mesh.scale") => Some(match way { Way::Move => "mesh.move", Way::Rotate => "mesh.rotate", _ => "mesh.scale" }), _ => None };
+        if self.name == self.way.name() { self.name = way.name(); }
+        self.frame = None;
         self.way = way;
         self.lock = Lock::None;
         self.own = false;
@@ -69,11 +111,14 @@ impl Transform {
     /// Which of X, Y and Z the first, second and third number are.
     fn fields(&self) -> &'static [usize] {
         if self.way == Way::Rotate { return &[0]; }
+        if self.way == Way::Inset { return &[0, 1]; }
         match self.lock { Lock::None => &[0, 1, 2], Lock::Axis(0) => &[0], Lock::Axis(1) => &[1], Lock::Axis(_) => &[2], Lock::Plane(0) => &[1, 2], Lock::Plane(1) => &[0, 2], Lock::Plane(_) => &[0, 1] }
     }
     pub fn key(&mut self, key: &str, shift: bool) {
         let axis = match key { "X" => Some(0), "Y" => Some(1), "Z" => Some(2), _ => None };
         if let Some(a) = axis {
+            if self.way == Way::Inset { return; }
+            if self.frame.take().is_some() { self.lock = Lock::None; self.own = false; }
             // Once the scene's axis, twice the object's own, and a third time none.
             let want = if shift && self.way != Way::Rotate { Lock::Plane(a) } else { Lock::Axis(a) };
             if self.lock != want { self.lock = want; self.own = false; } else if !self.own { self.own = true; } else { self.lock = Lock::None; self.own = false; }
@@ -110,9 +155,12 @@ impl Transform {
     pub fn centre(&self, camera: &Camera, size: (f32, f32)) -> (f32, f32) { camera.pixel(self.middle, size.0, size.1).unwrap_or((size.0 * 0.5, size.1 * 0.5)) }
     /// The direction of an axis: the scene's, or this item's own.
     fn axis(&self, item: usize, a: usize) -> Vec3 {
-        match self.items.get(item) {
-            Some(i) if self.own => Mat4::placed(Vec3::zero(), i.turn, Vec3::new(1.0, 1.0, 1.0)).direction(Vec3::axis(a)),
-            _ => Vec3::axis(a),
+        if !self.own { return Vec3::axis(a); }
+        if let Some(f) = &self.frame { return f[a]; }
+        match &self.body {
+            Body::Objects(items) => match items.get(item) { Some(i) => Mat4::placed(Vec3::zero(), i.turn, Vec3::new(1.0, 1.0, 1.0)).direction(Vec3::axis(a)), None => Vec3::axis(a) },
+            Body::Points { to, .. } => to.direction(Vec3::axis(a)).unit(),
+            Body::Slides { .. } => Vec3::axis(a),
         }
     }
     /// The line that it moves along, for the view to show.
@@ -166,6 +214,13 @@ impl Transform {
                 // About the view, numbers count clockwise, as in Blender.
                 _ => -1.0,
             }, 0.0, 0.0)),
+            Way::Inset => {
+                // Toward the middle it gets thicker.
+                let far = |p: (f32, f32)| ((p.0 - c.0) * (p.0 - c.0) + (p.1 - c.1) * (p.1 - c.1)).sqrt();
+                // From the middle itself every way is outward, so there any way makes it thicker.
+                let by = if far(self.start) < 60.0 { ((self.slow.0 - self.start.0) * (self.slow.0 - self.start.0) + (self.slow.1 - self.start.1) * (self.slow.1 - self.start.1)).sqrt() } else { (far(self.start) - far(self.slow)).max(0.0) };
+                Some(Vec3::new(by * camera.pixel_size(self.middle, size.1), 0.0, 0.0))
+            }
             Way::Scale => {
                 let (a, b) = ((self.start.0 - c.0, self.start.1 - c.1), (self.slow.0 - c.0, self.slow.1 - c.1));
                 let (from, to) = ((a.0 * a.0 + a.1 * a.1).sqrt(), (b.0 * b.0 + b.1 * b.1).sqrt());
@@ -191,7 +246,7 @@ impl Transform {
         }
         let v = match self.pointed(camera, size) { Some(v) if v.is_finite() && v.length() < 1.0e6 => v, _ => return self.value };
         if !self.ctrl { return v; }
-        let step = match self.way { Way::Move => 1.0, Way::Rotate => 5.0, Way::Scale => 0.1 } * if self.shift { if self.way == Way::Rotate { 0.2 } else { 0.1 } } else { 1.0 };
+        let step = match self.way { Way::Move => 1.0, Way::Rotate => 5.0, _ => 0.1 } * if self.shift { if self.way == Way::Rotate { 0.2 } else { 0.1 } } else { 1.0 };
         let snap = |x: f32| (x / step).round() * step;
         Vec3::new(snap(v.x), snap(v.y), snap(v.z))
     }
@@ -199,36 +254,72 @@ impl Transform {
     pub fn apply(&mut self, scene: &mut Scene, camera: &Camera, size: (f32, f32)) {
         self.value = self.wanted(camera, size);
         let v = self.value;
-        for k in 0..self.items.len() {
-            let i = &self.items[k];
-            let o = match scene.edit(i.id) { Some(o) => o, None => continue };
-            match self.way {
-                Way::Move => {
-                    let mut by = Vec3::zero();
-                    if self.lock == Lock::None { by = v; } else { for a in 0..3 { by = by.plus(self.axis(k, a).times(v.get(a))); } }
-                    o.at = i.at.plus(by);
+        let one = Vec3::new(1.0, 1.0, 1.0);
+        match &self.body {
+            Body::Objects(items) => for (k, i) in items.iter().enumerate() {
+                let o = match scene.edit(i.id) { Some(o) => o, None => continue };
+                match self.way {
+                    Way::Move => o.at = i.at.plus(self.by(k)),
+                    Way::Rotate => turn(o, &Mat4::turned(self.about(k, camera), v.x), self.middle, i.at, i.turn),
+                    _ => scale(o, v, if self.own { Some(i.turn) } else { None }, self.middle, i.at, i.scale),
                 }
-                Way::Rotate => {
-                    let axis = match self.lock { Lock::Axis(a) => self.axis(k, a), _ => camera.axes().2.times(-1.0) };
-                    turn(o, &Mat4::turned(axis, v.x), self.middle, i.at, i.turn);
-                }
-                Way::Scale => scale(o, v, if self.own { Some(i.turn) } else { None }, self.middle, i.at, i.scale),
+            },
+            Body::Points { mesh, to, back, was } => {
+                let (by, r, middle) = (back.direction(self.by(0)), Mat4::turned(self.about(0, camera), v.x), self.middle);
+                let (way, axes, still) = (self.way, [self.axis(0, 0), self.axis(0, 1), self.axis(0, 2)], v == rest(self.way) || (self.way == Way::Scale && v == one));
+                scene.edit_mesh(*mesh, |m| {
+                    let p = m.points_mut();
+                    for (i, at) in was.iter() {
+                        // What doesn't move stays exactly where it was.
+                        p[*i as usize] = if still { *at } else { match way { Way::Move => at.plus(by), Way::Rotate => back.point(middle.plus(r.direction(to.point(*at).minus(middle)))), _ => back.point(stretched(to.point(*at), middle, &axes, v)) } };
+                    }
+                });
             }
+            Body::Slides { mesh, back, slid } => { scene.edit_mesh(*mesh, |m| slide(m.points_mut(), slid, back, v.x, v.y)); }
+        }
+    }
+    /// Points that are back where they were, of a mesh that is otherwise as it was.
+    pub fn is_nothing(&self) -> bool {
+        let v = self.value;
+        match &self.body { Body::Points { .. } => self.name == self.way.name() && v == if self.way == Way::Scale { Vec3::new(1.0, 1.0, 1.0) } else { Vec3::zero() }, _ => false }
+    }
+    /// How far item `k` goes, in the scene.
+    fn by(&self, k: usize) -> Vec3 {
+        if self.lock == Lock::None { return self.value; }
+        let mut by = Vec3::zero();
+        for a in 0..3 { by = by.plus(self.axis(k, a).times(self.value.get(a))); }
+        by
+    }
+    fn about(&self, k: usize, camera: &Camera) -> Vec3 { match self.lock { Lock::Axis(a) => self.axis(k, a), _ => camera.axes().2.times(-1.0) } }
+    /// The command that does the same, with its numbers.
+    pub fn order(&self, camera: &Camera) -> Option<String> {
+        let (does, v) = (self.does?, self.value);
+        let three = |v: Vec3| format!("{},{},{}", v.x, v.y, v.z);
+        // Each along axes of its own can't be said in one.
+        if self.own && match &self.body { Body::Objects(i) => i.len() > 1, _ => false } { return None; }
+        match self.way {
+            Way::Inset => Some(format!("{} thickness={} depth={} each=false", does, v.x, v.y)),
+            Way::Move if self.frame.is_some() && self.lock == Lock::Axis(2) => Some(format!("{} along={}", does, v.z)),
+            Way::Move => Some(format!("{} by={}", does, three(self.by(0)))),
+            Way::Rotate => Some(format!("{} axis={} degrees={}", does, three(self.about(0, camera)), v.x)),
+            Way::Scale => if self.own { None } else { Some(format!("{} by={}", does, three(v))) },
         }
     }
     /// What it does now, in words.
     pub fn says(&self) -> String {
-        let mut out = self.way.name().to_string();
+        let mut out = self.name.to_string();
+        if self.name != self.way.name() && self.way != Way::Move { out.push_str(&format!(", {}", self.way.name().to_lowercase())); }
         if self.way == Way::Rotate {
             out.push_str(&if self.typed[0].is_empty() { format!("  {:.2}°", plain(self.value.x, 0.005)) } else { format!("  [{}|]°", self.typed[0]) });
         } else {
             let f = self.fields();
             for i in 0..f.len() {
-                let name = ["X", "Y", "Z"][f[i]];
+                let name = if self.way == Way::Inset { ["Thickness", "Depth", ""][f[i]] } else if self.frame.is_some() { "" } else { ["X", "Y", "Z"][f[i]] };
                 let typing = self.is_typed() && i == self.field;
                 out.push_str(&if typing { format!("  {} [{}|]", name, self.typed[i]) } else { format!("  {} {:.3}", name, plain(self.value.get(f[i]), 0.0005)) });
             }
         }
+        if self.frame.is_some() { if self.way == Way::Move { out.push_str("   out of the surface; X, Y or Z: another way"); } return out; }
         let whose = if self.own { "own" } else { "the scene's" };
         match self.lock {
             Lock::None => {}
@@ -248,6 +339,17 @@ fn meet(ray: Ray, on: Vec3, normal: Vec3) -> Option<Vec3> {
     if d.abs() < 1.0e-3 { return None; }
     let t = on.minus(ray.from).dot(normal) / d;
     if t > 0.0 { Some(ray.at(t)) } else { None }
+}
+
+/// From `middle`, along each of the axes.
+pub(crate) fn stretched(p: Vec3, middle: Vec3, axes: &[Vec3; 3], by: Vec3) -> Vec3 {
+    let away = p.minus(middle);
+    let mut out = middle;
+    for i in 0..3 { out = out.plus(axes[i].times(away.dot(axes[i]) * by.get(i))); }
+    out
+}
+pub(crate) fn slide(points: &mut [Vec3], slid: &[Slid], back: &Mat4, along: f32, up: f32) {
+    for s in slid.iter() { if let Some(p) = points.get_mut(s.point as usize) { *p = s.from.plus(back.direction(s.along.times(along).plus(s.up.times(up)))); } }
 }
 
 /// From where it was, by `r` about `middle`.

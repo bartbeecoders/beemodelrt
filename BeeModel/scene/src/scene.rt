@@ -3,6 +3,7 @@
 use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::table::{Id, Part, Table};
+use crate::topo::Chosen;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -53,7 +54,7 @@ impl Object {
 struct Shared { mesh: Mesh, users: u32, ball: (Vec3, f32) }
 
 /// What a transaction replaced. Applying it swaps that with what is there, so it undoes and redoes.
-pub struct Change { pub name: String, active: Option<ObjectId>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64, /** What is selected, and nothing else. */ selects: bool }
+pub struct Change { pub name: String, active: Option<ObjectId>, editing: Option<ObjectId>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64, /** What is selected, and nothing else. */ selects: bool }
 impl Change {
     /// No other change has it.
     pub fn number(&self) -> u64 { self.number }
@@ -68,21 +69,25 @@ pub struct Scene {
     objects: Table<Object>,
     meshes: Table<Shared>,
     active: Option<ObjectId>,
+    /// The object whose mesh is in edit mode.
+    editing: Option<ObjectId>,
     /// The same as in `objects`, by their own kind of handle.
     ids: Vec<ObjectId>,
     /// Differs after any change, so what is worked out from the scene knows when it is old.
     version: u64,
     /// The last that a mesh got.
     stamp: u64,
-    /// What was active when the open transaction began.
-    open: Option<Option<ObjectId>>,
+    /// The last that one had when a transaction ended: up to here all were looked at.
+    sound: u64,
+    /// What was active, and in edit mode, when the open transaction began.
+    open: Option<(Option<ObjectId>, Option<ObjectId>)>,
 }
 impl PartialEq for Scene {
-    fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.objects == o.objects && self.meshes == o.meshes }
+    fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.editing == o.editing && self.objects == o.objects && self.meshes == o.meshes }
 }
 
 impl Scene {
-    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), active: None, ids: Vec::new(), version: 0, stamp: 0, open: None } }
+    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), active: None, editing: None, ids: Vec::new(), version: 0, stamp: 0, sound: 0, open: None } }
     pub fn version(&self) -> u64 { self.version }
     /// In the order they were made.
     pub fn ids(&self) -> &[ObjectId] { &self.ids }
@@ -100,6 +105,19 @@ impl Scene {
     pub fn active(&self) -> Option<ObjectId> { self.active }
     pub fn is_selected(&self, id: ObjectId) -> bool { match self.get(id) { Some(o) => o.selected, None => false } }
     pub fn selected(&self) -> Vec<ObjectId> { self.ids.iter().filter(|i| self.is_selected(**i)).map(|i| *i).collect() }
+
+    /// The object in edit mode.
+    pub fn editing(&self) -> Option<ObjectId> { self.editing }
+    pub fn set_editing(&mut self, id: Option<ObjectId>) {
+        let id = match id { Some(i) if self.get(i).is_some() => Some(i), _ => None };
+        if self.editing != id { self.touch(); self.editing = id; }
+    }
+    /// What is chosen of a mesh. Its shape stays what it was.
+    pub fn choose(&mut self, id: MeshId, c: Chosen) {
+        if self.meshes.get(id.0).is_none() { return; }
+        self.touch();
+        if let Some(m) = self.meshes.edit(id.0) { m.mesh.chosen = Some(Arc::new(c)); }
+    }
 
     /// All that is in a group.
     pub fn members(&self, group: &str) -> Vec<ObjectId> { if group.is_empty() { return Vec::new(); } self.ids.iter().filter(|i| match self.get(**i) { Some(o) => o.group.as_str() == group, None => false }).map(|i| *i).collect() }
@@ -121,18 +139,21 @@ impl Scene {
     pub fn is_open(&self) -> bool { self.open.is_some() }
     fn touch(&mut self) {
         self.version += 1;
-        if self.open.is_none() { self.open = Some(self.active); }
+        if self.open.is_none() { self.open = Some((self.active, self.editing)); }
     }
     /// Every object that the transaction changed is sound.
-    pub fn is_sound(&self) -> bool { self.objects.changed().iter().all(|o| o.is_sound()) }
+    pub fn is_sound(&self) -> bool { self.objects.changed().iter().all(|o| o.is_sound()) && self.meshes.changed().iter().all(|m| m.mesh.stamp <= self.sound || m.mesh.points().iter().all(|p| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) }
     /// Ends the transaction. `None` if nothing is different from before it.
     pub fn commit(&mut self, name: &str) -> Option<Change> {
-        let active = self.open.take()?;
+        // What is gone or hidden isn't edited any more.
+        if let Some(e) = self.editing { if self.get(e).map(|o| o.visible) != Some(true) { self.editing = None; } }
+        let (active, editing) = self.open.take()?;
+        self.sound = self.stamp;
         let objects = self.objects.commit(|a, b| a == b);
-        let meshes = self.meshes.commit(|a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp);
-        if objects.is_none() && meshes.is_none() && active == self.active { return None; }
-        let selects = meshes.is_none() && match &objects { Some(p) => self.objects.only(p, |a, b| a.is_like(b)), None => true };
-        let mut c = Change { name: name.to_string(), active, objects, meshes, bytes: 0, number: 0, selects };
+        let meshes = self.meshes.commit(|a, b| a.users == b.users && a.mesh.is_same(&b.mesh));
+        if objects.is_none() && meshes.is_none() && active == self.active && editing == self.editing { return None; }
+        let selects = match &meshes { Some(p) => self.meshes.only(p, |a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp), None => true } && match &objects { Some(p) => self.objects.only(p, |a, b| a.is_like(b)), None => true };
+        let mut c = Change { name: name.to_string(), active, editing, objects, meshes, bytes: 0, number: 0, selects };
         c.bytes = self.cost(&c);
         Some(c)
     }
@@ -153,7 +174,7 @@ impl Scene {
     /// Ends the transaction, and everything is as it was before it.
     pub fn roll_back(&mut self) {
         if let Some(a) = self.open.take() {
-            self.active = a;
+            (self.active, self.editing) = a;
             self.objects.roll_back();
             self.meshes.roll_back();
             self.version += 1;
@@ -162,8 +183,8 @@ impl Scene {
     }
     /// A copy, as it was before the open transaction.
     pub fn before(&self) -> Scene {
-        let active = match self.open { Some(a) => a, None => self.active };
-        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), active, ids: Vec::new(), version: self.version, stamp: self.stamp, open: None };
+        let (active, editing) = match self.open { Some(a) => a, None => (self.active, self.editing) };
+        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), active, editing, ids: Vec::new(), version: self.version, stamp: self.stamp, sound: self.sound, open: None };
         s.list();
         s
     }
@@ -171,6 +192,7 @@ impl Scene {
     /// Undoes a change, or redoes it if it is undone. The changes after it must be undone.
     pub fn swap(&mut self, c: &mut Change) {
         std::mem::swap(&mut self.active, &mut c.active);
+        std::mem::swap(&mut self.editing, &mut c.editing);
         if let Some(p) = &mut c.objects { self.objects.swap(p); self.list(); }
         if let Some(p) = &mut c.meshes { self.meshes.swap(p); }
         self.version += 1;
@@ -295,12 +317,16 @@ impl History {
         for (n, c) in self.done.iter().rev().enumerate() { if !c.selects { return (c.number, n); } }
         (self.dropped, self.done.len())
     }
+    /// What was undone can't come back.
+    pub fn forget_undone(&mut self) {
+        for u in self.undone.iter() { self.bytes = self.bytes.saturating_sub(u.bytes); }
+        self.undone.clear();
+    }
     pub fn push(&mut self, c: Option<Change>) {
         let mut c = match c { Some(c) => c, None => return };
         self.count += 1;
         c.number = self.count;
-        for u in self.undone.iter() { self.bytes = self.bytes.saturating_sub(u.bytes); }
-        self.undone.clear();
+        self.forget_undone();
         self.bytes += c.bytes;
         self.done.push(c);
         // The newest always stays, whatever it costs.
