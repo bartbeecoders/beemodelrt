@@ -4,8 +4,10 @@ use crate::command::{Command, Run};
 use bee_commands::{parted, Given};
 use crate::table::{good_name, COMMANDS};
 use crate::transform::{Transform, Way};
-use bee_scene::{pick, within, Camera, History, Mesh, MeshId, Names, Object, ObjectId, Scene, Vec3};
+use crate::mesh::{Last, AGAIN};
+use bee_scene::{pick, within, Camera, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Totals { pub objects: usize, pub selected: usize, pub points: usize, pub faces: usize }
@@ -14,17 +16,25 @@ pub struct Totals { pub objects: usize, pub selected: usize, pub points: usize, 
 pub struct Doc {
     pub scene: Scene,
     /// What objects start from. Their points and faces are shared until they are changed.
-    primitives: Vec<(String, Mesh)>,
+    primitives: Vec<((String, u32), Mesh)>,
+    /// The edges that were asked for last; and what edit mode chooses: vertices, edges or faces.
+    pub(crate) topo: Option<Arc<Topo>>,
+    pub(crate) level: Level,
+    /// What a command filled in by itself, for doing it again.
+    pub(crate) filled: String,
     /// The names in use, while many commands follow each other: finding them out for each takes long.
     pub(crate) names: Option<Names>,
     pub(crate) in_a_row: bool,
 }
 impl Doc {
-    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), names: None, in_a_row: false } }
-    pub fn primitive(&mut self, kind: &str) -> MeshId {
-        for p in self.primitives.iter() { if p.0.as_str() == kind { return self.scene.add_mesh(p.1.clone()); } }
-        let id = self.scene.add_mesh(match kind { "Sphere" => Mesh::uv_sphere(1.0, 64, 32), "Torus" => Mesh::torus(1.0, 0.3, 96, 32), "Cylinder" => Mesh::cylinder(64, 1.0), "Cone" => Mesh::cylinder(64, 0.0), "Plane" => Mesh::plane(2.0), _ => Mesh::cube(2.0) });
-        if let Some(m) = self.scene.shared(id) { self.primitives.push((kind.to_string(), m.clone())); }
+    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, level: Level::Vertex, filled: String::new(), names: None, in_a_row: false } }
+    /// `sides`: how round it is, or 0 for the usual.
+    pub fn primitive(&mut self, kind: &str, sides: u32) -> MeshId {
+        for p in self.primitives.iter() { if p.0.0.as_str() == kind && p.0.1 == sides { return self.scene.add_mesh(p.1.clone()); } }
+        let n = |usual: u32| if sides == 0 { usual } else { sides };
+        let id = self.scene.add_mesh(match kind { "Sphere" => Mesh::uv_sphere(1.0, n(64), (n(64) / 2).max(2)), "Torus" => Mesh::torus(1.0, 0.3, n(96), (n(96) / 3).max(3)), "Cylinder" => Mesh::cylinder(n(64), 1.0), "Cone" => Mesh::cylinder(n(64), 0.0), "Plane" => Mesh::plane(2.0), _ => Mesh::cube(2.0) });
+        if self.primitives.len() > 20 { self.primitives.clear(); }
+        if let Some(m) = self.scene.shared(id) { self.primitives.push(((kind.to_string(), sides), m.clone())); }
         id
     }
     /// Copies of these objects, selected: with meshes of their own, or with the same ones. Two that
@@ -105,6 +115,9 @@ pub struct Model {
     /// The value that is being dragged in a panel.
     tweaking: Option<String>,
     totals: (u64, Totals),
+    pub(crate) last: Option<Last>,
+    /// In edit mode: what is behind something is shown and selected too.
+    pub through: bool,
     pub(crate) agent: Agent,
 }
 
@@ -113,7 +126,7 @@ impl Model {
     pub fn new() -> Model {
         let mut m = Model {
             doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, aspect: 1.5 }, transform: None, behind: false,
-            pointer: (400.0, 300.0), size: (800.0, 600.0), said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(),
+            pointer: (400.0, 300.0), size: (800.0, 600.0), said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), last: None, through: false,
         };
         m.start_anew();
         m
@@ -121,7 +134,7 @@ impl Model {
     /// The scene that BeeModel starts with.
     pub fn start_anew(&mut self) {
         self.replace(Scene::new());
-        let mut o = Object::new("Cube", self.doc.primitive("Cube"));
+        let mut o = Object::new("Cube", self.doc.primitive("Cube", 0));
         o.at.z = 1.0;
         let id = self.doc.scene.add(o);
         self.doc.scene.select_only(&[id]);
@@ -133,7 +146,10 @@ impl Model {
         self.transform = None;
         self.behind = false;
         self.tweaking = None;
+        let level = self.doc.level;
         self.doc = Doc::new(scene);
+        self.doc.level = level;
+        self.last = None;
         self.agent.elsewhere();
         // Numbers go on, so that no state of the last document is taken for one of this.
         self.history = self.history.fresh();
@@ -176,6 +192,7 @@ impl Model {
         Ok(any)
     }
     pub(crate) fn undo(&mut self) -> Option<String> { self.history.undo(&mut self.doc.scene) }
+    pub(crate) fn forget_undone(&mut self) { self.history.forget_undone(); }
     /// The last two changes become one.
     pub(crate) fn join(&mut self) { self.history.join(); }
     pub(crate) fn redo(&mut self) -> Option<String> { self.history.redo(&mut self.doc.scene) }
@@ -186,7 +203,11 @@ impl Model {
         let (id, rest) = parted(text);
         let c = match COMMANDS.iter().find(|c| c.id == id) { Some(c) => c, None => return Err(format!("no command \"{}\": try \"commands\"", id)) };
         let given = match Given::read(c.id, c.args, rest) { Ok(g) => g, Err(e) => { self.said = (e.clone(), true); return Err(e); } };
-        self.run(c, &given)
+        self.doc.filled = String::new();
+        let was = self.history.state();
+        let r = self.run(c, &given)?;
+        if AGAIN.contains(&c.id) { let order = format!("{}{}", text.trim(), self.doc.filled); let any = self.history.state() != was; self.did(Some(order), any); }
+        Ok(r)
     }
     /// `text` is one of ours: what it says is kept in `said`.
     pub fn order(&mut self, text: &str) { let _ = self.run_text(text); }
@@ -194,7 +215,9 @@ impl Model {
         let r = match &c.run {
             Run::Look(f) => return f(self, given),
             Run::View(f) => f(&mut self.eye, &self.doc.scene, given),
-            Run::Edit(f) => self.edit(c.label, |d, e| f(d, e, given)),
+            Run::Edit(_) if self.editing() && (c.id.starts_with("object.") || c.id.starts_with("select.")) => Err("that is for whole objects: Tab leaves edit mode".to_string()),
+            Run::Edit(f) | Run::Mesh(f) => self.edit(if c.id == "mesh.edit" && self.editing() { "Leave edit mode" } else { c.label }, |d, e| f(d, e, given)),
+            Run::Flow(_) if self.editing() && c.id.starts_with("object.") => Err("that is for whole objects: Tab leaves edit mode".to_string()),
             Run::Flow(f) => if self.transform.is_some() { Err("finish or cancel the move first".to_string()) } else { self.end_tweak(); f(self, given) },
         };
         self.said = match &r { Ok(s) => (s.clone(), false), Err(e) => (e.clone(), true) };
@@ -247,6 +270,7 @@ impl Model {
     /// Selects what is under it with all of its group, or nothing. `extend` adds it, or takes it away if it was
     /// active already. `part`: without its group.
     pub fn click(&mut self, extend: bool, part: bool) {
+        if self.editing() { return self.click_mesh(extend, part); }
         let ray = self.eye.camera.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
         match pick(&self.doc.scene, ray) { Some((id, _)) => { let ids = if part { vec![id] } else { self.doc.scene.whole(&[id]) }; self.choose_all(id, &ids, extend) } None => if !extend { self.order("select.none"); } }
     }
@@ -256,6 +280,8 @@ impl Model {
     pub fn choose_all(&mut self, id: ObjectId, ids: &[ObjectId], extend: bool) {
         let r = self.edit("Select", |d, _| {
             let s = &mut d.scene;
+            // Someone who chooses an object is done with the mesh.
+            s.set_editing(None);
             let ids: Vec<ObjectId> = ids.iter().filter(|i| s.get(**i).map(|o| o.visible) == Some(true)).map(|i| *i).collect();
             let id = if ids.contains(&id) { id } else { match ids.first() { Some(i) => *i, None => return Err("it is hidden: Alt H shows it".to_string()) } };
             if !extend { s.select_only(&ids); s.set_active(Some(id)); }
@@ -270,12 +296,13 @@ impl Model {
         let place = |id: Option<ObjectId>| all.iter().position(|i| Some(*i) == id);
         let (a, b) = match (place(self.doc.scene.active()), place(Some(id))) { (Some(a), Some(b)) => (a.min(b), a.max(b)), _ => return self.choose(id, true) };
         let ids: Vec<ObjectId> = all[a..b + 1].iter().map(|i| *i).collect();
-        let _ = self.edit("Select", |d, _| { for i in ids.iter() { if d.scene.get(*i).map(|o| o.visible) == Some(true) { d.scene.select(*i, true); } } Ok(String::new()) });
+        let _ = self.edit("Select", |d, _| { d.scene.set_editing(None); for i in ids.iter() { if d.scene.get(*i).map(|o| o.visible) == Some(true) { d.scene.select(*i, true); } } Ok(String::new()) });
     }
     /// Selects these; or of these, what isn't selected. For a list that doesn't show everything.
     pub fn choose_these(&mut self, ids: &[ObjectId], invert: bool) {
         let r = self.edit(if invert { "Invert selection" } else { "Select all" }, |d, _| {
             let s = &mut d.scene;
+            s.set_editing(None);
             // What the list doesn't show isn't selected then: or else Delete would take it unseen.
             let kept: Vec<ObjectId> = if invert { ids.iter().filter(|i| s.is_selected(**i)).map(|i| *i).collect() } else { Vec::new() };
             s.select_only(&[]);
@@ -291,6 +318,7 @@ impl Model {
     }
     /// By a box from `a` to the pointer: 0 selects only what is in it, 1 adds that, 2 takes it away.
     pub fn box_select(&mut self, a: (f32, f32), how: i32) {
+        if self.editing() { return self.box_mesh(a, how); }
         let (b, (w, h)) = (self.pointer, self.size);
         let x = |v: f32| (v / w.max(1.0) * 2.0 - 1.0).max(-1.0).min(1.0);
         let y = |v: f32| (1.0 - v / h.max(1.0) * 2.0).max(-1.0).min(1.0);
@@ -308,6 +336,7 @@ impl Model {
 
     // ---- following the pointer
     pub fn start(&mut self, way: Way) -> Result<String, String> {
+        if self.editing() { return self.start_mesh(way); }
         let ids = self.doc.scene.selected();
         if ids.is_empty() { return Err("nothing is selected".to_string()); }
         let middle = self.doc.middle(&ids);
@@ -316,7 +345,7 @@ impl Model {
         Ok(String::new())
     }
     /// Puts the objects where the pointer, or what was typed, says.
-    fn follow(&mut self) {
+    pub(crate) fn follow(&mut self) {
         self.behind = false;
         if let Some(t) = &mut self.transform { t.apply(&mut self.doc.scene, &self.eye.camera, self.size); }
     }
@@ -334,6 +363,8 @@ impl Model {
             // Ctrl Z is meant for something else than the Z axis.
             let command = chord.contains("ctrl+") || chord.contains("alt+");
             let bare = match chord.rfind('+') { Some(i) if i + 1 < chord.len() => &chord[i + 1..], _ => chord };
+            // A number is one on either side of the keyboard.
+            let bare = bare.strip_prefix("Num ").unwrap_or(bare);
             match bare {
                 "Escape" => { self.finish(false); return; }
                 "Enter" => { self.finish(true); return; }
@@ -348,8 +379,9 @@ impl Model {
         self.settle();
         let t = match self.transform.take() { Some(t) => t, None => return };
         self.said = (String::new(), false);
-        if !keep { self.doc.scene.roll_back(); return; }
-        match self.keep(t.way.name()) { Ok(any) => if any && t.joins { self.history.join(); }, Err(e) => self.said = (e, true) }
+        if !keep || t.is_nothing() { self.doc.scene.roll_back(); return; }
+        let order = t.order(&self.eye.camera);
+        match self.keep(t.name) { Ok(any) => { if any && t.joins { self.history.join(); } if any || t.joins { self.did(order, true); } } Err(e) => self.said = (e, true) }
     }
     pub fn totals(&mut self) -> Totals {
         if self.totals.0 != self.doc.scene.version() {
@@ -378,6 +410,10 @@ impl Eye {
     }
     /// Everything that is shown, or what is selected.
     pub fn frame(&mut self, scene: &Scene, all: bool) -> Result<String, String> {
+        if let (false, Some(o)) = (all, scene.editing().and_then(|i| scene.get(i))) {
+            let m = scene.mesh(o);
+            return match m.chosen().and_then(|c| c.ball(m, &o.matrix())) { Some((c, r)) => { self.camera.frame(c, r.max(0.05), self.aspect); Ok(String::new()) } None => Err("nothing is selected".to_string()) };
+        }
         let ids: Vec<ObjectId> = scene.ids().iter().filter(|i| all || scene.is_selected(**i)).map(|i| *i).collect();
         self.frame_these(scene, &ids).map_err(|e| if all { e } else { "nothing is selected".to_string() })
     }

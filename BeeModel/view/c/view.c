@@ -33,12 +33,14 @@ static Old *old; static uint32_t old_n, old_room;
 static Patch *patch; static uint32_t patch_n, patch_room; static uint8_t *patch_data; static size_t patch_size, patch_data_room;
 static float *object; static uint32_t object_n; static Run *run; static uint32_t run_n; static uint32_t version = 1;
 static float camera[VIEWS][CAMERA]; static uint32_t views;
-static struct { BeeBuf objects, cmds, camera, patches; uint32_t version, patched; } frame[FRAMES];
+// What edit mode shows: `words` as edit.glsl reads them, and where in them each kind begins and how many there are.
+static struct { uint32_t *words; uint32_t n, room, line, lines, tint, tints, dot, dots, version; float row[12], level, scale; bool through; } edit;
+static struct { BeeBuf objects, cmds, camera, patches, edit; uint32_t version, patched, edited; } frame[FRAMES];
 static uint32_t group[2][PAGES + 1]; // where each page's draws begin: all, then selected
 static uint32_t cmd_n[2];
 static BeeImg color, depth, flat_depth, mask, mask_depth; static int iw, ih;
 static VkDescriptorSetLayout dsl; static VkDescriptorPool pool; static VkDescriptorSet dset[FRAMES]; static VkPipelineLayout layout;
-static VkPipeline mesh_pipe, grid_pipe, mask_pipe, outline_pipe;
+static VkPipeline mesh_pipe, grid_pipe, mask_pipe, outline_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
 
 static void *grown(void *p, uint32_t *room, uint32_t want, size_t each) {
     if (want <= *room) return p;
@@ -146,6 +148,30 @@ int32_t bee_view_scene(const float *o, size_t on, const uint32_t *r, size_t rn) 
 }
 // One camera for each view, and none for no view.
 int32_t bee_view_camera(const float *c, size_t n) { if (n % CAMERA || n / CAMERA > VIEWS) return 0; if (n) memcpy(camera, c, n * 4); views = (uint32_t)(n / CAMERA); return 1; }
+// The mesh in edit mode, or nothing: rows of its matrix, whether single vertices are chosen (0) or whole edges, the
+// size of a pixel, and whether what is hidden shows; points of four words; pairs of points, those that are chosen
+// with the top bit of the second; three points a triangle; and dots.
+int32_t bee_view_edit(const float *how, size_t hn, const uint32_t *p, size_t pn, const uint32_t *l, size_t ln, const uint32_t *t, size_t tn, const uint32_t *d, size_t dn) {
+    edit.lines = edit.tints = edit.dots = 0;
+    if (!pn) return 1;
+    if (hn != 15 || pn % 4 || ln % 2 || tn % 3 || pn > 1u << 28 || ln > 1u << 28 || tn > 1u << 28 || dn > 1u << 28) return 0;
+    const size_t n = pn + ln + tn + dn; const uint32_t points = (uint32_t)(pn / 4);
+    if (n * 4 > limits.maxStorageBufferRange) return 0;
+    for (size_t i = 0; i < ln; i++) if ((i & 1 ? l[i] & 0x7fffffffu : l[i]) >= points) return 0;
+    for (size_t i = 0; i < tn; i++) if (t[i] >= points) return 0;
+    for (size_t i = 0; i < dn; i++) if (d[i] >= points) return 0;
+    uint32_t *w = grown(edit.words, &edit.room, (uint32_t)n, 4); if (!w) return 0;
+    edit.words = w; edit.n = (uint32_t)n;
+    memcpy(w, p, pn * 4); w += pn;
+    if (ln) memcpy(w, l, ln * 4);
+    if (tn) memcpy(w + ln, t, tn * 4);
+    if (dn) memcpy(w + ln + tn, d, dn * 4);
+    edit.line = (uint32_t)pn; edit.tint = (uint32_t)(pn + ln); edit.dot = (uint32_t)(pn + ln + tn);
+    edit.lines = (uint32_t)(ln / 2); edit.tints = (uint32_t)tn; edit.dots = (uint32_t)dn;
+    memcpy(edit.row, how, sizeof edit.row); edit.level = how[12]; edit.scale = how[13]; edit.through = how[14] > 0.5f;
+    edit.version++;
+    return 1;
+}
 // A view, kept inside the image whatever it says.
 static void clamp_view(float *r) {
     if (!(r[0] >= 0 && r[0] <= (float)iw - 1)) r[0] = 0;
@@ -165,6 +191,7 @@ static bool room(BeeBuf *b, size_t size, VkBufferUsageFlags use) {
     bee_buf_free(b);
     return bee_buf_new(b, size + size / 2 + 256, use, false);
 }
+static VkDescriptorType kind_of(uint32_t binding) { return binding == 0 || binding == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; }
 static bool prepare(int w, int h, unsigned f) {
     for (uint32_t i = 0; i < old_n;) if (bee_frames() - old[i].frame >= FRAMES) { range_free(old[i].page, old[i].at, old[i].size); old[i] = old[--old_n]; } else i++;
     if (iw != w || ih != h) { // the device is idle when the window's size changes
@@ -177,7 +204,8 @@ static bool prepare(int w, int h, unsigned f) {
         iw = w; ih = h;
     }
     if (!room(&frame[f].camera, VIEWS * STEP, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !room(&frame[f].objects, (size_t)object_n * OBJECT * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-        !room(&frame[f].cmds, (size_t)run_n * 2 * sizeof(VkDrawIndexedIndirectCommand) + 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) || !room(&frame[f].patches, patch_size + 64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) { frame[f].version = 0; return false; }
+        !room(&frame[f].cmds, (size_t)run_n * 2 * sizeof(VkDrawIndexedIndirectCommand) + 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) || !room(&frame[f].patches, patch_size + 64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !room(&frame[f].edit, (size_t)edit.n * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) { frame[f].version = frame[f].edited = 0; return false; }
+    if (frame[f].edited != edit.version && edit.n) { memcpy(frame[f].edit.p, edit.words, (size_t)edit.n * 4); frame[f].edited = edit.version; }
     for (uint32_t i = 0; i < views; i++) { clamp_view(&camera[i][32]); memcpy((uint8_t *)frame[f].camera.p + i * STEP, camera[i], sizeof camera[i]); }
     if (patch_size) memcpy(frame[f].patches.p, patch_data, patch_size);
     if (frame[f].version != version) {
@@ -200,12 +228,12 @@ static bool prepare(int w, int h, unsigned f) {
         }
         frame[f].version = version;
     }
-    VkDescriptorBufferInfo b[2] = {{frame[f].objects.b, 0, VK_WHOLE_SIZE}, {frame[f].camera.b, 0, sizeof camera[0]}};
+    VkDescriptorBufferInfo b[3] = {{frame[f].objects.b, 0, VK_WHOLE_SIZE}, {frame[f].camera.b, 0, sizeof camera[0]}, {frame[f].edit.b, 0, (VkDeviceSize)edit.n * 4 + 16 < limits.maxStorageBufferRange ? (VkDeviceSize)edit.n * 4 + 16 : (VkDeviceSize)edit.n * 4}};
     VkDescriptorImageInfo im[3] = {{0, mask.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, mask_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, flat_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet ws[5];
-    for (uint32_t i = 0; i < 5; i++) ws[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset[f], .dstBinding = i, .descriptorCount = 1,
-        .descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : i == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pBufferInfo = i < 2 ? &b[i] : 0, .pImageInfo = i < 2 ? 0 : &im[i - 2]};
-    vkUpdateDescriptorSets(dev, 5, ws, 0, 0);
+    VkWriteDescriptorSet ws[6];
+    for (uint32_t i = 0; i < 6; i++) ws[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset[f], .dstBinding = i, .descriptorCount = 1,
+        .descriptorType = kind_of(i), .pBufferInfo = i < 2 ? &b[i] : i == 5 ? &b[2] : 0, .pImageInfo = i < 2 || i == 5 ? 0 : &im[i - 2]};
+    vkUpdateDescriptorSets(dev, 6, ws, 0, 0);
     return true;
 }
 static void objects(VkCommandBuffer c, unsigned f, int k) {
@@ -229,6 +257,19 @@ static void look(VkCommandBuffer c, unsigned f, uint32_t i) {
     vkCmdSetViewport(c, 0, 1, &(VkViewport){x, y + h, w, -h, 0, 1});
     vkCmdSetScissor(c, 0, 1, &(VkRect2D){{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)h}});
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &dset[f], 1, &(uint32_t){i * STEP});
+}
+typedef struct { float row[12]; uint32_t at; float size, alpha, level; } Push;
+static void edited(VkCommandBuffer c) {
+    const uint32_t at[3] = {edit.tint, edit.line, edit.dot}, n[3] = {edit.tints, edit.lines * 6, edit.dots * 6};
+    // The hidden first, and faint.
+    for (int seen = !edit.through; seen < 2; seen++) for (int k = 0; k < 3; k++) {
+        if (!n[k]) continue;
+        Push p = {.at = at[k], .size = edit.scale * (k == 2 ? edit.level > 1.5f ? 5.0f : 8.0f : 1.4f), .alpha = k == 0 ? (seen ? 0.35f : 0.12f) : seen ? 1 : 0.35f, .level = edit.level};
+        memcpy(p.row, edit.row, sizeof p.row);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, edit_pipe[seen][k]);
+        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof p, &p);
+        vkCmdDraw(c, n[k], 1, 0, 0);
+    }
 }
 static void record(VkCommandBuffer c, VkImageView target, const float clear[4], unsigned f) {
     const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, ds = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, fs = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
@@ -265,6 +306,7 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
         objects(c, f, 0);
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, grid_pipe);
         vkCmdDraw(c, 3, 1, 0, 0);
+        edited(c);
     }
     vkCmdEndRendering(c);
     if (!cmd_n[1] || !views) return;
@@ -291,14 +333,16 @@ static void close_(void) {
     BeeImg *all[] = {&color, &depth, &flat_depth, &mask, &mask_depth};
     for (int i = 0; i < 5; i++) bee_img_free(all[i]);
     for (uint32_t i = 0; i < pages; i++) { bee_buf_free(&page[i].b); free(page[i].free); }
-    for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); }
+    for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); bee_buf_free(&frame[i].edit); }
     VkPipeline p[] = {mesh_pipe, grid_pipe, mask_pipe, outline_pipe};
     for (int i = 0; i < 4; i++) vkDestroyPipeline(dev, p[i], 0);
+    for (int i = 0; i < 6; i++) vkDestroyPipeline(dev, edit_pipe[i / 3][i % 3], 0);
     vkDestroyPipelineLayout(dev, layout, 0); vkDestroyDescriptorPool(dev, pool, 0); vkDestroyDescriptorSetLayout(dev, dsl, 0);
     free(mesh); free(old); free(patch); free(patch_data); free(object); free(run);
     mesh = 0; old = 0; patch = 0; patch_data = 0; object = 0; run = 0; pages = meshes = 0; open_ = false;
     old_n = old_room = patch_n = patch_room = object_n = run_n = views = 0; patch_size = patch_data_room = 0; iw = ih = 0;
     mesh_pipe = grid_pipe = mask_pipe = outline_pipe = 0; layout = 0; pool = 0; dsl = 0;
+    free(edit.words); memset(&edit, 0, sizeof edit); memset(edit_pipe, 0, sizeof edit_pipe);
     memset(frame, 0, sizeof frame);
 }
 
@@ -319,8 +363,18 @@ static const uint32_t mesh_vs[] = {
 #include "view/grid.frag.inc"
 }, outline_fs[] = {
 #include "view/outline.frag.inc"
+}, tint_vs[] = {
+#include "view/tint.vert.inc"
+}, line_vs[] = {
+#include "view/line.vert.inc"
+}, dot_vs[] = {
+#include "view/dot.vert.inc"
+}, edit_fs[] = {
+#include "view/edit.frag.inc"
+}, dot_fs[] = {
+#include "view/dot.frag.inc"
 };
-typedef struct { VkFormat color; VkSampleCountFlagBits samples; bool vertices, depth, write, blend; } Kind;
+typedef struct { VkFormat color; VkSampleCountFlagBits samples; bool vertices, depth, write, blend, through; } Kind;
 static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint32_t *fs, size_t fn, Kind k) {
     VkShaderModule v = bee_shader(vs, vn), f = bee_shader(fs, fn);
     VkPipelineShaderStageCreateInfo st[2] = {
@@ -338,7 +392,7 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
         .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1},
         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1},
         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = k.samples},
-        .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = k.depth, .depthWriteEnable = k.write, .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL},
+        .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = k.depth && !k.through, .depthWriteEnable = k.write, .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL},
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &at},
         .pDynamicState = &(VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn},
         .layout = layout}, 0, out);
@@ -360,18 +414,22 @@ int32_t bee_view_open(void) {
     if (p13.maxBufferSize < most) most = p13.maxBufferSize;
     if (p11.maxMemoryAllocationSize < most) most = p11.maxMemoryAllocationSize;
     dev = g->dev; multi = g->features.multiDrawIndirect; first_instance = g->features.drawIndirectFirstInstance;
-    VkDescriptorSetLayoutBinding b[5];
-    for (uint32_t i = 0; i < 5; i++) b[i] = (VkDescriptorSetLayoutBinding){i, i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : i == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0};
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, FRAMES}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, FRAMES * 3}};
-    bool ok = bee_ok(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = b}, 0, &dsl), "the view's layout") &&
-        bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl}, 0, &layout), "the view's layout") &&
+    VkDescriptorSetLayoutBinding b[6];
+    for (uint32_t i = 0; i < 6; i++) b[i] = (VkDescriptorSetLayoutBinding){i, kind_of(i), 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0};
+    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES * 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, FRAMES}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, FRAMES * 3}};
+    bool ok = bee_ok(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = b}, 0, &dsl), "the view's layout") &&
+        bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push)}}, 0, &layout), "the view's layout") &&
         bee_ok(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = FRAMES, .poolSizeCount = 3, .pPoolSizes = sizes}, 0, &pool), "the view's descriptors");
     for (int i = 0; ok && i < FRAMES; i++) ok = bee_ok(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl}, &dset[i]), "the view's descriptors");
     const VkSampleCountFlagBits one = VK_SAMPLE_COUNT_1_BIT;
-    ok = ok && pipeline(&mesh_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false}) &&
-        pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true}) &&
-        pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false}) &&
-        pipeline(&outline_pipe, full_vs, sizeof full_vs, outline_fs, sizeof outline_fs, (Kind){BEE_FORMAT, one, false, false, false, true});
+    ok = ok && pipeline(&mesh_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false}) &&
+        pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false}) &&
+        pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false}) &&
+        pipeline(&outline_pipe, full_vs, sizeof full_vs, outline_fs, sizeof outline_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false});
+    for (int seen = 0; ok && seen < 2; seen++) {
+        const Kind k = {BEE_FORMAT, SAMPLES, false, true, false, true, !seen};
+        ok = pipeline(&edit_pipe[seen][0], tint_vs, sizeof tint_vs, edit_fs, sizeof edit_fs, k) && pipeline(&edit_pipe[seen][1], line_vs, sizeof line_vs, edit_fs, sizeof edit_fs, k) && pipeline(&edit_pipe[seen][2], dot_vs, sizeof dot_vs, dot_fs, sizeof dot_fs, k);
+    }
     if (!ok) { close_(); return 0; }
     open_ = true;
     bee_set_content(&content);

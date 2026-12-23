@@ -4,6 +4,7 @@
 #
 #   ./run.sh                 BeeModel
 #   ./run.sh app FILE.bee    BeeModel, with a scene
+#   ./run.sh chair           BeeModel, with a chair that was just modelled by keys and clicks (BeeModel/app/chair.txt)
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
 #   ./run.sh notes           a small app on BeeUi alone: search, keys, files and recovery
 #   ./run.sh test            every test
@@ -27,6 +28,10 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
+    chair) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+        tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+        "$bin" --size 1300x900 --do "$(grep -v '^#' BeeModel/app/chair.txt | tr '\n' ' ') key Tab; run file.save_as path=\"$tmp/chair.bee\"" "$@"
+        "$bin" "$tmp/chair.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;
     test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //scene:test //ops:test & b=$!; wait $a; wait $b ;;
@@ -49,5 +54,5 @@ case "$what" in
         bazel_in BeeModel build //app:beemodel
         BeeModel/bazel-bin/app/beemodel --do "click Add; click Torus; shot $tmp" "$@"
         magick "$tmp" "$out" ;;
-    *) sed -n '2,14p' "$0"; exit 2 ;;
+    *) sed -n '2,15p' "$0"; exit 2 ;;
 esac
