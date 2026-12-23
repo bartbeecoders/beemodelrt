@@ -1,0 +1,146 @@
+//! OBJ: lines of text, each with a word that says what it is.
+use crate::words::{is, line, name, number, sound, three, trim, unmarked, word};
+use crate::{close, lose, Found, Part};
+
+/// An object while it is read, with corners that count through the whole file.
+struct Open { name: String, starts: Vec<u32>, corners: Vec<u32>, material: String, smooth: bool }
+impl Open {
+    fn new(name: String, material: String, smooth: bool) -> Open { let mut starts = Vec::new(); starts.push(0); Open { name, starts, corners: Vec::new(), material, smooth } }
+}
+
+/// Which point a corner names: from 1, or from the last one back. A corner may name its texture and its
+/// normal too, as in 3/1/2.
+fn corner(d: &[u8], count: usize) -> Option<u32> {
+    let (minus, mut d) = match d { [b'-', rest @ ..] => (true, rest), _ => (false, d) };
+    let (mut v, mut any) = (0u64, false);
+    while let [b, rest @ ..] = d {
+        if *b == b'/' { break; }
+        if *b < b'0' || *b > b'9' { return None; }
+        any = true;
+        v = v.saturating_mul(10).saturating_add(b.wrapping_sub(b'0') as u64);
+        d = rest;
+    }
+    if !any || v == 0 { return None; }
+    let i = if minus { (count as u64).checked_sub(v)? } else { v.checked_sub(1)? };
+    // The last number means none.
+    if i < 0xffff_ffff { Some(i as u32) } else { None }
+}
+
+/// `called`: the name of an object that has none in the file. `Err` if it doesn't hold anything.
+pub fn read_obj(data: &[u8], called: &str) -> Result<Found, &'static str> {
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    let mut now = Open::new(called.to_string(), String::new(), false);
+    let mut libraries: Vec<String> = Vec::new();
+    let mut lost: Vec<&'static str> = Vec::new();
+    let mut face: Vec<u32> = Vec::new();
+    let mut joined: Vec<u8> = Vec::new();
+    let mut rest = unmarked(data);
+    let mut known = false;
+    // As the file says now, whatever object is being read; and whether it has any.
+    let (mut material, mut smooth, mut named) = (String::new(), false, false);
+    while !rest.is_empty() {
+        let (l, after) = line(rest);
+        rest = after;
+        let mut l = trim(l);
+        // A line that ends with \ goes on in the next.
+        // But a name may end with one.
+        let (what, _) = word(l);
+        let names = joined.is_empty() && (is(what, b"o") || is(what, b"g") || is(what, b"usemtl"));
+        if let ([start @ .., b'\\'], false) = (l, names) { joined.extend_from_slice(start); joined.push(b' '); if !rest.is_empty() { continue; } l = &[]; }
+        let whole;
+        if !joined.is_empty() { joined.extend_from_slice(l); whole = std::mem::take(&mut joined); l = &whole; }
+        let (what, args) = word(l);
+        if is(what, b"v") { points.push(three(args)); known = true; }
+        else if is(what, b"f") {
+            known = true;
+            face.clear();
+            let mut good = true;
+            let mut a = args;
+            loop {
+                let (w, more) = word(a);
+                if w.is_empty() { break; }
+                a = more;
+                match corner(w, points.len()) { Some(c) => face.push(c), None => good = false }
+            }
+            if !good { lose(&mut lost, "faces with corners that aren't there"); }
+            else {
+                // An object has one of each here.
+                if material != now.material { lose(&mut lost, "second materials (an object has one here)"); }
+                if smooth != now.smooth { lose(&mut lost, "mix of smooth and flat faces in one object"); }
+                if !close(&mut now.starts, &mut now.corners, &face) { lose(&mut lost, "faces with fewer than three corners"); }
+            }
+        }
+        else if is(what, b"o") {
+            let mut n = name(args);
+            if n.is_empty() { n = called.to_string(); }
+            named = true;
+            let next = Open::new(n, material.clone(), smooth);
+            let old = std::mem::replace(&mut now, next);
+            if !old.corners.is_empty() { open.push(old); }
+        }
+        else if is(what, b"usemtl") {
+            material = name(args);
+            if now.corners.is_empty() { now.material = material.clone(); }
+        }
+        else if is(what, b"s") { let (w, _) = word(args); smooth = !(is(w, b"0") || is(w, b"off")); if now.corners.is_empty() { now.smooth = smooth; } }
+        else if is(what, b"g") { if !named && !now.corners.is_empty() { lose(&mut lost, "groups"); } }
+        else if is(what, b"mtllib") { let n = name(args); if !n.is_empty() && libraries.len() < 100 { libraries.push(n); } }
+        else if is(what, b"vt") { lose(&mut lost, "UV maps"); }
+        else if is(what, b"l") || is(what, b"p") { lose(&mut lost, "lines and loose points"); }
+        else if is(what, b"curv") || is(what, b"curv2") || is(what, b"surf") { lose(&mut lost, "curves and curved surfaces"); }
+    }
+    if !now.corners.is_empty() { open.push(now); }
+    if open.is_empty() { return Err(if known { "there are no faces in it" } else { "it isn't an OBJ file" }); }
+
+    // Each object gets the points that it uses, and this is where one is there.
+    let mut places: Vec<u32> = Vec::new();
+    places.resize(points.len(), 0);
+    let mut parts: Vec<Part> = Vec::new();
+    for o in open.into_iter() {
+        let mut p = Part { name: o.name, points: Vec::new(), starts: Vec::new(), corners: Vec::new(), smooth: o.smooth, material: o.material };
+        p.starts.push(0);
+        let mut from = 0u32;
+        for to in o.starts.iter().skip(1) {
+            let run = match o.corners.get(from as usize..*to as usize) { Some(r) => r, None => &[] };
+            from = *to;
+            let there = |c: &u32| match points.get(*c as usize) { Some(p) => sound(p), None => false };
+            if !run.iter().all(there) { lose(&mut lost, "faces with corners that aren't there"); continue; }
+            p.corners.extend_from_slice(run);
+            p.starts.push(p.corners.len() as u32);
+        }
+        // In the order of the file, which other programs count on.
+        let mut used = p.corners.clone();
+        used.sort_unstable();
+        used.dedup();
+        for c in used.iter() {
+            if let (Some(place), Some(point)) = (places.get_mut(*c as usize), points.get(*c as usize)) { *place = p.points.len() as u32; p.points.push(*point); }
+        }
+        for c in p.corners.iter_mut() { *c = match places.get(*c as usize) { Some(i) => *i, None => 0 }; }
+        if !p.corners.is_empty() { parts.push(p); }
+    }
+    if parts.is_empty() { return Err("its faces are damaged"); }
+    Ok(Found { parts, libraries, lost })
+}
+
+/// The colours in a file of materials, by name; and whether pictures belong to them.
+pub fn colors(data: &[u8]) -> (Vec<(String, [f32; 3])>, bool) {
+    let mut out: Vec<(String, [f32; 3])> = Vec::new();
+    let mut pictures = false;
+    let mut rest = unmarked(data);
+    while !rest.is_empty() {
+        let (l, after) = line(rest);
+        rest = after;
+        let (what, args) = word(l);
+        if is(what, b"newmtl") { if out.len() < 100_000 { out.push((name(args), [0.8, 0.8, 0.8])); } }
+        else if is(what, b"Kd") {
+            let c = three(args);
+            let (one, _) = word(args);
+            // One number is for all three.
+            let c = if sound(&c) { c } else { let v = number(one); [v, v, v] };
+            if sound(&c) { let [r, g, b] = c; if let Some(m) = out.last_mut() { m.1 = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]; } }
+        }
+        else if is(what, b"map_Kd") { pictures = true; }
+    }
+    (out, pictures)
+}

@@ -142,6 +142,31 @@ impl Mesh {
         n.unit()
     }
 
+    /// Cuts a face in triangles that don't lie over each other, also one with dents: always two fewer than it
+    /// has corners. They are places in the face, from 0. `false` if that can't be, because it crosses itself.
+    pub fn cut(&self, f: usize, out: &mut Vec<[u32; 3]>) -> bool {
+        out.clear();
+        let c = self.face(f);
+        let n = c.len();
+        let p = |i: usize| self.points[c[i] as usize];
+        let area = |i: usize, j: usize, k: usize| p(j).minus(p(i)).cross(p(k).minus(p(i)));
+        if n == 4 && area(0, 1, 2).dot(area(0, 2, 3)) < 0.0 { out.push([1, 2, 3]); out.push([1, 3, 0]); return true; }
+        if n > 4 {
+            let up = self.normal(f);
+            let bends = |v: Vec3| v.dot(up) < 0.0;
+            // Without a dent, and all of it to one side of its first corner: then it goes round once.
+            if (0..n).any(|i| bends(area(i, (i + 1) % n, (i + 2) % n))) || (2..n).any(|i| bends(area(0, i - 1, i))) {
+                // Seen along the axis that it faces most, counterclockwise.
+                let (x, y, z) = (up.x.abs(), up.y.abs(), up.z.abs());
+                let flat = |v: Vec3| { let v = (v.x as f64, v.y as f64, v.z as f64); if z >= x && z >= y { if up.z > 0.0 { (v.0, v.1) } else { (v.1, v.0) } } else if y >= x { if up.y > 0.0 { (v.2, v.0) } else { (v.0, v.2) } } else if up.x > 0.0 { (v.1, v.2) } else { (v.2, v.1) } };
+                let points: Vec<(f64, f64)> = (0..n).map(|i| flat(p(i))).collect();
+                return ears(&points, out);
+            }
+        }
+        for i in 2..n { out.push([0, i as u32 - 1, i as u32]); }
+        true
+    }
+
     /// What the GPU draws: vertices of 4 words (position, normal), and triangles. Smooth vertices are
     /// the mesh's points, and flat ones its corners, in the same order.
     pub fn triangles(&self, smooth: bool) -> (Vec<u32>, Vec<u32>) {
@@ -162,14 +187,15 @@ impl Mesh {
             }
         }
         let mut at = 0u32;
+        let mut cut = Vec::new();
         for f in 0..self.count() {
             let c = self.face(f);
-            let n = c.len() as u32;
-            for i in 2..n {
-                if smooth { t.push(c[0]); t.push(c[i as usize - 1]); t.push(c[i as usize]); }
-                else { t.push(at); t.push(at + i - 1); t.push(at + i); }
+            if c.len() == 3 { if smooth { t.extend_from_slice(c); } else { t.push(at); t.push(at + 1); t.push(at + 2); } }
+            else {
+                self.cut(f, &mut cut);
+                for k in cut.iter() { for i in k.iter() { t.push(if smooth { c[*i as usize] } else { at + *i }); } }
             }
-            at += n;
+            at += c.len() as u32;
         }
         (v, t)
     }
@@ -249,6 +275,108 @@ impl Mesh {
     }
 }
 
+/// Cuts off one ear after another: a corner that sticks out, with no other corner in its triangle. Only
+/// dents can be in one, and a grid finds those that are near.
+fn ears(p: &[(f64, f64)], out: &mut Vec<[u32; 3]>) -> bool {
+    let n = p.len();
+    let area = |a: usize, b: usize, c: usize| (p[b].0 - p[a].0) * (p[c].1 - p[a].1) - (p[b].1 - p[a].1) * (p[c].0 - p[a].0);
+    let mut next: Vec<usize> = (1..=n).map(|i| i % n).collect();
+    let mut last: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
+    let mut dent: Vec<bool> = (0..n).map(|i| !(area(last[i], i, next[i]) > 0.0)).collect();
+    let (mut low, mut high) = (p[0], p[0]);
+    for q in p.iter() { low = (low.0.min(q.0), low.1.min(q.1)); high = (high.0.max(q.0), high.1.max(q.1)); }
+    let side = ((n as f64).sqrt() as usize).max(1).min(1000);
+    let cell = |v: f64, a: f64, b: f64| if b > a { (((v - a) / (b - a) * side as f64) as usize).min(side - 1) } else { 0 };
+    // The dents of a cell follow each other.
+    let mut first = vec![usize::MAX; side * side];
+    let mut more = vec![usize::MAX; n];
+    for i in 0..n { if dent[i] { let k = cell(p[i].0, low.0, high.0) + cell(p[i].1, low.1, high.1) * side; more[i] = first[k]; first[k] = i; } }
+    // One that goes round more than once, or less, crosses itself too. A turn straight back could be either way.
+    let edges: Vec<(f64, f64)> = (0..n).map(|i| { let (a, b) = (p[i], p[(i + 1) % n]); (b.0 - a.0, b.1 - a.1) }).filter(|e| *e != (0.0, 0.0)).collect();
+    let (mut turns, mut back) = (0.0f64, false);
+    for i in 0..edges.len() {
+        let (a, b) = (edges[i], edges[(i + 1) % edges.len()]);
+        let (c, d): (f64, f64) = (a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1);
+        if c == 0.0 && d < 0.0 { back = true; }
+        turns += c.atan2(d);
+    }
+    let mut whole = back || (turns - 6.283185307179586).abs() < 1.0;
+    // It has no right answer then, and others may not take for ever either: this is well under a second.
+    let mut steps = if whole { (n * 5000).min(40_000_000) } else { n * 100 };
+    let (mut left, mut at) = (n, 0usize);
+    // Those that may be an ear. Cutting one off changes that only for the two beside it.
+    let mut maybe: std::collections::VecDeque<usize> = (0..n).collect();
+    let mut gone = vec![false; n];
+    while left > 3 {
+        let found = maybe.pop_front();
+        if let Some(i) = found { if gone[i] { continue; } at = i; }
+        let (a, b, c) = (last[at], at, next[at]);
+        let mut good = found.is_some() && !dent[b];
+        if good {
+            let (x, y) = ((p[a].0.min(p[b].0).min(p[c].0), p[a].0.max(p[b].0).max(p[c].0)), (p[a].1.min(p[b].1).min(p[c].1), p[a].1.max(p[b].1).max(p[c].1)));
+            'all: for v in cell(y.0, low.1, high.1)..=cell(y.1, low.1, high.1) {
+                for u in cell(x.0, low.0, high.0)..=cell(x.1, low.0, high.0) {
+                    // Those that are no dent any more go out of the list.
+                    while first[u + v * side] != usize::MAX && !dent[first[u + v * side]] { first[u + v * side] = more[first[u + v * side]]; }
+                    let mut d = first[u + v * side];
+                    steps = steps.saturating_sub(1);
+                    while d != usize::MAX {
+                        steps = steps.saturating_sub(1);
+                        if dent[d] && d != a && d != b && d != c && p[d] != p[a] && p[d] != p[b] && p[d] != p[c] && area(a, b, d) >= 0.0 && area(b, c, d) >= 0.0 && area(c, a, d) >= 0.0 { good = false; break 'all; }
+                        while more[d] != usize::MAX && !dent[more[d]] { more[d] = more[more[d]]; }
+                        d = more[d];
+                    }
+                }
+            }
+        }
+        if !good {
+            steps = steps.saturating_sub(1);
+            if steps == 0 { whole = false; break; }
+            if found.is_some() { continue; }
+            // None: then all that are on a straight line, which takes nothing away. They can have been in the way
+            // of any other.
+            steps = steps.saturating_sub(left);
+            let (mut k, before) = (at, left);
+            for _ in 0..before {
+                let (a, c) = (last[k], next[k]);
+                if left > 3 && area(a, k, c) == 0.0 {
+                    out.push([a as u32, k as u32, c as u32]);
+                    next[a] = c;
+                    last[c] = a;
+                    dent[k] = false;
+                    gone[k] = true;
+                    left -= 1;
+                }
+                k = c;
+            }
+            at = k;
+            if left < before {
+                for _ in 0..left { dent[k] = dent[k] && !(area(last[k], k, next[k]) > 0.0); maybe.push_back(k); k = next[k]; }
+                continue;
+            }
+            // Or any.
+            whole = false;
+        }
+        let (a, b, c) = (last[at], at, next[at]);
+        out.push([a as u32, b as u32, c as u32]);
+        next[a] = c;
+        last[c] = a;
+        // It is no dent for others any more.
+        dent[b] = false;
+        gone[b] = true;
+        left -= 1;
+        for k in [a, c].iter() { let was = dent[*k]; dent[*k] = was && !(area(last[*k], *k, next[*k]) > 0.0); }
+        maybe.push_back(a);
+        maybe.push_back(c);
+        at = c;
+    }
+    // What is left: one triangle, or all of it if it took too long.
+    let start = at;
+    let (mut b, mut c) = (next[start], next[next[start]]);
+    while c != start { out.push([start as u32, b as u32, c as u32]); b = c; c = next[c]; }
+    whole
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +413,62 @@ mod tests {
             }
             assert!(v == m.triangles(*smooth).0);
         }
+    }
+    #[test]
+    fn a_dented_face_is_cut_right() {
+        // The triangles together are as large as the face, and none is turned over.
+        let shapes: [&[(f32, f32)]; 5] = [
+            &[(0.0, 0.0), (4.0, 0.0), (1.0, 1.0), (0.0, 4.0)], &[(1.0, 1.0), (0.0, 4.0), (0.0, 0.0), (4.0, 0.0)],
+            &[(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (4.0, 6.0), (4.0, 2.0), (2.0, 2.0), (2.0, 6.0), (0.0, 6.0)],
+            &[(0.0, 0.0), (3.0, 1.0), (6.0, 0.0), (5.0, 3.0), (6.0, 6.0), (3.0, 5.0), (0.0, 6.0), (1.0, 3.0)],
+            &[(0.0, 0.0), (2.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 1.0), (0.0, 4.0)],
+        ];
+        for s in shapes.iter() {
+            for start in 0..s.len() {
+                let n = s.len();
+                let at = |i: usize| { let (x, y) = s[(i + start) % n]; Vec3::new(x, 7.0, -y) };
+                let m = Mesh::from_parts((0..n).map(at).collect(), vec![0, n as u32], (0..n as u32).collect()).unwrap();
+                let mut area = 0.0;
+                for i in 0..n { let (a, b) = (s[i], s[(i + 1) % n]); area += (a.0 * b.1 - a.1 * b.0) * 0.5; }
+                let mut cut = Vec::new();
+                m.cut(0, &mut cut);
+                assert_eq!(cut.len(), n - 2);
+                let mut sum = 0.0;
+                for t in cut.iter() {
+                    let (a, b, c) = (at(t[0] as usize), at(t[1] as usize), at(t[2] as usize));
+                    let one = b.minus(a).cross(c.minus(a)).dot(m.normal(0)) * 0.5;
+                    assert!(one >= 0.0);
+                    sum += one;
+                }
+                assert!((sum - area).abs() < 1.0e-4);
+            }
+        }
+    }
+    #[test]
+    fn faces_with_many_corners_are_cut_right() {
+        let ring = |n: usize, f: &dyn Fn(usize) -> (f32, f32)| Mesh::from_parts((0..n).map(|i| { let (x, y) = f(i); Vec3::new(1.0, x, y) }).collect(), vec![0, n as u32], (0..n as u32).collect()).unwrap();
+        let round = |r: f32, a: f32| (r * a.cos(), r * a.sin());
+        // A gear, and a band that winds up in eight turns.
+        let gear = ring(12000, &|i| round(if i / 2 % 2 == 0 { 1.0 } else { 0.7 }, i as f32 * 6.2831853 / 12000.0));
+        let spiral = ring(4000, &|i| { let k = if i < 2000 { i } else { 3999 - i }; round(1.0 + k as f32 * 0.004 + if i < 2000 { 0.2 } else { 0.0 }, k as f32 * 0.025) });
+        for m in [&gear, &spiral].iter() {
+            let mut cut = Vec::new();
+            assert!(m.cut(0, &mut cut));
+            assert_eq!(cut.len(), m.face(0).len() - 2);
+            let p = |i: u32| m.points[i as usize];
+            let (mut sum, mut all) = (0.0f64, 0.0f64);
+            for t in cut.iter() { let one = p(t[1]).minus(p(t[0])).cross(p(t[2]).minus(p(t[0]))).x as f64; assert!(one >= -1.0e-9); sum += one; }
+            for i in 0..m.points.len() { let (a, b) = (m.points[i], m.points[(i + 1) % m.points.len()]); all += a.y as f64 * b.z as f64 - a.z as f64 * b.y as f64; }
+            assert!((sum - all).abs() < 1.0e-4 * all, "{} {}", sum, all);
+        }
+        // Many corners on straight lines: a comb.
+        let comb = ring(6000, &|i| if i < 3000 { (i as f32, 0.0) } else { let k = i - 3000; ((2999 - k) as f32, if k / 5 % 2 == 0 { 9.0 } else { 2.0 }) });
+        let mut cut = Vec::new();
+        assert!(comb.cut(0, &mut cut));
+        // One that crosses itself is told, and is still as many triangles.
+        let star = ring(5, &|i| round(1.0, i as f32 * 2.5132741));
+        let wild = ring(3000, &|i| round((i * 7919 % 1009) as f32, (i * 104729 % 997) as f32));
+        for m in [&star, &wild].iter() { let mut cut = Vec::new(); assert!(!m.cut(0, &mut cut)); assert_eq!(cut.len(), m.face(0).len() - 2); }
     }
     #[test]
     fn a_missing_face_is_open() {
