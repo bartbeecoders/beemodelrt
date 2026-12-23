@@ -1,0 +1,121 @@
+//! What an AI does: several commands as one step, whole or not at all, on objects by their names.
+use crate::command::Run;
+use crate::model::{Doc, Model};
+use crate::table::{named, COMMANDS};
+use bee_commands::{parted, About, Given, Order, Touches};
+use bee_scene::{Object, ObjectId, Scene, Vec3};
+use std::collections::HashMap;
+
+/// What came of it.
+#[derive(Clone, Debug)]
+pub struct Done { /** What each command had to say. */ pub said: Vec<String>, pub added: Vec<ObjectId>, pub changed: Vec<ObjectId>, pub removed: Vec<String>, /** It went on with the step before it. */ pub joined: bool }
+
+/// What the AI did, so that it takes back nothing of the user's.
+pub(crate) struct Agent { step: String, /** The states that its steps ended in, the last hundred. */ mine: Vec<u64>, /** When it looked or did something last. */ seen: Option<u64> }
+impl Agent { pub(crate) fn new() -> Agent { Agent { step: String::new(), mine: Vec::new(), seen: None } } }
+
+/// Those that an AI may give, by what they are declared to touch. It looks with tools of its own.
+pub fn for_agents() -> Vec<About> { COMMANDS.iter().map(|c| c.declared()).filter(|a| a.touches == Touches::View || a.touches == Touches::Document).collect() }
+
+/// The corners of the box around it, along the scene's axes.
+pub fn reach(s: &Scene, o: &Object) -> (Vec3, Vec3) {
+    let m = o.matrix();
+    let (mut a, mut b): (Option<Vec3>, Vec3) = (None, Vec3::zero());
+    for p in s.mesh(o).points().iter() {
+        let p = m.point(*p);
+        match &mut a { None => { a = Some(p); b = p; } Some(a) => { *a = Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)); b = Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)); } }
+    }
+    (a.unwrap_or(o.at), if a.is_some() { b } else { o.at })
+}
+
+impl Model {
+    /// The user changed something since the AI was here last. Selecting doesn't count.
+    pub fn changed_since(&self) -> bool { match self.agent.seen { Some(s) => s != self.history().settled().0, None => false } }
+    /// The AI knows how it is now.
+    pub fn agent_saw(&mut self) { self.agent.seen = Some(self.history().settled().0); }
+    /// All of the orders, as one step to undo. With the same `step` as the last time, and nothing in between, it
+    /// goes on with that one. What an order selects is for the orders after it; then the user's selection is back.
+    pub fn agent(&mut self, step: &str, orders: &[Order]) -> Result<Done, String> {
+        if self.transform.is_some() { return Err("the user is moving something".to_string()); }
+        let step: String = step.chars().filter(|c| (*c as u32) >= 32).take(80).collect();
+        let step = if step.trim().is_empty() { "AI".to_string() } else { format!("AI: {}", step.trim()) };
+        self.end_tweak();
+        let before = self.doc.scene.clone();
+        let (was, active) = (before.selected(), before.active());
+        let (last, clicks) = self.history().settled();
+        let mut eye = self.eye.clone();
+        let mut said = Vec::new();
+        for (i, o) in orders.iter().enumerate() {
+            let r = self.one(o, &mut eye);
+            match r { Ok(s) => said.push(s), Err(e) => { self.doc.scene.roll_back(); return Err(format!("Command {}, {}: {}. Nothing was changed, by the commands before it neither.", i + 1, parted(&o.text).0, e)); } }
+        }
+        give_back(&mut self.doc, &was, active);
+        let any = self.keep(&step)?;
+        self.eye = eye;
+        let mut joined = false;
+        if any {
+            joined = self.agent.step == step && self.agent.mine.last() == Some(&last);
+            // With what the user selected in between, or else undo would stop halfway.
+            if joined { for _ in 0..clicks + 1 { self.join(); } self.agent.mine.pop(); }
+            let now = self.history().state();
+            self.agent.mine.push(now);
+            if self.agent.mine.len() > 100 { self.agent.mine.remove(0); }
+            self.agent.step = step;
+        }
+        self.agent_saw();
+        let mut done = Done { said, added: Vec::new(), changed: Vec::new(), removed: Vec::new(), joined };
+        let after = self.scene();
+        for id in after.ids().iter() {
+            let o = match after.get(*id) { Some(o) => o, None => continue };
+            match before.get(*id) { None => done.added.push(*id), Some(p) => if !o.is_like(p) || after.mesh(o).stamp() != before.mesh(p).stamp() { done.changed.push(*id); } }
+        }
+        for id in before.ids().iter() { if after.get(*id).is_none() { if let Some(o) = before.get(*id) { done.removed.push(o.name.clone()); } } }
+        Ok(done)
+    }
+    fn one(&mut self, o: &Order, eye: &mut crate::model::Eye) -> Result<String, String> {
+        let (id, rest) = parted(&o.text);
+        let c = match COMMANDS.iter().find(|c| c.id == id) { Some(c) => c, None => return Err("there is no such command".to_string()) };
+        let given = Given::read(c.id, c.args, rest)?;
+        if let Some(names) = &o.on {
+            let s = &mut self.doc.scene;
+            let ids = named_all(s, names)?;
+            if ids.is_empty() { return Err("\"on\" has no names".to_string()); }
+            s.select_only(&ids);
+        }
+        match &c.run {
+            // The compiler sees to it that these reach no further than they declare.
+            Run::View(f) => f(eye, &self.doc.scene, &given),
+            Run::Edit(f) => f(&mut self.doc, eye, &given),
+            _ => Err("only the user can do that".to_string()),
+        }
+    }
+    /// Takes back its own last step, and what the user selected since.
+    pub fn agent_undo(&mut self) -> Result<String, String> {
+        if self.transform.is_some() { return Err("the user is moving something".to_string()); }
+        self.end_tweak();
+        let (now, clicks) = self.history().settled();
+        if self.agent.mine.last() != Some(&now) { return Err(if self.agent.mine.is_empty() { "there is nothing of yours to take back".to_string() } else { "the last change isn't yours but the user's, so only the user can take it back".to_string() }); }
+        self.agent.mine.pop();
+        self.agent.step = String::new();
+        for _ in 0..clicks { let _ = self.undo(); }
+        let r = match self.undo() { Some(n) => Ok(format!("Took back: {}", n)), None => Err("there is nothing to take back".to_string()) };
+        self.agent_saw();
+        r
+    }
+}
+/// The objects with these names.
+pub fn named_all(s: &Scene, names: &[String]) -> Result<Vec<ObjectId>, String> {
+    if names.len() < 8 { return names.iter().map(|n| named(s, n)).collect(); }
+    let mut all: HashMap<&str, ObjectId> = HashMap::new();
+    for id in s.ids().iter() { if let Some(o) = s.get(*id) { all.insert(o.name.as_str(), *id); } }
+    let mut out = Vec::new();
+    for n in names.iter() { match all.get(n.as_str()) { Some(i) => out.push(*i), None => return Err(format!("no object \"{}\"", n)) } }
+    out.sort_by_key(|i| i.number());
+    out.dedup();
+    Ok(out)
+}
+fn give_back(d: &mut Doc, was: &[ObjectId], active: Option<ObjectId>) {
+    let left: Vec<ObjectId> = was.iter().filter(|i| match d.scene.get(**i) { Some(o) => o.visible, None => false }).map(|i| *i).collect();
+    d.scene.select_only(&left);
+    d.scene.set_active(active);
+}

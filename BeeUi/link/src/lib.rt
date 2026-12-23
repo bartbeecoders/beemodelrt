@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+//! A line there and a line back, between programs of one user.
+use std::path::{Path, PathBuf};
+
+unsafe extern "C" {
+    safe fn bee_link_listen(path: &[u8], out: &mut [i32]) -> i32;
+    safe fn bee_link_accept(f: i32) -> i32;
+    safe fn bee_link_connect(path: &[u8]) -> i32;
+    safe fn bee_link_read(f: i32, out: &mut [u8]) -> i64;
+    safe fn bee_link_write(f: i32, data: &[u8]) -> i64;
+    safe fn bee_link_gone(f: i32) -> i32;
+    safe fn bee_link_ready(f: i32, ms: i32) -> i32;
+    safe fn bee_link_stop(f: i32);
+    safe fn bee_link_close(f: i32);
+}
+
+/// Where such a socket is: in the folder that the system has for running programs of this user.
+pub fn place(folder: &str, name: &str) -> Option<PathBuf> {
+    match std::env::var("XDG_RUNTIME_DIR") { Ok(d) if d.starts_with("/") => Some(PathBuf::from(d).join(folder).join(name)), _ => None }
+}
+fn bytes(p: &Path) -> Vec<u8> { p.to_string_lossy().as_bytes().to_vec() }
+
+pub struct Listener { socket: i32, lock: i32, path: PathBuf }
+#[derive(Debug, PartialEq)]
+pub enum No { /** Another program has it. */ Taken, Cannot }
+impl Listener {
+    pub fn open(path: PathBuf) -> Result<Listener, No> {
+        let mut f = [-1i32; 2];
+        match bee_link_listen(&bytes(&path), &mut f) { 1 => Ok(Listener { socket: f[0], lock: f[1], path }), 0 => Err(No::Taken), _ => Err(No::Cannot) }
+    }
+    /// Waits for the next. `None` once `stopper` has stopped it.
+    pub fn next(&self) -> Option<Line> { loop { match bee_link_accept(self.socket) { -2 => {} f if f >= 0 => return Some(Line { socket: f }), _ => return None } } }
+    /// It may be used once, while the listener is there.
+    pub fn stopper(&self) -> Stopper { Stopper { socket: self.socket } }
+}
+pub struct Stopper { socket: i32 }
+impl Stopper { pub fn stop(&self) { bee_link_stop(self.socket); } }
+impl Drop for Listener { fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); bee_link_close(self.socket); bee_link_close(self.lock); } }
+
+/// One connection.
+pub struct Line { socket: i32 }
+impl Line {
+    pub fn open(path: &Path) -> Option<Line> { match bee_link_connect(&bytes(path)) { f if f >= 0 => Some(Line { socket: f }), _ => None } }
+    /// The other side has gone.
+    pub fn gone(&self) -> bool { bee_link_gone(self.socket) != 0 }
+    /// There is something to read, or the end; it waits for so long at most.
+    pub fn ready(&self, ms: i32) -> bool { bee_link_ready(self.socket, ms) != 0 }
+    /// Up to the end of the line, without it; `None` if it fails, takes too long, or is longer than `most`.
+    pub fn read(&self, most: usize) -> Option<Vec<u8>> {
+        let (mut out, mut part) = (Vec::new(), vec![0u8; 65536]);
+        loop {
+            let n = bee_link_read(self.socket, &mut part);
+            if n <= 0 { return None; }
+            let got = &part[..(n as usize).min(part.len())];
+            if let Some(i) = got.iter().position(|b| *b == b'\n') { out.extend_from_slice(&got[..i]); return Some(out); }
+            out.extend_from_slice(got);
+            if out.len() > most { return None; }
+        }
+    }
+    pub fn write(&self, line: &str) -> bool {
+        let all = format!("{}\n", line).into_bytes();
+        let mut at = 0;
+        while at < all.len() { let n = bee_link_write(self.socket, &all[at..]); if n <= 0 { return false; } at += n as usize; }
+        true
+    }
+}
+impl Drop for Line { fn drop(&mut self) { bee_link_close(self.socket); } }

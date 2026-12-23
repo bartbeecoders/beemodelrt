@@ -1,0 +1,144 @@
+//! The door for an AI: other programs of the same user ask the open window for something, and the app answers
+//! when it suits. Nobody can come in before the app opens it.
+use crate::job::Job;
+use bee_link::{place, Line, Listener, No, Stopper};
+use bee_mcp::{answer, png, Json, Server};
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SOCKET: &str = "ai.sock";
+/// The longest line that is read.
+const MOST: usize = 8 << 20;
+/// For how long the user may be busy with something before the AI is told so.
+const PATIENCE: f32 = 45.0;
+
+/// A picture as RGB bytes, from the top.
+pub struct Picture { pub w: u32, pub h: u32, pub rgb: Vec<u8> }
+/// What the app says to what was asked.
+pub struct Answer { pub text: String, pub wrong: bool, pub picture: Option<Picture> }
+impl Answer {
+    pub fn of(r: Result<String, String>) -> Answer { match r { Ok(text) => Answer { text, wrong: false, picture: None }, Err(text) => Answer { text, wrong: true, picture: None } } }
+}
+pub struct Asked { pub tool: String, pub given: Json, number: u64, reply: Arc<Mutex<Option<Answer>>> }
+impl Asked { pub fn reply(self, a: Answer) { if let Ok(mut r) = self.reply.lock() { *r = Some(a); } } }
+
+struct Inside { queue: VecDeque<Asked>, last: u64, open: bool, now: u32 }
+pub struct Door { inside: Arc<Mutex<Inside>>, stopper: Stopper, _listener: Arc<Listener>, waits: Option<Job<()>> }
+
+impl Door {
+    /// `folder` is the app's own among those for running programs.
+    pub fn open(folder: &str) -> Result<Door, String> {
+        let path = match place(folder, SOCKET) { Some(p) => p, None => return Err("this system has no folder for it: XDG_RUNTIME_DIR isn't set".to_string()) };
+        let listener = match Listener::open(path.clone()) {
+            Ok(l) => Arc::new(l),
+            Err(No::Taken) => return Err("another window has it on: turn it off there first".to_string()),
+            Err(No::Cannot) => return Err(format!("the socket for it can't be made: {} has to be a folder that only you can open", path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
+        };
+        let inside = Arc::new(Mutex::new(Inside { queue: VecDeque::new(), last: 0, open: true, now: 0 }));
+        let (there, theirs) = (listener.clone(), inside.clone());
+        let waits = Job::start(move || {
+            while let Some(line) = there.next() {
+                let mine = theirs.clone();
+                match mine.lock() { Ok(mut i) => { if !i.open { break; } if i.now >= 64 { continue; } i.now += 1; } Err(_) => break }
+                std::thread::spawn(move || { serve(&line, &mine); if let Ok(mut i) = mine.lock() { i.now -= 1; } });
+            }
+        });
+        Ok(Door { inside, stopper: listener.stopper(), _listener: listener, waits: Some(waits) })
+    }
+    /// The next that is asked. Take it only when it can be answered: who asks waits, and is told so in the end.
+    pub fn next(&self) -> Option<Asked> { match self.inside.lock() { Ok(mut i) => i.queue.pop_front(), Err(_) => None } }
+}
+impl Drop for Door {
+    fn drop(&mut self) {
+        if let Ok(mut i) = self.inside.lock() { i.open = false; i.queue.clear(); }
+        self.stopper.stop();
+        // The socket goes with the last who holds it. A new one must be possible right after this.
+        if let Some(j) = self.waits.take() { while j.take().is_none() && j.age() < 1.0 { std::thread::sleep(Duration::from_millis(1)); } }
+    }
+}
+
+/// On a thread of its own.
+fn serve(line: &Line, inside: &Arc<Mutex<Inside>>) {
+    let said = match line.read(MOST) { Some(l) => match Json::read(&l) { Ok(j) => match wait(j, line, inside) { Some(a) => a, None => return }, Err(e) => answer(e, true, None) }, None => return };
+    line.write(&said.write());
+}
+/// `None`: nobody waits for it any more.
+fn wait(j: Json, line: &Line, inside: &Arc<Mutex<Inside>>) -> Option<Json> {
+    let no = |t: &str| Some(answer(t, true, None));
+    let tool = match j.get("tool") { Some(Json::Text(t)) => t.clone(), _ => return no("which tool?") };
+    let given = match j.get("given") { Some(g) => g.clone(), None => Json::Map(Vec::new()) };
+    let reply = Arc::new(Mutex::new(None));
+    let number = match inside.lock() { Ok(mut i) => { if !i.open { return no("The user has turned AI off."); } i.last += 1; let number = i.last; i.queue.push_back(Asked { tool, given, number, reply: reply.clone() }); number } Err(_) => return no("it ended") };
+    bee_window::wake();
+    let began = Instant::now();
+    // Taken back, so that it isn't done after all once nobody waits for it.
+    let back = || match inside.lock() { Ok(mut i) => { let had = i.queue.len(); i.queue.retain(|a| a.number != number); i.queue.len() < had } Err(_) => false };
+    loop {
+        // Before the reply is looked at: one that came just before it was turned off still counts.
+        let open = match inside.lock() { Ok(i) => i.open, Err(_) => false };
+        let r = match reply.lock() { Ok(mut r) => r.take(), Err(_) => None };
+        if let Some(a) = r {
+            let p = match &a.picture { Some(p) => png(p.w, p.h, &p.rgb), None => None };
+            return Some(answer(&a.text, a.wrong, match &p { Some(p) => Some(p.as_slice()), None => None }));
+        }
+        if !open { return no("The user has turned AI off."); }
+        if line.gone() { back(); return None; }
+        if began.elapsed().as_secs_f32() > PATIENCE && back() { return no("The user is in the middle of something in the window, so nothing was done. Try again, or ask the user to finish it."); }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Lines that came in, and whether that is all.
+struct Coming { lines: VecDeque<Vec<u8>>, ended: bool }
+
+/// The other side: the program that an AI starts. It says what the tools are by itself, and gives each call to
+/// the window that has its door open. `closed` is what the AI is told if none has. Ends with its input.
+pub fn bridge(server: &Server, folder: &str, closed: &str) -> u8 {
+    let coming = Arc::new(Mutex::new(Coming { lines: VecDeque::new(), ended: false }));
+    let there = coming.clone();
+    // On a thread of its own, so that a call can be stopped while it waits.
+    std::thread::spawn(move || {
+        let input = std::io::stdin();
+        let mut from = input.lock();
+        loop {
+            let mut line: Vec<u8> = Vec::new();
+            let more = match from.read_until(b'\n', &mut line) { Ok(0) | Err(_) => false, Ok(_) => true };
+            if let Ok(mut c) = there.lock() { if more { if !line.iter().all(|b| b.is_ascii_whitespace()) { c.lines.push_back(line); } } else { c.ended = true; } }
+            if !more { return; }
+        }
+    });
+    let tell = |out: String| { let mut to = std::io::stdout(); to.write_all(format!("{}\n", out).as_bytes()).is_ok() && to.flush().is_ok() };
+    loop {
+        let (line, ended) = match coming.lock() { Ok(mut c) => (c.lines.pop_front(), c.ended), Err(_) => return 1 };
+        let line = match line { Some(l) => l, None => { if ended { return 0; } std::thread::sleep(Duration::from_millis(1)); continue; } };
+        let mut stopped = false;
+        let mut call = |id: &Json, tool: &str, given: &Json| -> Json {
+            let path = match place(folder, SOCKET) { Some(p) => p, None => return answer("XDG_RUNTIME_DIR isn't set for this program, so it can't find the window. It has to be started from the user's own session.", true, None) };
+            let to = match Line::open(&path) { Some(l) => l, None => return answer(closed, true, None) };
+            if !to.write(&Json::map(vec![("tool", Json::text(tool)), ("given", given.clone())]).write()) { return answer("The window didn't take it: nothing was done.", true, None); }
+            // With its input at an end nobody waits either; but what was asked last gets a moment.
+            let mut late: Option<Instant> = None;
+            while !to.ready(2) {
+                let mut c = match coming.lock() { Ok(c) => c, Err(_) => return Json::Null };
+                // Whoever closes the line takes back what isn't done yet.
+                if c.lines.iter().any(|l| stops(l, id)) { stopped = true; return Json::Null; }
+                if c.ended { match late { None => late = Some(Instant::now()), Some(t) => if t.elapsed().as_secs_f32() > 2.0 { stopped = true; return Json::Null; } } }
+                let mut i = 0;
+                while i < c.lines.len() {
+                    if !is_ping(&c.lines[i]) { i += 1; continue; }
+                    if let Some(l) = c.lines.remove(i) { if let Some(out) = server.take(&l, &mut |_, _, _| Json::Null) { tell(out); } }
+                }
+            }
+            match to.read(64 << 20) { Some(l) => match Json::read(&l) { Ok(j) => j, Err(_) => answer("The window's answer can't be read. Look at the scene before you try again.", true, None) }, None => answer("The window closed before it answered. Look at the scene before you try again.", true, None) }
+        };
+        let out = server.take(&line, &mut call);
+        if let Some(out) = out { if !stopped && !tell(out) { return 0; } }
+    }
+}
+fn is_ping(l: &[u8]) -> bool { l.len() < 1000 && match Json::read(l) { Ok(j) => j.get("method").and_then(|m| m.as_text()) == Some("ping"), Err(_) => false } }
+/// It says that the request `id` isn't wanted any more.
+fn stops(l: &[u8], id: &Json) -> bool {
+    l.len() < 10000 && match Json::read(l) { Ok(j) => j.get("method").and_then(|m| m.as_text()) == Some("notifications/cancelled") && j.get("params").and_then(|p| p.get("requestId")) == Some(id), Err(_) => false }
+}

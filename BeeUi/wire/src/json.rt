@@ -1,0 +1,155 @@
+//! JSON, read and written.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json { Null, Bool(bool), Number(f64), Text(String), List(Vec<Json>), Map(Vec<(String, Json)>) }
+
+/// Deeper than this is refused.
+const DEEP: u32 = 64;
+type Read<'a, T> = Result<(T, &'a [u8]), &'static str>;
+
+impl Json {
+    pub fn read(data: &[u8]) -> Result<Json, &'static str> {
+        let (v, rest) = value(data, 0)?;
+        if skip(rest).is_empty() { Ok(v) } else { Err("there is more after its end") }
+    }
+    pub fn text(s: &str) -> Json { Json::Text(s.to_string()) }
+    pub fn map(list: Vec<(&str, Json)>) -> Json { let mut out = Vec::new(); for (k, v) in list { out.push((k.to_string(), v)); } Json::Map(out) }
+    /// To four decimals: what a 32-bit number has beyond that is noise.
+    pub fn short(v: f32) -> Json { Json::Number((v as f64 * 10000.0).round() / 10000.0) }
+    pub fn get(&self, name: &str) -> Option<&Json> { if let Json::Map(list) = self { for (k, v) in list.iter() { if k.as_str() == name { return Some(v); } } } None }
+    pub fn as_text(&self) -> Option<&str> { if let Json::Text(s) = self { Some(s.as_str()) } else { None } }
+    pub fn as_number(&self) -> Option<f64> { if let Json::Number(v) = self { Some(*v) } else { None } }
+    pub fn as_list(&self) -> Option<&[Json]> { if let Json::List(l) = self { Some(l.as_slice()) } else { None } }
+    pub fn as_map(&self) -> Option<&[(String, Json)]> { if let Json::Map(l) = self { Some(l.as_slice()) } else { None } }
+    /// On one line.
+    pub fn write(&self) -> String { let mut out = String::new(); self.put(&mut out); out }
+    fn put(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            // It has no word for what isn't a number.
+            Json::Number(v) => if v.is_finite() { out.push_str(&format!("{}", if *v == 0.0 { 0.0 } else { *v })); } else { out.push_str("null"); },
+            Json::Text(s) => quote(s, out),
+            Json::List(l) => { out.push('['); let mut first = true; for v in l.iter() { if !first { out.push(','); } first = false; v.put(out); } out.push(']'); }
+            Json::Map(l) => { out.push('{'); let mut first = true; for (k, v) in l.iter() { if !first { out.push(','); } first = false; quote(k, out); out.push(':'); v.put(out); } out.push('}'); }
+        }
+    }
+}
+
+fn quote(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 32 => { out.push_str("\\u00"); out.push(if (c as u32) < 16 { '0' } else { '1' }); out.push(hex(c as u32 & 15)); }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+fn hex(v: u32) -> char { let v = (v & 15) as u8; (if v < 10 { v.wrapping_add(b'0') } else { v.wrapping_add(87) }) as char }
+
+fn skip(mut d: &[u8]) -> &[u8] { while let [b' ' | b'\n' | b'\r' | b'\t', rest @ ..] = d { d = rest; } d }
+
+fn value(d: &[u8], deep: u32) -> Read<'_, Json> {
+    if deep > DEEP { return Err("it is nested too deeply"); }
+    let next = deep.saturating_add(1);
+    match skip(d) {
+        [b'n', b'u', b'l', b'l', rest @ ..] => Ok((Json::Null, rest)),
+        [b't', b'r', b'u', b'e', rest @ ..] => Ok((Json::Bool(true), rest)),
+        [b'f', b'a', b'l', b's', b'e', rest @ ..] => Ok((Json::Bool(false), rest)),
+        [b'"', rest @ ..] => { let (s, rest) = text(rest)?; Ok((Json::Text(s), rest)) }
+        [b'[', rest @ ..] => {
+            let mut list = Vec::new();
+            let mut d = skip(rest);
+            if let [b']', rest @ ..] = d { return Ok((Json::List(list), rest)); }
+            loop {
+                let (v, rest) = value(d, next)?;
+                list.push(v);
+                match skip(rest) { [b',', rest @ ..] => d = rest, [b']', rest @ ..] => return Ok((Json::List(list), rest)), _ => return Err("a list isn't closed") }
+            }
+        }
+        [b'{', rest @ ..] => {
+            let mut list = Vec::new();
+            let mut d = skip(rest);
+            if let [b'}', rest @ ..] = d { return Ok((Json::Map(list), rest)); }
+            loop {
+                let rest = match skip(d) { [b'"', rest @ ..] => rest, _ => return Err("a name should be between quotes") };
+                let (k, rest) = text(rest)?;
+                let rest = match skip(rest) { [b':', rest @ ..] => rest, _ => return Err("a name should have a value") };
+                let (v, rest) = value(rest, next)?;
+                list.push((k, v));
+                match skip(rest) { [b',', rest @ ..] => d = rest, [b'}', rest @ ..] => return Ok((Json::Map(list), rest)), _ => return Err("an object isn't closed") }
+            }
+        }
+        d => number(d),
+    }
+}
+/// A number as JSON has it: no +5, .5, 5. or 05.
+fn number(d: &[u8]) -> Read<'_, Json> {
+    let bad = "a value is expected";
+    let mut s = String::new();
+    let mut d = d;
+    if let [b'-', rest @ ..] = d { s.push('-'); d = rest; }
+    let zero = match d { [b'0', ..] => true, _ => false };
+    let (n, mut d) = digits(d, &mut s);
+    if n == 0 || (zero && n > 1) { return Err(bad); }
+    if let [b'.', rest @ ..] = d { s.push('.'); let (n, rest) = digits(rest, &mut s); if n == 0 { return Err(bad); } d = rest; }
+    if let [b'e' | b'E', rest @ ..] = d {
+        s.push('e');
+        let rest = match rest { [b'-', rest @ ..] => { s.push('-'); rest } [b'+', rest @ ..] => rest, _ => rest };
+        let (n, rest) = digits(rest, &mut s);
+        if n == 0 { return Err(bad); }
+        d = rest;
+    }
+    match s.parse::<f64>() { Ok(v) if v.is_finite() => Ok((Json::Number(v), d)), _ => Err("a number is too large") }
+}
+fn digits<'a>(mut d: &'a [u8], s: &mut String) -> (u32, &'a [u8]) {
+    let mut n = 0u32;
+    while let [b, rest @ ..] = d { if *b < b'0' || *b > b'9' { break; } s.push(*b as char); n = n.saturating_add(1); d = rest; }
+    (n, d)
+}
+/// From after its first quote.
+fn text(d: &[u8]) -> Read<'_, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut d = d;
+    loop {
+        match d {
+            [b'"', rest @ ..] => return match String::from_utf8(out) { Ok(s) => Ok((s, rest)), Err(_) => Err("a text isn't UTF-8") },
+            [b'\\', b'u', rest @ ..] => {
+                let (a, rest) = four(rest)?;
+                let (c, rest) = if a >= 0xd800 && a < 0xdc00 {
+                    // Half of a character: the other half has to follow.
+                    match rest { [b'\\', b'u', more @ ..] => { let (b, more) = four(more)?; if b >= 0xdc00 && b < 0xe000 { ((a & 0x3ff) << 10 | (b & 0x3ff), more) } else { return Err("half a character"); } } _ => return Err("half a character") }
+                } else { (a, rest) };
+                let c = if a >= 0xd800 && a < 0xdc00 { c.saturating_add(0x10000) } else { c };
+                match char::from_u32(c) { Some(c) => utf8(c as u32, &mut out), None => return Err("half a character") }
+                d = rest;
+            }
+            [b'\\', c, rest @ ..] => {
+                out.push(match *c { b'"' | b'\\' | b'/' => *c, b'n' => b'\n', b't' => b'\t', b'r' => b'\r', b'b' => 8, b'f' => 12, _ => return Err("an unknown \\ in a text") });
+                d = rest;
+            }
+            [c, rest @ ..] => { if *c < 32 { return Err("a text isn't closed on its line"); } out.push(*c); d = rest; }
+            [] => return Err("a text isn't closed"),
+        }
+    }
+}
+fn four(d: &[u8]) -> Read<'_, u32> {
+    let one = |b: u8| -> Option<u32> { Some((if b >= b'0' && b <= b'9' { b.wrapping_sub(b'0') } else if b >= b'a' && b <= b'f' { b.wrapping_sub(87) } else if b >= b'A' && b <= b'F' { b.wrapping_sub(55) } else { return None; }) as u32) };
+    if let [a, b, c, e, rest @ ..] = d {
+        if let (Some(a), Some(b), Some(c), Some(e)) = (one(*a), one(*b), one(*c), one(*e)) { return Ok((a << 12 | b << 8 | c << 4 | e, rest)); }
+    }
+    Err("\\u needs four hexadecimal digits")
+}
+fn utf8(c: u32, out: &mut Vec<u8>) {
+    let more = |s: u32| (0x80 | (c >> s & 63)) as u8;
+    if c < 0x80 { out.push(c as u8); }
+    else if c < 0x800 { out.push((0xc0 | c >> 6) as u8); out.push(more(0)); }
+    else if c < 0x10000 { out.push((0xe0 | c >> 12) as u8); out.push(more(6)); out.push(more(0)); }
+    else { out.push((0xf0 | (c >> 18 & 7)) as u8); out.push(more(12)); out.push(more(6)); out.push(more(0)); }
+}

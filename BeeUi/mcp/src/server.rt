@@ -1,0 +1,76 @@
+use bee_wire::Json;
+
+pub struct Tool { pub name: &'static str, pub title: &'static str, pub about: String, /** A JSON Schema for what it is given. */ pub given: Json, /** It changes nothing. */ pub reads: bool }
+pub struct Server { pub name: &'static str, pub version: &'static str, /** What the AI should know first. */ pub about: String, pub tools: Vec<Tool> }
+
+/// The newest one, which has no greeting, and those before it, which have.
+const NEW: &str = "2026-07-28";
+const OLD: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// What a tool gives back: some text, and perhaps a picture as PNG.
+pub fn answer(text: &str, wrong: bool, picture: Option<&[u8]>) -> Json {
+    let mut all = Vec::new();
+    if !text.is_empty() { all.push(Json::map(vec![("type", Json::text("text")), ("text", Json::text(text))])); }
+    if let Some(p) = picture { all.push(Json::map(vec![("type", Json::text("image")), ("data", Json::Text(bee_wire::base64(p))), ("mimeType", Json::text("image/png"))])); }
+    Json::map(vec![("content", Json::List(all)), ("isError", Json::Bool(wrong))])
+}
+fn wrong(id: Json, code: i32, what: &str, data: Option<Json>) -> String {
+    let mut e = vec![("code", Json::Number(code as f64)), ("message", Json::text(what))];
+    if let Some(d) = data { e.push(("data", d)); }
+    Json::map(vec![("jsonrpc", Json::text("2.0")), ("id", id), ("error", Json::map(e))]).write()
+}
+
+impl Server {
+    /// The line to send back for one that came, if it wants any. `call` gets the request's id, runs a tool, and gives an `answer`.
+    pub fn take<F: FnMut(&Json, &str, &Json) -> Json>(&self, line: &[u8], call: &mut F) -> Option<String> {
+        let m = match Json::read(line) { Ok(m) => m, Err(e) => return Some(wrong(Json::Null, -32700, &format!("that isn't JSON: {}", e), None)) };
+        let method = match m.get("method") { Some(Json::Text(t)) => t.as_str(), _ => return if m.get("result").is_some() || m.get("error").is_some() { None } else { Some(wrong(Json::Null, -32600, "a request needs a method", None)) } };
+        // Without a number nobody waits for an answer.
+        let id = match m.get("id") { Some(Json::Null) | None => return None, Some(i) => i.clone() };
+        let none = Json::Map(Vec::new());
+        let given = m.get("params").unwrap_or(&none);
+        let asks = match given.get("_meta") { Some(x) => x.get("io.modelcontextprotocol/protocolVersion").and_then(|v| v.as_text()), None => None };
+        if let Some(v) = asks { if v != NEW && !OLD.contains(&v) { return Some(wrong(id, -32022, "this version of the protocol isn't known here", Some(Json::map(vec![("supported", Json::List(vec![Json::text(NEW)]))])))); } }
+        let new = asks == Some(NEW);
+        let mut out = match method {
+            "server/discover" => vec![("supportedVersions", Json::List(vec![Json::text(NEW)])), ("capabilities", self.can()), ("instructions", Json::text(&self.about)), ("ttlMs", Json::Number(0.0)), ("cacheScope", Json::text("private"))],
+            "initialize" => {
+                let v = match given.get("protocolVersion") { Some(Json::Text(t)) if OLD.contains(&t.as_str()) => t.as_str(), _ => OLD[0] };
+                vec![("protocolVersion", Json::text(v)), ("capabilities", self.can()), ("serverInfo", self.me()), ("instructions", Json::text(&self.about))]
+            }
+            "ping" => Vec::new(),
+            "tools/list" => {
+                let mut l = vec![("tools", Json::List(self.tools.iter().map(|t| Json::map(vec![("name", Json::text(t.name)), ("title", Json::text(t.title)), ("description", Json::text(&t.about)), ("inputSchema", t.given.clone()),
+                    ("annotations", Json::map(vec![("title", Json::text(t.title)), ("readOnlyHint", Json::Bool(t.reads)), ("destructiveHint", Json::Bool(!t.reads)), ("openWorldHint", Json::Bool(false))]))])).collect()))];
+                if new { l.push(("ttlMs", Json::Number(0.0))); l.push(("cacheScope", Json::text("private"))); }
+                l
+            }
+            "tools/call" => {
+                let name = match given.get("name") { Some(Json::Text(t)) => t.as_str(), _ => "" };
+                let t = match self.tools.iter().find(|t| t.name == name) { Some(t) => t, None => return Some(wrong(id, -32602, &format!("Unknown tool: {}", name), None)) };
+                let with = given.get("arguments").unwrap_or(&none);
+                match match misfit(with, &t.given) { Some(w) => answer(&w, true, None), None => call(&id, name, with) } { Json::Map(l) => { let mut l = l; if new { l.push(("resultType".to_string(), Json::text("complete"))); } return Some(Json::map(vec![("jsonrpc", Json::text("2.0")), ("id", id), ("result", Json::Map(l))]).write()); } _ => return Some(wrong(id, -32603, "the tool gave nothing", None)) }
+            }
+            _ => return Some(wrong(id, -32601, &format!("Unknown method: {}", method), None)),
+        };
+        if new || method == "server/discover" { out.push(("resultType", Json::text("complete"))); out.push(("_meta", Json::map(vec![("io.modelcontextprotocol/serverInfo", self.me())]))); }
+        Some(Json::map(vec![("jsonrpc", Json::text("2.0")), ("id", id), ("result", Json::map(out))]).write())
+    }
+    fn can(&self) -> Json { Json::map(vec![("tools", Json::Map(Vec::new()))]) }
+    fn me(&self) -> Json { Json::map(vec![("name", Json::text(self.name)), ("version", Json::text(self.version))]) }
+}
+
+/// What is wrong with what a tool is given, by its schema: names that it doesn't have, and other kinds of values.
+/// What is deeper than a list is for the tool to judge.
+fn misfit(given: &Json, schema: &Json) -> Option<String> {
+    let l = match given { Json::Map(l) => l, Json::Null => return None, _ => return Some("the arguments should be an object".to_string()) };
+    let has = schema.get("properties").and_then(|p| p.as_map()).unwrap_or(&[]);
+    for (name, v) in l.iter() {
+        let p = match has.iter().find(|p| p.0 == *name) { Some(p) => &p.1, None => return Some(format!("there is no \"{}\"{}", name, if has.is_empty() { String::new() } else { format!(": it takes {}", has.iter().map(|p| p.0.as_str()).collect::<Vec<&str>>().join(", ")) })) };
+        let want = p.get("type").and_then(|t| t.as_text()).unwrap_or("");
+        let fits = |v: &Json, want: &str| match (want, v) { ("string", Json::Text(_)) | ("array", Json::List(_)) | ("object", Json::Map(_)) | ("number", Json::Number(_)) | ("boolean", Json::Bool(_)) | ("", _) => true, ("integer", Json::Number(n)) => *n == n.floor(), _ => false };
+        if *v != Json::Null && !fits(v, want) { return Some(format!("\"{}\" should be of the type {}", name, want)); }
+        if let (Json::List(l), Some(w)) = (v, p.get("items").and_then(|i| i.get("type")).and_then(|t| t.as_text())) { if let Some(i) = l.iter().position(|v| !fits(v, w)) { return Some(format!("number {} in \"{}\" should be of the type {}", i + 1, name, w)); } }
+    }
+    None
+}
