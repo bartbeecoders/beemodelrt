@@ -1,0 +1,161 @@
+//! Things in numbered slots, with handles that go stale, and the record of what a transaction replaced.
+use std::sync::Arc;
+
+/// A slot and its generation: never confused with a later thing in the same slot. But undoing what made
+/// it frees it for another, so nothing may keep one across an undo without asking whether it is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Id { pub slot: u32, pub generation: u32 }
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Debug, PartialEq)]
+struct Entry<T> { generation: u32, /** The next free slot, if this one is free. */ next: u32, made: u64, value: Option<Arc<T>> }
+impl<T> Clone for Entry<T> { fn clone(&self) -> Entry<T> { Entry { generation: self.generation, next: self.next, made: self.made, value: self.value.clone() } } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Head { len: u32, free: u32, made: u64 }
+
+/// What was there before. Swapping it with the table undoes, and redoes.
+pub struct Part<T> { head: Head, entries: Vec<(u32, Option<Entry<T>>)> }
+
+pub struct Table<T> {
+    entries: Vec<Entry<T>>,
+    head: Head,
+    /// In the order they were made.
+    order: Vec<Id>,
+    open: Option<Part<T>>,
+    /// The transaction in which each slot was last saved.
+    saved: Vec<u64>,
+    turn: u64,
+}
+/// Without an open transaction.
+impl<T> Clone for Table<T> {
+    fn clone(&self) -> Table<T> { Table { entries: self.entries.clone(), head: self.head, order: self.order.clone(), open: None, saved: Vec::new(), turn: 1 } }
+}
+impl<T: PartialEq> PartialEq for Table<T> {
+    fn eq(&self, o: &Table<T>) -> bool { self.head == o.head && self.entries == o.entries && self.order == o.order }
+}
+
+impl<T: Clone> Table<T> {
+    pub fn new() -> Table<T> { Table { entries: Vec::new(), head: Head { len: 0, free: NONE, made: 0 }, order: Vec::new(), open: None, saved: Vec::new(), turn: 1 } }
+    pub fn ids(&self) -> &[Id] { &self.order }
+    pub fn get(&self, id: Id) -> Option<&Arc<T>> { match self.entries.get(id.slot as usize) { Some(e) if e.generation == id.generation => e.value.as_ref(), _ => None } }
+
+    fn save(&mut self, slot: u32) {
+        if self.open.is_none() { self.turn += 1; self.open = Some(Part { head: self.head, entries: Vec::new() }); }
+        let s = slot as usize;
+        while self.saved.len() <= s { self.saved.push(0); }
+        if self.saved[s] == self.turn { return; }
+        self.saved[s] = self.turn;
+        let was = match self.entries.get(s) { Some(e) => Some(e.clone()), None => None };
+        if let Some(p) = &mut self.open { p.entries.push((slot, was)); }
+    }
+    pub fn add(&mut self, value: T) -> Id {
+        let slot = if self.head.free != NONE { self.head.free } else { self.head.len };
+        self.save(slot);
+        self.head.made += 1;
+        let made = self.head.made;
+        if slot == self.head.len {
+            self.head.len += 1;
+            self.entries.push(Entry { generation: 0, next: NONE, made, value: Some(Arc::new(value)) });
+        } else {
+            let e = &mut self.entries[slot as usize];
+            self.head.free = e.next;
+            e.next = NONE;
+            e.made = made;
+            e.value = Some(Arc::new(value));
+        }
+        let id = Id { slot, generation: self.entries[slot as usize].generation };
+        self.order.push(id);
+        id
+    }
+    /// To change it. Asking for it is enough to make it part of the transaction.
+    pub fn edit(&mut self, id: Id) -> Option<&mut T> {
+        if self.get(id).is_none() { return None; }
+        self.save(id.slot);
+        match &mut self.entries[id.slot as usize].value { Some(v) => Some(Arc::make_mut(v)), None => None }
+    }
+    pub fn remove(&mut self, ids: &[Id]) -> usize {
+        let mut n = 0;
+        for id in ids.iter() {
+            if self.get(*id).is_none() { continue; }
+            self.save(id.slot);
+            let free = self.head.free;
+            let e = &mut self.entries[id.slot as usize];
+            e.value = None;
+            // A slot that has used every generation is retired, so no handle ever fits twice.
+            if e.generation < u32::MAX { e.generation += 1; e.next = free; self.head.free = id.slot; }
+            n += 1;
+        }
+        if n > 0 {
+            let entries = &self.entries;
+            self.order.retain(|i| { let e = &entries[i.slot as usize]; e.generation == i.generation && e.value.is_some() });
+        }
+        n
+    }
+
+    /// What the open transaction changed, as it is now.
+    pub fn changed(&self) -> Vec<&Arc<T>> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.open { for e in p.entries.iter() { if let Some(Entry { value: Some(v), .. }) = self.entries.get(e.0 as usize) { out.push(v); } } }
+        out
+    }
+    /// Ends the transaction: what differs from before it, by `same`. `None` if nothing does.
+    pub fn commit<F: Fn(&T, &T) -> bool>(&mut self, same: F) -> Option<Part<T>> {
+        let mut p = self.open.take()?;
+        let now = &self.entries;
+        p.entries.retain(|p| match (&p.1, now.get(p.0 as usize)) {
+            (Some(a), Some(b)) => !(a.generation == b.generation && a.next == b.next && a.made == b.made
+                && match (&a.value, &b.value) { (Some(x), Some(y)) => Arc::ptr_eq(x, y) || same(&**x, &**y), (None, None) => true, _ => false }),
+            (None, None) => false,
+            _ => true,
+        });
+        if p.entries.is_empty() && p.head == self.head { None } else { Some(p) }
+    }
+    /// Ends the transaction, and everything is as it was before it.
+    pub fn roll_back(&mut self) { if let Some(mut p) = self.open.take() { self.swap(&mut p); } }
+    /// Undoes a part, or redoes it if it is undone. Those after it must be undone.
+    pub fn swap(&mut self, c: &mut Part<T>) {
+        let (old, new) = (self.head, c.head);
+        let mut order = false;
+        while self.entries.len() < new.len as usize { self.entries.push(Entry { generation: 0, next: NONE, made: 0, value: None }); }
+        for (slot, e) in c.entries.iter_mut() {
+            let at = match self.entries.get_mut(*slot as usize) { Some(a) => a, None => continue };
+            let here = if *slot < old.len { Some(at.clone()) } else { None };
+            let was = |e: &Option<Entry<T>>| match e { Some(e) => (e.value.is_some(), e.made, e.generation), None => (false, 0, 0) };
+            if was(&here) != was(e) { order = true; }
+            if let Some(e) = e { *at = e.clone(); }
+            *e = here;
+        }
+        self.entries.truncate(new.len as usize);
+        self.head = new;
+        c.head = old;
+        if order {
+            let mut all: Vec<(u64, Id)> = Vec::new();
+            for i in 0..self.entries.len() {
+                let e = &self.entries[i];
+                if e.value.is_some() { all.push((e.made, Id { slot: i as u32, generation: e.generation })); }
+            }
+            all.sort_by_key(|p| p.0);
+            self.order = all.into_iter().map(|p| p.1).collect();
+        }
+    }
+    /// Each value that the part keeps, with what the table has there now.
+    pub fn kept<'a>(&'a self, c: &'a Part<T>) -> Vec<(&'a T, Option<&'a T>)> {
+        let mut out: Vec<(&'a T, Option<&'a T>)> = Vec::new();
+        for (slot, e) in c.entries.iter() {
+            let v = match e { Some(Entry { value: Some(v), .. }) => v, _ => continue };
+            out.push((&**v, match self.entries.get(*slot as usize) { Some(Entry { value: Some(n), .. }) => Some(&**n), _ => None }));
+        }
+        out
+    }
+    pub fn slots(c: &Part<T>) -> Vec<u32> { c.entries.iter().map(|e| e.0).collect() }
+    /// Two parts that follow each other become one.
+    pub fn join(a: Part<T>, b: Part<T>) -> Part<T> {
+        let mut a = a;
+        let mut have = std::collections::HashSet::new();
+        for e in a.entries.iter() { have.insert(e.0); }
+        for e in b.entries.into_iter() { if !have.contains(&e.0) { a.entries.push(e); } }
+        a
+    }
+}

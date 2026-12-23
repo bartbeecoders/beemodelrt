@@ -1,0 +1,104 @@
+//! Coverage by signed area: each edge adds what it covers to a buffer, whose running sum is the glyph.
+
+pub struct Bitmap {
+    pub w: usize,
+    pub h: usize,
+    /// From the pen to the first column and row (down is positive).
+    pub left: i32,
+    pub top: i32,
+    pub pixels: Vec<u8>,
+}
+
+pub struct Outline {
+    edges: Vec<[f32; 4]>,
+    /// What reading a glyph may still cost: a small file can ask for billions of parts.
+    left: u32,
+}
+const MOST: usize = 100000;
+
+impl Outline {
+    pub fn new() -> Outline { Outline { edges: Vec::new(), left: 20000 } }
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32)) { if self.edges.len() < MOST { self.edges.push([a.0, a.1, b.0, b.1]); } }
+    /// `false` once it has cost too much.
+    pub(crate) fn spend(&mut self, n: usize) -> bool { let n = n.min(20000) as u32 + 1; if self.left < n { self.left = 0; return false; } self.left -= n; true }
+    pub fn curve(&mut self, a: (f32, f32), c: (f32, f32), b: (f32, f32)) {
+        let bend = (a.0 - 2.0 * c.0 + b.0).abs() + (a.1 - 2.0 * c.1 + b.1).abs();
+        let n = if bend > 16.0 { 12 } else if bend > 2.0 { 6 } else { 3 };
+        let mut last = a;
+        for i in 1..n + 1 {
+            let t = i as f32 / n as f32;
+            let s = 1.0 - t;
+            let p = (s * s * a.0 + 2.0 * s * t * c.0 + t * t * b.0, s * s * a.1 + 2.0 * s * t * c.1 + t * t * b.1);
+            self.line(last, p);
+            last = p;
+        }
+    }
+
+    /// The bitmap that holds the outline: at most 1024 pixels a side.
+    pub fn fill(&self) -> Bitmap {
+        let (mut x0, mut y0, mut x1, mut y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32);
+        for e in self.edges.iter() {
+            x0 = x0.min(e[0]).min(e[2]); x1 = x1.max(e[0]).max(e[2]);
+            y0 = y0.min(e[1]).min(e[3]); y1 = y1.max(e[1]).max(e[3]);
+        }
+        let empty = Bitmap { w: 0, h: 0, left: 0, top: 0, pixels: Vec::new() };
+        if !(x1 > x0) || !(y1 > y0) { return empty; }
+        let (left, top) = (x0.floor(), y0.floor());
+        let (w, h) = ((x1.ceil() - left) as usize, (y1.ceil() - top) as usize);
+        if w == 0 || h == 0 || w > 1024 || h > 1024 { return empty; }
+        let mut sum = vec![0.0f32; (w + 2) * h];
+        for e in self.edges.iter() { edge(&mut sum, w + 2, h, e[0] - left, e[1] - top, e[2] - left, e[3] - top); }
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let mut a = 0.0f32;
+            for x in 0..w {
+                a += sum[y * (w + 2) + x];
+                pixels.push((a.abs().min(1.0) * 255.0 + 0.5) as u8);
+            }
+        }
+        Bitmap { w, h, left: left as i32, top: top as i32, pixels }
+    }
+}
+
+fn edge(sum: &mut [f32], stride: usize, h: usize, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return; }
+    let (dir, x0, y0, x1, y1) = if ay < by { (1.0f32, ax, ay, bx, by) } else { (-1.0f32, bx, by, ax, ay) };
+    let slope = (x1 - x0) / (y1 - y0);
+    let mut x = x0;
+    let first = y0.max(0.0) as usize;
+    let last = (y1.ceil().max(0.0) as usize).min(h);
+    for y in first..last {
+        let row = y * stride;
+        let dy = (y as f32 + 1.0).min(y1) - (y as f32).max(y0);
+        let next = x + slope * dy;
+        let d = dy * dir;
+        let (a, b) = if x < next { (x, next) } else { (next, x) };
+        let left = a.max(0.0).floor();
+        let i = (left as usize).min(stride - 2);
+        let right = b.max(0.0).ceil();
+        let j = (right as usize).min(stride - 1);
+        if j <= i + 1 {
+            let mean = 0.5 * (a + b) - left;
+            sum[row + i] += d - d * mean;
+            sum[row + i + 1] += d * mean;
+        } else {
+            let s = 1.0 / (b - a);
+            let from = a - left;
+            let area0 = 0.5 * s * (1.0 - from) * (1.0 - from);
+            let to = b - right + 1.0;
+            let area_last = 0.5 * s * to * to;
+            sum[row + i] += d * area0;
+            if j == i + 2 {
+                sum[row + i + 1] += d * (1.0 - area0 - area_last);
+            } else {
+                let area1 = s * (1.5 - from);
+                sum[row + i + 1] += d * (area1 - area0);
+                for k in i + 2..j - 1 { sum[row + k] += d * s; }
+                let area2 = area1 + (j - i - 3) as f32 * s;
+                sum[row + j - 1] += d * (1.0 - area2 - area_last);
+            }
+            sum[row + j] += d * area_last;
+        }
+        x = next;
+    }
+}

@@ -1,0 +1,180 @@
+//! Which objects the pointer means.
+use crate::camera::Ray;
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::scene::{Object, ObjectId, Scene};
+use std::sync::Arc;
+
+/// The nearest object that a ray meets, and how far away.
+pub fn pick(scene: &Scene, ray: Ray) -> Option<(ObjectId, f32)> {
+    let mut best: Option<(ObjectId, f32)> = None;
+    for id in scene.ids().iter() {
+        let o = match scene.get(*id) { Some(o) if o.visible => o, _ => continue };
+        let (c, r) = scene.ball(o);
+        let along = c.minus(ray.from).dot(ray.dir);
+        let off = ray.at(along).minus(c).length();
+        let most = match best { Some(b) => b.1, None => f32::INFINITY };
+        if !(off <= r * 1.001 + 1.0e-4) || along + r < 0.0 || along - r > most { continue; }
+        if let Some(t) = meets(o, scene.mesh(o), ray) { if t < most { best = Some((*id, t)); } }
+    }
+    best
+}
+
+fn meets(o: &Object, m: &Mesh, ray: Ray) -> Option<f32> {
+    let to = o.matrix();
+    match to.inverse() {
+        // `dir` isn't made one long again, so `t` stays a length in the scene.
+        Some(back) => crosses(m, back.point(ray.from), back.direction(ray.dir)),
+        // Squashed flat, there is no way back: its points come to the ray.
+        None => {
+            let mut flat = m.clone();
+            for p in Arc::make_mut(&mut flat.points).iter_mut() { *p = to.point(*p); }
+            crosses(&flat, ray.from, ray.dir)
+        }
+    }
+}
+fn crosses(m: &Mesh, from: Vec3, dir: Vec3) -> Option<f32> {
+    let mut best = f32::INFINITY;
+    for f in 0..m.count() {
+        let c = m.face(f);
+        if c.len() < 3 { continue; }
+        let a = m.points[c[0] as usize];
+        for i in 2..c.len() {
+            let (e, g) = (m.points[c[i - 1] as usize].minus(a), m.points[c[i] as usize].minus(a));
+            let p = dir.cross(g);
+            let det = e.dot(p);
+            if det == 0.0 { continue; }
+            let k = 1.0 / det;
+            let s = from.minus(a);
+            let u = s.dot(p) * k;
+            if !(u >= 0.0 && u <= 1.0) { continue; }
+            let q = s.cross(e);
+            let v = dir.dot(q) * k;
+            if !(v >= 0.0 && u + v <= 1.0) { continue; }
+            let t = g.dot(q) * k;
+            if t > 0.0 && t < best { best = t; }
+        }
+    }
+    if best < f32::INFINITY { Some(best) } else { None }
+}
+
+type Four = [f32; 4];
+fn dot(a: &Four, b: &Four) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] }
+
+/// The objects of which any part is in a box of the view: from (-1, -1) at the bottom left to (1, 1).
+/// What hides behind others counts too.
+pub fn within(scene: &Scene, vp: &Mat4, low: (f32, f32), high: (f32, f32)) -> Vec<ObjectId> {
+    // Six planes in the view's own space: the box's sides, what is nearest, and what is farthest.
+    let sides: [Four; 6] = [
+        [1.0, 0.0, 0.0, -low.0], [-1.0, 0.0, 0.0, high.0], [0.0, 1.0, 0.0, -low.1], [0.0, -1.0, 0.0, high.1],
+        [0.0, 0.0, -1.0, 1.0], [0.0, 0.0, 1.0, 0.0],
+    ];
+    let mut out = Vec::new();
+    for id in scene.ids().iter() {
+        let o = match scene.get(*id) { Some(o) if o.visible => o, _ => continue };
+        let (c, r) = scene.ball(o);
+        let mesh = scene.mesh(o);
+        let (mut all, mut none) = (true, false);
+        for s in sides.iter() {
+            let p = through(s, vp);
+            let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let d = p[0] * c.x + p[1] * c.y + p[2] * c.z + p[3];
+            if d < -r * n { none = true; }
+            if !(d > r * n) { all = false; }
+        }
+        if none || mesh.count() == 0 { continue; }
+        if all || touches(mesh, &vp.times(&o.matrix()), &sides) { out.push(*id); }
+    }
+    out
+}
+/// The plane in the space that `m` starts from.
+fn through(p: &Four, m: &Mat4) -> Four {
+    let mut r = [0.0; 4];
+    for c in 0..4 { r[c] = dot(p, &[m.m[c * 4], m.m[c * 4 + 1], m.m[c * 4 + 2], m.m[c * 4 + 3]]); }
+    r
+}
+/// Cuts each face by the planes: something is left if it is in the box, even one that surrounds it.
+fn touches(m: &Mesh, mvp: &Mat4, sides: &[Four; 6]) -> bool {
+    let mut planes = [[0.0f32; 4]; 6];
+    for i in 0..6 { planes[i] = through(&sides[i], mvp); }
+    let (mut a, mut b): (Vec<Vec3>, Vec<Vec3>) = (Vec::new(), Vec::new());
+    for f in 0..m.count() {
+        a.clear();
+        for c in m.face(f).iter() { a.push(m.points[*c as usize]); }
+        for p in planes.iter() {
+            let far = |v: Vec3| p[0] * v.x + p[1] * v.y + p[2] * v.z + p[3];
+            b.clear();
+            for i in 0..a.len() {
+                let (v, w) = (a[i], a[(i + 1) % a.len()]);
+                let (dv, dw) = (far(v), far(w));
+                if dv >= 0.0 { b.push(v); }
+                if (dv > 0.0 && dw < 0.0) || (dv < 0.0 && dw > 0.0) { b.push(v.plus(w.minus(v).times(dv / (dv - dw)))); }
+            }
+            std::mem::swap(&mut a, &mut b);
+            if a.is_empty() { break; }
+        }
+        if !a.is_empty() { return true; }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+    fn scene() -> (Scene, ObjectId, ObjectId) {
+        let mut s = Scene::new();
+        let mut near = Object::new("near", s.add_mesh(Mesh::cube(2.0)));
+        near.at = Vec3::new(0.0, -5.0, 0.0);
+        near.scale = Vec3::new(0.5, 0.5, 0.5);
+        let a = s.add(near);
+        let ring = s.add_mesh(Mesh::torus(2.0, 0.2, 32, 8));
+        let b = s.add(Object::new("far", ring));
+        (s, a, b)
+    }
+    fn front(flat: bool) -> Camera { let mut c = Camera::new(); c.yaw = -90.0; c.pitch = 0.0; c.distance = 20.0; c.flat = flat; c }
+    #[test]
+    fn the_nearest_is_picked() {
+        for flat in [false, true].iter() {
+            let (s, a, b) = scene();
+            let c = front(*flat);
+            assert_eq!(pick(&s, c.ray(400.0, 300.0, 800.0, 600.0)).unwrap().0, a);
+            let (x, y) = c.pixel(Vec3::new(2.0, 0.0, 0.0), 800.0, 600.0).unwrap();
+            assert_eq!(pick(&s, c.ray(x, y, 800.0, 600.0)).unwrap().0, b);
+            assert!(pick(&s, c.ray(5.0, 5.0, 800.0, 600.0)).is_none());
+            // Through the torus's hole, from above.
+            let mut up = c;
+            up.pitch = 90.0;
+            assert!(pick(&s, up.ray(400.0, 300.0, 800.0, 600.0)).is_none());
+        }
+    }
+    #[test]
+    fn a_flattened_one_is_picked() {
+        let (mut s, a, _) = scene();
+        s.edit(a).unwrap().scale.y = 0.0;
+        assert_eq!(pick(&s, front(false).ray(400.0, 300.0, 800.0, 600.0)).unwrap().0, a);
+    }
+    #[test]
+    fn distance_is_in_the_scene() {
+        let (s, _, _) = scene();
+        let t = pick(&s, front(false).ray(400.0, 300.0, 800.0, 600.0)).unwrap().1;
+        assert!((t - 14.5).abs() < 1.0e-3);
+    }
+    #[test]
+    fn a_box_takes_what_it_touches() {
+        let (s, a, b) = scene();
+        for flat in [false, true].iter() {
+            let vp = front(*flat).view_projection(1.0);
+            assert_eq!(within(&s, &vp, (-1.0, -1.0), (1.0, 1.0)).len(), 2);
+            // Inside one face of the cube, with none of its edges.
+            assert!(within(&s, &vp, (-0.001, 0.05), (0.001, 0.051)) == vec![a]);
+            let (x, _) = front(*flat).pixel(Vec3::new(2.1, 0.0, 0.0), 2.0, 2.0).unwrap();
+            assert!(within(&s, &vp, (x - 1.01, -0.01), (x - 0.99, 0.01)) == vec![b]);
+            assert!(within(&s, &vp, (-1.0, 0.8), (1.0, 1.0)).is_empty());
+        }
+        // Behind the eye there is nothing.
+        let mut c = front(false);
+        c.target = Vec3::new(0.0, 40.0, 0.0);
+        assert!(within(&s, &c.view_projection(1.0), (-1.0, -1.0), (1.0, 1.0)).is_empty());
+    }
+}

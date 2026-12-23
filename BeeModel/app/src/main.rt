@@ -1,0 +1,358 @@
+#![dialect(Rust)]
+//! BeeModel: the window, its menus, and who gets each key.
+mod actions;
+mod editors;
+mod search;
+mod view_3d;
+
+use crate::actions::{about, APP_KEYS};
+use crate::search::Search;
+use crate::view_3d::Drag;
+use bee_ops::{chord, Keys, Model, KEYS};
+use bee_scene::ObjectId;
+use bee_shell::{App, Area, Areas, Color, Event, Rect, Stats, Ui, Window};
+use bee_view::View;
+use std::collections::HashMap;
+use std::time::Instant;
+
+const TOP: f32 = 28.0;
+const STATUS: f32 = 22.0;
+/// An editor's own header.
+const HEAD: f32 = 26.0;
+/// What an area can show; its number is the place here.
+const EDITORS: &[&str] = &["3D View", "Outliner", "Properties", "History", "Keys"];
+
+/// What an Outliner shows only, and what that is: found once for each change of the scene or of the text.
+struct Filter { text: String, of: (u64, String), ids: Vec<ObjectId> }
+
+struct BeeModel {
+    model: Model,
+    view: Option<View>,
+    areas: Areas,
+    /// The layout that comes with the program, fitted to a window this wide. `None` once it is the user's own.
+    fitted: Option<(f32, String)>,
+    /// As they were in the last pass.
+    shown: Vec<Area>,
+    /// The area that the pointer is in.
+    at: Option<u32>,
+    drag: Drag,
+    x: f32,
+    y: f32,
+    /// Where the scene is in the view that commands work on.
+    area: Rect,
+    /// When the turntable last moved.
+    last: Option<Instant>,
+    /// How many objects the status bar says are missing.
+    told: usize,
+    quit: bool,
+    /// The field of view while nothing is dragged: Escape brings it back.
+    fov: f32,
+    /// What the last command said, and when: it goes away after a while.
+    said: (String, f64),
+    keys: Keys,
+    /// The key that is being changed: its place in the list. The next press gives it.
+    asking: Option<usize>,
+    /// The one whose menu is open.
+    key_menu: usize,
+    key_filter: String,
+    search: Search,
+    /// The object that gets another name, that name so far, and whether that has just begun.
+    renaming: Option<(ObjectId, String, bool)>,
+    /// The Outliner where that is; 0: in a window of its own.
+    renaming_in: u32,
+    /// What the Outliners show, and the one whose field is to be typed in.
+    filters: HashMap<u32, Filter>,
+    filter_in: Option<u32>,
+    /// Pixels in a point.
+    scale: f32,
+}
+
+/// The two that come with the program. The column on the right keeps a width that its values fit in.
+fn standard(four: bool, wide: f32) -> String {
+    let at = (1.0 - 300.0 / wide.max(1.0)).max(0.5).min(0.9);
+    let views = if four { "below 0.5 beside 0.5 area 4 3D_View area 1 3D_View beside 0.5 area 5 3D_View area 6 3D_View" } else { "area 1 3D_View" };
+    format!("beside {} {} below 0.3 area 2 Outliner area 3 Properties", at, views)
+}
+
+impl BeeModel {
+    fn new() -> BeeModel {
+        BeeModel { model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, quit: false, fov: 40.0, said: (String::new(), 0.0), keys: Keys::new(&[KEYS, APP_KEYS]), asking: None, key_menu: 0, key_filter: String::new(), search: Search::new(), renaming: None, renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0 }
+    }
+    /// A command as search shows it.
+    fn called(&self, order: &str) -> String { match self.search.all.iter().find(|e| e.order.as_str() == order) { Some(e) => e.label.clone(), None => order.to_string() } }
+    /// In an Outliner that shows only some of the objects, "all" is all of those.
+    fn order_in(&mut self, ui: &mut Ui, area: u32, order: &str) {
+        if order == "select.all" || order == "select.invert" { if let Some(ids) = self.found(area) { let ids = ids.to_vec(); self.model.choose_these(&ids, order == "select.invert"); return; } }
+        self.order(ui, order);
+    }
+    fn arrange(&mut self, text: &str) { if let Some(a) = Areas::read(text, EDITORS) { self.areas = a; } }
+    /// A line of a menu that gives a command.
+    fn item(&mut self, ui: &mut Ui, label: &str, order: &str) { if ui.item(label, &self.keys.of(order)) { self.order(ui, order); } ui.tip(about(order)); }
+
+    fn top(&mut self, ui: &mut Ui, w: f32) {
+        ui.bar("top", Rect::new(0.0, 0.0, w, TOP));
+        ui.space(6.0);
+        ui.label("BeeModel");
+        ui.space(8.0);
+        if ui.menu("File") {
+            self.item(ui, "Quit", "app.quit");
+            ui.end_menu();
+        }
+        if ui.menu("Edit") {
+            let h = self.model.history();
+            let (done, undone) = (match h.done().last() { Some(c) => Some(c.name.clone()), None => None }, match h.undone().last() { Some(c) => Some(c.name.clone()), None => None });
+            let name = |what: &str, n: &Option<String>| match n { Some(n) => format!("{} {}", what, n), None => what.to_string() };
+            if ui.item_if(&name("Undo", &done), &self.keys.of("edit.undo"), done.is_some(), false) { self.model.order("edit.undo"); }
+            if ui.item_if(&name("Redo", &undone), &self.keys.of("edit.redo"), undone.is_some(), false) { self.model.order("edit.redo"); }
+            ui.group("");
+            self.item(ui, "Search…", "app.search");
+            self.item(ui, "Rename…", "app.rename");
+            self.item(ui, "Preferences…", "app.preferences");
+            ui.end_menu();
+        }
+        if ui.menu("Window") {
+            self.item(ui, "Standard layout", "app.layout kind=Standard");
+            self.item(ui, "Four views", "app.layout kind=\"Four views\"");
+            ui.end_menu();
+        }
+        ui.end_panel();
+        if ui.popup("quit") {
+            ui.group("Nothing can be saved yet (that is step 5).");
+            if ui.item("Quit and lose this scene", "") { self.quit = true; }
+            ui.item("Stay", "Esc");
+            ui.end_menu();
+        }
+    }
+    fn asked(&self, ui: &Ui) -> bool { ui.has_popup("quit") }
+    fn leave(&mut self, ui: &mut Ui) { if self.model.history().done().is_empty() { self.quit = true; } else { ui.open_popup("quit"); } }
+
+    fn head(&mut self, ui: &mut Ui, a: &Area) {
+        ui.bar(&format!("head{}", a.id), Rect::new(a.rect.x, a.rect.y, a.rect.w, HEAD.min(a.rect.h)));
+        ui.space(8.0);
+        let fill = self.keys.of("app.fill");
+        self.areas.menu(ui, a, EDITORS, &fill);
+        // A menu of a view works on that view.
+        let me = if a.kind == 0 { BeeModel::inner(a) } else { self.area };
+        if a.kind == 0 {
+            let id = a.id;
+            if ui.menu("View") {
+                self.focus(id, me);
+                for (label, order) in [("Show all", "view.all"), ("Show selected", "view.selected"), ("", ""), ("Front", "view.front"), ("Back", "view.back"), ("Right", "view.right"), ("Left", "view.left"), ("Top", "view.top"), ("Bottom", "view.bottom"), ("", "")].iter() {
+                    if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+                }
+                let (flat, spin) = (self.model.eye.camera.flat, self.model.eye.spin);
+                if ui.item_if("Perspective", &self.keys.of("view.flat"), true, !flat) { self.model.order("view.flat"); }
+                if ui.item_if("Turntable", "", true, spin) { self.model.order("view.turntable"); }
+                ui.end_menu();
+            }
+        }
+        if a.kind == 0 || a.kind == 1 {
+            if ui.menu("Select") {
+                for (label, order) in [("All", "select.all"), ("None", "select.none"), ("Invert", "select.invert")].iter() { if ui.item(label, &self.keys.of(order)) { self.order_in(ui, a.id, order); } ui.tip(about(order)); }
+                ui.end_menu();
+            }
+        }
+        if a.kind == 1 {
+            if self.filter_in == Some(a.id) { self.filter_in = None; ui.type_into("Find"); }
+            let f = self.filters.entry(a.id).or_insert_with(|| Filter { text: String::new(), of: (u64::MAX, String::new()), ids: Vec::new() });
+            let r = ui.slot(if f.text.is_empty() { 150.0 } else { 124.0 });
+            ui.field_in(r, "Find", &mut f.text, "Find", true);
+            ui.tip("Shows only the objects with this in their names");
+            if !f.text.is_empty() { let r = ui.slot(22.0); if ui.button_in(r, "×") { f.text.clear(); } ui.tip("Shows every object again"); }
+        }
+        if a.kind == 0 {
+            if ui.menu("Add") { self.focus(a.id, me); self.add_items(ui); ui.end_menu(); }
+            if ui.menu("Object") { self.focus(a.id, me); self.object_items(ui); ui.end_menu(); }
+        }
+        ui.end_panel();
+    }
+    fn add_items(&mut self, ui: &mut Ui) { for (label, order) in [("Cube", "object.add kind=Cube"), ("Sphere", "object.add kind=Sphere"), ("Torus", "object.add kind=Torus")].iter() { self.item(ui, label, order); } }
+    fn object_items(&mut self, ui: &mut Ui) {
+        for (label, order) in [("Move", "transform.move"), ("Rotate", "transform.rotate"), ("Scale", "transform.scale"), ("", ""), ("Duplicate", "object.duplicate_move"), ("Duplicate linked", "object.duplicate_linked_move"), ("Make mesh single", "object.unlink"), ("", ""),
+            ("Shade smooth", "object.shade smooth=true"), ("Shade flat", "object.shade smooth=false"), ("", ""), ("Hide", "object.hide"), ("Show hidden", "object.show_all"), ("", ""), ("Delete", "object.delete")].iter() {
+            if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+        }
+    }
+
+    fn status(&mut self, ui: &mut Ui, r: Rect) {
+        let t = ui.theme;
+        let warn = Color::hex(0xff9a6b);
+        ui.draw.rect(r, 0.0, t.panel);
+        ui.cover(r);
+        let at = Rect::new(10.0, r.y, r.w - 20.0, r.h);
+        let left = match &self.view { Some(v) => v.left_out, None => 0 };
+        if self.said.0 != self.model.said.0 { self.said = (self.model.said.0.clone(), ui.now); }
+        if !self.said.0.is_empty() {
+            let rest = 6.0 - (ui.now - self.said.1);
+            if rest > 0.0 { ui.wake_in(rest as f32 + 0.01); } else { self.model.said.0.clear(); }
+        }
+        if let Some(x) = &self.model.transform {
+            let says = format!("{}      Click or Enter: keep    Right click or Esc: cancel    X Y Z: lock    0-9: exact    Ctrl: snap    Shift: slow", x.says());
+            ui.text_fit(at, &says, t.text);
+        } else if self.asking.is_some() {
+            ui.text_fit(at, "Press the new key, with Ctrl, Alt or Shift if you like    Esc: leave it", t.text);
+        } else if left > 0 {
+            ui.text_fit(at, &format!("The GPU has no room for {} objects: they aren't shown", left), warn);
+        } else if !self.model.said.0.is_empty() {
+            let (text, bad) = self.model.said.clone();
+            ui.text_fit(at, &text, if bad { warn } else { t.text });
+        } else {
+            let find = self.keys.of("app.search");
+            let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: fill the window    Drag a corner: split or join", find, self.keys.of("app.add"), self.keys.of("app.fill"));
+            let hint = match self.place() {
+                "Outliner" => "Click: select    Shift: up to here    Ctrl: one more    Double click: rename    Right click: menu    Eye: show or hide",
+                "Properties" => "Drag a value sideways, with Shift for small steps    Click it to type, sums too: 2*1.5, 10cm    Tab: the next one",
+                "Keys" => "Click a key to change it    Right click: more",
+                "History" => "Click a change to go back or forward to it",
+                _ => view.as_str(),
+            };
+            ui.text_fit(at, hint, t.dim);
+        }
+    }
+    /// The editor that has the pointer. Outside all of them the keys go to the view.
+    fn place(&self) -> &'static str {
+        match self.shown.iter().find(|a| Some(a.id) == self.at) { Some(a) => match EDITORS.get(a.kind as usize) { Some(n) => *n, None => "" }, None => EDITORS[0] }
+    }
+}
+
+impl App for BeeModel {
+    fn pass(&mut self, ui: &mut Ui, stats: &Stats) {
+        let c = ui.draw.clip();
+        self.scale = ui.draw.scale;
+        // A press anywhere is something else than the new key.
+        if ui.input.pressed.iter().any(|p| *p) { self.asking = None; }
+        if let Some((w, _)) = &self.fitted { if *w != c.w { let text = standard(false, c.w); let full = if *w > 0.0 { self.areas.filled() } else { None }; self.arrange(&text); if let Some(id) = full { self.areas.toggle_full(id); } self.fitted = Some((c.w, self.areas.write(EDITORS))); } }
+        let body = Rect::new(0.0, TOP + 1.0, c.w, (c.h - TOP - STATUS - 2.0).max(1.0));
+        ui.draw.rect(Rect::new(0.0, TOP, c.w, 1.0), 0.0, ui.theme.outline);
+        ui.draw.rect(Rect::new(0.0, c.h - STATUS - 1.0, c.w, 1.0), 0.0, ui.theme.outline);
+        if !ui.holds() { self.fov = self.model.eye.camera.fov; }
+        self.shown = self.areas.show(ui, body);
+        self.model.settle();
+        // The view that commands work on is one that is there.
+        if self.model.transform.is_none() && !self.shown.iter().any(|a| a.kind == 0 && a.id == self.model.eye.id) {
+            if let Some(a) = self.shown.iter().find(|a| a.kind == 0) { let a = *a; self.focus(a.id, BeeModel::inner(&a)); }
+        }
+        let all = self.shown.clone();
+        for a in all.iter() {
+            match a.kind { 0 => self.view_3d(ui, a), 1 => self.outliner(ui, a), 2 => self.properties(ui, a, stats), 3 => self.history(ui, a), _ => self.key_editor(ui, a) }
+            self.head(ui, a);
+        }
+        let areas = &self.areas;
+        self.model.keep_eyes(|id| areas.has(id));
+        self.filters.retain(|id, _| areas.has(*id));
+        self.top(ui, c.w);
+        if ui.popup("object") { self.object_items(ui); ui.end_menu(); }
+        if ui.popup("add") { ui.group("Add"); self.add_items(ui); ui.end_menu(); }
+        self.search_popups(ui);
+        self.other_popups(ui);
+        self.told = match &self.view { Some(v) => v.left_out, None => 0 };
+        self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
+        if let Some((_, text)) = &self.fitted { if *text != "" && self.areas.write(EDITORS) != *text { self.fitted = None; } }
+        if !ui.holds() { self.model.end_tweak(); }
+        if self.drag == Drag::Orbit || self.drag == Drag::Pan || self.drag == Drag::Zoom || self.model.transform.is_some() { ui.cursor = 4; }
+    }
+    fn event(&mut self, event: Event, ui: &mut Ui) {
+        // While a widget held the pointer, its moves didn't come here.
+        if let Event::Button(_, _, _) | Event::Key(_, _, _) | Event::Scroll(_, _, _) = event {
+            if ui.input.inside && self.model.transform.is_none() { self.x = ui.input.x; self.y = ui.input.y; self.model.pointer = self.local(); self.hover(); }
+        }
+        if let Event::Button(_, true, _) = event { self.model.said.0.clear(); self.asking = None; }
+        match event {
+            Event::Button(b, true, _) if self.model.transform.is_some() => { if b == 0 { self.model.finish(true); } if b == 1 { self.model.finish(false); } }
+            Event::Key(sym, down, mods) => {
+                let c = chord(sym, mods);
+                if self.model.transform.is_some() { self.model.transform_key(&c, sym, down); return; }
+                if let (true, Some(i)) = (down, self.asking) {
+                    if c.is_empty() { return; }
+                    self.asking = None;
+                    if c != "Escape" { if let Some(o) = self.keys.set(i, &c) { self.model.said = (format!("\"{}\" had that key, and has none now", self.called(&o)), true); }
+                        else if let Some(o) = self.keys.clash(i) { self.model.said = (if o.place.is_empty() { format!("In this editor it goes before \"{}\"", self.called(&o.order)) } else { format!("In the {} it still gives \"{}\"", o.place, self.called(&o.order)) }, true); } }
+                    return;
+                }
+                if down && c == "Escape" && ui.holds() { ui.let_go(); self.model.drop_tweak(); self.areas.cancel(); self.model.eye.camera.fov = self.fov; return; }
+                if !down || ui.holds() { return; }
+                if c == "Escape" { self.drag = Drag::None; return; }
+                if self.drag != Drag::None { return; }
+                let place = self.place();
+                if let Some(o) = self.keys.find(place, &c) { let o = o.to_string(); let at = match self.at { Some(id) if place == "Outliner" => id, _ => 0 }; self.order_in(ui, at, &o); }
+            }
+            // Only these go on while their key is held.
+            Event::Repeat(sym, mods) => {
+                let c = chord(sym, mods);
+                if self.model.transform.is_some() { if c == "Backspace" { self.model.transform_key(&c, sym, true); } }
+                else if !ui.holds() && self.drag == Drag::None { match self.keys.find("", &c) { Some("edit.undo") => self.model.order("edit.undo"), Some("edit.redo") => self.model.order("edit.redo"), _ => {} } }
+            }
+            _ => self.view_event(event, ui),
+        }
+    }
+    fn grabs(&self) -> bool { self.model.transform.is_some() }
+    fn command(&mut self, text: &str, ui: &mut Ui) -> Result<String, String> { self.give(ui, text) }
+    fn content(&mut self, _window: &mut Window) {
+        // 24 degrees a second, whatever the monitor's rate; a pause doesn't make it jump.
+        let now = Instant::now();
+        let s = match self.last { Some(t) => now.duration_since(t).as_secs_f32().min(0.1), None => 0.0 };
+        if self.view.is_none() {
+            self.view = View::open();
+            if self.view.is_none() { eprintln!("BeeModel: this GPU can't show the scene"); std::process::exit(1); }
+        }
+        let (mut views, mut spins) = (Vec::new(), false);
+        for a in self.shown.iter().filter(|a| a.kind == 0) {
+            // As the UI rounds its own edges.
+            let r = pixels(BeeModel::inner(a), self.scale);
+            if let Some(e) = self.model.eye_of_mut(a.id) {
+                if e.spin { e.orbit(-60.0 * s, 0.0); spins = true; }
+                views.push((e.camera, [r.x, r.y, r.w, r.h]));
+            }
+        }
+        self.last = if spins { Some(now) } else { None };
+        if let Some(v) = &mut self.view { v.show(self.model.scene(), &views); }
+    }
+    fn busy(&self) -> bool {
+        self.shown.iter().any(|a| a.kind == 0 && match self.model.eye_of(a.id) { Some(e) => e.spin, None => false }) || match &self.view { Some(v) => v.unfinished() || v.left_out != self.told, None => false }
+    }
+    fn done(&self) -> bool { self.quit }
+    /// Closing again while the question is there is an answer too.
+    fn close(&mut self, ui: &mut Ui) -> bool { if self.asked(ui) { return true; } self.leave(ui); self.quit }
+    /// The areas, and which way each view looks.
+    fn layout(&self) -> String {
+        if self.fitted.is_some() { return String::new(); }
+        let mut out = format!("BeeModel layout 1\n{}\n", self.areas.write(EDITORS));
+        let mut all = self.areas.layout(Rect::new(0.0, 0.0, 1.0, 1.0));
+        all.sort_by_key(|a| a.id);
+        for a in all.iter().filter(|a| a.kind == 0) {
+            // While it turns by itself it would be another at every frame.
+            if let Some(e) = self.model.eye_of(a.id) { if !e.spin { out.push_str(&format!("view {} {} {} {} {}\n", a.id, e.camera.yaw, e.camera.pitch, e.camera.flat, e.by_axis)); } }
+        }
+        out
+    }
+    /// The keys that the user changed.
+    fn preferences(&self) -> String { self.keys.write() }
+    fn prefer(&mut self, line: &str) -> bool { self.keys.read(line) }
+    fn restore(&mut self, text: &str) {
+        let mut lines = text.lines();
+        if lines.next() != Some("BeeModel layout 1") { return; }
+        let areas = match lines.next() { Some(l) => match Areas::read(l, EDITORS) { Some(a) => a, None => return }, None => return };
+        self.areas = areas;
+        self.fitted = None;
+        for l in lines {
+            let w: Vec<&str> = l.split(' ').collect();
+            if w.len() != 6 || w[0] != "view" { continue; }
+            let (id, yaw, pitch) = match (w[1].parse::<u32>(), w[2].parse::<f32>(), w[3].parse::<f32>()) { (Ok(i), Ok(y), Ok(p)) => (i, y, p), _ => continue };
+            if !self.areas.has(id) || !(yaw.abs() <= 360.0 && pitch.abs() <= 90.0) { continue; }
+            self.model.focus(id, (800.0, 600.0));
+            let e = &mut self.model.eye;
+            e.camera.yaw = yaw;
+            e.camera.pitch = pitch;
+            e.camera.flat = w[4] == "true";
+            e.by_axis = w[5] == "true";
+        }
+    }
+}
+
+fn pixels(r: Rect, k: f32) -> Rect { let (x, y) = ((r.x * k).round(), (r.y * k).round()); Rect::new(x, y, ((r.x + r.w) * k).round() - x, ((r.y + r.h) * k).round() - y) }
+
+fn main() {
+    // The folder isn't "beemodel": that is the Zig version's, with its preferences and secrets.
+    let mut app = BeeModel::new();
+    std::process::exit(bee_shell::run("BeeModel", "beemodelrt", &mut app) as i32);
+}

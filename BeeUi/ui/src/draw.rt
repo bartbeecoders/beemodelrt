@@ -1,0 +1,85 @@
+//! The list of shapes: 20 floats each, which the GPU takes as they are. The UI thinks in points, and the
+//! GPU in pixels: here the one becomes the other, on whole pixels, so that edges are sharp at any scale.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+    /// Its right and bottom edges are outside, so neighbours never both have a point.
+    pub fn has(&self, x: f32, y: f32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
+    pub fn meet(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let r = (self.x + self.w).min(o.x + o.w);
+        let b = (self.y + self.h).min(o.y + o.h);
+        Rect { x, y, w: (r - x).max(0.0), h: (b - y).max(0.0) }
+    }
+    pub fn inset(&self, by: f32) -> Rect {
+        Rect { x: self.x + by, y: self.y + by, w: (self.w - 2.0 * by).max(0.0), h: (self.h - 2.0 * by).max(0.0) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+impl Color {
+    pub fn hex(rgb: u32) -> Color {
+        let part = |s: u32| (rgb >> s & 255) as f32 / 255.0;
+        Color { r: part(16), g: part(8), b: part(0), a: 1.0 }
+    }
+    pub fn fade(self, a: f32) -> Color { Color { a: self.a * a, ..self } }
+}
+
+/// `data` is drawn first, and `top` over it: menus and tips.
+pub struct Draw { pub data: Vec<f32>, top: Vec<f32>, over: bool, clips: Vec<Rect>, /** Pixels in a point. */ pub scale: f32 }
+
+impl Draw {
+    pub fn new() -> Draw { Draw { data: Vec::new(), top: Vec::new(), over: false, clips: Vec::new(), scale: 1.0 } }
+    pub fn start(&mut self, screen: Rect) { self.data.clear(); self.top.clear(); self.over = false; self.clips.clear(); self.clips.push(screen); }
+    /// What follows is drawn over all the rest, anywhere on the screen, until `under`.
+    pub(crate) fn over(&mut self) { self.over = true; let s = match self.clips.first() { Some(s) => *s, None => return }; self.clips.push(s); }
+    pub(crate) fn under(&mut self) { self.over = false; self.pop_clip(); }
+    pub(crate) fn finish(&mut self) { self.data.append(&mut self.top); }
+    pub fn screen(&self) -> Rect { match self.clips.first() { Some(c) => *c, None => Rect::new(0.0, 0.0, 0.0, 0.0) } }
+    pub fn clip(&self) -> Rect {
+        match self.clips.last() { Some(c) => *c, None => Rect::new(0.0, 0.0, 0.0, 0.0) }
+    }
+    pub fn push_clip(&mut self, r: Rect) { let c = self.clip().meet(&r); self.clips.push(c); }
+    /// The screen's own stays.
+    pub fn pop_clip(&mut self) { if self.clips.len() > 1 { self.clips.pop(); } }
+    pub fn shapes(&self) -> usize { self.data.len() / 20 }
+
+    /// Its edges on whole pixels. A thin one keeps at least one.
+    pub fn pixels(&self, r: Rect) -> Rect {
+        let k = self.scale;
+        let (x, y) = ((r.x * k).round(), (r.y * k).round());
+        let least = |v: f32| if v > 0.0 { 1.0 } else { 0.0 };
+        Rect::new(x, y, (((r.x + r.w) * k).round() - x).max(least(r.w)), (((r.y + r.h) * k).round() - y).max(least(r.h)))
+    }
+    fn push(&mut self, r: Rect, uv: [f32; 4], c: Color, shape: [f32; 4]) {
+        let k = self.clip();
+        if k.w <= 0.0 || k.h <= 0.0 || c.a <= 0.0 { return; }
+        let k = self.pixels(k);
+        let grow = 1.0 + shape[3];
+        let seen = r.x - grow < k.x + k.w && r.y - grow < k.y + k.h && r.x + r.w + grow > k.x && r.y + r.h + grow > k.y;
+        // Not "if outside": a rectangle with a NaN in it is never seen.
+        if !seen { return; }
+        let to = if self.over { &mut self.top } else { &mut self.data };
+        to.extend_from_slice(&[
+            r.x, r.y, r.w, r.h, uv[0], uv[1], uv[2], uv[3], c.r, c.g, c.b, c.a,
+            k.x, k.y, k.x + k.w, k.y + k.h, shape[0], shape[1], shape[2], shape[3],
+        ]);
+    }
+    pub fn rect(&mut self, r: Rect, radius: f32, c: Color) { let k = self.scale; self.push(self.pixels(r), [0.0; 4], c, [radius * k, 0.0, 0.0, 0.0]); }
+    pub fn border(&mut self, r: Rect, radius: f32, width: f32, c: Color) { let k = self.scale; self.push(self.pixels(r), [0.0; 4], c, [radius * k, 0.0, (width * k).max(1.0), 0.0]); }
+    pub fn shadow(&mut self, r: Rect, radius: f32, soft: f32, c: Color) { let k = self.scale; self.push(self.pixels(r), [0.0; 4], c, [radius * k, 0.0, 0.0, soft * k]); }
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, c: Color) {
+        let k = self.scale;
+        let (a, b, width) = ((a.0 * k, a.1 * k), (b.0 * k, b.1 * k), width * k);
+        let (x, y) = (a.0.min(b.0) - width, a.1.min(b.1) - width);
+        let r = Rect::new(x, y, a.0.max(b.0) + width - x, a.1.max(b.1) + width - y);
+        self.push(r, [a.0, a.1, b.0, b.1], c, [width * 0.5, 2.0, 0.0, 0.0]);
+    }
+    /// This one is in pixels already.
+    pub fn glyph(&mut self, r: Rect, uv: [f32; 4], c: Color) { self.push(r, uv, c, [0.0, 1.0, 0.0, 0.0]); }
+}

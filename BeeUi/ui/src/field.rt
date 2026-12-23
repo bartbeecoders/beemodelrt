@@ -1,0 +1,245 @@
+//! Fields to type in: text, and numbers that can be dragged as well.
+use bee_calc::work_out;
+use crate::draw::{Color, Rect};
+use crate::edit::{Did, Typing};
+use crate::ui::{shown, Ui};
+
+/// The pointer moves this far before a press on a number is a drag, and not a click to type.
+const SLACK: f32 = 3.0;
+
+impl Ui {
+    /// A field for one line. `true` when the text changed: at Enter, Tab, or a press elsewhere; Escape
+    /// leaves it as it was. If it is `live`, at each letter. `hint` is shown while it is empty.
+    pub fn field(&mut self, label: &str, value: &mut String, hint: &str, live: bool) -> bool {
+        let r = self.slot(150.0);
+        self.field_in(r, label, value, hint, live)
+    }
+    pub fn field_in(&mut self, r: Rect, label: &str, value: &mut String, hint: &str, live: bool) -> bool {
+        let id = self.id(label);
+        let (hot, held, _) = self.touch(id, r);
+        if hot || held { self.cursor = 2; }
+        if self.wants(id) || (hot && self.input.pressed[0] && !self.is_typing(id)) { self.start_typing(id, value, r); }
+        else if self.is_typing(id) { self.place(id, r, held); }
+        let before = value.clone();
+        if let Some((did, text)) = self.type_in(id) {
+            match did {
+                Did::Drop => { if live { *value = match &self.typing { Some(t) => t.was.clone(), None => String::new() }; } self.typing = None; }
+                Did::Keep | Did::Next | Did::Before => { *value = text; self.leave_field(did); }
+                _ => if live { *value = text; },
+            }
+        }
+        let t = self.theme;
+        self.note("field", label, value.clone(), r);
+        if self.is_typing(id) { self.draw_typing(r, hint); }
+        else {
+            self.draw.rect(r, t.radius, if hot { t.widget } else { t.field });
+            self.draw.border(r, t.radius, 1.0, t.outline.fade(0.6));
+            let at = Rect::new(r.x + 7.0, r.y, r.w - 14.0, r.h);
+            if value.is_empty() { self.text_fit(at, hint, t.dim.fade(0.8)); } else { let v = value.clone(); self.text_fit(at, &v, t.text); }
+        }
+        self.passed_field(id);
+        *value != before
+    }
+
+    /// A number as Blender's: drag it sideways to change it, with Shift for small steps, or click it to
+    /// type a number or a sum.
+    pub fn number(&mut self, label: &str, value: &mut f32, step: f32, low: f32, high: f32) -> bool { self.value(label, value, step, low, high, false) }
+    /// The same, which shows how far it is from `low` to `high`.
+    pub fn slider(&mut self, label: &str, value: &mut f32, low: f32, high: f32) -> bool { self.value(label, value, 0.0, low, high, true) }
+
+    fn value(&mut self, label: &str, value: &mut f32, step: f32, low: f32, high: f32, bar: bool) -> bool {
+        let r = self.slot(150.0);
+        let id = self.id(label);
+        let was_held = self.held == id;
+        let before = *value;
+        let (hot, held, clicked) = self.touch(id, r);
+        let mut typing = self.is_typing(id);
+        // Shortest, so that nothing is lost by opening it and closing it again.
+        if self.wants(id) || (clicked && !self.dragged && !typing) { self.start_typing(id, &format!("{}", *value), r); typing = true; }
+        else if typing { self.place(id, r, held); }
+        else if held {
+            if !was_held { self.grab_value = before; self.dragged = false; }
+            if (self.input.x - self.grab_x).abs() >= SLACK { self.dragged = true; }
+            if self.dragged {
+                let step = if bar { if r.w > 0.0 { (high - low) / r.w } else { 0.0 } } else { step };
+                self.grab_value += (self.input.x - self.grab_x) * if self.input.shift { step * 0.1 } else { step };
+                self.grab_x = self.input.x;
+                // A pointer that is nowhere (NaN) starts the drag again from here.
+                if self.grab_value == self.grab_value { *value = self.grab_value.max(low).min(high); }
+                else { self.grab_value = before; self.grab_x = self.grab_x_or_0(); }
+            }
+        }
+        if typing { if let Some((did, text)) = self.type_in(id) {
+            match did {
+                Did::Drop => self.typing = None,
+                Did::Keep | Did::Next | Did::Before => {
+                    let same = match &self.typing { Some(t) => t.was == text, None => true };
+                    let v = if same { None } else { work_out(&text) };
+                    if let Some(v) = v { *value = (v.max(low as f64).min(high as f64)) as f32 + 0.0; /* never -0 */ }
+                    // At Enter what can't be worked out stays, to be put right.
+                    if v.is_none() && !same && did == Did::Keep && self.input.key == 0xff0d { if let Some(t) = &mut self.typing { t.bad = true; } } else { self.leave_field(did); }
+                }
+                _ => {}
+            }
+        } }
+        typing = self.is_typing(id);
+        if hot || held { self.cursor = if typing { 2 } else { 3 }; }
+        let t = self.theme;
+        // Not "-0.000".
+        let v = if value.abs() < 0.0005 { 0.0 } else { *value };
+        let text = if bar { format!("{:.2}", v) } else { format!("{:.3}", v) };
+        self.note(if bar { "slider" } else { "number" }, label, text.clone(), r);
+        self.passed_field(id);
+        if typing { self.draw_typing(r, ""); return value.to_bits() != before.to_bits(); }
+        let lit = held && self.dragged;
+        self.ground(r, t.radius, if lit && !bar { t.held } else if hot { t.hover } else { t.widget });
+        let mut ink = if lit && !bar { t.bright } else { t.text };
+        if bar {
+            let part = if high > low { ((*value - low) / (high - low)).max(0.0).min(1.0) } else { 0.0 };
+            self.draw.push_clip(Rect::new(r.x, r.y, r.w * part, r.h));
+            self.draw.rect(r, t.radius, t.accent);
+            self.draw.pop_clip();
+            if part > 0.5 { ink = t.bright; }
+        }
+        let wide = self.text_width(&text);
+        self.text_fit(Rect::new(r.x + 8.0, r.y, (r.w - wide - 22.0).max(0.0), r.h), shown(label), ink);
+        self.text_right(Rect::new(r.x, r.y, r.w - 8.0, r.h), &text, if bar && part_over(value, low, high, r.w - wide - 8.0, r.w) { t.bright } else if bar { t.text } else { ink });
+        value.to_bits() != before.to_bits()
+    }
+
+    // ---- who is typed in
+    fn passed_field(&mut self, id: u64) { self.last_field = id; if self.first_field == 0 { self.first_field = id; } }
+    /// In a menu Tab goes round.
+    pub(crate) fn fields_round(&mut self) {
+        let to = if self.hop { self.first_field } else if self.turn { self.last_field } else { 0 };
+        if to != 0 { self.want = Some(to); self.again = true; self.whole = self.first_field != self.last_field; }
+        self.hop = false;
+        self.turn = false;
+    }
+    pub(crate) fn is_typing(&self, id: u64) -> bool { match &self.typing { Some(t) => t.id == id, None => false } }
+    /// The field `label` of the panel or menu that is described now is typed in.
+    pub fn types_in(&self, label: &str) -> bool { self.is_typing(self.id(label)) }
+    /// A key that no field has a use for, as Ctrl S or F3: what is typed should be kept, and the key go on to the app.
+    pub fn passes_on(&self, sym: u32, ctrl: bool) -> bool {
+        if self.typing.is_none() || self.menu.is_some() { return false; }
+        let own = match if sym >= 65 && sym <= 90 { sym + 32 } else { sym } { 0x61 | 0x63 | 0x76 | 0x78 | 0x79 | 0x7a => true, _ => false };
+        (sym >= 0xffbe && sym <= 0xffc9) || (ctrl && sym >= 0x20 && sym < 0x7f && !own)
+    }
+    /// A field has the keys.
+    pub fn types(&self) -> bool { self.typing.is_some() }
+    /// The field `label`, of the panel or menu that is described now, is typed in from when it is next shown.
+    pub fn type_into(&mut self, label: &str) { self.want = Some(self.id(label)); self.again = true; }
+    /// As if Enter had been pressed in the field, or Escape. It takes a pass.
+    pub fn end_typing(&mut self, keep: bool) { if self.typing.is_some() { self.input.key = if keep { crate::input::KEEP } else { 0xff1b }; } }
+    /// A press here ends the typing.
+    pub fn is_outside(&self, x: f32, y: f32) -> bool { self.typing.is_some() && !self.typing_at.has(x, y) }
+    /// Where the caret is, for an input method to put its window.
+    pub fn caret(&self) -> Option<(u64, Rect)> { match &self.typing { Some(t) => Some((t.id, self.caret)), None => None } }
+    fn wants(&mut self, id: u64) -> bool {
+        let yes = self.want == Some(id) || self.hop;
+        if yes { self.want = None; self.hop = false; }
+        yes && !self.is_typing(id)
+    }
+    fn start_typing(&mut self, id: u64, text: &str, r: Rect) {
+        let mut t = Typing::new(id, text);
+        t.before = self.last_field;
+        // The only field of a menu, left with Tab, goes on where it was.
+        if !self.whole { t.from = t.at; }
+        self.whole = true;
+        self.typing = Some(t);
+        self.typing_at = r;
+        self.bring_into_view(r);
+        // Whatever this pass was about, it wasn't typed into this one.
+        self.input.key = 0;
+        self.input.text.clear();
+    }
+    fn leave_field(&mut self, did: Did) {
+        let before = match self.typing.take() { Some(t) => t.before, None => 0 };
+        if did == Did::Next { self.hop = true; self.input.key = 0; }
+        if did == Did::Before && before == 0 && self.layer == 1 { self.turn = true; self.input.key = 0; }
+        if did == Did::Before && before != 0 { self.want = Some(before); self.again = true; self.input.key = 0; }
+    }
+    fn type_in(&mut self, id: u64) -> Option<(Did, String)> {
+        let list = self.layer == 1 && match &self.menu { Some(m) => m.has_items(), None => false };
+        let t = match &mut self.typing { Some(t) if t.id == id => t, _ => return None };
+        t.seen = true;
+        let did = t.take(&self.input, list);
+        match did {
+            Did::Copy => {
+                self.copied = Some(t.chosen().to_string());
+                // Ctrl X takes it away too.
+                if self.input.key == 0x78 || self.input.key == 0x58 { t.put(""); return Some((Did::Changed, t.text.clone())); }
+            }
+            Did::Paste => self.pasting = true,
+            _ => {}
+        }
+        Some((did, t.text.clone()))
+    }
+    /// The caret goes where the pointer pressed, and what is dragged over is selected.
+    fn place(&mut self, id: u64, r: Rect, held: bool) {
+        self.typing_at = r;
+        if !held || !(self.input.x == self.input.x) { return; }
+        let (pressed, twice) = (self.input.pressed[0], self.twice_at(id));
+        let mut t = match self.typing.take() { Some(t) => t, None => return };
+        let x = self.input.x - r.x - 7.0 + t.scroll;
+        let (mut at, mut best) = (0, x.abs());
+        let mut w = 0.0;
+        for (i, c) in t.text.char_indices() {
+            w += self.atlas.advance(self.atlas.glyph(c as u32), self.theme.size);
+            if (x - w).abs() < best { best = (x - w).abs(); at = i + c.len_utf8(); }
+        }
+        if pressed && twice { t.word(at); self.held = 0; } else { t.to(at, !pressed || self.input.shift); }
+        self.typing = Some(t);
+    }
+    fn draw_typing(&mut self, r: Rect, hint: &str) {
+        let mut y = match self.typing.take() { Some(t) => t, None => return };
+        let t = self.theme;
+        self.draw.rect(r, t.radius, t.field);
+        self.draw.border(r, t.radius, 1.0, if y.bad { Color::hex(0xe05a4a) } else { t.accent });
+        let inner = Rect::new(r.x + 5.0, r.y, (r.w - 10.0).max(0.0), r.h);
+        let (a, b) = y.range();
+        let pre = self.text_width(&y.text[..y.at]);
+        let mark = self.text_width(&y.mark);
+        let whole = self.text_width(&y.text) + mark;
+        // Only as far as it must, and never past the end.
+        let (caret, room) = (pre + mark, (inner.w - 5.0).max(1.0));
+        y.scroll = y.scroll.max(caret - room).min(caret).min((whole - room).max(0.0)).max(0.0);
+        let x = inner.x + 2.0 - y.scroll;
+        self.draw.push_clip(inner);
+        if a != b { let (p, q) = (self.text_width(&y.text[..a]), self.text_width(&y.text[..b])); self.draw.rect(Rect::new(x + p, r.y + 2.0, q - p, r.h - 4.0), 2.0, t.accent.fade(0.7)); }
+        let place = |x: f32| Rect::new(x, r.y, 0.0, r.h);
+        if y.text.is_empty() && y.mark.is_empty() { self.text_fit(Rect::new(x + 2.0, r.y, inner.w - 6.0, r.h), hint, t.dim.fade(0.8)); }
+        self.text(place(x), &y.text[..y.at], t.text);
+        if !y.mark.is_empty() { self.text(place(x + pre), &y.mark, t.text); self.draw.rect(Rect::new(x + pre, r.y + r.h - 4.0, mark, 1.0), 0.0, t.text); }
+        self.text(place(x + caret), &y.text[y.at..], t.text);
+        self.caret = Rect::new(x + caret, r.y + 3.0, 1.0, r.h - 6.0);
+        self.draw.rect(self.caret, 0.0, t.text);
+        self.draw.pop_clip();
+        self.typing = Some(y);
+    }
+    pub(crate) fn finish_typing(&mut self) {
+        // One that isn't shown any more is as good as dropped.
+        let gone = match &mut self.typing { Some(t) => { let g = !t.seen; t.seen = false; g } None => false };
+        if gone { self.typing = None; self.again = true; }
+        self.hop = false;
+        self.turn = false;
+        self.last_field = 0;
+        self.first_field = 0;
+    }
+
+    // ---- text from outside
+    pub fn on_text(&mut self, ch: u32) -> bool {
+        if self.typing.is_none() { return false; }
+        if let Some(c) = char::from_u32(ch) { self.input.text.push(c); }
+        true
+    }
+    pub fn on_paste(&mut self, text: &str) { if self.typing.is_some() { self.input.text.push_str(text); } }
+    /// From an input method: what it gives, and what it shows meanwhile.
+    pub fn on_compose(&mut self, given: &str, mark: &str) {
+        if let Some(t) = &mut self.typing { t.mark = mark.to_string(); self.input.text.push_str(given); self.input.composed = true; }
+    }
+    /// The last widget was clicked twice in a row.
+    pub fn twice(&self) -> bool { self.twice_at(self.last.0) }
+    fn twice_at(&self, id: u64) -> bool { self.input.pressed[0] && id != 0 && self.pressed_last == (id, 2) }
+}
+fn part_over(value: &f32, low: f32, high: f32, x: f32, w: f32) -> bool { high > low && (*value - low) / (high - low) * w > x }

@@ -1,0 +1,126 @@
+//! The view of a 3D area: it turns about a point, as Blender's does.
+use crate::math::{Mat4, Vec3};
+
+const NEAREST: f32 = 0.05;
+const FARTHEST: f32 = 1000000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub target: Vec3,
+    pub distance: f32,
+    /// Degrees: about Z, and up from the ground.
+    pub yaw: f32,
+    pub pitch: f32,
+    /// Degrees, from the bottom of the view to its top.
+    pub fov: f32,
+    /// Without perspective.
+    pub flat: bool,
+}
+
+/// From a point of the view into the scene; `dir` is one long.
+#[derive(Clone, Copy, Debug)]
+pub struct Ray { pub from: Vec3, pub dir: Vec3 }
+impl Ray { pub fn at(&self, t: f32) -> Vec3 { self.from.plus(self.dir.times(t)) } }
+
+impl Camera {
+    pub fn new() -> Camera { Camera { target: Vec3::zero(), distance: 9.0, yaw: -58.0, pitch: 26.0, fov: 40.0, flat: false } }
+    /// Right, up, and back (from what is seen to the eye).
+    pub fn axes(&self) -> (Vec3, Vec3, Vec3) {
+        let rad = 0.017453292f32;
+        let (sy, cy) = (self.yaw * rad).sin_cos();
+        let (sp, cp) = (self.pitch * rad).sin_cos();
+        (Vec3::new(-sy, cy, 0.0), Vec3::new(-sp * cy, -sp * sy, cp), Vec3::new(cp * cy, cp * sy, sp))
+    }
+    pub fn eye(&self) -> Vec3 { self.target.plus(self.axes().2.times(self.distance)) }
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+        let (right, up, back) = self.axes();
+        if self.flat {
+            return Mat4::parallel(self.half(), aspect.max(0.01), self.reach()).times(&Mat4::look(self.eye(), right, up, back));
+        }
+        Mat4::perspective(self.fov * 0.017453292, aspect.max(0.01), self.depth_scale()).times(&Mat4::look(self.eye(), right, up, back))
+    }
+    /// Half the height that is seen at the target.
+    fn half(&self) -> f32 { self.distance * (self.fov * 0.5 * 0.017453292).tan() }
+    /// What turns the depth that is drawn back into a distance: the reach if it is flat, or else what is nearest.
+    pub fn depth_scale(&self) -> f32 { if self.flat { self.reach() } else { (self.distance * 0.01).max(0.001) } }
+    fn reach(&self) -> f32 { (self.distance * 20.0).max(1000.0) }
+    /// Under the pixel `x`, `y` of a view of `w` by `h`.
+    pub fn ray(&self, x: f32, y: f32, w: f32, h: f32) -> Ray {
+        let (right, up, back) = self.axes();
+        let k = self.half() * 2.0 / h.max(1.0);
+        let on = self.target.plus(right.times((x - w * 0.5) * k)).plus(up.times((h * 0.5 - y) * k));
+        if self.flat { return Ray { from: on.plus(back.times(self.reach())), dir: back.times(-1.0) }; }
+        let from = self.eye();
+        Ray { from, dir: on.minus(from).unit() }
+    }
+    /// The pixel that shows `p`; `None` if it is behind the eye.
+    pub fn pixel(&self, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
+        let (right, up, back) = self.axes();
+        let d = p.minus(self.eye());
+        let depth = if self.flat { self.distance } else { -d.dot(back) };
+        if !(depth > self.distance * 1.0e-4) { return None; }
+        let k = self.distance / (depth * self.half() * 2.0 / h.max(1.0));
+        Some((w * 0.5 + d.dot(right) * k, h * 0.5 - d.dot(up) * k))
+    }
+    /// The scene's length that a pixel covers at `p`.
+    pub fn pixel_size(&self, p: Vec3, h: f32) -> f32 {
+        let depth = if self.flat { self.distance } else { p.minus(self.eye()).dot(self.axes().2.times(-1.0)).max(self.distance * 0.01) };
+        depth / self.distance * self.half() * 2.0 / h.max(1.0)
+    }
+    /// Shows all of a ball, and leaves the direction.
+    /// `aspect` is the view's width for a height of 1: the smaller of the two has to hold it.
+    pub fn frame(&mut self, middle: Vec3, radius: f32, aspect: f32) {
+        self.target = middle;
+        let half = ((self.fov * 0.5 * 0.017453292).tan() * aspect.max(0.01).min(1.0)).atan();
+        self.distance = (radius.max(0.01) * 1.15 / half.sin()).max(NEAREST).min(FARTHEST);
+    }
+    /// By pixels of a drag.
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw = (self.yaw - dx * 0.4) % 360.0;
+        self.pitch = (self.pitch + dy * 0.4).max(-90.0).min(90.0);
+    }
+    pub fn pan(&mut self, dx: f32, dy: f32, height: f32) {
+        let (right, up, _) = self.axes();
+        let k = 2.0 * self.distance * (self.fov * 0.5 * 0.017453292).tan() / height.max(1.0);
+        self.target = self.target.minus(right.times(dx * k)).plus(up.times(dy * k));
+    }
+    /// Above 0 comes closer.
+    pub fn zoom(&mut self, steps: f32) {
+        self.distance = (self.distance * 0.9f32.powf(steps)).max(NEAREST).min(FARTHEST);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_target_is_in_the_middle() {
+        let mut c = Camera::new();
+        c.orbit(33.0, -21.0);
+        c.pan(50.0, 20.0, 700.0);
+        let p = c.view_projection(1.6).point(c.target);
+        assert!(p.x.abs() < 1.0e-4 && p.y.abs() < 1.0e-4 && p.z > 0.0 && p.z < 1.0);
+    }
+    #[test]
+    fn rays_and_pixels_agree() {
+        for flat in [false, true].iter() {
+            let mut c = Camera::new();
+            c.flat = *flat;
+            let r = c.ray(200.0, 340.0, 900.0, 600.0);
+            let p = r.from.plus(r.dir.times(6.0));
+            let (x, y) = c.pixel(p, 900.0, 600.0).unwrap();
+            assert!((x - 200.0).abs() < 0.1 && (y - 340.0).abs() < 0.1);
+            let q = c.view_projection(1.5).point(p);
+            assert!((q.x - (200.0 / 450.0 - 1.0)).abs() < 1.0e-3 && (q.y - (1.0 - 340.0 / 300.0)).abs() < 1.0e-3);
+            assert!(q.z > 0.0 && q.z < 1.0);
+        }
+    }
+    #[test]
+    fn zoom_has_limits() {
+        let mut c = Camera::new();
+        c.zoom(1.0e6);
+        assert!(c.distance >= NEAREST);
+        c.zoom(-1.0e6);
+        assert!(c.distance <= FARTHEST);
+    }
+}

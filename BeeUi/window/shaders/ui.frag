@@ -1,0 +1,23 @@
+#version 460
+layout(location=0) in vec2 uv; layout(location=1) in vec2 local; layout(location=2) flat in vec4 color;
+layout(location=3) flat in vec4 clip; layout(location=4) flat in vec4 shape; layout(location=5) flat in vec2 half_size; layout(location=6) flat in vec4 ends;
+layout(set=0, binding=0) uniform sampler2D atlas;
+layout(location=0) out vec4 o;
+void main() {
+    vec2 at = gl_FragCoord.xy;
+    if (at.x < clip.x || at.y < clip.y || at.x > clip.z || at.y > clip.w) discard;
+    float a;
+    if (shape.y == 1.0) a = texture(atlas, uv).r;
+    else if (shape.y == 2.0) { // from ends.xy to ends.zw, 2 * radius wide
+        vec2 d = ends.zw - ends.xy, p = uv - ends.xy;
+        a = clamp(shape.x + 0.5 - length(p - d * clamp(dot(p, d) / max(dot(d, d), 1e-6), 0.0, 1.0)), 0.0, 1.0);
+    }
+    else {
+        float r = min(shape.x, min(half_size.x, half_size.y));
+        vec2 q = abs(local) - half_size + r;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        a = clamp(0.5 - d / (1.0 + shape.w), 0.0, 1.0);
+        if (shape.z > 0.0) a *= clamp(d + shape.z + 0.5, 0.0, 1.0);
+    }
+    o = vec4(color.rgb, color.a * a);
+}

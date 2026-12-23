@@ -1,0 +1,287 @@
+//! Meshes of polygons: points, and faces as runs of corners.
+use crate::math::Vec3;
+use std::sync::Arc;
+
+/// Its points and its faces are shared with copies and with the history, each until it is changed:
+/// moving a point leaves the faces where they are.
+#[derive(Clone, Debug)]
+pub struct Mesh {
+    pub(crate) points: Arc<Vec<Vec3>>,
+    pub(crate) faces: Arc<Faces>,
+    /// The same only for meshes that are the same. 0 until a scene has it.
+    pub(crate) stamp: u64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Faces {
+    /// Face `f` has the corners from `starts[f]` to `starts[f + 1]`.
+    pub starts: Vec<u32>,
+    pub corners: Vec<u32>,
+}
+impl PartialEq for Mesh {
+    fn eq(&self, o: &Mesh) -> bool {
+        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces)
+    }
+}
+
+/// A mesh while it is made.
+struct Build { points: Vec<Vec3>, starts: Vec<u32>, corners: Vec<u32> }
+impl Build {
+    fn new() -> Build { Build { points: Vec::new(), starts: vec![0], corners: Vec::new() } }
+    fn add_face(&mut self, corners: &[u32]) {
+        self.corners.extend_from_slice(corners);
+        self.starts.push(self.corners.len() as u32);
+    }
+    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), stamp: 0 } }
+}
+
+/// A normal's parts take 10 bits each, which is finer than 8 bits of colour can show.
+fn vertex(out: &mut Vec<u32>, p: Vec3, n: Vec3) {
+    let part = |v: f32| ((v * 511.0).round() as i32 & 1023) as u32;
+    out.push(p.x.to_bits()); out.push(p.y.to_bits()); out.push(p.z.to_bits());
+    out.push(part(n.x) | part(n.y) << 10 | part(n.z) << 20);
+}
+
+impl Mesh {
+    pub fn empty() -> Mesh { Build::new().done() }
+    pub fn stamp(&self) -> u64 { self.stamp }
+    pub fn points(&self) -> &[Vec3] { &self.points }
+    pub fn faces(&self) -> &Faces { &self.faces }
+    /// To change them. It isn't the mesh that it was, so its stamp goes.
+    pub fn points_mut(&mut self) -> &mut Vec<Vec3> { self.stamp = 0; Arc::make_mut(&mut self.points) }
+    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; Arc::make_mut(&mut self.faces) }
+    pub fn count(&self) -> usize { self.faces.starts.len().saturating_sub(1) }
+    pub fn face(&self, f: usize) -> &[u32] { &self.faces.corners[self.faces.starts[f] as usize..self.faces.starts[f + 1] as usize] }
+
+    /// `size` across, about the origin.
+    pub fn cube(size: f32) -> Mesh {
+        let mut m = Build::new();
+        let h = size * 0.5;
+        for i in 0..8u32 {
+            let pick = |bit: u32| if i >> bit & 1 == 1 { h } else { -h };
+            m.points.push(Vec3::new(pick(0), pick(1), pick(2)));
+        }
+        for f in [[0u32, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]].iter() { m.add_face(f); }
+        m.done()
+    }
+    pub fn uv_sphere(radius: f32, around: u32, rings: u32) -> Mesh {
+        let mut m = Build::new();
+        let (n, k) = (around.max(3), rings.max(2));
+        let pi = 3.1415927f32;
+        m.points.push(Vec3::new(0.0, 0.0, radius));
+        for r in 1..k {
+            let (s, c) = (pi * r as f32 / k as f32).sin_cos();
+            for a in 0..n {
+                let (sa, ca) = (2.0 * pi * a as f32 / n as f32).sin_cos();
+                m.points.push(Vec3::new(radius * s * ca, radius * s * sa, radius * c));
+            }
+        }
+        m.points.push(Vec3::new(0.0, 0.0, -radius));
+        let last = m.points.len() as u32 - 1;
+        let at = |r: u32, a: u32| 1 + (r - 1) * n + a % n;
+        for a in 0..n {
+            m.add_face(&[0, at(1, a), at(1, a + 1)]);
+            for r in 1..k - 1 { m.add_face(&[at(r, a), at(r + 1, a), at(r + 1, a + 1), at(r, a + 1)]); }
+            m.add_face(&[last, at(k - 1, a + 1), at(k - 1, a)]);
+        }
+        m.done()
+    }
+    pub fn torus(major: f32, minor: f32, around: u32, across: u32) -> Mesh {
+        let mut m = Build::new();
+        let (n, k) = (around.max(3), across.max(3));
+        let pi = 3.1415927f32;
+        for a in 0..n {
+            let (sa, ca) = (2.0 * pi * a as f32 / n as f32).sin_cos();
+            for b in 0..k {
+                let (sb, cb) = (2.0 * pi * b as f32 / k as f32).sin_cos();
+                let r = major + minor * cb;
+                m.points.push(Vec3::new(r * ca, r * sa, minor * sb));
+            }
+        }
+        for a in 0..n {
+            for b in 0..k {
+                let (a1, b1) = ((a + 1) % n, (b + 1) % k);
+                m.add_face(&[a * k + b, a1 * k + b, a1 * k + b1, a * k + b1]);
+            }
+        }
+        m.done()
+    }
+
+    /// The middle of its box, and how far the farthest point is from there.
+    pub fn bounds(&self) -> (Vec3, f32) {
+        if self.points.is_empty() { return (Vec3::zero(), 0.0); }
+        let (mut a, mut b) = (self.points[0], self.points[0]);
+        for p in self.points.iter() {
+            a = Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z));
+            b = Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z));
+        }
+        let c = a.plus(b).times(0.5);
+        let mut r = 0.0f32;
+        for p in self.points.iter() { r = r.max(p.minus(c).length()); }
+        (c, r)
+    }
+
+    /// Newell's normal, one long: right for faces that aren't quite flat.
+    pub fn normal(&self, f: usize) -> Vec3 {
+        let c = self.face(f);
+        let mut n = Vec3::zero();
+        for i in 0..c.len() {
+            let a = self.points[c[i] as usize];
+            let b = self.points[c[(i + 1) % c.len()] as usize];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        n.unit()
+    }
+
+    /// What the GPU draws: vertices of 4 words (position, normal), and triangles. Smooth vertices are
+    /// the mesh's points, and flat ones its corners, in the same order.
+    pub fn triangles(&self, smooth: bool) -> (Vec<u32>, Vec<u32>) {
+        let count = if smooth { self.points.len() } else { self.faces.corners.len() };
+        let mut v: Vec<u32> = Vec::with_capacity(count * 4);
+        let mut t: Vec<u32> = Vec::with_capacity(self.faces.corners.len() * 3);
+        if smooth {
+            let mut sum = vec![Vec3::zero(); self.points.len()];
+            for f in 0..self.count() {
+                let n = self.normal(f);
+                for c in self.face(f).iter() { sum[*c as usize] = sum[*c as usize].plus(n); }
+            }
+            for i in 0..self.points.len() { vertex(&mut v, self.points[i], sum[i].unit()); }
+        } else {
+            for f in 0..self.count() {
+                let n = self.normal(f);
+                for i in self.face(f).iter() { vertex(&mut v, self.points[*i as usize], n); }
+            }
+        }
+        let mut at = 0u32;
+        for f in 0..self.count() {
+            let c = self.face(f);
+            let n = c.len() as u32;
+            for i in 2..n {
+                if smooth { t.push(c[0]); t.push(c[i as usize - 1]); t.push(c[i as usize]); }
+                else { t.push(at); t.push(at + i - 1); t.push(at + i); }
+            }
+            at += n;
+        }
+        (v, t)
+    }
+    /// After `points` moved: the runs of vertices that differ in what `triangles` gives, each with its
+    /// first. It looks through the corners, so it needs no list of which faces meet where.
+    pub fn moved(&self, points: &[u32], smooth: bool) -> Vec<(u32, Vec<u32>)> {
+        let mut out = Vec::new();
+        let near = self.faces_at(points);
+        if !smooth {
+            for f in near.iter() {
+                let n = self.normal(*f);
+                let mut v = Vec::new();
+                for i in self.face(*f).iter() { vertex(&mut v, self.points[*i as usize], n); }
+                out.push((self.faces.starts[*f], v));
+            }
+            return out;
+        }
+        let mut turned: Vec<u32> = Vec::new();
+        for f in near.iter() { turned.extend_from_slice(self.face(*f)); }
+        turned.sort();
+        turned.dedup();
+        let mut sum = vec![Vec3::zero(); turned.len()];
+        for f in self.faces_at(&turned).iter() {
+            let n = self.normal(*f);
+            for c in self.face(*f).iter() { if let Ok(k) = turned.binary_search(c) { sum[k] = sum[k].plus(n); } }
+        }
+        for k in 0..turned.len() {
+            let mut v = Vec::new();
+            vertex(&mut v, self.points[turned[k] as usize], sum[k].unit());
+            out.push((turned[k], v));
+        }
+        out
+    }
+    fn faces_at(&self, points: &[u32]) -> Vec<usize> {
+        let mut is = vec![false; self.points.len()];
+        for p in points.iter() { if (*p as usize) < is.len() { is[*p as usize] = true; } }
+        let mut out = Vec::new();
+        for f in 0..self.count() { if self.face(f).iter().any(|c| is[*c as usize]) { out.push(f); } }
+        out
+    }
+    /// What it takes that `o`, if there is one, doesn't share.
+    pub fn bytes(&self, o: Option<&Mesh>) -> usize {
+        let (p, f) = match o { Some(o) => (Arc::ptr_eq(&self.points, &o.points), Arc::ptr_eq(&self.faces, &o.faces)), None => (false, false) };
+        (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
+    }
+
+    /// Every edge is between two faces that run along it in opposite directions.
+    pub fn is_closed(&self) -> bool {
+        let mut e: Vec<(u32, u32, i32)> = Vec::with_capacity(self.faces.corners.len());
+        for f in 0..self.count() {
+            let c = self.face(f);
+            for i in 0..c.len() {
+                let (a, b) = (c[i], c[(i + 1) % c.len()]);
+                if a < b { e.push((a, b, 1)); } else { e.push((b, a, -1)); }
+            }
+        }
+        e.sort();
+        if e.len() % 2 != 0 { return false; }
+        let mut i = 0;
+        while i < e.len() {
+            let (p, q) = (e[i], e[i + 1]);
+            if p.0 != q.0 || p.1 != q.1 || p.2 == q.2 { return false; }
+            if i + 2 < e.len() && e[i + 2].0 == p.0 && e[i + 2].1 == p.1 { return false; }
+            i += 2;
+        }
+        true
+    }
+    pub fn volume(&self) -> f32 {
+        let mut v = 0.0;
+        for f in 0..self.count() {
+            let c = self.face(f);
+            for i in 2..c.len() {
+                v += self.points[c[0] as usize].dot(self.points[c[i - 1] as usize].cross(self.points[c[i] as usize])) / 6.0;
+            }
+        }
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_cube_is_right() {
+        let m = Mesh::cube(2.0);
+        assert!(m.is_closed());
+        assert!((m.volume() - 8.0).abs() < 1.0e-5);
+        assert!(m.normal(1).z > 0.99);
+        assert_eq!(m.triangles(false).1.len(), 36);
+    }
+    #[test]
+    fn a_sphere_is_right() {
+        let m = Mesh::uv_sphere(1.0, 64, 32);
+        assert!(m.is_closed());
+        assert!((m.volume() - 4.18879).abs() < 0.03);
+    }
+    #[test]
+    fn a_torus_is_right() {
+        let m = Mesh::torus(1.0, 0.25, 96, 48);
+        assert!(m.is_closed());
+        assert!((m.volume() - 1.2337).abs() < 0.01);
+    }
+    #[test]
+    fn a_moved_point_changes_what_it_should() {
+        for smooth in [false, true].iter() {
+            let mut m = Mesh::torus(1.0, 0.3, 12, 8);
+            let (mut v, _) = m.triangles(*smooth);
+            let p = Arc::make_mut(&mut m.points);
+            p[17] = Vec3::new(0.4, 0.5, 0.6);
+            p[40] = Vec3::new(-0.4, 0.5, 0.6);
+            for (first, part) in m.moved(&[17, 40], *smooth).iter() {
+                for i in 0..part.len() { v[*first as usize * 4 + i] = part[i]; }
+            }
+            assert!(v == m.triangles(*smooth).0);
+        }
+    }
+    #[test]
+    fn a_missing_face_is_open() {
+        let mut m = Mesh::cube(1.0);
+        Arc::make_mut(&mut m.faces).starts.pop();
+        assert!(!m.is_closed());
+    }
+}

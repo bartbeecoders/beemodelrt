@@ -1,0 +1,232 @@
+//! Menus, which open under a button or at the pointer, and tips.
+use crate::draw::{Color, Rect};
+use crate::ui::{hash, shown, Ui};
+
+pub(crate) struct Menu {
+    id: u64,
+    /// Its button; or, if it has none, a point.
+    from: Rect,
+    /// As wide and high as its items were in the last pass.
+    w: f32,
+    h: f32,
+    /// What it covers now.
+    rect: Rect,
+    /// How far it is scrolled, if it is higher than the screen.
+    scroll: f32,
+    /// Where the pointer was in the last pass: one that rests leaves the arrow keys alone.
+    pointer: (f32, f32),
+    moved: bool,
+    /// The item that the arrow keys are on, and how many there are.
+    at: Option<usize>,
+    count: usize,
+    /// As many as it had in the last pass.
+    had: usize,
+    /// Its owner described it in this pass.
+    shown: bool,
+    /// It hasn't been through a whole pass: the press that opened it doesn't close it.
+    young: bool,
+    /// It stays where it is, and scrolls rather than move up.
+    fixed: bool,
+}
+
+const UP: u32 = 0xff52;
+const DOWN: u32 = 0xff54;
+const ENTER: u32 = 0xff0d;
+const ESCAPE: u32 = 0xff1b;
+
+impl Menu {
+    pub(crate) fn has_items(&self) -> bool { self.count > 0 || self.had > 0 }
+    pub(crate) fn rect(&self) -> Rect { self.rect }
+    pub(crate) fn scroll_by(&mut self, k: f32) { self.scroll += k; }
+}
+
+impl Ui {
+    /// A button that opens a menu. If it is `true`, give the items, then `end_menu`.
+    pub fn menu(&mut self, label: &str) -> bool {
+        let wide = self.text_width(shown(label)) + 14.0;
+        self.opener(label, shown(label), wide, false)
+    }
+    /// A menu whose button shows what was chosen in it.
+    pub fn chooser(&mut self, label: &str, value: &str) -> bool {
+        let wide = self.text_width(value) + 34.0;
+        self.opener(label, value, wide, true)
+    }
+    fn opener(&mut self, label: &str, text: &str, wide: f32, framed: bool) -> bool {
+        let r = self.slot(wide);
+        let id = self.id(label);
+        self.touch(id, r);
+        let over = self.is_over(r);
+        let mine = self.is_menu(id);
+        let other = self.menu.is_some() && !mine;
+        // A menu of a button gives way to its neighbour's when the pointer gets there; one at a point doesn't.
+        let from_button = match &self.menu { Some(m) => m.from.w > 0.0 && !m.rect.has(self.input.x, self.input.y), None => false };
+        if over && self.input.pressed[0] { if mine { self.menu = None; } else { self.open(id, r); } }
+        else if over && other && from_button { self.open(id, r); }
+        let t = self.theme;
+        let lit = self.is_menu(id);
+        let hot = over && self.menu.is_none();
+        self.note("menu", label, if framed { text.to_string() } else if lit { "open".to_string() } else { String::new() }, r);
+        if lit { self.draw.rect(r, t.radius, t.accent); } else if framed { self.ground(r, t.radius, if hot { t.hover } else { t.widget }); } else if hot { self.draw.rect(r, t.radius, t.widget); }
+        if framed {
+            self.text_fit(Rect::new(r.x + 9.0, r.y, r.w - 28.0, r.h), text, if lit { t.bright } else { t.text });
+            let (x, y) = (r.x + r.w - 12.0, r.y + r.h * 0.5);
+            self.draw.line((x - 3.5, y - 1.5), (x, y + 2.0), 1.5, t.dim);
+            self.draw.line((x, y + 2.0), (x + 3.5, y - 1.5), 1.5, t.dim);
+        } else { self.text_middle(r, text, if lit { t.bright } else { t.text }); }
+        self.start_menu(id)
+    }
+    /// Opens the menu `name` at the pointer. `popup` describes it.
+    pub fn open_popup(&mut self, name: &str) { let (x, y) = (self.input.x, self.input.y); self.open(hash(1, name), Rect::new(x - 8.0, y - 8.0, 0.0, 0.0)); }
+    /// The menu that `open_popup` opens. If it is `true`, give the items, then `end_menu`.
+    pub fn popup(&mut self, name: &str) -> bool { self.start_menu(hash(1, name)) }
+    /// Opens the menu `name` in the middle of the window, near its top.
+    pub fn open_dialog(&mut self, name: &str, wide: f32) { let s = self.draw.screen(); self.open(hash(1, name), Rect::new(s.x + (s.w - wide) * 0.5, s.y + s.h * 0.12, 0.0, 0.0)); if let Some(m) = &mut self.menu { m.fixed = true; m.w = wide; } }
+    /// The arrow keys, and Enter, are on its first item.
+    pub fn first_item(&mut self) { if let Some(m) = &mut self.menu { m.at = Some(0); m.scroll = 0.0; } }
+    pub fn has_popup(&self, name: &str) -> bool { self.is_menu(hash(1, name)) }
+    pub fn has_menu(&self) -> bool { self.menu.is_some() }
+
+    fn is_menu(&self, id: u64) -> bool { match &self.menu { Some(m) => m.id == id, None => false } }
+    fn open(&mut self, id: u64, from: Rect) {
+        self.menu = Some(Menu { id, from, w: 0.0, h: 0.0, rect: Rect::new(0.0, 0.0, 0.0, 0.0), scroll: 0.0, pointer: (0.0, 0.0), moved: false, at: None, count: 0, had: 0, shown: false, young: true, fixed: false });
+        self.held = 0;
+        self.again = true;
+    }
+    pub(crate) fn begin_menu(&mut self) {
+        let key = self.input.key;
+        if key == ESCAPE { self.menu = None; }
+        let here = (self.input.x, self.input.y);
+        if let Some(m) = &mut self.menu {
+            m.shown = false;
+            m.moved = m.pointer != here;
+            m.pointer = here;
+            let n = m.count;
+            if n > 0 && key == DOWN { m.at = Some(match m.at { Some(i) => (i + 1) % n, None => 0 }); }
+            if n > 0 && key == UP { m.at = Some(match m.at { Some(i) if i > 0 => i - 1, _ => n - 1 }); }
+        }
+    }
+    fn start_menu(&mut self, id: u64) -> bool {
+        // Menus don't open in menus yet.
+        if self.layer != 0 || !self.is_menu(id) { return false; }
+        let (s, t) = (self.draw.screen(), self.theme);
+        let (rect, scroll) = match &mut self.menu {
+            Some(m) => {
+                m.shown = true;
+                m.had = m.count;
+                m.count = 0;
+                // Under its button if it fits there, or else over it.
+                let h = m.h.min(if m.fixed { (s.y + s.h - m.from.y - 8.0).max(60.0).min(s.h) } else { s.h });
+                let y = if m.from.y + m.from.h + h <= s.y + s.h { (m.from.y + m.from.h).max(s.y) } else { (m.from.y - h).max(s.y).min(s.y + s.h - h) };
+                m.rect = Rect::new(m.from.x.min(s.x + s.w - m.w).max(s.x), y, m.w, h);
+                (m.rect, m.scroll)
+            }
+            None => return false,
+        };
+        self.layer = 1;
+        self.last_field = 0;
+        self.first_field = 0;
+        self.draw.over();
+        self.draw.shadow(Rect::new(rect.x, rect.y + 3.0, rect.w, rect.h), 6.0, 10.0, Color::hex(0).fade(0.5));
+        self.draw.rect(rect, 5.0, t.outline);
+        self.draw.rect(rect.inset(1.0), 4.0, t.menu);
+        self.draw.push_clip(rect);
+        let r = rect.inset(5.0);
+        self.column(id, Rect::new(r.x, r.y - scroll, r.w, r.h));
+        true
+    }
+    /// A line of the menu, with its key on the right. `true` if it is chosen, which closes the menu.
+    pub fn item(&mut self, label: &str, hint: &str) -> bool { self.item_if(label, hint, true, false) }
+    /// One that can be out of use, or have a mark before it.
+    pub fn item_if(&mut self, label: &str, hint: &str, on: bool, marked: bool) -> bool {
+        let r = self.row(self.theme.row);
+        let id = self.id(label);
+        let (hot, _, _) = self.touch(id, r);
+        let need = self.text_width(shown(label)) + self.text_width(hint) + if hint.is_empty() { 44.0 } else { 68.0 };
+        let (enter, walks) = (self.input.key == ENTER, self.input.key == UP || self.input.key == DOWN);
+        let mut again = false;
+        let mut lit = false;
+        if let Some(m) = &mut self.menu {
+            let i = m.count;
+            m.count += 1;
+            m.w = m.w.max(need);
+            if hot && (m.moved || m.at.is_none()) { m.at = Some(i); }
+            lit = m.at == Some(i);
+            if lit && walks {
+                // The keys go to it, wherever it is.
+                let by = if r.y < m.rect.y + 5.0 { r.y - m.rect.y - 5.0 } else { (r.y + r.h + 5.0 - m.rect.y - m.rect.h).max(0.0) };
+                if by != 0.0 { m.scroll += by; again = true; }
+            }
+        }
+        if again { self.again = true; }
+        let t = self.theme;
+        self.note("item", label, if on { hint.to_string() } else { "off".to_string() }, r);
+        if lit && on { self.draw.rect(r, t.radius, t.accent); }
+        if marked { self.draw.rect(Rect::new(r.x + 6.0, r.y + r.h * 0.5 - 2.5, 5.0, 5.0), 2.5, t.text); }
+        self.text(Rect::new(r.x + 18.0, r.y, r.w, r.h), shown(label), if on && lit { t.bright } else if on { t.text } else { t.dim.fade(0.6) });
+        self.text_right(Rect::new(r.x, r.y, r.w - 8.0, r.h), hint, if lit && on { t.bright.fade(0.8) } else { t.dim });
+        let chosen = on && ((hot && self.input.released[0]) || (lit && enter));
+        if chosen { self.menu = None; self.again = true; }
+        chosen
+    }
+    /// A line between items, or a heading over them.
+    pub fn group(&mut self, label: &str) {
+        let r = self.row(if label.is_empty() { 5.0 } else { self.theme.row });
+        let need = self.text_width(label) + 26.0;
+        if let Some(m) = &mut self.menu { m.w = m.w.max(need); }
+        if label.is_empty() { self.draw.rect(Rect::new(r.x, r.y + 2.0, r.w, 1.0), 0.0, self.theme.header); }
+        else { self.text(Rect::new(r.x + 6.0, r.y, r.w, r.h), label, self.theme.dim); }
+    }
+    pub fn end_menu(&mut self) {
+        if self.layer != 1 { return; }
+        self.fields_round();
+        if let Some(c) = self.columns.pop() {
+            if let Some(m) = &mut self.menu {
+                let h = c.y - c.rect.y + 7.0;
+                let to = if self.input.scroll == self.input.scroll { m.scroll + self.input.scroll * 3.0 } else { m.scroll };
+                let to = to.min(m.h - m.rect.h).max(0.0);
+                if h != m.h || m.w != m.rect.w || to != m.scroll { self.again = true; }
+                m.h = h;
+                m.scroll = to;
+            }
+        }
+        self.draw.pop_clip();
+        self.draw.under();
+        self.layer = 0;
+    }
+    pub(crate) fn finish_menu(&mut self) {
+        let pressed = self.input.pressed[0] || self.input.pressed[1] || self.input.pressed[2];
+        let (x, y) = (self.input.x, self.input.y);
+        let mut close = false;
+        if let Some(m) = &mut self.menu {
+            // One that opened after its owner's turn is described in the next pass.
+            if m.young { m.young = false; if !m.shown { self.again = true; } }
+            else { close = !m.shown || (pressed && !m.rect.has(x, y) && !m.from.has(x, y)); }
+        }
+        if close { self.menu = None; self.again = true; }
+    }
+
+    /// What the last widget is for: shown when the pointer has rested on it for a while.
+    pub fn tip(&mut self, text: &str) {
+        let (id, r) = self.last;
+        if id == 0 || self.hovered != id || self.held != 0 || (self.menu.is_some() && self.layer == 0) || text.is_empty() { return; }
+        let since = if self.rest.0 == id { self.now - self.rest.1 } else { 0.0 };
+        if since < 0.6 { self.wake_in((0.61 - since) as f32); return; }
+        self.tipping = Some((r, self.layer == 1, text.to_string()));
+    }
+    /// Over all the rest.
+    pub(crate) fn show_tip(&mut self) {
+        let (r, beside, text) = match self.tipping.take() { Some(t) => t, None => return };
+        let (s, t) = (self.draw.screen(), self.theme);
+        let w = (self.text_width(&text) + 16.0).min(s.w);
+        // Beside a menu, so that its other lines stay in view.
+        let (x, y) = if beside { (if r.x + r.w + 12.0 + w <= s.x + s.w { r.x + r.w + 12.0 } else { r.x - 12.0 - w }, r.y - 2.0) } else { (r.x, if r.y + r.h + 30.0 < s.y + s.h { r.y + r.h + 6.0 } else { r.y - 30.0 }) };
+        let b = Rect::new(x.min(s.x + s.w - w).max(s.x), y, w, 24.0);
+        self.draw.over();
+        self.draw.rect(b, 5.0, t.outline);
+        self.draw.rect(b.inset(1.0), 4.0, t.menu);
+        self.text_fit(Rect::new(b.x + 8.0, b.y, b.w - 16.0, b.h), &text, t.text);
+        self.draw.under();
+    }
+    /// Show the UI again within so many seconds.
+    pub fn wake_in(&mut self, s: f32) { self.wake = Some(match self.wake { Some(w) => w.min(s), None => s }); }
+}

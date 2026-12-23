@@ -1,0 +1,181 @@
+//! Text while it is typed: the caret, what is selected, and what each key does. It draws nothing.
+use crate::input::{Input, KEEP};
+
+/// What a key led to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Did { Nothing, Changed, Keep, Drop, Next, Before, Copy, Paste }
+
+pub(crate) struct Typing {
+    pub id: u64,
+    pub text: String,
+    /// The caret, and the other end of what is selected: bytes, always between two characters.
+    pub at: usize,
+    pub from: usize,
+    /// What an input method shows but hasn't given yet.
+    pub mark: String,
+    /// From before it was typed in.
+    pub was: String,
+    /// What it holds can't be used.
+    pub bad: bool,
+    /// How far the text is moved to the left, to keep the caret in view.
+    pub scroll: f32,
+    /// It was shown in this pass.
+    pub seen: bool,
+    /// The one before it, for Shift Tab.
+    pub before: u64,
+    past: Vec<(String, usize, usize)>,
+    future: Vec<(String, usize, usize)>,
+    /// The last change was one letter more: the next one joins it.
+    run: bool,
+}
+
+/// Marks that belong to the letter before them.
+fn joins(c: char) -> bool { let c = c as u32; (c >= 0x300 && c < 0x370) || (c >= 0x1ab0 && c < 0x1b00) || (c >= 0x20d0 && c < 0x2100) || (c >= 0xfe00 && c < 0xfe10) || c == 0x200d || (c >= 0x3099 && c < 0x309b) }
+fn letter(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+/// More than this isn't taken.
+const LONGEST: usize = 10000;
+
+impl Typing {
+    pub fn new(id: u64, text: &str) -> Typing {
+        Typing { id, text: text.to_string(), at: text.len(), from: 0, mark: String::new(), was: text.to_string(), bad: false, scroll: 0.0, seen: true, before: 0, past: Vec::new(), future: Vec::new(), run: false }
+    }
+    pub fn range(&self) -> (usize, usize) { (self.at.min(self.from), self.at.max(self.from)) }
+    pub fn chosen(&self) -> &str { let (a, b) = self.range(); &self.text[a..b] }
+    fn left(&self, at: usize) -> usize {
+        let mut to = at;
+        for (i, c) in self.text[..at].char_indices().rev() { to = i; if !joins(c) { break; } }
+        to
+    }
+    fn right(&self, at: usize) -> usize {
+        for (i, c) in self.text[at..].char_indices().skip(1) { if !joins(c) { return at + i; } }
+        self.text.len()
+    }
+    /// To the start of the word before.
+    fn word_left(&self, at: usize) -> usize {
+        let (mut to, mut inside) = (at, false);
+        for (i, c) in self.text[..at].char_indices().rev() { if letter(c) || joins(c) { inside = true; } else if inside { return to; } to = i; }
+        if to == at { at } else { 0 }
+    }
+    /// To the end of the word after.
+    fn word_right(&self, at: usize) -> usize {
+        let mut inside = false;
+        for (i, c) in self.text[at..].char_indices() { if letter(c) || joins(c) { inside = true; } else if inside { return at + i; } }
+        self.text.len()
+    }
+    pub fn to(&mut self, at: usize, extend: bool) { self.at = at; if !extend { self.from = at; } self.run = false; }
+    pub fn all(&mut self) { self.from = 0; self.at = self.text.len(); self.run = false; }
+    /// The word that `at` is in.
+    pub fn word(&mut self, at: usize) {
+        let (mut a, mut b) = (at, at);
+        for (i, c) in self.text[..at].char_indices().rev() { if !letter(c) && !joins(c) { break; } a = i; }
+        for (i, c) in self.text[at..].char_indices() { if !letter(c) && !joins(c) { break; } b = at + i + c.len_utf8(); }
+        self.from = a;
+        self.at = b;
+        self.run = false;
+    }
+    /// In place of what is selected.
+    pub fn put(&mut self, new: &str) -> Did {
+        let new: String = new.chars().filter(|c| !c.is_control()).collect();
+        let (a, b) = self.range();
+        if new.is_empty() && a == b { return Did::Nothing; }
+        if self.text.len() - (b - a) + new.len() > LONGEST { return Did::Nothing; }
+        let one = a == b && new.chars().count() == 1 && new.as_str() != " ";
+        if !(one && self.run) { self.past.push((self.text.clone(), self.at, self.from)); if self.past.len() > 200 { self.past.remove(0); } }
+        self.future.clear();
+        self.text.replace_range(a..b, &new);
+        self.to(a + new.len(), false);
+        self.run = one;
+        self.bad = false;
+        Did::Changed
+    }
+    fn undo(&mut self, back: bool) -> Did {
+        let old = match if back { self.past.pop() } else { self.future.pop() } { Some(o) => o, None => return Did::Nothing };
+        let now = (std::mem::replace(&mut self.text, old.0), self.at, self.from);
+        if back { self.future.push(now); } else { self.past.push(now); }
+        self.at = old.1;
+        self.from = old.2;
+        self.run = false;
+        self.bad = false;
+        Did::Changed
+    }
+    /// Everything that came since the last pass. `list`: Up, Down, Enter and Escape belong to the menu around it.
+    pub fn take(&mut self, i: &Input, list: bool) -> Did {
+        let mut did = Did::Nothing;
+        if !i.text.is_empty() { did = self.put(&i.text); }
+        let (a, b) = self.range();
+        // A letter gives the same with Shift or Caps Lock.
+        let key = if i.key >= 65 && i.key <= 90 { i.key + 32 } else { i.key };
+        match key {
+            0 => {}
+            KEEP => return Did::Keep,
+            0xff0d | 0xff1b if list => {}
+            0xff0d => return Did::Keep,
+            0xff1b => return Did::Drop,
+            0xff09 => return if i.shift { Did::Before } else { Did::Next },
+            0xfe20 => return Did::Before,
+            0xff51 => { let to = if a != b && !i.shift { a } else if i.ctrl { self.word_left(self.at) } else { self.left(self.at) }; self.to(to, i.shift); }
+            0xff53 => { let to = if a != b && !i.shift { b } else if i.ctrl { self.word_right(self.at) } else { self.right(self.at) }; self.to(to, i.shift); }
+            0xff50 => self.to(0, i.shift),
+            0xff57 => { let n = self.text.len(); self.to(n, i.shift); }
+            0xff08 | 0xffff => {
+                if a == b { self.from = match (key == 0xff08, i.ctrl) { (true, true) => self.word_left(self.at), (true, false) => self.left(self.at), (false, true) => self.word_right(self.at), (false, false) => self.right(self.at) }; }
+                return self.put("");
+            }
+            _ if !i.ctrl => {}
+            0x61 => self.all(),
+            0x63 => return Did::Copy,
+            0x78 => return if a == b { Did::Nothing } else { Did::Copy },
+            0x76 => return Did::Paste,
+            0x7a => return self.undo(!i.shift),
+            0x79 => return self.undo(false),
+            _ => {}
+        }
+        did
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(t: &mut Typing, k: u32, shift: bool, ctrl: bool) -> Did { let mut i = Input::new(); i.key = k; i.shift = shift; i.ctrl = ctrl; t.take(&i, false) }
+    fn write(t: &mut Typing, s: &str) { for c in s.chars() { let mut i = Input::new(); i.text.push(c); t.take(&i, false); } }
+    #[test]
+    fn typing() {
+        let mut t = Typing::new(1, "old");
+        write(&mut t, "Één twee");
+        assert_eq!(t.text.as_str(), "Één twee");
+        key(&mut t, 0xff51, false, true); assert_eq!(&t.text[t.at..], "twee");
+        key(&mut t, 0xff08, false, false); assert_eq!(t.text.as_str(), "Ééntwee");
+        key(&mut t, 0xff50, false, false); key(&mut t, 0xff53, true, false); assert_eq!(t.chosen(), "É");
+        assert_eq!(key(&mut t, 0x43, false, true), Did::Copy);
+        key(&mut t, 0xffff, false, false); assert_eq!(t.text.as_str(), "éntwee");
+        // What was typed in a row goes in one step, a word at a time.
+        while key(&mut t, 0x7a, false, true) == Did::Changed {}
+        assert_eq!(t.text.as_str(), "old");
+        while key(&mut t, 0x7a, true, true) == Did::Changed {}
+        assert_eq!(t.text.as_str(), "éntwee");
+        t.put("a\nb\tc"); assert!(t.text.starts_with("abc"));
+        t.word(2); assert_eq!(t.range(), (0, t.text.len()));
+        // An accent of its own goes with its letter.
+        let mut t = Typing::new(1, "e\u{301}x"); t.to(0, false);
+        key(&mut t, 0xff53, false, false); assert_eq!(t.at, 3);
+        key(&mut t, 0xff08, false, false); assert_eq!(t.text.as_str(), "x");
+    }
+    #[test]
+    fn at_random() {
+        let mut seed = 9u32;
+        let mut any = |n: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) % n };
+        let mut t = Typing::new(1, "日本語 text, 🐝 é");
+        for _ in 0..30000 {
+            let mut i = Input::new();
+            i.shift = any(3) == 0; i.ctrl = any(3) == 0;
+            if any(2) == 0 { i.text = ["a", "é", "語", "e\u{301}", " ", "🐝", "two words", "\n"][any(8) as usize].to_string(); }
+            i.key = [0u32, 0xff51, 0xff53, 0xff50, 0xff57, 0xff08, 0xffff, 0x61, 0x7a, 0x79, 0x78, 0xff08][any(12) as usize];
+            t.take(&i, false);
+            if any(9) == 0 { let n = t.text.len(); let mut k = any(n as u32 + 1) as usize; while !t.text.is_char_boundary(k) { k -= 1; } if any(2) == 0 { t.word(k); } else { t.to(k, i.shift); } }
+            assert!(t.text.is_char_boundary(t.at) && t.text.is_char_boundary(t.from) && t.at <= t.text.len() && t.from <= t.text.len());
+            t.chosen();
+            if t.text.len() > 200 { t.all(); t.put("x"); }
+        }
+    }
+}

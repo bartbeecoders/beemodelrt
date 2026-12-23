@@ -1,0 +1,450 @@
+//! A document: objects, and the meshes that they share. Every change is part of a transaction, which is
+//! either committed to the history or rolled back.
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::table::{Id, Part, Table};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectId(pub(crate) Id);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MeshId(pub(crate) Id);
+impl ObjectId {
+    /// The same only for the same object: for widgets to be told apart by.
+    pub fn number(self) -> u64 { (self.0.generation as u64) << 32 | self.0.slot as u64 }
+}
+
+/// Locations, angles and scales beyond this are refused: single precision has nothing left there.
+pub const LIMIT: f32 = 1.0e6;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    pub name: String,
+    mesh: MeshId,
+    selected: bool,
+    pub at: Vec3,
+    pub turn: Vec3,
+    pub scale: Vec3,
+    pub color: [f32; 3],
+    pub smooth: bool,
+    pub visible: bool,
+}
+
+impl Object {
+    pub fn new(name: &str, mesh: MeshId) -> Object {
+        Object { name: name.to_string(), mesh, selected: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], smooth: false, visible: true }
+    }
+    pub fn mesh(&self) -> MeshId { self.mesh }
+    /// A copy that is added has this mesh instead.
+    pub fn with_mesh(mut self, mesh: MeshId) -> Object { self.mesh = mesh; self.selected = false; self }
+    pub fn matrix(&self) -> Mat4 { Mat4::placed(self.at, self.turn, self.scale) }
+    /// Every number is one that can be drawn and edited.
+    pub fn is_sound(&self) -> bool {
+        for v in [self.at, self.turn, self.scale].iter() { for i in 0..3 { if !(v.get(i).abs() <= LIMIT) { return false; } } }
+        self.color.iter().all(|c| *c >= 0.0 && *c <= 1.0)
+    }
+}
+
+/// A mesh in the document, with how many objects have it, and a ball around it.
+#[derive(Clone, Debug, PartialEq)]
+struct Shared { mesh: Mesh, users: u32, ball: (Vec3, f32) }
+
+/// What a transaction replaced. Applying it swaps that with what is there, so it undoes and redoes.
+pub struct Change { pub name: String, active: Option<ObjectId>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize }
+
+#[derive(Clone)]
+pub struct Scene {
+    objects: Table<Object>,
+    meshes: Table<Shared>,
+    active: Option<ObjectId>,
+    /// The same as in `objects`, by their own kind of handle.
+    ids: Vec<ObjectId>,
+    /// Differs after any change, so what is worked out from the scene knows when it is old.
+    version: u64,
+    /// The last that a mesh got.
+    stamp: u64,
+    /// What was active when the open transaction began.
+    open: Option<Option<ObjectId>>,
+}
+impl PartialEq for Scene {
+    fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.objects == o.objects && self.meshes == o.meshes }
+}
+
+impl Scene {
+    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), active: None, ids: Vec::new(), version: 0, stamp: 0, open: None } }
+    pub fn version(&self) -> u64 { self.version }
+    /// In the order they were made.
+    pub fn ids(&self) -> &[ObjectId] { &self.ids }
+    pub fn get(&self, id: ObjectId) -> Option<&Object> { match self.objects.get(id.0) { Some(o) => Some(&**o), None => None } }
+    /// Every object in the scene has one.
+    pub fn mesh(&self, o: &Object) -> &Mesh { match self.meshes.get(o.mesh.0) { Some(m) => &m.mesh, None => panic!("an object without a mesh") } }
+    pub fn shared(&self, id: MeshId) -> Option<&Mesh> { match self.meshes.get(id.0) { Some(m) => Some(&m.mesh), None => None } }
+    /// How many objects have this mesh.
+    pub fn users(&self, id: MeshId) -> u32 { match self.meshes.get(id.0) { Some(m) => m.users, None => 0 } }
+    /// A ball around an object, in the scene.
+    pub fn ball(&self, o: &Object) -> (Vec3, f32) {
+        let b = match self.meshes.get(o.mesh.0) { Some(m) => m.ball, None => (Vec3::zero(), 0.0) };
+        (o.matrix().point(b.0), b.1 * o.scale.x.abs().max(o.scale.y.abs()).max(o.scale.z.abs()))
+    }
+    pub fn active(&self) -> Option<ObjectId> { self.active }
+    pub fn is_selected(&self, id: ObjectId) -> bool { match self.get(id) { Some(o) => o.selected, None => false } }
+    pub fn selected(&self) -> Vec<ObjectId> { self.ids.iter().filter(|i| self.is_selected(**i)).map(|i| *i).collect() }
+
+    // ---- transactions
+    pub fn is_open(&self) -> bool { self.open.is_some() }
+    fn touch(&mut self) {
+        self.version += 1;
+        if self.open.is_none() { self.open = Some(self.active); }
+    }
+    /// Every object that the transaction changed is sound.
+    pub fn is_sound(&self) -> bool { self.objects.changed().iter().all(|o| o.is_sound()) }
+    /// Ends the transaction. `None` if nothing is different from before it.
+    pub fn commit(&mut self, name: &str) -> Option<Change> {
+        let active = self.open.take()?;
+        let objects = self.objects.commit(|a, b| a == b);
+        let meshes = self.meshes.commit(|a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp);
+        if objects.is_none() && meshes.is_none() && active == self.active { return None; }
+        let mut c = Change { name: name.to_string(), active, objects, meshes, bytes: 0 };
+        c.bytes = self.cost(&c);
+        Some(c)
+    }
+    /// What the history alone keeps alive: what the scene still has costs nothing more.
+    fn cost(&self, c: &Change) -> usize {
+        let mut sum = 64;
+        if let Some(p) = &c.objects { sum += Table::slots(p).len() * 256; }
+        if let Some(p) = &c.meshes {
+            let mut seen = HashSet::new();
+            for (was, now) in self.meshes.kept(p).iter() {
+                sum += 128;
+                // Copies start with the points and faces of what they were copied from.
+                if seen.insert(was.mesh.stamp) { sum += was.mesh.bytes(match now { Some(n) => Some(&n.mesh), None => None }); }
+            }
+        }
+        sum
+    }
+    /// Ends the transaction, and everything is as it was before it.
+    pub fn roll_back(&mut self) {
+        if let Some(a) = self.open.take() {
+            self.active = a;
+            self.objects.roll_back();
+            self.meshes.roll_back();
+            self.version += 1;
+            self.list();
+        }
+    }
+    fn list(&mut self) { self.ids = self.objects.ids().iter().map(|i| ObjectId(*i)).collect(); }
+    /// Undoes a change, or redoes it if it is undone. The changes after it must be undone.
+    pub fn swap(&mut self, c: &mut Change) {
+        std::mem::swap(&mut self.active, &mut c.active);
+        if let Some(p) = &mut c.objects { self.objects.swap(p); self.list(); }
+        if let Some(p) = &mut c.meshes { self.meshes.swap(p); }
+        self.version += 1;
+    }
+
+    // ---- changes
+    /// For objects that are added next: one that no object has got by then stays unused.
+    pub fn add_mesh(&mut self, mesh: Mesh) -> MeshId {
+        self.touch();
+        let mut mesh = mesh;
+        if mesh.stamp == 0 { self.stamp += 1; mesh.stamp = self.stamp; }
+        let ball = mesh.bounds();
+        MeshId(self.meshes.add(Shared { mesh, users: 0, ball }))
+    }
+    /// A mesh of its own for a copy, which shares the points and faces until one of the two is changed.
+    pub fn copy_mesh(&mut self, id: MeshId) -> MeshId {
+        self.touch();
+        let mut m = match self.meshes.get(id.0) { Some(m) => (**m).clone(), None => return id };
+        m.users = 0;
+        MeshId(self.meshes.add(m))
+    }
+    /// Changes a mesh, for every object that has it.
+    pub fn edit_mesh<F: FnOnce(&mut Mesh)>(&mut self, id: MeshId, f: F) -> bool {
+        self.touch();
+        self.stamp += 1;
+        let stamp = self.stamp;
+        match self.meshes.edit(id.0) { Some(m) => { f(&mut m.mesh); m.mesh.stamp = stamp; m.ball = m.mesh.bounds(); true } None => false }
+    }
+    pub fn add(&mut self, object: Object) -> ObjectId {
+        self.touch();
+        match self.meshes.edit(object.mesh.0) { Some(m) => m.users += 1, None => panic!("an object without a mesh") }
+        let id = ObjectId(self.objects.add(object));
+        self.ids.push(id);
+        id
+    }
+    /// To change it. Asking for it is enough to make it part of the transaction.
+    pub fn edit(&mut self, id: ObjectId) -> Option<&mut Object> {
+        if self.get(id).is_none() { return None; }
+        self.touch();
+        self.objects.edit(id.0)
+    }
+    /// Another mesh for an object. The one it had goes if nothing else has it.
+    pub fn give_mesh(&mut self, id: ObjectId, mesh: MeshId) -> bool {
+        let old = match self.get(id) { Some(o) => o.mesh, None => return false };
+        if old == mesh || self.meshes.get(mesh.0).is_none() { return false; }
+        self.touch();
+        if let Some(m) = self.meshes.edit(mesh.0) { m.users += 1; }
+        let left = match self.meshes.edit(old.0) { Some(m) => { m.users = m.users.saturating_sub(1); m.users } None => 1 };
+        if left == 0 { self.meshes.remove(&[old.0]); }
+        if let Some(o) = self.objects.edit(id.0) { o.mesh = mesh; }
+        true
+    }
+    /// And the meshes that nothing has any more.
+    pub fn remove(&mut self, ids: &[ObjectId]) -> usize {
+        self.touch();
+        let (mut list, mut unused): (Vec<Id>, Vec<Id>) = (Vec::new(), Vec::new());
+        let mut seen = HashSet::new();
+        for id in ids.iter() {
+            let mesh = match self.get(*id) { Some(o) if seen.insert(id.0.slot) => o.mesh, _ => continue };
+            list.push(id.0);
+            if let Some(m) = self.meshes.edit(mesh.0) { m.users = m.users.saturating_sub(1); if m.users == 0 { unused.push(mesh.0); } }
+            if self.active == Some(*id) { self.active = None; }
+        }
+        self.meshes.remove(&unused);
+        let n = self.objects.remove(&list);
+        if n > 0 { self.list(); }
+        n
+    }
+    pub fn select(&mut self, id: ObjectId, on: bool) {
+        if self.is_selected(id) == on { return; }
+        if let Some(o) = self.edit(id) { o.selected = on; }
+    }
+    /// The one whose values the panels show. It can be active without being selected, as in Blender.
+    pub fn set_active(&mut self, id: Option<ObjectId>) {
+        let id = match id { Some(i) if self.get(i).is_some() => Some(i), _ => None };
+        if self.active != id { self.touch(); self.active = id; }
+    }
+    /// Selects these alone; the last becomes active.
+    pub fn select_only(&mut self, ids: &[ObjectId]) {
+        for id in self.selected().iter() { self.select(*id, false); }
+        for id in ids.iter() { self.select(*id, true); }
+        if let Some(id) = ids.last() { self.set_active(Some(*id)); }
+    }
+}
+
+/// Gives names that no object has: `Cube`, then `Cube.001`.
+pub struct Names { taken: HashSet<String>, next: HashMap<String, u32> }
+impl Names {
+    pub fn of(scene: &Scene) -> Names {
+        let mut taken = HashSet::new();
+        for id in scene.ids().iter() { if let Some(o) = scene.get(*id) { taken.insert(o.name.clone()); } }
+        Names { taken, next: HashMap::new() }
+    }
+    pub fn free(&mut self, name: &str) { self.taken.remove(name); }
+    /// `wanted` itself if it is free, or else its stem with the first number that is.
+    pub fn take(&mut self, wanted: &str) -> String {
+        if self.taken.insert(wanted.to_string()) { return wanted.to_string(); }
+        let stem = match wanted.rfind('.') {
+            Some(i) if i > 0 && i + 1 < wanted.len() && wanted[i + 1..].bytes().all(|b| b >= 48 && b <= 57) => &wanted[..i],
+            _ => wanted,
+        };
+        let mut k = match self.next.get(stem) { Some(k) => *k, None => 1 };
+        loop {
+            let n = format!("{}.{:03}", stem, k);
+            k += 1;
+            if self.taken.insert(n.clone()) { self.next.insert(stem.to_string(), k); return n; }
+        }
+    }
+}
+
+/// The changes made, and those undone, newest last.
+pub struct History { done: Vec<Change>, undone: Vec<Change>, bytes: usize, pub limit: usize }
+impl History {
+    pub fn new() -> History { History { done: Vec::new(), undone: Vec::new(), bytes: 0, limit: 1 << 30 } }
+    pub fn push(&mut self, c: Option<Change>) {
+        let c = match c { Some(c) => c, None => return };
+        for u in self.undone.iter() { self.bytes = self.bytes.saturating_sub(u.bytes); }
+        self.undone.clear();
+        self.bytes += c.bytes;
+        self.done.push(c);
+        // The newest always stays, whatever it costs.
+        let mut drop = 0;
+        while self.bytes > self.limit && drop + 1 < self.done.len() { self.bytes = self.bytes.saturating_sub(self.done[drop].bytes); drop += 1; }
+        if drop > 0 { self.done.drain(..drop); }
+    }
+    /// Swaps it, and counts again: what the history alone keeps is now the other side.
+    fn swap(&mut self, scene: &mut Scene, c: &mut Change) {
+        scene.swap(c);
+        self.bytes = self.bytes.saturating_sub(c.bytes);
+        c.bytes = scene.cost(c);
+        self.bytes += c.bytes;
+    }
+    /// Its name, or `None` if there is nothing to undo or something is being changed.
+    pub fn undo(&mut self, scene: &mut Scene) -> Option<String> {
+        if scene.is_open() { return None; }
+        let mut c = self.done.pop()?;
+        self.swap(scene, &mut c);
+        let name = c.name.clone();
+        self.undone.push(c);
+        Some(name)
+    }
+    pub fn redo(&mut self, scene: &mut Scene) -> Option<String> {
+        if scene.is_open() { return None; }
+        let mut c = self.undone.pop()?;
+        self.swap(scene, &mut c);
+        let name = c.name.clone();
+        self.done.push(c);
+        Some(name)
+    }
+    /// The last two changes become one, with the name of the first.
+    pub fn join(&mut self) {
+        if self.done.len() < 2 { return; }
+        if let (Some(b), Some(mut a)) = (self.done.pop(), self.done.pop()) {
+            a.objects = match (a.objects.take(), b.objects) { (Some(x), Some(y)) => Some(Table::join(x, y)), (Some(x), None) => Some(x), (None, y) => y };
+            a.meshes = match (a.meshes.take(), b.meshes) { (Some(x), Some(y)) => Some(Table::join(x, y)), (Some(x), None) => Some(x), (None, y) => y };
+            a.bytes += b.bytes;
+            self.done.push(a);
+        }
+    }
+    pub fn done(&self) -> &[Change] { &self.done }
+    pub fn undone(&self) -> &[Change] { &self.undone }
+    pub fn bytes(&self) -> usize { self.bytes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn put(s: &mut Scene, name: &str) -> ObjectId { let m = s.add_mesh(Mesh::cube(1.0)); s.add(Object::new(name, m)) }
+    #[test]
+    fn stale_handles_find_nothing() {
+        let mut s = Scene::new();
+        let a = put(&mut s, "a");
+        s.set_active(Some(a));
+        assert_eq!(s.remove(&[a]), 1);
+        let b = put(&mut s, "b");
+        assert_eq!(a.0.slot, b.0.slot);
+        assert!(s.get(a).is_none() && s.remove(&[a]) == 0 && s.active().is_none() && s.edit(a).is_none());
+        assert_eq!(s.get(b).unwrap().name.as_str(), "b");
+        assert_eq!(s.ids().len(), 1);
+    }
+    #[test]
+    fn order_and_names() {
+        let mut s = Scene::new();
+        let a = put(&mut s, "Cube");
+        let mut n = Names::of(&s);
+        let b = put(&mut s, &n.take("Cube"));
+        s.remove(&[a]);
+        let c = put(&mut s, "Torus");
+        assert!(s.ids() == &[b, c][..]);
+        let mut n = Names::of(&s);
+        assert_eq!(n.take("Cube.001").as_str(), "Cube.002");
+        assert_eq!(n.take("Cube").as_str(), "Cube");
+        assert_eq!(n.take("Cube").as_str(), "Cube.003");
+        assert_eq!(n.take(".5").as_str(), ".5");
+        assert_eq!(n.take(".5").as_str(), ".5.001");
+    }
+    #[test]
+    fn a_transaction_can_be_dropped() {
+        let mut s = Scene::new();
+        let a = put(&mut s, "a");
+        s.commit("");
+        let before = s.clone();
+        s.edit(a).unwrap().at.x = 5.0;
+        let b = put(&mut s, "b");
+        s.remove(&[a, b]);
+        put(&mut s, "c");
+        s.roll_back();
+        assert!(s == before && !s.is_open());
+        // Touched, but not different.
+        s.edit(a).unwrap().at.x = 0.0;
+        assert!(s.commit("").is_none());
+    }
+    /// The plan's "done when" for undo.
+    #[test]
+    fn a_thousand_random_edits_undone_and_redone() {
+        let mut seed = 12345u32;
+        let mut any = |n: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) % n };
+        let (mut s, mut h) = (Scene::new(), History::new());
+        let mut was = vec![s.clone()];
+        while was.len() <= 1000 {
+            for _ in 0..1 + any(4) {
+                let n = s.ids().len() as u32;
+                let id = if n > 0 { s.ids()[any(n) as usize] } else { ObjectId(Id { slot: 9, generation: 9 }) };
+                match any(9) {
+                    0 | 1 => { let i = put(&mut s, "x"); s.set_active(Some(i)); }
+                    2 => { s.remove(&[id]); }
+                    3 => { let k = any(100) as f32; if let Some(o) = s.edit(id) { o.at.x = k; } }
+                    4 => if let Some(o) = s.edit(id) { o.name.push('y'); }
+                    5 => if let Some(m) = s.get(id).map(|o| o.mesh()) { if any(2) == 0 { s.edit_mesh(m, |m| m.points_mut()[0].x += 1.0); } else { let o = s.get(id).unwrap().clone(); let m = if any(2) == 0 { m } else { s.copy_mesh(m) }; s.add(o.with_mesh(m)); } }
+                    6 => { let on = !s.is_selected(id); s.select(id, on); }
+                    7 => { let mut all: Vec<ObjectId> = Vec::new(); for i in s.ids().iter() { all.push(*i); } if any(40) == 0 { s.remove(&all); } else { s.select_only(&all); } }
+                    _ => s.set_active(Some(id)),
+                }
+            }
+            // Now and then it is abandoned instead.
+            if any(5) == 0 { s.roll_back(); assert!(s == was[was.len() - 1]); continue; }
+            if let Some(c) = s.commit("edit") { h.push(Some(c)); was.push(s.clone()); }
+        }
+        for round in 0..2 {
+            for i in (0..1000).rev() { assert!(h.undo(&mut s).is_some()); assert!(s == was[i]); }
+            assert!(h.undo(&mut s).is_none());
+            if round == 0 { for i in 1..1001 { assert!(h.redo(&mut s).is_some()); assert!(s == was[i]); } }
+        }
+        // A new edit drops what was undone.
+        put(&mut s, "z");
+        h.push(s.commit("add"));
+        assert!(h.redo(&mut s).is_none() && h.done().len() == 1);
+    }
+    #[test]
+    fn the_history_counts_what_it_keeps() {
+        let (mut s, mut h) = (Scene::new(), History::new());
+        let m = s.add_mesh(Mesh::torus(1.0, 0.2, 100, 100));
+        s.add(Object::new("big", m));
+        h.push(s.commit("add"));
+        let shown = h.bytes();
+        h.undo(&mut s);
+        assert!(shown < 1000 && h.bytes() > 200000);
+        h.redo(&mut s);
+        assert_eq!(h.bytes(), shown);
+    }
+    #[test]
+    fn the_history_has_a_limit() {
+        let (mut s, mut h) = (Scene::new(), History::new());
+        h.limit = 5000;
+        let a = put(&mut s, "a");
+        s.commit("");
+        for i in 0..100 { s.edit(a).unwrap().at.x = i as f32 + 1.0; h.push(s.commit("move")); }
+        assert!(h.bytes() <= 5000 && h.done().len() > 5);
+        s.remove(&[a]);
+        h.limit = 1;
+        h.push(s.commit("delete"));
+        assert_eq!(h.done().len(), 1);
+        h.undo(&mut s);
+        assert_eq!(s.get(a).unwrap().at.x, 100.0);
+    }
+    #[test]
+    fn meshes_are_shared_or_copied() {
+        let (mut s, mut h) = (Scene::new(), History::new());
+        let a = put(&mut s, "a");
+        let o = s.get(a).unwrap().clone();
+        let linked = s.add(o.clone());
+        let own = s.copy_mesh(o.mesh());
+        let copied = s.add(o.clone().with_mesh(own));
+        s.commit("");
+        let x = |s: &Scene, i: ObjectId| s.mesh(s.get(i).unwrap()).points[0].x;
+        let (users, same) = (s.users(o.mesh()), s.mesh(s.get(copied).unwrap()).stamp() == s.mesh(&o).stamp());
+        assert!(users == 2 && s.users(own) == 1 && same);
+        let another = s.copy_mesh(own);
+        assert!(s.give_mesh(copied, another) && !s.give_mesh(copied, own) && s.users(own) == 0 && s.shared(own).is_none());
+        s.commit("");
+        s.edit_mesh(o.mesh(), |m| m.points_mut()[0].x = 7.0);
+        h.push(s.commit("move"));
+        assert!(x(&s, a) == 7.0 && x(&s, linked) == 7.0 && x(&s, copied) == -0.5);
+        // Its faces weren't stored again.
+        assert!(h.bytes() < 64 + 128 + 8 * 12 + 1);
+        s.remove(&[a, a, linked]);
+        h.push(s.commit("delete"));
+        assert_eq!(s.users(o.mesh()), 0);
+        // A copy that is changed outside the scene isn't taken for the one it was.
+        let mut own = s.mesh(s.get(copied).unwrap()).clone();
+        own.points_mut()[0].x = 9.0;
+        let was = s.mesh(s.get(copied).unwrap()).stamp();
+        let new = s.add_mesh(own);
+        assert!(s.shared(new).unwrap().stamp() != was);
+        s.roll_back();
+        h.undo(&mut s);
+        assert_eq!(s.users(o.mesh()), 2);
+        h.undo(&mut s);
+        assert!(x(&s, a) == -0.5);
+    }
+}

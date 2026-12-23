@@ -1,0 +1,254 @@
+//! The outlines of an OpenType font of the PostScript kind ("CFF "), as most Asian fonts are.
+//! Each glyph is a little program; it gets a limited number of steps, and what it reads is checked.
+use crate::raster::Outline;
+
+fn byte(d: &[u8], at: usize) -> usize { match d.get(at) { Some(b) => *b as usize, None => 0 } }
+fn number(d: &[u8], at: usize, bytes: usize) -> usize {
+    let mut v = 0usize;
+    for i in 0..bytes.min(4) { v = v << 8 | byte(d, at.saturating_add(i)); }
+    v
+}
+
+/// A list of pieces of the file.
+#[derive(Clone, Copy)]
+struct Index { count: usize, size: usize, offsets: usize, data: usize }
+const NONE: Index = Index { count: 0, size: 1, offsets: 0, data: 0 };
+
+/// And where it ends.
+fn index(d: &[u8], at: usize) -> (Index, usize) {
+    let count = number(d, at, 2);
+    let size = byte(d, at + 2);
+    if count == 0 || size == 0 || size > 4 { return (NONE, at + 2); }
+    let offsets = at + 3;
+    let i = Index { count, size, offsets, data: offsets + (count + 1) * size - 1 };
+    (i, i.data + number(d, offsets + count * size, size))
+}
+impl Index {
+    fn get(&self, d: &[u8], i: usize) -> (usize, usize) {
+        if i >= self.count { return (0, 0); }
+        let at = |i: usize| (self.data + number(d, self.offsets + i * self.size, self.size)).min(d.len());
+        let (a, b) = (at(i), at(i + 1));
+        if a <= b { (a, b) } else { (0, 0) }
+    }
+    /// Subroutines are called by a number that leaves out this much.
+    fn bias(&self) -> i32 { if self.count < 1240 { 107 } else if self.count < 33900 { 1131 } else { 32768 } }
+}
+
+/// The value of an operator in a dictionary, up to two numbers.
+fn entry(d: &[u8], range: (usize, usize), op: usize) -> Option<(usize, usize)> {
+    // A real one has some hundred bytes.
+    if range.1 > range.0.saturating_add(4096) { return None; }
+    let mut at = range.0;
+    let mut last = (0usize, 0usize);
+    while at < range.1 {
+        let b = byte(d, at);
+        at += 1;
+        let v = match b {
+            28 => { at += 2; number(d, at - 2, 2) as i64 }
+            29 => { at += 4; number(d, at - 4, 4) as i64 }
+            30 => { while at < range.1 && byte(d, at) & 15 != 15 && byte(d, at) >> 4 != 15 { at += 1; } at += 1; 0 }
+            32..=246 => b as i64 - 139,
+            247..=250 => { at += 1; (b as i64 - 247) * 256 + byte(d, at - 1) as i64 + 108 }
+            251..=254 => { at += 1; -(b as i64 - 251) * 256 - byte(d, at - 1) as i64 - 108 }
+            _ => {
+                let o = if b == 12 { at += 1; 1200 + byte(d, at - 1) } else { b };
+                if o == op { return Some(last); }
+                last = (0, 0);
+                continue;
+            }
+        };
+        // An offset is never below 0, nor beyond what a file can hold.
+        last = (last.1, v.max(0).min(0x7fffffff) as usize);
+    }
+    None
+}
+
+pub struct Cff {
+    chars: Index,
+    global: Index,
+    /// The subroutines of each part of the font.
+    local: Vec<Index>,
+    /// Which part a glyph is of; 0 if there is only one.
+    select: usize,
+}
+
+impl Cff {
+    pub fn parse(d: &[u8], base: usize) -> Option<Cff> {
+        let (_, at) = index(d, base + byte(d, base + 2));
+        let (tops, at) = index(d, at);
+        let (_, at) = index(d, at);
+        let (global, _) = index(d, at);
+        let top = tops.get(d, 0);
+        let (chars, _) = index(d, base + entry(d, top, 17)?.1);
+        if chars.count == 0 { return None; }
+        let subrs = |dict: (usize, usize)| match entry(d, dict, 18) {
+            Some((size, at)) => { let from = base + at; match entry(d, (from, from.saturating_add(size).min(d.len())), 19) { Some((_, s)) if s > 0 => index(d, from + s).0, _ => NONE } }
+            None => NONE,
+        };
+        let (mut local, mut select) = (Vec::new(), 0);
+        if let Some((_, parts)) = entry(d, top, 1236) {
+            let (parts, _) = index(d, base + parts);
+            for i in 0..parts.count.min(256) { local.push(subrs(parts.get(d, i))); }
+            if let Some((_, s)) = entry(d, top, 1237) { select = base + s; }
+        } else { local.push(subrs(top)); }
+        Some(Cff { chars, global, local, select })
+    }
+    fn part(&self, d: &[u8], glyph: usize) -> Index {
+        let mut i = 0;
+        if self.select != 0 {
+            if byte(d, self.select) == 0 { i = byte(d, self.select + 1 + glyph); }
+            else {
+                // Ranges, each with its first glyph.
+                let n = number(d, self.select + 1, 2);
+                let (mut lo, mut hi) = (0, n);
+                while lo + 1 < hi { let mid = (lo + hi) / 2; if number(d, self.select + 3 + mid * 3, 2) <= glyph { lo = mid; } else { hi = mid; } }
+                i = byte(d, self.select + 5 + lo * 3);
+            }
+        }
+        match self.local.get(i) { Some(l) => *l, None => NONE }
+    }
+    pub fn outline(&self, d: &[u8], glyph: u32, m: [f32; 6], out: &mut Outline) {
+        let range = self.chars.get(d, glyph as usize);
+        let mut r = Run { d, global: self.global, local: self.part(d, glyph as usize), m, out, s: Vec::new(), x: 0.0, y: 0.0, start: None, hints: 0, left: 20000 };
+        r.run(range, 0);
+        r.close();
+    }
+}
+
+struct Run<'a> {
+    d: &'a [u8],
+    global: Index,
+    local: Index,
+    m: [f32; 6],
+    out: &'a mut Outline,
+    s: Vec<f32>,
+    x: f32,
+    y: f32,
+    /// Where the open contour began.
+    start: Option<(f32, f32)>,
+    hints: usize,
+    /// Steps that it may still take.
+    left: u32,
+}
+
+impl Run<'_> {
+    fn at(&self, i: usize) -> f32 { match self.s.get(i) { Some(v) => *v, None => 0.0 } }
+    fn map(&self, x: f32, y: f32) -> (f32, f32) { let m = &self.m; (m[0] * x + m[1] * y + m[4], m[2] * x + m[3] * y + m[5]) }
+    fn close(&mut self) {
+        if let Some((x, y)) = self.start.take() { let (a, b) = (self.map(self.x, self.y), self.map(x, y)); if a != b { self.out.line(a, b); } }
+    }
+    fn go(&mut self, dx: f32, dy: f32) { self.close(); self.x += dx; self.y += dy; self.start = Some((self.x, self.y)); }
+    fn line(&mut self, dx: f32, dy: f32) {
+        let a = self.map(self.x, self.y);
+        self.x += dx;
+        self.y += dy;
+        let b = self.map(self.x, self.y);
+        self.out.line(a, b);
+    }
+    /// Three steps: to each of two handles, and to the end.
+    fn curve(&mut self, v: [f32; 6]) {
+        let (x1, y1) = (self.x + v[0], self.y + v[1]);
+        let (x2, y2) = (x1 + v[2], y1 + v[3]);
+        let (x3, y3) = (x2 + v[4], y2 + v[5]);
+        let (a, b, c, e) = (self.map(self.x, self.y), self.map(x1, y1), self.map(x2, y2), self.map(x3, y3));
+        let bend = (a.0 - 2.0 * b.0 + c.0).abs() + (a.1 - 2.0 * b.1 + c.1).abs() + (b.0 - 2.0 * c.0 + e.0).abs() + (b.1 - 2.0 * c.1 + e.1).abs();
+        let n = if bend > 16.0 { 12 } else if bend > 2.0 { 7 } else { 4 };
+        let mut last = a;
+        for i in 1..n + 1 {
+            let t = i as f32 / n as f32;
+            let s = 1.0 - t;
+            let k = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+            let p = (k[0] * a.0 + k[1] * b.0 + k[2] * c.0 + k[3] * e.0, k[0] * a.1 + k[1] * b.1 + k[2] * c.1 + k[3] * e.1);
+            self.out.line(last, p);
+            last = p;
+        }
+        self.x = x3;
+        self.y = y3;
+    }
+    /// `false` once the glyph is done.
+    fn run(&mut self, range: (usize, usize), depth: u32) -> bool {
+        let (mut at, end) = range;
+        while at < end {
+            if self.left == 0 { return false; }
+            self.left -= 1;
+            let b = byte(self.d, at);
+            at += 1;
+            let v = match b {
+                28 => { at += 2; let v = number(self.d, at - 2, 2) as i32; Some((if v > 32767 { v - 65536 } else { v }) as f32) }
+                32..=246 => Some(b as f32 - 139.0),
+                247..=250 => { at += 1; Some((b as f32 - 247.0) * 256.0 + byte(self.d, at - 1) as f32 + 108.0) }
+                251..=254 => { at += 1; Some(-(b as f32 - 251.0) * 256.0 - byte(self.d, at - 1) as f32 - 108.0) }
+                255 => { at += 4; Some(number(self.d, at - 4, 4) as u32 as i32 as f32 / 65536.0) }
+                _ => None,
+            };
+            if let Some(v) = v { if self.s.len() < 64 { self.s.push(v); } continue; }
+            let n = self.s.len();
+            match b {
+                1 | 3 | 18 | 23 => self.hints += n / 2,
+                19 | 20 => { self.hints += n / 2; at += (self.hints + 7) / 8; }
+                21 => { let (x, y) = (self.at(n.saturating_sub(2)), self.at(n.saturating_sub(1))); self.go(x, y); }
+                22 => { let x = self.at(n.saturating_sub(1)); self.go(x, 0.0); }
+                4 => { let y = self.at(n.saturating_sub(1)); self.go(0.0, y); }
+                5 => for i in 0..n / 2 { let (x, y) = (self.at(i * 2), self.at(i * 2 + 1)); self.line(x, y); },
+                6 | 7 => for i in 0..n { let v = self.at(i); if (i % 2 == 0) == (b == 6) { self.line(v, 0.0); } else { self.line(0.0, v); } },
+                8 | 24 | 25 => {
+                    let mut i = 0;
+                    if b == 25 { while i + 8 <= n { let (x, y) = (self.at(i), self.at(i + 1)); self.line(x, y); i += 2; } }
+                    while i + 6 <= n { let v = [self.at(i), self.at(i + 1), self.at(i + 2), self.at(i + 3), self.at(i + 4), self.at(i + 5)]; self.curve(v); i += 6; }
+                    if b == 24 { let (x, y) = (self.at(i), self.at(i + 1)); self.line(x, y); }
+                }
+                26 | 27 => {
+                    let mut i = n % 4 & 1;
+                    let mut side = if i == 1 { self.at(0) } else { 0.0 };
+                    while i + 4 <= n {
+                        let (p, q, r, s) = (self.at(i), self.at(i + 1), self.at(i + 2), self.at(i + 3));
+                        self.curve(if b == 26 { [side, p, q, r, 0.0, s] } else { [p, side, q, r, s, 0.0] });
+                        side = 0.0;
+                        i += 4;
+                    }
+                }
+                30 | 31 => {
+                    let (mut i, mut flat) = (0, b == 31);
+                    while i + 4 <= n {
+                        let (p, q, r, s) = (self.at(i), self.at(i + 1), self.at(i + 2), self.at(i + 3));
+                        // The last one may end askew.
+                        let e = if n - i == 5 { self.at(i + 4) } else { 0.0 };
+                        self.curve(if flat { [p, 0.0, q, r, e, s] } else { [0.0, p, q, r, s, e] });
+                        flat = !flat;
+                        i += 4;
+                    }
+                }
+                10 | 29 => {
+                    let list = if b == 10 { self.local } else { self.global };
+                    let i = match self.s.pop() { Some(v) => v as i32 + list.bias(), None => return false };
+                    if i < 0 || depth >= 10 { return false; }
+                    let to = list.get(self.d, i as usize);
+                    if !self.run(to, depth + 1) { return false; }
+                    continue;
+                }
+                11 => return true,
+                14 => return false,
+                12 => {
+                    let k = byte(self.d, at);
+                    at += 1;
+                    let v = |i: usize| self.at(i);
+                    let two = match k {
+                        35 => Some(([v(0), v(1), v(2), v(3), v(4), v(5)], [v(6), v(7), v(8), v(9), v(10), v(11)])),
+                        34 => Some(([v(0), 0.0, v(1), v(2), v(3), 0.0], [v(4), 0.0, v(5), -v(2), v(6), 0.0])),
+                        36 => Some(([v(0), v(1), v(2), v(3), v(4), 0.0], [v(5), 0.0, v(6), v(7), v(8), -(v(1) + v(3) + v(7))])),
+                        37 => {
+                            let (x, y) = (v(0) + v(2) + v(4) + v(6) + v(8), v(1) + v(3) + v(5) + v(7) + v(9));
+                            let e = if x.abs() > y.abs() { (v(10), -y) } else { (-x, v(10)) };
+                            Some(([v(0), v(1), v(2), v(3), v(4), v(5)], [v(6), v(7), v(8), v(9), e.0, e.1]))
+                        }
+                        _ => None,
+                    };
+                    if let Some((a, b)) = two { self.curve(a); self.curve(b); }
+                }
+                _ => {}
+            }
+            self.s.clear();
+        }
+        true
+    }
+}

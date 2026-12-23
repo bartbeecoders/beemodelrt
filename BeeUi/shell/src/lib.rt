@@ -1,0 +1,422 @@
+#![dialect(Rust)]
+//! Runs an app in a window, and sleeps while nothing happens. Or runs it with no window, from a
+//! script that names widgets by their labels, for tests and agents:
+//!
+//!     --do "click Cube; click File; drag Location X 50; reveal Blue; key shift+A; orbit 40 10; dump; shot out.ppm" --size 1280x800
+
+pub use bee_text::{Atlas, Font};
+pub use bee_ui::{work_out, Area, Areas, Color, Draw, Input, Rect, Theme, Ui, Widget, SIZES, THEMES};
+pub use bee_window::{Drawn, Event, Window, ALT, CTRL, SHIFT};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// How long the last frame took, in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Stats { pub cpu: f32, pub gpu: f32, pub frames: u64, pub shapes: usize }
+
+pub trait App {
+    /// Describes the UI. It may run many times for one frame.
+    fn pass(&mut self, ui: &mut Ui, stats: &Stats);
+    /// An event that no widget took.
+    fn event(&mut self, event: Event, ui: &mut Ui);
+    /// Before a frame: hand the GPU what is drawn under the UI, if there is any.
+    fn content(&mut self, _window: &mut Window) {}
+    /// The app follows the pointer and the keys itself (it moves an object, say), so no widget gets them.
+    fn grabs(&self) -> bool { false }
+    /// A command as text, for scripts and agents. Gives what it has to say.
+    fn command(&mut self, _text: &str, _ui: &mut Ui) -> Result<String, String> { Err("this app has no commands".to_string()) }
+    /// Something moves by itself, so draw at every chance.
+    fn busy(&self) -> bool;
+    fn done(&self) -> bool;
+    /// Someone closes the window. `false` keeps it open, as for a question first.
+    fn close(&mut self, _ui: &mut Ui) -> bool { true }
+    /// How the window is arranged, to be kept until the next start. "" if there is nothing to keep.
+    fn layout(&self) -> String { String::new() }
+    /// What `layout` gave once. The file may have been damaged since.
+    fn restore(&mut self, _text: &str) {}
+    /// What the user prefers, a line each, beside the theme and the size of the UI: those are kept already.
+    fn preferences(&self) -> String { String::new() }
+    /// One of those lines. `false` if the app doesn't know it: then it stays in the file, for a version that does.
+    fn prefer(&mut self, _line: &str) -> bool { false }
+}
+
+struct Runner {
+    window: Window,
+    ui: Ui,
+    stats: Stats,
+    start: Instant,
+    /// Seconds that a script said have passed.
+    skip: f64,
+    layout: Kept,
+    preferences: Kept,
+    kept_at: f64,
+    /// Lines of the preferences that nobody here knows.
+    unknown: Vec<String>,
+    /// The size of the UI in the last pass.
+    zoom: f32,
+    /// Fonts that were read, or tried.
+    tried: HashSet<String>,
+}
+
+/// A text in a file.
+struct Kept { file: Option<PathBuf>, text: String }
+
+impl Kept {
+    fn read(&self) -> Option<String> { match &self.file { Some(f) => std::fs::read_to_string(f).ok(), None => None } }
+    /// Writes it if it is another than what is there; all of it, or not at all.
+    fn write(&mut self, text: String) {
+        let path = match &self.file { Some(p) => p.clone(), None => return };
+        if text == self.text { return; }
+        if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+        // A link stays a link: what it leads to is written.
+        let path = std::fs::canonicalize(path.clone()).unwrap_or(path);
+        let part = path.with_extension("part");
+        let r = match std::fs::write(&part, text.as_bytes()) { Ok(_) => std::fs::rename(&part, &path), Err(e) => Err(e) };
+        if let Err(e) = r { let _ = std::fs::remove_file(&part); eprintln!("{} can't be kept: {}", path.display(), e); self.file = None; }
+        self.text = text;
+    }
+}
+const PREFERENCES: &str = "BeeUi preferences 1";
+
+impl Runner {
+    fn pass<A: App>(&mut self, app: &mut A) {
+        self.ui.now = self.now();
+        // A menu needs one pass to open, one to be measured, and one to be in its place; a new font or a
+        // fuller sheet of glyphs needs one too.
+        let mut looked = 0;
+        let mut anew = false;
+        for _ in 0..8 {
+            let (w, h) = self.size();
+            // The pointer stays where it is in the window.
+            if self.ui.zoom != self.zoom { let k = self.zoom / self.ui.zoom; self.ui.input.x *= k; self.ui.input.y *= k; self.zoom = self.ui.zoom; }
+            self.ui.draw.scale = self.window.scale() * self.ui.zoom;
+            self.ui.begin(w, h);
+            app.pass(&mut self.ui, &self.stats);
+            self.ui.end();
+            if self.fonts(&mut looked) { self.ui.again = true; }
+            // At its largest it only starts anew: once, or else the last glyphs would push out the first for ever.
+            if self.ui.atlas.full && !anew { let was = self.ui.atlas.side; self.ui.atlas.grow(); anew = self.ui.atlas.side == was; self.ui.again = true; }
+            self.ui.atlas.full = false;
+            if !self.ui.again { break; }
+        }
+        if let Some(t) = self.ui.copied.take() { self.window.copy(&t); }
+        if self.ui.pasting { self.ui.pasting = false; self.tell_field(); self.window.paste(); }
+    }
+    /// Which field is typed in, for the window: before a paste too, which belongs to that field.
+    fn tell_field(&mut self) {
+        let z = self.ui.zoom;
+        self.window.typing(match self.ui.caret() { Some((id, r)) => Some((id, (r.x * z, r.y * z, r.w * z, r.h * z))), None => None });
+    }
+    /// Of the window, in points.
+    fn size(&self) -> (f32, f32) { let (w, h) = self.window.size(); (w as f32 / self.ui.zoom, h as f32 / self.ui.zoom) }
+    /// `true` if what was shown lacks glyphs that are there now. Looking for one takes a while, so only a
+    /// few are looked for in a frame, and the rest in the next.
+    fn fonts(&mut self, looked: &mut u32) -> bool {
+        let mut more = false;
+        let mut wanted = std::mem::take(&mut self.ui.atlas.missing);
+        while let Some(ch) = wanted.pop() {
+            if self.ui.atlas.glyph(ch) != 0 { more = true; continue; }
+            if !self.ui.atlas.has_room() { wanted.clear(); break; }
+            if *looked >= 6 { wanted.push(ch); break; }
+            *looked += 1;
+            let (path, which) = match bee_window::find_font(ch) { Some(f) => f, None => continue };
+            if !self.tried.insert(format!("{} {}", which, path)) { continue; }
+            let data = match std::fs::read(&path) { Ok(d) => d, Err(_) => continue };
+            if let Some(f) = Font::parse_one(data, which) { if f.glyph(ch) != 0 { self.ui.atlas.add(f); more = true; } }
+        }
+        if !wanted.is_empty() { self.ui.wake_in(0.0); }
+        self.ui.atlas.missing = wanted;
+        more
+    }
+    fn now(&self) -> f64 { self.start.elapsed().as_secs_f64() + self.skip }
+    fn take<A: App>(&mut self, app: &mut A, e: Event) {
+        // Taken even if no one wants it, or the next would get it.
+        let given = match e { Event::Compose(n) => self.window.given(n), _ => String::new() };
+        if app.grabs() {
+            // The widgets see the pointer again when this ends, and never the edges in between.
+            match e { Event::Move(x, y) => self.ui.pass_by(Some((x, y)), None), Event::Button(b, false, _) => self.ui.pass_by(None, Some(b)), _ => {} }
+            app.event(e, &mut self.ui);
+            return;
+        }
+        // A press elsewhere ends the typing first: what was typed counts before what is pressed.
+        if let Event::Button(_, true, _) = e { if self.ui.is_outside(self.ui.input.x, self.ui.input.y) { self.ui.end_typing(true); self.pass(app); } }
+        // What is typed could be scrolled out of view.
+        if let Event::Scroll(_, _, _) = e { if self.ui.types() && !self.ui.has_menu() { self.ui.end_typing(true); self.pass(app); } }
+        let mine = match e {
+            Event::Move(x, y) => self.ui.on_move(x, y),
+            Event::Button(b, down, mods) => { self.modifiers(mods); self.ui.on_button(b, down) }
+            Event::Scroll(dy, _, mods) => { self.modifiers(mods); self.ui.on_scroll(dy) }
+            // Shift itself comes with the modifiers from before it changed.
+            Event::Key(sym, down, mods) => {
+                self.modifiers(mods);
+                if down && self.ui.passes_on(sym, mods & CTRL != 0) { self.ui.end_typing(true); self.pass(app); }
+                self.ui.on_key(sym, down)
+            }
+            Event::Repeat(sym, mods) => (self.ui.has_menu() || self.ui.types()) && { self.modifiers(mods); self.ui.on_key(sym, true) },
+            Event::Text(c) => self.ui.on_text(c),
+            Event::Paste => { let t = self.window.pasted(); self.ui.on_paste(&t); true }
+            Event::Compose(_) => { let t = self.window.mark(); self.ui.on_compose(&given, &t); true }
+            Event::Leave => { self.ui.on_leave(); false }
+            _ => false,
+        };
+        if !mine { app.event(e, &mut self.ui); }
+        if self.ui.input.needs_pass() { self.pass(app); }
+    }
+    fn modifiers(&mut self, mods: i32) { self.ui.input.shift = mods & SHIFT != 0; self.ui.input.ctrl = mods & CTRL != 0; }
+    fn draw<A: App>(&mut self, app: &mut A) -> Drawn {
+        let start = Instant::now();
+        self.pass(app);
+        if self.ui.atlas.dirty {
+            let side = self.ui.atlas.side;
+            let sent = self.window.atlas(&self.ui.atlas.pixels, side, side);
+            if sent != Drawn::Yes { return sent; }
+            self.ui.atlas.dirty = false;
+        }
+        app.content(&mut self.window);
+        self.stats.cpu = start.elapsed().as_secs_f32() * 1000.0;
+        self.stats.shapes = self.ui.draw.shapes();
+        let drawn = self.window.draw([self.ui.theme.back.r, self.ui.theme.back.g, self.ui.theme.back.b, 1.0], &self.ui.draw.data);
+        if drawn == Drawn::Yes { self.stats.frames += 1; self.stats.gpu = self.window.gpu_ms(); }
+        drawn
+    }
+    fn live<A: App>(&mut self, app: &mut A) -> Result<(), String> {
+        let mut dirty = true;
+        let mut wait = 0;
+        // When the UI asked to be shown again, as for a tip.
+        let mut due: Option<f64> = None;
+        loop {
+            if !self.window.wait(wait) { return Err("the compositor went away".to_string()); }
+            while let Some(e) = self.window.next_event() {
+                // The app and the UI count in points.
+                let e = match e { Event::Move(x, y) => Event::Move(x / self.ui.zoom, y / self.ui.zoom), e => e };
+                if e == Event::Close { if app.close(&mut self.ui) { return Ok(()); } dirty = true; continue; }
+                self.take(app, e);
+                dirty = true;
+            }
+            if let Some(d) = due { if self.now() >= d { dirty = true; due = None; } }
+            if app.done() { return Ok(()); }
+            wait = -1;
+            if (dirty || app.busy()) && self.window.frame_ready() {
+                match self.draw(app) {
+                    Drawn::Yes => {
+                        dirty = false;
+                        due = match self.ui.wake { Some(s) => Some(self.now() + s as f64), None => None };
+                        self.window.cursor(self.ui.cursor);
+                        self.tell_field();
+                        // Not at each frame of a drag, and at most once a second.
+                        let down = &self.ui.input.down;
+                        if !down[0] && !down[1] && !down[2] && (app.layout() != self.layout.text || self.prefers(app) != self.preferences.text) {
+                            let next = self.kept_at + 1.0;
+                            if self.now() >= next { self.keep(app); } else { due = Some(match due { Some(d) => d.min(next), None => next }); }
+                        }
+                    }
+                    Drawn::Later => { dirty = true; wait = 4; }
+                    Drawn::Lost => return Err("the GPU was lost".to_string()),
+                }
+            }
+            if let Some(d) = due { let ms = ((d - self.now()) * 1000.0).max(1.0).min(60000.0) as i32; if wait < 0 || ms < wait { wait = ms; } }
+        }
+    }
+    fn keep<A: App>(&mut self, app: &A) {
+        self.layout.write(app.layout());
+        let p = self.prefers(app);
+        self.preferences.write(p);
+        self.kept_at = self.now();
+    }
+    fn prefers<A: App>(&self, app: &A) -> String { format!("{}\ntheme {}\nsize {}\n{}{}", PREFERENCES, self.ui.theme_name(), self.ui.size_name(), app.preferences(), self.unknown.join("\n")) }
+    fn prefer<A: App>(&mut self, app: &mut A) {
+        let text = match self.preferences.read() { Some(t) => t, None => return };
+        // Of another version, or damaged: then what comes with the program holds.
+        if text.lines().next() != Some(PREFERENCES) {
+            if let Some(f) = &self.preferences.file { let old = f.with_extension("old"); if std::fs::copy(f, &old).is_ok() { eprintln!("{} is of another version: it is kept as {}", f.display(), old.display()); } }
+            return;
+        }
+        for l in text.lines().skip(1) {
+            let known = (l.starts_with("theme ") && self.ui.set_theme(&l[6..])) || (l.starts_with("size ") && self.ui.set_size(&l[5..])) || app.prefer(l);
+            if !known && !l.is_empty() && l.len() < 1000 && self.unknown.len() < 200 && !l.starts_with("theme ") && !l.starts_with("size ") { self.unknown.push(l.to_string()); }
+        }
+    }
+
+    fn script<A: App>(&mut self, app: &mut A, text: &str) -> Result<(), String> {
+        self.pass(app);
+        for step in text.split(';') {
+            let step = step.trim();
+            if step.is_empty() { continue; }
+            let (verb, rest) = match step.find(' ') { Some(i) => (&step[..i], step[i + 1..].trim()), None => (step, "") };
+            self.step(app, verb, rest)?;
+            self.pass(app);
+            // What the script pasted comes as an event.
+            while let Some(e) = self.window.next_event() { if e == Event::Paste { self.take(app, e); } }
+        }
+        Ok(())
+    }
+    fn step<A: App>(&mut self, app: &mut A, verb: &str, rest: &str) -> Result<(), String> {
+        match verb {
+            "click" => { let (x, y) = self.find(rest)?; self.take(app, Event::Move(x, y)); self.take(app, Event::Button(0, true, 0)); self.take(app, Event::Button(0, false, 0)); }
+            "hover" => { let (x, y) = self.find(rest)?; self.take(app, Event::Move(x, y)); }
+            "drag" => {
+                let i = match rest.rfind(' ') { Some(i) => i, None => return Err("drag LABEL PIXELS".to_string()) };
+                let by = number(&rest[i + 1..])?;
+                if by != by { return Err("not a number of pixels".to_string()); }
+                let (x, y) = self.find(rest[..i].trim())?;
+                self.take(app, Event::Move(x, y));
+                self.take(app, Event::Button(0, true, 0));
+                for k in 1..5 { self.take(app, Event::Move(x + by * k as f32 / 4.0, y)); self.pass(app); }
+                self.take(app, Event::Button(0, false, 0));
+            }
+            // At the middle of the window, which is the view: orbit, pan DX DY; zoom STEPS.
+            "orbit" | "pan" => {
+                let mods = if verb == "pan" { SHIFT } else { 0 };
+                let (dx, dy) = pair(rest)?;
+                let (w, h) = self.size();
+                let (x, y) = (w * 0.4, h * 0.5);
+                self.take(app, Event::Move(x, y));
+                self.take(app, Event::Button(2, true, mods));
+                self.take(app, Event::Move(x + dx, y + dy));
+                self.take(app, Event::Button(2, false, mods));
+            }
+            // The wheel over a panel, for as long as it takes to show a widget.
+            "reveal" => {
+                for _ in 0..500 {
+                    let (r, p) = match self.ui.widgets.iter().find(|w| w.label.as_str() == rest) { Some(w) => { if w.seen { return Ok(()); } (w.rect, w.within) } None => return Err(format!("no widget \"{}\"", rest)) };
+                    let (x, y) = (p.x + p.w * 0.5, p.y + p.h * 0.5);
+                    self.take(app, Event::Move(x, y));
+                    self.take(app, Event::Scroll(if r.y > y || r.x > p.x + p.w { 5.0 } else { -5.0 }, 0.0, 0));
+                    self.pass(app);
+                }
+                return Err(format!("\"{}\" can't be scrolled into view", rest));
+            }
+            // The wheel where the pointer is.
+            "wheel" => { let n = number(rest)?; self.take(app, Event::Scroll(15.0 * n, 0.0, 0)); }
+            "zoom" => {
+                let n = number(rest)?;
+                let (w, h) = self.size();
+                self.take(app, Event::Move(w * 0.4, h * 0.5));
+                self.take(app, Event::Scroll(-15.0 * n, 0.0, 0));
+            }
+            // With modifiers, as in `key shift+A`.
+            "key" => {
+                let (mods, rest) = modifiers(rest);
+                let sym = match rest { "Delete" => 0xffff, "Home" => 0xff50, "Escape" => 0xff1b, "Enter" => 0xff0d, "Backspace" => 0xff08, "Tab" => 0xff09, "Left" => 0xff51, "Up" => 0xff52, "Right" => 0xff53, "Down" => 0xff54, "End" => 0xff57, "Space" => 0x20, r if r.len() > 1 && r.starts_with("F") => match r[1..].parse::<u32>() { Ok(n) if n > 0 && n < 13 => 0xffbd + n, _ => return Err(format!("no key \"{}\"", r)) }, _ => match rest.chars().next() { Some(c) => c as u32, None => 0 } };
+                self.take(app, Event::Key(sym, true, mods));
+                self.take(app, Event::Key(sym, false, mods));
+            }
+            // One key for each character; and Shift or Ctrl, held until `free`.
+            "type" => for c in rest.chars() { self.take(app, Event::Key(c as u32, true, 0)); self.take(app, Event::Text(c as u32)); self.take(app, Event::Key(c as u32, false, 0)); },
+            // What an input method shows; `type` gives what comes of it.
+            "compose" => { self.ui.on_compose("", rest); self.pass(app); }
+            // The clipboard of the script, which is no other program's; without TEXT it is printed.
+            "clipboard" => if rest.is_empty() { self.window.paste(); while let Some(e) = self.window.next_event() { if e == Event::Paste { println!("{}", self.window.pasted()); } } } else { self.window.copy(rest); },
+            // As if on a monitor with so many pixels in a point.
+            "scale" => { let s = number(rest)?; if !(s >= 0.5 && s <= 8.0) { return Err("0.5 to 8".to_string()); } self.window.pretend_scale(s); }
+            "hold" | "free" => {
+                let (sym, bit) = match rest { "shift" => (0xffe1, SHIFT), "ctrl" => (0xffe3, CTRL), _ => return Err("shift or ctrl".to_string()) };
+                self.take(app, Event::Key(sym, verb == "hold", if verb == "hold" { 0 } else { bit }));
+            }
+            // The pointer itself: move X Y; press or release left, right or middle, as in `press shift+left`.
+            "move" => { let (x, y) = pair(rest)?; self.take(app, Event::Move(x, y)); }
+            "press" | "release" => {
+                let (mods, rest) = modifiers(rest);
+                let b = match rest { "left" => 0, "right" => 1, "middle" => 2, _ => return Err("left, right or middle".to_string()) };
+                self.take(app, Event::Button(b, verb == "press", mods));
+            }
+            // As if so many seconds went by: a tip shows only after a while.
+            "wait" => self.skip += number(rest)?.max(0.0) as f64,
+            // As if the window were closed: ends the script, unless the app asks first.
+            "close" => if app.close(&mut self.ui) { println!("closed"); } else { println!("not closed"); },
+            "run" => { let said = app.command(rest, &mut self.ui)?; if !said.is_empty() { println!("{}", said); } }
+            "dump" => for w in self.ui.widgets.iter() {
+                println!("{}{} \"{}\" {} [{:.0} {:.0} {:.0} {:.0}]", if w.seen { "" } else { "(out of view) " }, w.kind, w.label, w.value, w.rect.x, w.rect.y, w.rect.w, w.rect.h);
+            },
+            "shot" => {
+                if self.draw(app) != Drawn::Yes { return Err("the frame wasn't drawn".to_string()); }
+                let (w, h) = self.window.pixel_size();
+                let px = self.window.pixels();
+                if px.is_empty() { return Err("the frame couldn't be read".to_string()); }
+                let mut out = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+                out.extend_from_slice(&px);
+                if let Err(e) = std::fs::write(rest, &out) { return Err(format!("{}: {}", rest, e)); }
+            }
+            "bench" => {
+                let n = number(rest)?.max(1.0) as u32;
+                let mut cpu = Vec::new();
+                let first = { if self.draw(app) != Drawn::Yes { return Err("the frame wasn't drawn".to_string()); } self.stats.cpu };
+                let start = Instant::now();
+                for _ in 0..n { if self.draw(app) != Drawn::Yes { return Err("the frame wasn't drawn".to_string()); } cpu.push(self.stats.cpu); }
+                let all = start.elapsed().as_secs_f32() * 1000.0 / n as f32;
+                cpu.sort_by(|a, b| a.total_cmp(b));
+                println!("first frame: cpu {:.1} ms", first);
+                println!("{} more: cpu median {:.3} ms, gpu {:.3} ms, whole {:.3} ms, {} shapes, {}", n, cpu[cpu.len() / 2], self.stats.gpu, all, self.stats.shapes, self.window.gpu_name());
+            }
+            _ => return Err(format!("no such step: {}", verb)),
+        }
+        Ok(())
+    }
+    /// A line of an open menu goes before whatever else has that label.
+    fn find(&self, label: &str) -> Result<(f32, f32), String> {
+        for item in [true, false].iter() { for w in self.ui.widgets.iter() {
+            if w.label.as_str() == label && (w.kind == "item") == *item && w.kind != "fact" {
+                if !w.seen { return Err(format!("\"{}\" is out of view: reveal it first", label)); }
+                return Ok((w.rect.x + w.rect.w * 0.5, w.rect.y + w.rect.h * 0.5));
+            }
+        } }
+        Err(format!("no widget \"{}\"", label))
+    }
+}
+
+/// Those that a key or button is written with, as in `ctrl+shift+Z`, and the rest.
+fn modifiers(s: &str) -> (i32, &str) {
+    let (mut mods, mut rest) = (0, s);
+    loop {
+        if rest.starts_with("shift+") { mods |= SHIFT; rest = &rest[6..]; }
+        else if rest.starts_with("ctrl+") { mods |= CTRL; rest = &rest[5..]; }
+        else if rest.starts_with("alt+") { mods |= ALT; rest = &rest[4..]; }
+        else { return (mods, rest); }
+    }
+}
+fn number(s: &str) -> Result<f32, String> { s.trim().parse::<f32>().map_err(|_| format!("not a number: {}", s)) }
+fn pair(s: &str) -> Result<(f32, f32), String> {
+    match s.find(' ') { Some(i) => Ok((number(&s[..i])?, number(&s[i + 1..])?)), None => Err("two numbers are needed".to_string()) }
+}
+
+/// In the user's configuration folder.
+fn config(folder: &str, name: &str) -> Option<PathBuf> {
+    let base = match std::env::var("XDG_CONFIG_HOME") { Ok(d) if d.starts_with("/") => PathBuf::from(d), _ => match std::env::var("HOME") { Ok(h) if h.starts_with("/") => PathBuf::from(h).join(".config"), _ => return None } };
+    Some(base.join(folder).join(name))
+}
+
+/// Runs the app as the command line says. Gives the exit status.
+/// `folder` is the app's own among the user's configuration.
+pub fn run<A: App>(title: &str, folder: &str, app: &mut A) -> u8 {
+    let (mut script, mut file, mut likes): (Option<String>, Option<PathBuf>, Option<PathBuf>) = (None, None, None);
+    let (mut w, mut h) = (1280, 800);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--do" => match args.next() { Some(s) => script = Some(s), None => { eprintln!("--do needs a script"); return 2; } },
+            "--layout" => match args.next() { Some(s) => file = Some(PathBuf::from(s)), None => { eprintln!("--layout needs a file"); return 2; } },
+            "--preferences" => match args.next() { Some(s) => likes = Some(PathBuf::from(s)), None => { eprintln!("--preferences needs a file"); return 2; } },
+            "--size" => {
+                let s = args.next().unwrap_or_default();
+                let mut p = s.split('x').map(|v| v.parse::<i32>().unwrap_or(0));
+                w = p.next().unwrap_or(0); h = p.next().unwrap_or(0);
+                if w < 1 || h < 1 || w > 8192 || h > 8192 { eprintln!("--size needs WxH"); return 2; }
+            }
+            _ => { eprintln!("usage: [--do SCRIPT] [--size WxH] [--layout FILE] [--preferences FILE]"); return 2; }
+        }
+    }
+    let font = match Font::parse(bee_window::font()) { Some(f) => f, None => { eprintln!("the font is broken"); return 1; } };
+    let window = match Window::open(title, w, h, script.is_some()) { Ok(x) => x, Err(e) => { eprintln!("{}: {}", title, e); return 1; } };
+    // A script starts from the same every time, unless it is given a file.
+    let own = |given: Option<PathBuf>, name: &str| match given { Some(f) => Some(f), None => if script.is_some() { None } else { config(folder, name) } };
+    let (layout, preferences) = (Kept { file: own(file, "layout"), text: String::new() }, Kept { file: own(likes, "preferences"), text: String::new() });
+    let mut r = Runner { window, ui: Ui::new(Atlas::new(font, 512)), stats: Stats { cpu: 0.0, gpu: 0.0, frames: 0, shapes: 0 }, start: Instant::now(), skip: 0.0, layout, preferences, kept_at: -1.0, unknown: Vec::new(), zoom: 1.0, tried: HashSet::new() };
+    if let Some(text) = r.layout.read() { app.restore(&text); }
+    r.prefer(app);
+    r.layout.text = app.layout();
+    r.preferences.text = r.prefers(app);
+    let end = match script { Some(s) => r.script(app, &s), None => r.live(app) };
+    r.keep(app);
+    match end { Ok(_) => 0, Err(e) => { eprintln!("{}: {}", title, e); 1 } }
+}

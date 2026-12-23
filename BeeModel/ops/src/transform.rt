@@ -1,0 +1,281 @@
+//! Moving, turning and scaling that follows the pointer, with Blender's keys.
+use bee_calc::work_out;
+use bee_scene::{Camera, Mat4, Object, ObjectId, Ray, Scene, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way { Move, Rotate, Scale }
+impl Way { pub fn name(self) -> &'static str { match self { Way::Move => "Move", Way::Rotate => "Rotate", Way::Scale => "Scale" } } }
+
+/// Along one axis, or along the other two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lock { None, Axis(usize), Plane(usize) }
+
+struct Item { id: ObjectId, at: Vec3, turn: Vec3, scale: Vec3 }
+
+pub struct Transform {
+    pub way: Way,
+    pub lock: Lock,
+    /// Along each object's own axes, not the scene's.
+    pub own: bool,
+    pub middle: Vec3,
+    pub shift: bool,
+    pub ctrl: bool,
+    /// It belongs with the change before it: they are undone as one.
+    pub joins: bool,
+    items: Vec<Item>,
+    /// Where the object is whose axes the pointer follows, if they are its own.
+    lead: usize,
+    start: (f32, f32),
+    /// The pointer; and where it would be if Shift hadn't slowed it.
+    real: (f32, f32),
+    slow: (f32, f32),
+    /// Degrees around the middle so far.
+    swept: f32,
+    typed: [String; 3],
+    field: usize,
+    /// The last good value: metres, degrees (in x) or factors.
+    value: Vec3,
+}
+
+impl Transform {
+    pub fn new(way: Way, scene: &Scene, ids: &[ObjectId], middle: Vec3, pointer: (f32, f32)) -> Transform {
+        let (mut items, mut lead) = (Vec::new(), 0);
+        for id in ids.iter() {
+            if let Some(o) = scene.get(*id) {
+                if scene.active() == Some(*id) { lead = items.len(); }
+                items.push(Item { id: *id, at: o.at, turn: o.turn, scale: o.scale });
+            }
+        }
+        Transform {
+            way, lock: Lock::None, own: false, middle, shift: false, ctrl: false, joins: false, items, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
+            typed: [String::new(), String::new(), String::new()], field: 0, value: rest(way),
+        }
+    }
+    /// Another way, from the start again: what the first one did is dropped.
+    pub fn become_(&mut self, way: Way, scene: &mut Scene) {
+        if way == self.way { return; }
+        for i in self.items.iter() { if let Some(o) = scene.edit(i.id) { o.at = i.at; o.turn = i.turn; o.scale = i.scale; } }
+        self.way = way;
+        self.lock = Lock::None;
+        self.own = false;
+        self.start = self.real;
+        self.slow = self.real;
+        self.swept = 0.0;
+        self.typed = [String::new(), String::new(), String::new()];
+        self.field = 0;
+        self.value = rest(way);
+    }
+    fn is_typed(&self) -> bool { self.typed.iter().any(|t| !t.is_empty()) }
+    /// Which of X, Y and Z the first, second and third number are.
+    fn fields(&self) -> &'static [usize] {
+        if self.way == Way::Rotate { return &[0]; }
+        match self.lock { Lock::None => &[0, 1, 2], Lock::Axis(0) => &[0], Lock::Axis(1) => &[1], Lock::Axis(_) => &[2], Lock::Plane(0) => &[1, 2], Lock::Plane(1) => &[0, 2], Lock::Plane(_) => &[0, 1] }
+    }
+    pub fn key(&mut self, key: &str, shift: bool) {
+        let axis = match key { "X" => Some(0), "Y" => Some(1), "Z" => Some(2), _ => None };
+        if let Some(a) = axis {
+            // Once the scene's axis, twice the object's own, and a third time none.
+            let want = if shift && self.way != Way::Rotate { Lock::Plane(a) } else { Lock::Axis(a) };
+            if self.lock != want { self.lock = want; self.own = false; } else if !self.own { self.own = true; } else { self.lock = Lock::None; self.own = false; }
+            let n = self.fields().len();
+            if self.field >= n { self.field = 0; }
+            for i in n..3 { self.typed[i].clear(); }
+            return;
+        }
+        let t = &mut self.typed[self.field];
+        match key {
+            "Backspace" => if t.pop().is_none() && self.field > 0 { self.field -= 1; },
+            // In a sum it is a minus; else it turns the number's sign around.
+            "-" if t.chars().any(|c| "+*/(^".contains(c)) => t.push('-'),
+            "-" => if t.as_bytes().first() == Some(&45) { t.remove(0); } else { t.insert(0, '-'); },
+            "." => if !t.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').any(|c| c == '.') { t.push('.'); },
+            "+" | "*" | "/" | "(" | ")" | "^" => if t.len() < 40 { t.push_str(key); },
+            "Tab" => self.field = (self.field + 1) % self.fields().len(),
+            _ => if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && t.len() < 40 { t.push_str(key); },
+        }
+    }
+    pub fn moved(&mut self, x: f32, y: f32, camera: &Camera, size: (f32, f32)) {
+        let k = if self.shift { 0.1 } else { 1.0 };
+        let from = self.slow;
+        self.slow = (from.0 + (x - self.real.0) * k, from.1 + (y - self.real.1) * k);
+        // The turn is measured from the real pointer: that is what goes around the middle.
+        let c = self.centre(camera, size);
+        let (a, b) = ((self.real.0 - c.0, c.1 - self.real.1), (x - c.0, c.1 - y));
+        if a.0.abs() + a.1.abs() > 1.0 && b.0.abs() + b.1.abs() > 1.0 {
+            self.swept += (a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1) * 57.29578 * k;
+        }
+        self.real = (x, y);
+    }
+    /// The middle, in pixels of the view.
+    pub fn centre(&self, camera: &Camera, size: (f32, f32)) -> (f32, f32) { camera.pixel(self.middle, size.0, size.1).unwrap_or((size.0 * 0.5, size.1 * 0.5)) }
+    /// The direction of an axis: the scene's, or this item's own.
+    fn axis(&self, item: usize, a: usize) -> Vec3 {
+        match self.items.get(item) {
+            Some(i) if self.own => Mat4::placed(Vec3::zero(), i.turn, Vec3::new(1.0, 1.0, 1.0)).direction(Vec3::axis(a)),
+            _ => Vec3::axis(a),
+        }
+    }
+    /// The line that it moves along, for the view to show.
+    pub fn lines(&self) -> Vec<(usize, Vec3)> {
+        let mut out = Vec::new();
+        for a in 0..3 {
+            let on = match self.lock { Lock::None => false, Lock::Axis(b) => a == b, Lock::Plane(b) => a != b };
+            if on { out.push((a, self.axis(self.lead, a))); }
+        }
+        out
+    }
+
+    fn pointed(&self, camera: &Camera, size: (f32, f32)) -> Option<Vec3> {
+        let c = self.centre(camera, size);
+        match self.way {
+            Way::Move => {
+                let (dx, dy) = (self.slow.0 - self.start.0, self.slow.1 - self.start.1);
+                if dx == 0.0 && dy == 0.0 { return Some(Vec3::zero()); }
+                let ray = camera.ray(c.0 + dx, c.1 + dy, size.0, size.1);
+                let (right, up, back) = camera.axes();
+                let mut out = Vec3::zero();
+                if camera.pixel(self.middle, size.0, size.1).is_none() {
+                    // Behind the eye there is nothing to follow: as far as at the view's target.
+                    let k = camera.pixel_size(camera.target, size.1);
+                    let by = right.times(dx * k).minus(up.times(dy * k));
+                    if self.lock == Lock::None { return Some(by); }
+                    for (a, dir) in self.lines().iter() { out = out.with(*a, by.dot(*dir)); }
+                    return Some(out);
+                }
+                match self.lock {
+                    Lock::None => { out = meet(ray, self.middle, back)?.minus(self.middle); }
+                    Lock::Axis(a) => {
+                        let axis = self.axis(self.lead, a);
+                        // The point of the axis that is nearest to the ray.
+                        let (d, w) = (axis.dot(ray.dir), self.middle.minus(ray.from));
+                        let flat = 1.0 - d * d;
+                        let s = if flat < 1.0e-3 { -dy * camera.pixel_size(self.middle, size.1) } else { (d * w.dot(ray.dir) - w.dot(axis)) / flat };
+                        // Past the horizon the axis comes back from behind: keep what there was.
+                        if self.middle.plus(axis.times(s)).minus(ray.from).dot(ray.dir) <= 0.0 { return None; }
+                        out = out.with(a, s);
+                    }
+                    Lock::Plane(a) => {
+                        let v = match meet(ray, self.middle, self.axis(self.lead, a)) { Some(p) => p.minus(self.middle), None => return None };
+                        for i in 0..3 { if i != a { out = out.with(i, v.dot(self.axis(self.lead, i))); } }
+                    }
+                }
+                Some(out)
+            }
+            Way::Rotate => Some(Vec3::new(self.swept * match self.lock {
+                Lock::Axis(a) => if self.axis(self.lead, a).dot(camera.axes().2) < 0.0 { -1.0 } else { 1.0 },
+                // About the view, numbers count clockwise, as in Blender.
+                _ => -1.0,
+            }, 0.0, 0.0)),
+            Way::Scale => {
+                let (a, b) = ((self.start.0 - c.0, self.start.1 - c.1), (self.slow.0 - c.0, self.slow.1 - c.1));
+                let (from, to) = ((a.0 * a.0 + a.1 * a.1).sqrt(), (b.0 * b.0 + b.1 * b.1).sqrt());
+                // Close to the middle every pixel would be a leap: it counts as this far away, and is 1 at the start.
+                let least = from.max(20.0);
+                let k = if a.0 * b.0 + a.1 * b.1 < 0.0 { -to / least } else { (to + least - from) / least };
+                let mut out = Vec3::new(1.0, 1.0, 1.0);
+                for i in self.fields().iter() { out = out.with(*i, k); }
+                Some(out)
+            }
+        }
+    }
+    fn wanted(&self, camera: &Camera, size: (f32, f32)) -> Vec3 {
+        if self.is_typed() {
+            // While a sum isn't finished, as far as it can be worked out.
+            let number = |t: &String| { let mut n = t.len(); while n > 0 { if let Some(v) = work_out(&t[..n]) { return Some(v as f32); } n -= 1; } None };
+            let mut out = rest(self.way);
+            let f = self.fields();
+            for i in 0..f.len() { if let Some(v) = number(&self.typed[i]) { out = out.with(f[i], v); } }
+            // One number scales every way.
+            if self.way == Way::Scale && self.typed[1].is_empty() && self.typed[2].is_empty() { if let Some(v) = number(&self.typed[0]) { for i in f.iter() { out = out.with(*i, v); } } }
+            return out;
+        }
+        let v = match self.pointed(camera, size) { Some(v) if v.is_finite() && v.length() < 1.0e6 => v, _ => return self.value };
+        if !self.ctrl { return v; }
+        let step = match self.way { Way::Move => 1.0, Way::Rotate => 5.0, Way::Scale => 0.1 } * if self.shift { if self.way == Way::Rotate { 0.2 } else { 0.1 } } else { 1.0 };
+        let snap = |x: f32| (x / step).round() * step;
+        Vec3::new(snap(v.x), snap(v.y), snap(v.z))
+    }
+
+    pub fn apply(&mut self, scene: &mut Scene, camera: &Camera, size: (f32, f32)) {
+        self.value = self.wanted(camera, size);
+        let v = self.value;
+        for k in 0..self.items.len() {
+            let i = &self.items[k];
+            let o = match scene.edit(i.id) { Some(o) => o, None => continue };
+            match self.way {
+                Way::Move => {
+                    let mut by = Vec3::zero();
+                    if self.lock == Lock::None { by = v; } else { for a in 0..3 { by = by.plus(self.axis(k, a).times(v.get(a))); } }
+                    o.at = i.at.plus(by);
+                }
+                Way::Rotate => {
+                    let axis = match self.lock { Lock::Axis(a) => self.axis(k, a), _ => camera.axes().2.times(-1.0) };
+                    turn(o, &Mat4::turned(axis, v.x), self.middle, i.at, i.turn);
+                }
+                Way::Scale => scale(o, v, if self.own { Some(i.turn) } else { None }, self.middle, i.at, i.scale),
+            }
+        }
+    }
+    /// What it does now, in words.
+    pub fn says(&self) -> String {
+        let mut out = self.way.name().to_string();
+        if self.way == Way::Rotate {
+            out.push_str(&if self.typed[0].is_empty() { format!("  {:.2}°", plain(self.value.x, 0.005)) } else { format!("  [{}|]°", self.typed[0]) });
+        } else {
+            let f = self.fields();
+            for i in 0..f.len() {
+                let name = ["X", "Y", "Z"][f[i]];
+                let typing = self.is_typed() && i == self.field;
+                out.push_str(&if typing { format!("  {} [{}|]", name, self.typed[i]) } else { format!("  {} {:.3}", name, plain(self.value.get(f[i]), 0.0005)) });
+            }
+        }
+        let whose = if self.own { "own" } else { "the scene's" };
+        match self.lock {
+            Lock::None => {}
+            Lock::Axis(a) => out.push_str(&format!("   along {} {}", whose, ["X", "Y", "Z"][a])),
+            Lock::Plane(a) => out.push_str(&format!("   not along {} {}", whose, ["X", "Y", "Z"][a])),
+        }
+        out
+    }
+}
+
+/// Not "-0.00".
+fn plain(v: f32, least: f32) -> f32 { if v.abs() < least { 0.0 } else { v } }
+/// What leaves an object as it is.
+fn rest(way: Way) -> Vec3 { if way == Way::Scale { Vec3::new(1.0, 1.0, 1.0) } else { Vec3::zero() } }
+fn meet(ray: Ray, on: Vec3, normal: Vec3) -> Option<Vec3> {
+    let d = ray.dir.dot(normal);
+    if d.abs() < 1.0e-3 { return None; }
+    let t = on.minus(ray.from).dot(normal) / d;
+    if t > 0.0 { Some(ray.at(t)) } else { None }
+}
+
+/// From where it was, by `r` about `middle`.
+pub(crate) fn turn(o: &mut Object, r: &Mat4, middle: Vec3, at: Vec3, was: Vec3) {
+    o.at = middle.plus(r.direction(at.minus(middle)));
+    let t = r.times(&Mat4::placed(Vec3::zero(), was, Vec3::new(1.0, 1.0, 1.0))).euler(was);
+    // Ten-thousandths of a degree are only noise from the way there.
+    let round = |v: f32| if v.abs() < 1000.0 { (v * 10000.0).round() / 10000.0 } else { v };
+    o.turn = Vec3::new(round(t.x), round(t.y), round(t.z));
+}
+/// Along the axes of `own`, or the scene's. A turned object can't be stretched askew: each of its axes
+/// gets the length that the stretch gives it.
+pub(crate) fn scale(o: &mut Object, by: Vec3, own: Option<Vec3>, middle: Vec3, at: Vec3, was: Vec3) {
+    let one = Vec3::new(1.0, 1.0, 1.0);
+    let part = |v: Vec3| Vec3::new(v.x * by.x, v.y * by.y, v.z * by.z);
+    let axes = Mat4::placed(Vec3::zero(), o.turn, one);
+    let away = at.minus(middle);
+    if own.is_some() {
+        let mut to = Vec3::zero();
+        for i in 0..3 { let a = axes.direction(Vec3::axis(i)); to = to.plus(a.times(a.dot(away) * by.get(i))); }
+        o.at = middle.plus(to);
+        o.scale = part(was);
+        return;
+    }
+    o.at = middle.plus(part(away));
+    for i in 0..3 {
+        let a = axes.direction(Vec3::axis(i));
+        let b = part(a);
+        o.scale = o.scale.with(i, was.get(i) * b.length() * if a.dot(b) < 0.0 { -1.0 } else { 1.0 });
+    }
+}

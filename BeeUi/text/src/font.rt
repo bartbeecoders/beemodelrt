@@ -1,0 +1,263 @@
+//! The tables of a font file.
+use crate::cff::Cff;
+use crate::raster::{Bitmap, Outline};
+
+pub struct Font {
+    data: Vec<u8>,
+    cmap: usize,
+    /// The map has 32-bit characters, beyond the basic plane.
+    wide: bool,
+    /// The outlines, if they aren't in `glyf`.
+    cff: Option<Cff>,
+    glyf: usize,
+    loca: usize,
+    hmtx: usize,
+    long_loca: bool,
+    glyphs: u32,
+    metrics: u32,
+    units: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+fn u16_at(d: &[u8], at: usize) -> u32 {
+    match (d.get(at), d.get(at.saturating_add(1))) {
+        (Some(a), Some(b)) => (*a as u32) << 8 | *b as u32,
+        _ => 0,
+    }
+}
+fn i16_at(d: &[u8], at: usize) -> i32 {
+    let v = u16_at(d, at) as i32;
+    if v >= 32768 { v - 65536 } else { v }
+}
+fn u32_at(d: &[u8], at: usize) -> u32 { u16_at(d, at) << 16 | u16_at(d, at.saturating_add(2)) }
+fn u8_at(d: &[u8], at: usize) -> u32 { match d.get(at) { Some(b) => *b as u32, None => 0 } }
+
+fn table(d: &[u8], base: usize, name: u32) -> usize {
+    let n = u16_at(d, base + 4) as usize;
+    for i in 0..n {
+        let at = base + 12 + i * 16;
+        if u32_at(d, at) == name { return u32_at(d, at + 8) as usize; }
+    }
+    0
+}
+
+impl Font {
+    pub fn parse(data: Vec<u8>) -> Option<Font> { Font::parse_one(data, 0) }
+    /// One of the fonts in a file that may be a collection.
+    pub fn parse_one(data: Vec<u8>, which: usize) -> Option<Font> {
+        let base = if u32_at(&data, 0) == 0x74746366 { if which >= u32_at(&data, 8) as usize { return None; } u32_at(&data, 12 + which * 4) as usize } else { 0 };
+        let head = table(&data, base, 0x68656164);
+        let hhea = table(&data, base, 0x68686561);
+        let maxp = table(&data, base, 0x6d617870);
+        let cmap_table = table(&data, base, 0x636d6170);
+        let glyf = table(&data, base, 0x676c7966);
+        let loca = table(&data, base, 0x6c6f6361);
+        let hmtx = table(&data, base, 0x686d7478);
+        let cff = match table(&data, base, 0x43464620) { 0 => None, at => Cff::parse(&data, at) };
+        if head == 0 || hhea == 0 || maxp == 0 || cmap_table == 0 || hmtx == 0 { return None; }
+        if (glyf == 0 || loca == 0) && cff.is_none() { return None; }
+        let units = u16_at(&data, head + 18);
+        if units == 0 { return None; }
+        // The Unicode map: of all characters if there is one, or else of the basic plane.
+        let (mut cmap, mut wide) = (0, false);
+        for i in 0..u16_at(&data, cmap_table + 2) as usize {
+            let at = cmap_table + 4 + i * 8;
+            let sub = cmap_table + u32_at(&data, at + 4) as usize;
+            match u16_at(&data, sub) { 4 if !wide => cmap = sub, 12 => { cmap = sub; wide = true; } _ => {} }
+        }
+        if cmap == 0 { return None; }
+        Some(Font {
+            cmap, wide, cff, glyf, loca, hmtx,
+            long_loca: u16_at(&data, head + 50) != 0,
+            glyphs: u16_at(&data, maxp + 4),
+            metrics: u16_at(&data, hhea + 34),
+            units: units as f32,
+            ascent: i16_at(&data, hhea + 4) as f32,
+            descent: i16_at(&data, hhea + 6) as f32,
+            data,
+        })
+    }
+
+    /// The glyph of a character, 0 (a box) if there is none.
+    pub fn glyph(&self, ch: u32) -> u32 {
+        let d = &self.data;
+        if self.wide {
+            let (mut lo, mut hi) = (0usize, u32_at(d, self.cmap + 12) as usize);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let at = self.cmap + 16 + mid * 12;
+                if at >= d.len() || ch < u32_at(d, at) { hi = mid; }
+                else if ch > u32_at(d, at + 4) { lo = mid + 1; }
+                else { return u32_at(d, at + 8).wrapping_add(ch - u32_at(d, at)); }
+            }
+            return 0;
+        }
+        if ch > 0xffff { return 0; }
+        let n = (u16_at(d, self.cmap + 6) / 2) as usize;
+        let ends = self.cmap + 14;
+        let starts = ends + n * 2 + 2;
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if u16_at(d, ends + mid * 2) < ch { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo >= n { return 0; }
+        let start = u16_at(d, starts + lo * 2);
+        if ch < start { return 0; }
+        let delta = u16_at(d, starts + n * 2 + lo * 2);
+        let slot = starts + n * 4 + lo * 2;
+        let range = u16_at(d, slot);
+        if range == 0 { return (ch + delta) & 0xffff; }
+        let g = u16_at(d, slot + range as usize + (ch - start) as usize * 2);
+        if g == 0 { 0 } else { (g + delta) & 0xffff }
+    }
+
+    /// How far the pen moves, for text of `px` pixels an em.
+    pub fn advance(&self, glyph: u32, px: f32) -> f32 {
+        let k = if glyph < self.metrics { glyph } else { self.metrics.saturating_sub(1) };
+        u16_at(&self.data, self.hmtx + k as usize * 4) as f32 * px / self.units
+    }
+    pub fn ascent(&self, px: f32) -> f32 { self.ascent * px / self.units }
+    pub fn descent(&self, px: f32) -> f32 { self.descent * px / self.units }
+    pub fn width(&self, text: &str, px: f32) -> f32 {
+        let mut w = 0.0;
+        for c in text.chars() { w += self.advance(self.glyph(c as u32), px); }
+        w
+    }
+
+    fn offset(&self, glyph: u32) -> usize {
+        if self.long_loca { u32_at(&self.data, self.loca + glyph as usize * 4) as usize }
+        else { u16_at(&self.data, self.loca + glyph as usize * 2) as usize * 2 }
+    }
+
+    /// Adds a glyph's curves: `m` maps font units to pixels (x' = m0 x + m1 y + m4, y' = m2 x + m3 y + m5).
+    fn outline(&self, glyph: u32, m: [f32; 6], out: &mut Outline, depth: u32) {
+        if glyph >= self.glyphs || depth > 5 { return; }
+        let (from, to) = (self.offset(glyph), self.offset(glyph + 1));
+        if to <= from { return; }
+        let d = &self.data;
+        let g = self.glyf + from;
+        let contours = i16_at(d, g);
+        if contours < 0 { self.parts(g + 10, m, out, depth); return; }
+        let contours = contours as usize;
+        if contours == 0 { return; }
+        let count = u16_at(d, g + 10 + (contours - 1) * 2) as usize + 1;
+        if !out.spend(count / 16) { return; }
+        let mut at = g + 10 + contours * 2;
+        at += 2 + u16_at(d, at) as usize;
+        let mut flags: Vec<u32> = Vec::with_capacity(count);
+        while flags.len() < count {
+            if at >= d.len() { return; }
+            let f = u8_at(d, at);
+            at += 1;
+            flags.push(f);
+            if f & 8 != 0 {
+                let mut again = u8_at(d, at);
+                at += 1;
+                while again > 0 && flags.len() < count { flags.push(f); again -= 1; }
+            }
+        }
+        let mut xs: Vec<i32> = Vec::with_capacity(count);
+        let mut ys: Vec<i32> = Vec::with_capacity(count);
+        at = coordinates(d, at, &flags, 2, 16, &mut xs);
+        coordinates(d, at, &flags, 4, 32, &mut ys);
+        let mut first = 0usize;
+        for c in 0..contours {
+            let last = u16_at(d, g + 10 + c * 2) as usize;
+            if last < first || last >= count { return; }
+            contour(&flags[first..last + 1], &xs[first..last + 1], &ys[first..last + 1], m, out);
+            first = last + 1;
+        }
+    }
+
+    fn parts(&self, start: usize, m: [f32; 6], out: &mut Outline, depth: u32) {
+        let d = &self.data;
+        let mut at = start;
+        for _ in 0..64 {
+            if !out.spend(0) { return; }
+            let flags = u16_at(d, at);
+            let glyph = u16_at(d, at + 2);
+            at += 4;
+            let (dx, dy);
+            if flags & 1 != 0 { dx = i16_at(d, at); dy = i16_at(d, at + 2); at += 4; }
+            else {
+                let (a, b) = (u8_at(d, at) as i32, u8_at(d, at + 1) as i32);
+                dx = if a > 127 { a - 256 } else { a };
+                dy = if b > 127 { b - 256 } else { b };
+                at += 2;
+            }
+            let mut s = [1.0f32, 0.0, 0.0, 1.0];
+            if flags & 8 != 0 { let k = i16_at(d, at) as f32 / 16384.0; s = [k, 0.0, 0.0, k]; at += 2; }
+            else if flags & 64 != 0 { s = [i16_at(d, at) as f32 / 16384.0, 0.0, 0.0, i16_at(d, at + 2) as f32 / 16384.0]; at += 4; }
+            else if flags & 128 != 0 {
+                s = [i16_at(d, at) as f32 / 16384.0, i16_at(d, at + 4) as f32 / 16384.0, i16_at(d, at + 2) as f32 / 16384.0, i16_at(d, at + 6) as f32 / 16384.0];
+                at += 8;
+            }
+            let (x, y) = if flags & 2 != 0 { (dx as f32, dy as f32) } else { (0.0, 0.0) };
+            let n = [
+                m[0] * s[0] + m[1] * s[2], m[0] * s[1] + m[1] * s[3],
+                m[2] * s[0] + m[3] * s[2], m[2] * s[1] + m[3] * s[3],
+                m[0] * x + m[1] * y + m[4], m[2] * x + m[3] * y + m[5],
+            ];
+            self.outline(glyph, n, out, depth + 1);
+            if flags & 32 == 0 { return; }
+        }
+    }
+
+    pub fn raster(&self, glyph: u32, px: f32) -> Bitmap {
+        let k = px / self.units;
+        let mut o = Outline::new();
+        let m = [k, 0.0, 0.0, -k, 0.0, 0.0];
+        match &self.cff { Some(c) => c.outline(&self.data, glyph, m, &mut o), None => self.outline(glyph, m, &mut o, 0) }
+        o.fill()
+    }
+}
+
+fn coordinates(d: &[u8], start: usize, flags: &[u32], short: u32, same: u32, out: &mut Vec<i32>) -> usize {
+    let mut at = start;
+    let mut v = 0i32;
+    for f in flags.iter() {
+        if f & short != 0 {
+            let step = u8_at(d, at) as i32;
+            at += 1;
+            v += if f & same != 0 { step } else { -step };
+        } else if f & same == 0 {
+            v += i16_at(d, at);
+            at += 2;
+        }
+        out.push(v);
+    }
+    at
+}
+
+fn contour(flags: &[u32], xs: &[i32], ys: &[i32], m: [f32; 6], out: &mut Outline) {
+    let n = flags.len();
+    if n < 2 { return; }
+    let at = |i: usize| -> (f32, f32) {
+        let (x, y) = (xs[i % n] as f32, ys[i % n] as f32);
+        (m[0] * x + m[1] * y + m[4], m[2] * x + m[3] * y + m[5])
+    };
+    let on = |i: usize| -> bool { flags[i % n] & 1 != 0 };
+    let mid = |a: (f32, f32), b: (f32, f32)| -> (f32, f32) { ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5) };
+    // Start at a point on the curve, or halfway between two that are off it.
+    let mut first = 0;
+    while first < n && !on(first) { first += 1; }
+    let (begin, from) = if first < n { (at(first), first + 1) } else { (mid(at(0), at(n - 1)), 0) };
+    let steps = if first < n { n - 1 } else { n };
+    let mut pen = begin;
+    let mut off: Option<(f32, f32)> = None;
+    for k in 0..steps {
+        let i = from + k;
+        let p = at(i);
+        if on(i) {
+            match off { Some(c) => out.curve(pen, c, p), None => out.line(pen, p) }
+            pen = p;
+            off = None;
+        } else {
+            if let Some(c) = off { let q = mid(c, p); out.curve(pen, c, q); pen = q; }
+            off = Some(p);
+        }
+    }
+    match off { Some(c) => out.curve(pen, c, begin), None => out.line(pen, begin) }
+}

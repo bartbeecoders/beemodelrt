@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+//! Keeps the GPU's copy of a scene up to date, over the C in `c/`.
+use bee_scene::{Camera, Mesh, Scene};
+use std::collections::HashMap;
+
+unsafe extern "C" {
+    safe fn bee_view_open() -> i32;
+    safe fn bee_view_mesh(slot: u32, vertices: &[u32], triangles: &[u32]) -> i32;
+    safe fn bee_view_drop(slot: u32);
+    safe fn bee_view_patch(slot: u32, first: u32, vertices: &[u32]) -> i32;
+    safe fn bee_view_scene(objects: &[f32], runs: &[u32]) -> i32;
+    safe fn bee_view_camera(camera: &[f32]) -> i32;
+    safe fn bee_view_memory(out: &mut [u64]);
+}
+
+/// A mesh that the GPU has, or had no room for: by its stamp, which copies share until they are changed.
+struct Loaded { stamp: u64, smooth: bool, fits: bool, seen: u64, bytes: usize }
+
+/// What the scene doesn't show stays on the GPU up to this, so that undo and redo needn't send it again.
+const SPARE: usize = 512 << 20;
+
+pub struct View {
+    slots: Vec<Option<Loaded>>,
+    free: Vec<u32>,
+    find: HashMap<(u64, bool), u32>,
+    version: u64,
+    round: u64,
+    /// Frames in which to try again what didn't fit: room comes free only once the GPU is done with it.
+    retries: u32,
+    /// Objects that aren't shown, for want of room.
+    pub left_out: usize,
+}
+
+/// Of each view: where it is in the window, and its camera.
+pub type Shown = (Camera, [f32; 4]);
+/// More views than this aren't shown.
+const VIEWS: usize = 32;
+
+impl View {
+    /// `None` if the GPU can't. A window must be open.
+    pub fn open() -> Option<View> {
+        if bee_view_open() == 0 { return None; }
+        Some(View { slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0 })
+    }
+    fn slot(&mut self, mesh: &Mesh, smooth: bool) -> u32 {
+        let have = match self.find.get(&(mesh.stamp(), smooth)) { Some(s) => Some(*s), None => None };
+        if let Some(s) = have {
+            // One that didn't fit is tried once in each round.
+            let again = match &self.slots[s as usize] { Some(l) => !l.fits && l.seen != self.round, None => false };
+            if !again { return s; }
+        }
+        let s = match have { Some(s) => s, None => match self.free.pop() { Some(s) => s, None => { self.slots.push(None); self.slots.len() as u32 - 1 } } };
+        let (v, t) = mesh.triangles(smooth);
+        let fits = bee_view_mesh(s, &v, &t) != 0;
+        self.slots[s as usize] = Some(Loaded { stamp: mesh.stamp(), smooth, fits, seen: 0, bytes: (v.len() + t.len()) * 4 });
+        self.find.insert((mesh.stamp(), smooth), s);
+        s
+    }
+    fn look(camera: &Camera, r: &[f32; 4], out: &mut Vec<f32>) {
+        let [x, y, w, h] = *r;
+        let vp = camera.view_projection(w / h);
+        let mut c = [0.0f32; 40];
+        c[..16].copy_from_slice(&vp.m);
+        if let Some(i) = vp.inverse() { c[16..32].copy_from_slice(&i.m); }
+        let back = camera.axes().2;
+        let plane = if camera.flat && back.x.abs() > 0.9999 { 0.0 } else if camera.flat && back.y.abs() > 0.9999 { 1.0 } else { 2.0 };
+        c[32..].copy_from_slice(&[x, y, w, h, if camera.flat { 1.0 } else { 0.0 }, camera.depth_scale(), camera.distance, plane]);
+        out.extend_from_slice(&c);
+    }
+    /// What the next frame shows.
+    pub fn show(&mut self, scene: &Scene, views: &[Shown]) {
+        let mut cameras: Vec<f32> = Vec::new();
+        for v in views.iter().filter(|v| v.1[2] >= 1.0 && v.1[3] >= 1.0).take(VIEWS) { View::look(&v.0, &v.1, &mut cameras); }
+        bee_view_camera(&cameras);
+        if self.version == scene.version() {
+            if self.retries == 0 { return; }
+            self.retries -= 1;
+        }
+        self.version = scene.version();
+        self.round += 1;
+        self.left_out = 0;
+        // Those with one mesh follow each other, and are drawn as one.
+        let mut list: Vec<(u32, bool, u32)> = Vec::with_capacity(scene.ids().len());
+        for i in 0..scene.ids().len() {
+            let id = scene.ids()[i];
+            let o = match scene.get(id) { Some(o) if o.visible => o, _ => continue };
+            let s = self.slot(scene.mesh(o), o.smooth);
+            if let Some(l) = &mut self.slots[s as usize] { l.seen = self.round; if !l.fits { self.left_out += 1; continue; } }
+            list.push((s, scene.is_selected(id), i as u32));
+        }
+        list.sort();
+        let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 16), Vec::new());
+        for i in 0..list.len() {
+            let (s, selected, k) = list[i];
+            let id = scene.ids()[k as usize];
+            let o = match scene.get(id) { Some(o) => o, None => continue };
+            let m = o.matrix().m;
+            let state = if !selected { 0.0 } else if scene.active() == Some(id) { 2.0 } else { 1.0 };
+            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], o.color[0], o.color[1], o.color[2], state]);
+            let n = runs.len();
+            if i > 0 && list[i - 1].0 == s && list[i - 1].1 == selected { runs[n - 2] += 1; } else { runs.extend_from_slice(&[s, i as u32, 1, selected as u32]); }
+        }
+        // What isn't shown goes, the longest unseen first, beyond what is spared; all of it if room is short.
+        let mut unseen: Vec<(u64, u32)> = Vec::new();
+        let mut spare = 0;
+        for s in 0..self.slots.len() { if let Some(l) = &self.slots[s] { if l.seen != self.round { unseen.push((l.seen, s as u32)); spare += l.bytes; } } }
+        let most = if self.left_out > 0 { 0 } else { SPARE };
+        if spare > most {
+            unseen.sort();
+            for (_, s) in unseen.iter() {
+                if spare <= most { break; }
+                if let Some(l) = self.slots[*s as usize].take() {
+                    spare = spare.saturating_sub(l.bytes);
+                    self.forget(l.stamp, l.smooth, *s);
+                    bee_view_drop(*s);
+                    self.free.push(*s);
+                    if self.left_out > 0 { self.retries = 4; }
+                }
+            }
+        }
+        if bee_view_scene(&objects, &runs) == 0 { self.version = u64::MAX; }
+    }
+    /// There is more to show than the last frame did, so another should follow.
+    pub fn unfinished(&self) -> bool { self.retries > 0 }
+    fn forget(&mut self, stamp: u64, smooth: bool, slot: u32) {
+        let is = match self.find.get(&(stamp, smooth)) { Some(s) => *s == slot, None => false };
+        if is { self.find.remove(&(stamp, smooth)); }
+    }
+    /// `new` is `old` with some points moved: sends only what differs. The scene must have `new` by
+    /// the next `show`. `false` if the GPU doesn't have `old`; then `show` sends all of it.
+    pub fn moved(&mut self, old: &Mesh, new: &Mesh, points: &[u32]) -> bool {
+        let mut any = false;
+        if self.find.get(&(new.stamp(), false)).is_some() || self.find.get(&(new.stamp(), true)).is_some() { return false; }
+        for smooth in [false, true].iter() {
+            let s = match self.find.get(&(old.stamp(), *smooth)) { Some(s) => *s, None => continue };
+            // From here the slot isn't `old` any more, even if only half of the change gets there.
+            self.forget(old.stamp(), *smooth, s);
+            for (first, v) in new.moved(points, *smooth).iter() { if bee_view_patch(s, *first, v) == 0 { return false; } }
+            self.find.insert((new.stamp(), *smooth), s);
+            if let Some(l) = &mut self.slots[s as usize] { l.stamp = new.stamp(); }
+            any = true;
+        }
+        any
+    }
+    /// Bytes on the GPU for meshes, and how many of them are free.
+    pub fn memory(&self) -> (u64, u64) { let mut m = [0u64; 2]; bee_view_memory(&mut m); (m[0], m[1]) }
+}

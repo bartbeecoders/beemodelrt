@@ -1,0 +1,397 @@
+//! A window divided into areas, as in Blender: edges are dragged, corners split and join, and each area
+//! shows one of the app's editors. It can be written as text and read again.
+use crate::draw::{Color, Rect};
+use crate::ui::{hash, Ui};
+
+/// `id` stays the same for as long as the area exists; `kind` is the app's number for an editor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area { pub id: u32, pub kind: u32, pub rect: Rect }
+
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Leaf(u32, u32),
+    /// `down`: one over the other. `at` is where the second begins, as a part of the whole.
+    Split { down: bool, at: f32, a: Box<Node>, b: Box<Node> },
+}
+
+/// Areas aren't made smaller than this.
+const LEAST: f32 = 60.0;
+const GAP: f32 = 2.0;
+const DEEPEST: usize = 24;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag { None, Edge(usize), Corner(u32, f32, f32) }
+
+pub struct Areas { root: Node, next: u32, drag: Drag, /** The one area that fills the window for now. */ full: Option<u32>, /** From before an edge was dragged. */ before: Option<Node> }
+
+impl Areas {
+    pub fn new(kind: u32) -> Areas { Areas { root: Node::Leaf(1, kind), next: 2, drag: Drag::None, full: None, before: None } }
+
+    pub fn layout(&self, r: Rect) -> Vec<Area> {
+        let mut out = Vec::new();
+        place(&self.root, r, &mut out);
+        if let Some(f) = self.full { if let Some(a) = out.iter().find(|a| a.id == f) { return vec![Area { rect: r, ..*a }]; } }
+        out
+    }
+    pub fn has(&self, id: u32) -> bool { has(&self.root, id) }
+    pub fn count(&self) -> usize { let mut all = Vec::new(); place(&self.root, Rect::new(0.0, 0.0, 1.0, 1.0), &mut all); all.len() }
+
+    /// The new area takes the part after `at`, with the same editor. `None` if there is no such area, or no room.
+    pub fn split(&mut self, id: u32, down: bool, at: f32) -> Option<u32> {
+        if !(at > 0.0 && at < 1.0) || depth_of(&self.root, id, 1)? >= DEEPEST { return None; }
+        let new = self.next;
+        let leaf = find(&mut self.root, id)?;
+        let kind = match leaf { Node::Leaf(_, k) => *k, _ => return None };
+        *leaf = Node::Split { down, at, a: Box::new(Node::Leaf(id, kind)), b: Box::new(Node::Leaf(new, kind)) };
+        self.next = self.next.checked_add(1)?;
+        self.full = None;
+        Some(new)
+    }
+    /// The last one stays.
+    pub fn close(&mut self, id: u32) -> bool {
+        if self.full == Some(id) { self.full = None; }
+        remove(&mut self.root, id)
+    }
+    pub fn set_kind(&mut self, id: u32, kind: u32) { if let Some(Node::Leaf(_, k)) = find(&mut self.root, id) { *k = kind; } }
+    /// What is in one goes to the other's place.
+    pub fn swap(&mut self, a: u32, b: u32) -> bool {
+        let (x, y) = match (find(&mut self.root, a).map(|n| n.clone()), find(&mut self.root, b).map(|n| n.clone())) { (Some(x), Some(y)) => (x, y), _ => return false };
+        if a == b { return false; }
+        // By way of an id that nothing has.
+        if let Some(n) = find(&mut self.root, a) { *n = Node::Leaf(0, 0); }
+        if let Some(n) = find(&mut self.root, b) { *n = x; }
+        if let Some(n) = find(&mut self.root, 0) { *n = y; }
+        true
+    }
+    pub fn is_full(&self) -> bool { self.full.is_some() }
+    pub fn toggle_full(&mut self, id: u32) { self.full = if self.full.is_some() || !self.has(id) { None } else { Some(id) }; }
+    pub fn filled(&self) -> Option<u32> { self.full }
+
+    /// `keep` grows over `gone`, and the others stay as they are. Only if they share a whole edge.
+    pub fn join(&mut self, keep: u32, gone: u32, r: Rect) -> bool {
+        if !self.can_join(keep, gone, r) { return false; }
+        let g = match self.layout(r).iter().find(|a| a.id == gone) { Some(a) => a.rect, None => return false };
+        absolute(&mut self.root, r);
+        between(&mut self.root, keep, gone, g);
+        remove(&mut self.root, gone);
+        relative(&mut self.root, r);
+        true
+    }
+    pub fn can_join(&self, keep: u32, gone: u32, r: Rect) -> bool {
+        if keep == gone || self.full.is_some() { return false; }
+        // Whatever holds both, and parts them, must be no wider or higher along their edge than they are.
+        let mut here = r;
+        let mut n = &self.root;
+        loop {
+            let (down, at, a, b) = match n { Node::Split { down, at, a, b } => (*down, *at, a, b), _ => return false };
+            let (ra, rb) = halves(here, down, at);
+            let (ka, ga) = (has(a, keep), has(a, gone));
+            if ka && ga { n = &**a; here = ra; continue; }
+            if !ka && !ga { if !has(b, keep) || !has(b, gone) { return false; } n = &**b; here = rb; continue; }
+            if !has(b, if ka { gone } else { keep }) { return false; }
+            let all = self.layout(r);
+            let (k, g) = match (all.iter().find(|x| x.id == keep), all.iter().find(|x| x.id == gone)) { (Some(k), Some(g)) => (k.rect, g.rect), _ => return false };
+            let near = |p: f32, q: f32| (p - q).abs() < 1.0;
+            // They touch, but for the gap between areas.
+            let next = |p: f32, q: f32| (q - p - GAP).abs() < 1.0;
+            let edge = if down { next(k.y + k.h, g.y) || next(g.y + g.h, k.y) } else { next(k.x + k.w, g.x) || next(g.x + g.w, k.x) };
+            let whole = |s: Rect| if down { near(s.x, here.x) && near(s.w, here.w) } else { near(s.y, here.y) && near(s.h, here.h) };
+            return edge && whole(k) && whole(g);
+        }
+    }
+
+    // ---- as text
+    /// Editors by their names, so that the text outlives a change of their numbers.
+    pub fn write(&self, names: &[&str]) -> String { let mut out = String::new(); write(&self.root, names, &mut out); out }
+    /// `None` if it isn't what `write` gives. An editor that isn't there any more becomes the first.
+    pub fn read(text: &str, names: &[&str]) -> Option<Areas> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.len() > 4096 { return None; }
+        let (mut at, mut ids) = (0, Vec::new());
+        let root = read(&words, &mut at, names, &mut ids, 0)?;
+        if at != words.len() { return None; }
+        ids.sort();
+        for i in 1..ids.len() { if ids[i] == ids[i - 1] { return None; } }
+        if ids[0] == 0 { return None; }
+        let next = ids[ids.len() - 1].checked_add(1)?;
+        Some(Areas { root, next, drag: Drag::None, full: None, before: None })
+    }
+
+    // ---- with the pointer
+    /// Ends a drag of an edge or a corner as if it hadn't been. Let go of the pointer too.
+    pub fn cancel(&mut self) { if let (Drag::Edge(_), Some(b)) = (self.drag, self.before.take()) { self.root = b; } self.drag = Drag::None; }
+    /// Edges and corners. Call it before the areas' own widgets, and then show those in what it gives.
+    pub fn show(&mut self, ui: &mut Ui, r: Rect) -> Vec<Area> {
+        let t = ui.theme;
+        if self.full.is_none() {
+            let mut edges = Vec::new();
+            edges_of(&self.root, r, &mut edges);
+            for (down, whole, at, _, _) in edges.iter() { ui.draw.rect(if *down { Rect::new(whole.x, at - GAP * 0.5, whole.w, GAP) } else { Rect::new(at - GAP * 0.5, whole.y, GAP, whole.h) }, 0.0, t.outline); }
+            for i in 0..edges.len() {
+                let (down, whole, at, least, most) = edges[i];
+                let hit = if down { Rect::new(whole.x + 14.0, at - 3.0, whole.w - 28.0, 6.0) } else { Rect::new(at - 3.0, whole.y + 14.0, 6.0, whole.h - 28.0) };
+                let (hot, held, _) = ui.touch(hash(2, &i.to_string()), hit);
+                ui.cover(hit);
+                if hot || held { ui.cursor = if down { 5 } else { 3 }; }
+                if held {
+                    if self.drag != Drag::Edge(i) { self.before = Some(self.root.clone()); }
+                    self.drag = Drag::Edge(i);
+                    let (p, from, long) = if down { (ui.input.y, whole.y, whole.h) } else { (ui.input.x, whole.x, whole.w) };
+                    // Where there is no room for all of them it stays.
+                    if p == p && least + most <= long { set_edge(&mut self.root, i, &mut 0, ((p - from).max(least).min(long - most)) / long); }
+                } else if self.drag == Drag::Edge(i) { self.drag = Drag::None; }
+            }
+            for a in self.layout(r).iter() {
+                for k in 0..4u32 {
+                    let (x, y) = (if k & 1 == 0 { a.rect.x } else { a.rect.x + a.rect.w - 12.0 }, if k & 2 == 0 { a.rect.y } else { a.rect.y + a.rect.h - 12.0 });
+                    let hit = Rect::new(x, y, 12.0, 12.0);
+                    let was = ui.held;
+                    let (hot, held, _) = ui.touch(hash(3 + k as u64, &a.id.to_string()), hit);
+                    ui.cover(hit);
+                    if hot || held { ui.cursor = 6; }
+                    if held && was == 0 { self.drag = Drag::Corner(a.id, ui.input.x, ui.input.y); }
+                }
+            }
+            if let Drag::Corner(id, x, y) = self.drag { self.corner(ui, r, id, x, y); }
+        }
+        self.layout(r)
+    }
+    /// Within its own area a corner splits it; over another it joins the two, or swaps them with Ctrl.
+    fn corner(&mut self, ui: &mut Ui, r: Rect, id: u32, x: f32, y: f32) {
+        let all = self.layout(r);
+        let (px, py) = (ui.input.x, ui.input.y);
+        let (dx, dy) = ((px - x).abs(), (py - y).abs());
+        let from = all.iter().find(|a| a.id == id);
+        let on = all.iter().find(|a| a.rect.has(px, py));
+        let done = !ui.input.down[0];
+        // Losing the pointer isn't letting go.
+        let go = done && ui.input.released[0] && ui.input.inside;
+        if done { self.drag = Drag::None; }
+        let (from, on) = match (from, on) { (Some(f), Some(o)) => (*f, *o), _ => return };
+        let light = Color::hex(0xffffff);
+        ui.cursor = 6;
+        ui.draw.over();
+        if on.id != id {
+            if ui.input.ctrl {
+                ui.draw.border(on.rect.inset(2.0), 4.0, 2.0, light.fade(0.8));
+                ui.draw.border(from.rect.inset(2.0), 4.0, 2.0, light.fade(0.8));
+                if go { self.swap(id, on.id); }
+            } else if self.can_join(id, on.id, r) {
+                ui.draw.rect(on.rect, 0.0, Color::hex(0).fade(0.55));
+                ui.draw.border(from.rect.inset(2.0), 4.0, 2.0, light.fade(0.6));
+                if go { self.join(id, on.id, r); }
+            }
+        } else if dx.max(dy) > 10.0 {
+            let a = from.rect;
+            let down = dy > dx;
+            let (p, long) = if down { (py - a.y, a.h) } else { (px - a.x, a.w) };
+            if long >= 2.0 * LEAST {
+                let p = p.max(LEAST).min(long - LEAST);
+                if down { ui.draw.line((a.x, a.y + p), (a.x + a.w, a.y + p), 2.0, light); } else { ui.draw.line((a.x + p, a.y), (a.x + p, a.y + a.h), 2.0, light); }
+                if go { self.split(id, down, p / long); }
+            }
+        }
+        ui.draw.under();
+    }
+    /// The menu in an area's header: which editor it shows, and what can be done with the area. `fill` is
+    /// the app's key for filling the window with it.
+    pub fn menu(&mut self, ui: &mut Ui, area: &Area, names: &[&str], fill: &str) {
+        let name = match names.get(area.kind as usize) { Some(n) => *n, None => "?" };
+        if !ui.chooser(&format!("Editor {}", area.id), name) { return; }
+        for i in 0..names.len() { if ui.item_if(names[i], "", true, area.kind == i as u32) { self.set_kind(area.id, i as u32); } }
+        ui.group("");
+        let room = |long: f32| long >= 2.0 * LEAST;
+        if ui.item_if("Split to the right", "", room(area.rect.w), false) { self.split(area.id, false, 0.5); }
+        if ui.item_if("Split below", "", room(area.rect.h), false) { self.split(area.id, true, 0.5); }
+        if ui.item(if self.is_full() { "Show all areas" } else { "Fill the window" }, fill) { self.toggle_full(area.id); }
+        if ui.item_if("Close area", "", self.count() > 1 && !self.is_full(), false) { self.close(area.id); }
+        ui.end_menu();
+    }
+}
+
+fn halves(r: Rect, down: bool, at: f32) -> (Rect, Rect) {
+    let g = GAP * 0.5;
+    if down {
+        let y = (r.y + r.h * at).round();
+        (Rect::new(r.x, r.y, r.w, (y - g - r.y).max(0.0)), Rect::new(r.x, y + g, r.w, (r.y + r.h - y - g).max(0.0)))
+    } else {
+        let x = (r.x + r.w * at).round();
+        (Rect::new(r.x, r.y, (x - g - r.x).max(0.0), r.h), Rect::new(x + g, r.y, (r.x + r.w - x - g).max(0.0), r.h))
+    }
+}
+fn place(n: &Node, r: Rect, out: &mut Vec<Area>) {
+    match n {
+        Node::Leaf(id, kind) => out.push(Area { id: *id, kind: *kind, rect: r }),
+        Node::Split { down, at, a, b } => { let (x, y) = halves(r, *down, *at); place(a, x, out); place(b, y, out); }
+    }
+}
+/// How wide or high it has to be for each area in it to have the least.
+fn need(n: &Node, tall: bool) -> f32 {
+    match n {
+        Node::Leaf(_, _) => LEAST,
+        Node::Split { down, at, a, b } => { let (x, y) = (need(a, tall), need(b, tall)); if *down == tall { (x / *at).max(y / (1.0 - *at)) } else { x.max(y) } }
+    }
+}
+/// Each split's direction, what it divides, where, and what its two sides need.
+fn edges_of(n: &Node, r: Rect, out: &mut Vec<(bool, Rect, f32, f32, f32)>) {
+    if let Node::Split { down, at, a, b } = n {
+        let (x, y) = halves(r, *down, *at);
+        out.push((*down, r, if *down { y.y - GAP * 0.5 } else { y.x - GAP * 0.5 }, need(a, *down), need(b, *down)));
+        edges_of(a, x, out);
+        edges_of(b, y, out);
+    }
+}
+fn set_edge(n: &mut Node, want: usize, i: &mut usize, to: f32) {
+    if let Node::Split { at, a, b, .. } = n {
+        if *i == want { *at = to; }
+        *i += 1;
+        set_edge(a, want, i, to);
+        set_edge(b, want, i, to);
+    }
+}
+fn has(n: &Node, id: u32) -> bool { match n { Node::Leaf(i, _) => *i == id, Node::Split { a, b, .. } => has(a, id) || has(b, id) } }
+fn depth_of(n: &Node, id: u32, d: usize) -> Option<usize> {
+    match n { Node::Leaf(i, _) => if *i == id { Some(d) } else { None }, Node::Split { a, b, .. } => match depth_of(a, id, d + 1) { Some(x) => Some(x), None => depth_of(b, id, d + 1) } }
+}
+fn find(n: &mut Node, id: u32) -> Option<&mut Node> {
+    if let Node::Leaf(i, _) = n { return if *i == id { Some(n) } else { None }; }
+    match n {
+        Node::Split { a, b, .. } => if has(a, id) { find(a, id) } else { find(b, id) },
+        _ => None,
+    }
+}
+fn remove(n: &mut Node, id: u32) -> bool {
+    let is = |n: &Node| match n { Node::Leaf(i, _) => *i == id, _ => false };
+    let other = match n {
+        Node::Split { a, b, .. } => {
+            if is(a) { (**b).clone() } else if is(b) { (**a).clone() } else { return remove(a, id) || remove(b, id); }
+        }
+        _ => return false,
+    };
+    *n = other;
+    true
+}
+/// Edges as places in the window, and back: so that some can move while the rest stay.
+fn absolute(n: &mut Node, r: Rect) {
+    if let Node::Split { down, at, a, b } = n {
+        let (x, y) = halves(r, *down, *at);
+        *at = if *down { r.y + r.h * *at } else { r.x + r.w * *at };
+        absolute(a, x);
+        absolute(b, y);
+    }
+}
+fn relative(n: &mut Node, r: Rect) {
+    if let Node::Split { down, at, a, b } = n {
+        let (from, long) = if *down { (r.y, r.h) } else { (r.x, r.w) };
+        *at = if long > 0.0 { ((*at - from) / long).max(0.001).min(0.999) } else { 0.5 };
+        let (x, y) = halves(r, *down, *at);
+        relative(a, x);
+        relative(b, y);
+    }
+}
+/// The edge that parts the two goes to the far side of `gone`, which is at `g`.
+fn between(n: &mut Node, keep: u32, gone: u32, g: Rect) {
+    if let Node::Split { down, at, a, b } = n {
+        let (ka, ga) = (has(a, keep), has(a, gone));
+        if ka && ga { between(a, keep, gone, g); return; }
+        if !ka && !ga { between(b, keep, gone, g); return; }
+        let half = GAP * 0.5;
+        *at = match (*down, ka) { (true, true) => g.y + g.h + half, (true, false) => g.y - half, (false, true) => g.x + g.w + half, (false, false) => g.x - half };
+    }
+}
+fn spelled(name: &str) -> String { name.replace(" ", "_") }
+fn write(n: &Node, names: &[&str], out: &mut String) {
+    match n {
+        Node::Leaf(id, kind) => out.push_str(&format!("area {} {} ", id, match names.get(*kind as usize) { Some(n) => spelled(n), None => "?".to_string() })),
+        Node::Split { down, at, a, b } => { out.push_str(&format!("{} {} ", if *down { "below" } else { "beside" }, at)); write(a, names, out); write(b, names, out); }
+    }
+}
+fn read(w: &[&str], at: &mut usize, names: &[&str], ids: &mut Vec<u32>, depth: usize) -> Option<Node> {
+    let word = *w.get(*at)?;
+    if depth > DEEPEST { return None; }
+    if word == "area" {
+        let id = w.get(*at + 1)?.parse::<u32>().ok()?;
+        let name = *w.get(*at + 2)?;
+        let kind = match names.iter().position(|n| spelled(n).as_str() == name) { Some(i) => i as u32, None => 0 };
+        *at += 3;
+        ids.push(id);
+        return Some(Node::Leaf(id, kind));
+    }
+    let down = match word { "below" => true, "beside" => false, _ => return None };
+    let part = w.get(*at + 1)?.parse::<f32>().ok()?;
+    *at += 2;
+    if !(part > 0.0 && part < 1.0) { return None; }
+    let a = read(w, at, names, ids, depth + 1)?;
+    let b = read(w, at, names, ids, depth + 1)?;
+    Some(Node::Split { down, at: part, a: Box::new(a), b: Box::new(b) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const WHOLE: Rect = Rect { x: 0.0, y: 30.0, w: 1600.0, h: 900.0 };
+    const NAMES: &[&str] = &["3D View", "List", "Values"];
+    fn sound(a: &Areas) {
+        let all = a.layout(WHOLE);
+        for i in 0..all.len() {
+            let r = all[i].rect;
+            assert!(r.x >= 0.0 && r.y >= 30.0 && r.x + r.w <= 1600.01 && r.y + r.h <= 930.01);
+            for j in 0..i { let m = all[j].rect.meet(&r); assert!(all[i].id != all[j].id && (m.w <= 0.01 || m.h <= 0.01)); }
+        }
+        let back = Areas::read(&a.write(NAMES), NAMES).unwrap();
+        assert!(back.root == a.root && back.layout(WHOLE).len() == all.len());
+    }
+    fn rect(a: &Areas, id: u32) -> Rect { a.layout(WHOLE).iter().find(|x| x.id == id).unwrap().rect }
+    #[test]
+    fn at_random() {
+        let mut seed = 5u32;
+        let mut any = |n: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) % n };
+        let mut a = Areas::new(0);
+        let mut joined = 0;
+        for _ in 0..6000 {
+            let all = a.layout(WHOLE);
+            let (p, q) = (all[any(all.len() as u32) as usize], all[any(all.len() as u32) as usize]);
+            match any(6) {
+                0 | 1 => if all.len() < 12 && p.rect.w > 150.0 && p.rect.h > 150.0 { a.split(p.id, any(2) == 0, 0.3 + any(40) as f32 * 0.01).unwrap(); },
+                2 => if any(4) == 0 { assert!(a.close(p.id) == (all.len() > 1)); },
+                3 => { a.swap(p.id, q.id); }
+                4 => a.set_kind(p.id, any(3)),
+                _ => if a.join(p.id, q.id, WHOLE) {
+                    joined += 1;
+                    let r = rect(&a, p.id);
+                    let want = p.rect.w * p.rect.h + q.rect.w * q.rect.h;
+                    assert!(r.w * r.h >= want - 1.0 && r.w * r.h < want + 6400.0);
+                    // The rest stays where it was.
+                    for o in all.iter() { if o.id != p.id && o.id != q.id { let n = rect(&a, o.id); assert!((n.x - o.rect.x).abs() < 3.0 && (n.y - o.rect.y).abs() < 3.0 && (n.w - o.rect.w).abs() < 4.0 && (n.h - o.rect.h).abs() < 4.0); } }
+                },
+            }
+            sound(&a);
+        }
+        assert!(joined > 50);
+    }
+    #[test]
+    fn joining_along_a_row() {
+        // Three side by side, the last two nested: the first grows over the middle one.
+        let mut a = Areas::new(0);
+        let b = a.split(1, false, 0.25).unwrap();
+        let c = a.split(b, false, 0.5).unwrap();
+        let was = rect(&a, c);
+        assert!(!a.can_join(1, c, WHOLE) && a.join(1, b, WHOLE));
+        let now = rect(&a, c);
+        assert!((was.x - now.x).abs() < 1.5 && a.count() == 2);
+        // On a very wide window an edge can be this near to the side.
+        assert!(Areas::read("beside 0.99 area 1 List area 2 List", NAMES).is_some());
+        a.toggle_full(77);
+        assert!(!a.is_full());
+        // Only a part of an edge isn't enough.
+        let d = a.split(c, true, 0.5).unwrap();
+        assert!(!a.can_join(1, c, WHOLE) && !a.can_join(d, 1, WHOLE) && a.can_join(d, c, WHOLE));
+    }
+    #[test]
+    fn damaged_text_is_refused() {
+        for t in ["", "area", "area 1", "area 0 0", "area x 0", "beside 0.5 area 1 0", "beside nan area 1 0 area 2 0", "beside 0 area 1 0 area 2 0", "beside 0.5 area 1 0 area 1 0", "area 1 0 area 2 0", "area 4294967295 0"].iter() { assert!(Areas::read(t, NAMES).is_none()); }
+        let deep = "beside 0.5 area 1 0 ".to_string().repeat(1000);
+        assert!(Areas::read(&deep, NAMES).is_none());
+        assert_eq!(Areas::read("beside 0.5 area 1 List area 2 Gone", NAMES).unwrap().write(NAMES).as_str(), "beside 0.5 area 1 List area 2 3D_View ");
+    }
+}

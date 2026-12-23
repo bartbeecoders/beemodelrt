@@ -1,0 +1,284 @@
+//! Every command.
+use crate::command::{Arg, Command, Given, Kind, Run};
+use crate::command::quoted;
+use crate::keys::{Keys, Usual};
+use crate::model::{Doc, Eye, Model};
+use crate::transform::Way;
+use bee_scene::{Mat4, Names, Object, ObjectId, Scene, Vec3};
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+const fn need(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: true, about } }
+const fn op(id: &'static str, label: &'static str, about: &'static str, args: &'static [Arg], run: Run) -> Command {
+    Command { id, label, about, args, run }
+}
+use Run::{Edit, Flow, Look, View};
+
+const ADD_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(&["Cube", "Sphere", "Torus"]), "Cube if not given"), arg("at", Kind::Vector, "where"), arg("name", Kind::Text, "a number is added if it is taken")];
+const MOVE_ARGS: &[Arg] = &[need("by", Kind::Vector, "metres along X, Y and Z")];
+const ROTATE_ARGS: &[Arg] = &[need("axis", Kind::Vector, "as in 0,0,1 for Z"), need("degrees", Kind::Number, "counterclockwise, seen with the axis pointing at you")];
+const SCALE_ARGS: &[Arg] = &[need("by", Kind::Vector, "as in 2,2,2 for twice the size")];
+const SET_ARGS: &[Arg] = &[need("name", Kind::Text, "which object"), arg("rename", Kind::Text, "its new name"), arg("at", Kind::Vector, "its location"), arg("turn", Kind::Vector, "degrees about X, Y and Z"),
+          arg("scale", Kind::Vector, "its scale"), arg("color", Kind::Vector, "red, green and blue from 0 to 1"), arg("smooth", Kind::Flag, "smooth shading"), arg("visible", Kind::Flag, "whether it is shown")];
+const SHADE_ARGS: &[Arg] = &[need("smooth", Kind::Flag, "smooth, or flat")];
+const JUMP_ARGS: &[Arg] = &[need("to", Kind::Whole, "how many changes stay done; 0 for none")];
+const OBJECT_ARGS: &[Arg] = &[need("name", Kind::Text, "which object"), arg("extend", Kind::Flag, "keep what is selected")];
+
+pub static COMMANDS: &[Command] = &[
+    op("object.add", "Add", "Adds an object at the view's middle, and selects it.", ADD_ARGS, Edit(add)),
+    op("object.delete", "Delete", "Deletes what is selected.", &[], Edit(delete)),
+    op("object.duplicate", "Duplicate", "Copies what is selected, in place, and selects the copies.", &[], Edit(duplicate)),
+    op("object.duplicate_move", "Duplicate and move", "Duplicates, then moves the copies with the pointer.", &[], Flow(|m, _| copy_and_move(m, false))),
+    op("object.duplicate_linked", "Duplicate linked", "Copies what is selected, in place; the copies share their meshes with it.", &[], Edit(duplicate_linked)),
+    op("object.duplicate_linked_move", "Duplicate linked and move", "Duplicates linked, then moves the copies with the pointer.", &[], Flow(|m, _| copy_and_move(m, true))),
+    op("object.unlink", "Make mesh single", "Gives each selected object a mesh of its own, if it shares one.", &[], Edit(unlink)),
+    op("object.shade", "Shade", "Smooth or flat shading for what is selected.", SHADE_ARGS, Edit(shade)),
+    op("object.move", "Move", "Moves what is selected.", MOVE_ARGS, Edit(shift)),
+    op("object.rotate", "Rotate", "Turns what is selected about its middle.", ROTATE_ARGS, Edit(turn)),
+    op("object.scale", "Scale", "Scales what is selected about its middle.", SCALE_ARGS, Edit(scale)),
+    op("object.set", "Set", "Gives one object new values.", SET_ARGS, Edit(set)),
+    op("object.hide", "Hide", "Hides what is selected.", &[], Edit(hide)),
+    op("object.show_all", "Show hidden", "Shows what is hidden, and selects it.", &[], Edit(show_all)),
+    op("select.all", "Select all", "Selects everything that is shown.", &[], Edit(select_all)),
+    op("select.none", "Select none", "Selects nothing.", &[], Edit(select_none)),
+    op("select.invert", "Invert selection", "Selects what isn't selected, and the reverse.", &[], Edit(invert)),
+    op("select.object", "Select", "Selects an object by its name.", OBJECT_ARGS, Edit(select_object)),
+    op("transform.move", "Move", "Moves with the pointer. X, Y or Z locks an axis, a number is exact, Ctrl snaps.", &[], Flow(|m, _| m.start(Way::Move))),
+    op("transform.rotate", "Rotate", "Turns with the pointer.", &[], Flow(|m, _| m.start(Way::Rotate))),
+    op("transform.scale", "Scale", "Scales with the pointer.", &[], Flow(|m, _| m.start(Way::Scale))),
+    op("edit.undo", "Undo", "Takes back the last change.", &[], Flow(undo)),
+    op("edit.redo", "Redo", "Makes the change again that was taken back.", &[], Flow(redo)),
+    op("history.jump", "Jump", "Goes back, or forward again, to any point in the history.", JUMP_ARGS, Flow(jump)),
+    op("view.front", "Front", "Looks from the front, along Y.", &[], View(|e, _, _| e.look(-90.0, 0.0))),
+    op("view.back", "Back", "Looks from the back.", &[], View(|e, _, _| e.look(90.0, 0.0))),
+    op("view.right", "Right", "Looks from the right, along X.", &[], View(|e, _, _| e.look(0.0, 0.0))),
+    op("view.left", "Left", "Looks from the left.", &[], View(|e, _, _| e.look(180.0, 0.0))),
+    op("view.top", "Top", "Looks down.", &[], View(|e, _, _| e.look(-90.0, 90.0))),
+    op("view.bottom", "Bottom", "Looks up from below.", &[], View(|e, _, _| e.look(-90.0, -90.0))),
+    op("view.flat", "Perspective on or off", "Switches between perspective and parallel lines.", &[], View(|e, _, _| { e.camera.flat = !e.camera.flat; e.by_axis = false; Ok(String::new()) })),
+    op("view.all", "Show all", "Moves the view to show everything.", &[], View(|e, s, _| e.frame(s, true))),
+    op("view.selected", "Show selected", "Moves the view to what is selected.", &[], View(|e, s, _| e.frame(s, false))),
+    op("view.turntable", "Turntable", "The view turns by itself, or stops.", &[], View(|e, _, _| { e.spin = !e.spin; Ok(String::new()) })),
+    op("scene.list", "List", "Every object: name, place, turn, scale, faces, and whether it is selected.", &[], Look(list)),
+    op("history.list", "History", "The changes that can be undone, and those that can be redone.", &[], Look(history)),
+    op("commands", "Commands", "This list.", &[], Look(commands)),
+];
+
+/// Which command a key gives, and in which editor: "" is the whole window. An editor's own goes first.
+pub static KEYS: Usual = &[
+    ("", "ctrl+Z", "edit.undo"),
+    ("", "ctrl+shift+Z", "edit.redo"),
+    ("", "ctrl+Y", "edit.redo"),
+    ("3D View", "X", "object.delete"),
+    ("3D View", "Delete", "object.delete"),
+    ("3D View", "shift+D", "object.duplicate_move"),
+    ("3D View", "alt+D", "object.duplicate_linked_move"),
+    ("3D View", "H", "object.hide"),
+    ("3D View", "alt+H", "object.show_all"),
+    ("3D View", "A", "select.all"),
+    ("3D View", "alt+A", "select.none"),
+    ("3D View", "ctrl+I", "select.invert"),
+    ("3D View", "G", "transform.move"),
+    ("3D View", "R", "transform.rotate"),
+    ("3D View", "S", "transform.scale"),
+    ("3D View", "1", "view.front"),
+    ("3D View", "ctrl+1", "view.back"),
+    ("3D View", "3", "view.right"),
+    ("3D View", "ctrl+3", "view.left"),
+    ("3D View", "7", "view.top"),
+    ("3D View", "ctrl+7", "view.bottom"),
+    ("3D View", "5", "view.flat"),
+    ("3D View", "Home", "view.all"),
+    ("3D View", ".", "view.selected"),
+    ("Outliner", "X", "object.delete"),
+    ("Outliner", "Delete", "object.delete"),
+    ("Outliner", "H", "object.hide"),
+    ("Outliner", "alt+H", "object.show_all"),
+    ("Outliner", "A", "select.all"),
+    ("Outliner", "alt+A", "select.none"),
+    ("Outliner", "ctrl+I", "select.invert"),
+    ("Outliner", ".", "view.selected"),
+];
+
+/// How search shows a command, if its own label isn't clear on its own, and other words for it: Blender's.
+pub static NAMES: &[(&str, &str, &str)] = &[
+    ("object.shade smooth=true", "Shade smooth", ""),
+    ("object.shade smooth=false", "Shade flat", "sharp faceted"),
+    ("object.move", "Move by", "translate grab"),
+    ("object.rotate", "Rotate by", "turn"),
+    ("object.scale", "Scale by", "resize"),
+    ("object.set", "Set values", "edit properties"),
+    ("object.delete", "Delete", "remove erase"),
+    ("object.duplicate", "Duplicate in place", "copy"),
+    ("object.duplicate_linked", "Duplicate linked in place", "copy instance"),
+    ("object.duplicate_move", "Duplicate", "copy"),
+    ("object.duplicate_linked_move", "Duplicate linked", "copy instance"),
+    ("object.unlink", "Make mesh single", "single user"),
+    ("object.show_all", "Show hidden", "reveal unhide"),
+    ("select.object", "Select by name", "find"),
+    ("select.none", "Select none", "deselect"),
+    ("transform.move", "Move", "grab translate g"),
+    ("transform.rotate", "Rotate", "turn r"),
+    ("transform.scale", "Scale", "resize s"),
+    ("history.jump", "Go to a change", "undo steps"),
+    ("history.list", "List the history", "undo steps"),
+    ("scene.list", "List the objects", "outliner"),
+    ("commands", "List the commands", "help"),
+    ("view.flat", "Perspective on or off", "orthographic parallel"),
+    ("view.all", "Show all", "frame home"),
+    ("view.selected", "Show selected", "frame zoom focus"),
+];
+
+fn some(s: &Scene) -> Result<Vec<ObjectId>, String> {
+    let ids = s.selected();
+    if ids.is_empty() { Err("nothing is selected".to_string()) } else { Ok(ids) }
+}
+fn many(n: usize) -> String { if n == 1 { "1 object".to_string() } else { format!("{} objects", n) } }
+fn named(s: &Scene, name: &str) -> Result<ObjectId, String> {
+    match s.ids().iter().find(|i| match s.get(**i) { Some(o) => o.name.as_str() == name, None => false }) { Some(i) => Ok(*i), None => Err(format!("no object \"{}\"", name)) }
+}
+pub(crate) fn good_name(s: &str) -> Result<(), String> {
+    if s.trim().is_empty() || s.chars().count() > 200 || s.chars().any(|c| (c as u32) < 32) { Err("a name needs 1 to 200 characters".to_string()) } else { Ok(()) }
+}
+
+fn add(d: &mut Doc, e: &Eye, g: &Given) -> Result<String, String> {
+    let kind = g.text("kind").unwrap_or("Cube");
+    let wanted = g.text("name").unwrap_or(kind);
+    good_name(wanted)?;
+    let mesh = d.primitive(kind);
+    let mut o = Object::new(&Names::of(&d.scene).take(wanted), mesh);
+    o.smooth = kind != "Cube";
+    o.at = g.vector("at").unwrap_or(e.camera.target);
+    let name = o.name.clone();
+    let id = d.scene.add(o);
+    d.scene.select_only(&[id]);
+    Ok(name)
+}
+fn delete(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { let ids = some(&d.scene)?; Ok(format!("Deleted {}", many(d.scene.remove(&ids)))) }
+fn duplicate(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { let ids = some(&d.scene)?; Ok(format!("Duplicated {}", many(d.duplicate(&ids, false)))) }
+fn duplicate_linked(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { let ids = some(&d.scene)?; Ok(format!("Duplicated {}, linked", many(d.duplicate(&ids, true)))) }
+fn copy_and_move(m: &mut Model, linked: bool) -> Result<String, String> {
+    // The copies stay if the move is dropped, as in Blender.
+    m.edit(if linked { "Duplicate linked" } else { "Duplicate" }, |d, _| { let ids = some(&d.scene)?; d.duplicate(&ids, linked); Ok(String::new()) })?;
+    m.start(Way::Move)?;
+    if let Some(t) = &mut m.transform { t.joins = true; }
+    Ok(String::new())
+}
+fn unlink(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let mut n = 0;
+    for id in some(&d.scene)?.iter() {
+        let mesh = match d.scene.get(*id) { Some(o) => o.mesh(), None => continue };
+        if d.scene.users(mesh) < 2 { continue; }
+        let own = d.scene.copy_mesh(mesh);
+        if d.scene.give_mesh(*id, own) { n += 1; }
+    }
+    if n == 0 { Err("their meshes aren't shared".to_string()) } else { Ok(format!("{} now with a mesh of its own", many(n))) }
+}
+fn shade(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = some(&d.scene)?;
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.smooth = g.flag("smooth") == Some(true); } }
+    Ok(String::new())
+}
+fn shift(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (ids, by) = (some(&d.scene)?, g.vector("by").unwrap_or(Vec3::zero()));
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.at = o.at.plus(by); } }
+    Ok(format!("Moved {}", many(ids.len())))
+}
+fn turn(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (ids, axis) = (some(&d.scene)?, g.vector("axis").unwrap_or(Vec3::zero()));
+    if !(axis.length() > 1.0e-6) { return Err("the axis has no direction".to_string()); }
+    let (r, middle) = (Mat4::turned(axis.unit(), g.number("degrees").unwrap_or(0.0)), d.middle(&ids));
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { crate::transform::turn(o, &r, middle, o.at, o.turn); } }
+    Ok(format!("Turned {}", many(ids.len())))
+}
+fn scale(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (ids, by) = (some(&d.scene)?, g.vector("by").unwrap_or(Vec3::zero()));
+    let middle = d.middle(&ids);
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { crate::transform::scale(o, by, None, middle, o.at, o.scale); } }
+    Ok(format!("Scaled {}", many(ids.len())))
+}
+fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = named(&d.scene, g.text("name").unwrap_or(""))?;
+    let rename = match g.text("rename") {
+        Some(n) => { good_name(n)?; if d.scene.get(id).map(|o| o.name.as_str() == n) == Some(true) { None } else { let mut names = Names::of(&d.scene); if let Some(o) = d.scene.get(id) { names.free(&o.name); } Some(names.take(n)) } }
+        None => None,
+    };
+    if let Some(c) = g.vector("color") { for i in 0..3 { if !(c.get(i) >= 0.0 && c.get(i) <= 1.0) { return Err("colours go from 0 to 1".to_string()); } } }
+    let o = match d.scene.edit(id) { Some(o) => o, None => return Err("it is gone".to_string()) };
+    if let Some(n) = rename { o.name = n; }
+    if let Some(v) = g.vector("at") { o.at = v; }
+    if let Some(v) = g.vector("turn") { o.turn = v; }
+    if let Some(v) = g.vector("scale") { o.scale = v; }
+    if let Some(v) = g.vector("color") { o.color = [v.x, v.y, v.z]; }
+    if let Some(v) = g.flag("smooth") { o.smooth = v; }
+    if let Some(v) = g.flag("visible") { o.visible = v; if !v { d.scene.select(id, false); } }
+    Ok(String::new())
+}
+fn hide(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let ids = some(&d.scene)?;
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.visible = false; } d.scene.select(*id, false); }
+    Ok(format!("Hid {}", many(ids.len())))
+}
+fn show_all(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = d.scene.ids().iter().filter(|i| match d.scene.get(**i) { Some(o) => !o.visible, None => false }).map(|i| *i).collect();
+    if ids.is_empty() { return Err("nothing is hidden".to_string()); }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.visible = true; } }
+    d.scene.select_only(&ids);
+    Ok(format!("Showed {}", many(ids.len())))
+}
+fn shown(s: &Scene) -> Vec<ObjectId> { s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.visible, None => false }).map(|i| *i).collect() }
+fn select_all(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { for id in shown(&d.scene).iter() { d.scene.select(*id, true); } Ok(String::new()) }
+fn select_none(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { d.scene.select_only(&[]); Ok(String::new()) }
+fn invert(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { for id in shown(&d.scene).iter() { let on = d.scene.is_selected(*id); d.scene.select(*id, !on); } Ok(String::new()) }
+fn select_object(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = named(&d.scene, g.text("name").unwrap_or(""))?;
+    if d.scene.get(id).map(|o| o.visible) != Some(true) { return Err("it is hidden".to_string()); }
+    if g.flag("extend") == Some(true) { d.scene.select(id, true); d.scene.set_active(Some(id)); } else { d.scene.select_only(&[id]); }
+    Ok(String::new())
+}
+fn undo(m: &mut Model, _: &Given) -> Result<String, String> {
+    match m.undo() { Some(n) => Ok(format!("Undid: {}", n)), None => Err("nothing to undo".to_string()) }
+}
+fn redo(m: &mut Model, _: &Given) -> Result<String, String> {
+    match m.redo() { Some(n) => Ok(format!("Redid: {}", n)), None => Err("nothing to redo".to_string()) }
+}
+fn jump(m: &mut Model, g: &Given) -> Result<String, String> {
+    let to = g.whole("to").unwrap_or(0).max(0) as usize;
+    if to > m.history().done().len() + m.history().undone().len() { return Err("the history isn't that long".to_string()); }
+    while m.history().done().len() > to { if m.undo().is_none() { break; } }
+    while m.history().done().len() < to { if m.redo().is_none() { break; } }
+    Ok(String::new())
+}
+fn list(m: &Model, _: &Given) -> Result<String, String> {
+    let mut out = String::new();
+    for id in m.scene().ids().iter() {
+        let o = match m.scene().get(*id) { Some(o) => o, None => continue };
+        let v = |v: Vec3| format!("{:.3},{:.3},{:.3}", v.x, v.y, v.z);
+        out.push_str(&format!("{} at={} turn={} scale={} faces={}{}{}{}{}\n", quoted(&o.name), v(o.at), v(o.turn), v(o.scale), m.scene().mesh(o).count(),
+            if m.scene().users(o.mesh()) > 1 { format!(" mesh-shared-by={}", m.scene().users(o.mesh())) } else { String::new() },
+            if m.scene().is_selected(*id) { " selected" } else { "" }, if m.scene().active() == Some(*id) { " active" } else { "" }, if o.visible { "" } else { " hidden" }));
+    }
+    Ok(out.trim_end().to_string())
+}
+fn history(m: &Model, _: &Given) -> Result<String, String> {
+    let mut out = String::new();
+    for c in m.history().done().iter() { out.push_str(&format!("undo {}\n", c.name)); }
+    for c in m.history().undone().iter().rev() { out.push_str(&format!("redo {}\n", c.name)); }
+    out.push_str(&format!("{} bytes", m.history().bytes()));
+    Ok(out)
+}
+fn commands(_: &Model, _: &Given) -> Result<String, String> { Ok(listed(&Keys::new(&[KEYS]))) }
+/// Every command of the document, with its keys, what it touches and its arguments.
+pub fn listed(keys: &Keys) -> String {
+    let mut out = String::new();
+    for c in COMMANDS.iter() { out.push_str(&described(c.id, c.touches(), c.about, c.args, keys)); }
+    out.trim_end().to_string()
+}
+/// One command, as a list of them has it.
+pub fn described(id: &str, touches: &str, about: &str, args: &[Arg], keys: &Keys) -> String {
+    let mut out = format!("{}  [{}]  {}  {}\n", id, keys.chords(id).join(" "), touches, about);
+    for a in args.iter() {
+        let kind = match a.kind { Kind::OneOf(all) => all.join("|"), k => format!("{:?}", k) };
+        out.push_str(&format!("    {}={}{}  {}\n", a.name, kind, if a.needed { ", needed" } else { "" }, a.about));
+    }
+    out
+}

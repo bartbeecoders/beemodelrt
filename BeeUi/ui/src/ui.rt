@@ -1,0 +1,430 @@
+//! The core: ids, who is hovered and held, text, and the panels that widgets are laid out in.
+use crate::draw::{Color, Draw, Rect};
+use crate::input::Input;
+use bee_text::Atlas;
+use crate::edit::Typing;
+use crate::menu::Menu;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub back: Color,
+    pub panel: Color,
+    pub header: Color,
+    pub widget: Color,
+    pub hover: Color,
+    pub held: Color,
+    pub accent: Color,
+    pub outline: Color,
+    pub text: Color,
+    pub dim: Color,
+    /// Text on the accent.
+    pub bright: Color,
+    pub menu: Color,
+    /// Behind what is typed.
+    pub field: Color,
+    /// Around buttons, where their colour doesn't set them apart. It may be clear.
+    pub edge: Color,
+    /// Of a scrollbar.
+    pub scroll: Color,
+    pub size: f32,
+    pub row: f32,
+    pub radius: f32,
+    pub pad: f32,
+}
+
+impl Theme {
+    /// Close to Blender's dark theme.
+    pub fn dark() -> Theme {
+        Theme {
+            back: Color::hex(0x3d3d3d), panel: Color::hex(0x303030), header: Color::hex(0x3b3b3b),
+            widget: Color::hex(0x545454), hover: Color::hex(0x656565), held: Color::hex(0x4772b3),
+            accent: Color::hex(0x4772b3), outline: Color::hex(0x1d1d1d),
+            text: Color::hex(0xe6e6e6), dim: Color::hex(0xa0a0a0), bright: Color::hex(0xffffff),
+            menu: Color::hex(0x282828), field: Color::hex(0x1f1f1f), edge: Color::hex(0).fade(0.0), scroll: Color::hex(0x656565),
+            size: 12.0, row: 20.0, radius: 4.0, pad: 8.0,
+        }
+    }
+    /// Darker, with more contrast.
+    pub fn black() -> Theme {
+        Theme {
+            back: Color::hex(0x202020), panel: Color::hex(0x121212), header: Color::hex(0x1e1e1e), widget: Color::hex(0x333333), hover: Color::hex(0x484848), held: Color::hex(0x3a73cc), accent: Color::hex(0x3a73cc),
+            outline: Color::hex(0x000000), text: Color::hex(0xffffff), dim: Color::hex(0xb8b8b8), menu: Color::hex(0x0c0c0c), field: Color::hex(0x000000), ..Theme::dark()
+        }
+    }
+    pub fn light() -> Theme {
+        Theme {
+            back: Color::hex(0xb4b4b4), panel: Color::hex(0xdcdcdc), header: Color::hex(0xcccccc), widget: Color::hex(0xf0f0f0), hover: Color::hex(0xffffff), held: Color::hex(0x3d6fc4), accent: Color::hex(0x3d6fc4),
+            outline: Color::hex(0x8f8f8f), text: Color::hex(0x141414), dim: Color::hex(0x505050), menu: Color::hex(0xf4f4f4), field: Color::hex(0xfafafa), edge: Color::hex(0xa8a8a8), scroll: Color::hex(0x8c8c8c), ..Theme::dark()
+        }
+    }
+}
+
+/// A widget as it was shown, for tests, scripts and AI agents: they read these instead of pixels.
+#[derive(Clone, Debug)]
+pub struct Widget { pub kind: &'static str, pub label: String, pub value: String, pub rect: Rect,
+    /// Its middle is in view, so a click there reaches it.
+    pub seen: bool,
+    /// The panel, bar or menu that it is in.
+    pub within: Rect,
+}
+
+pub(crate) struct Column {
+    pub rect: Rect,
+    /// Where the next widget goes. In a bar, `x` moves on; in a panel, `y`.
+    pub x: f32,
+    pub y: f32,
+    pub seed: u64,
+    panel: u64,
+    area: Rect,
+    scroll: f32,
+    bar: bool,
+    /// How much further it is to be scrolled, to show something.
+    jump: f32,
+    /// The next widgets share a row: how many are placed, of how many.
+    cells: (usize, usize),
+}
+
+pub struct Ui {
+    pub theme: Theme,
+    pub input: Input,
+    pub draw: Draw,
+    pub atlas: Atlas,
+    pub widgets: Vec<Widget>,
+    /// 0 none. `held` keeps the pointer until its button is let go.
+    pub(crate) held: u64,
+    pub(crate) hovered: u64,
+    pub(crate) grab_x: f32,
+    pub(crate) grab_value: f32,
+    pub(crate) columns: Vec<Column>,
+    /// The widget that was shown last, for its tip or its own menu.
+    pub(crate) last: (u64, Rect),
+    pub(crate) menu: Option<Menu>,
+    /// 1 while an open menu is described.
+    pub(crate) layer: u32,
+    /// The field that has the keys, where it is, and where its caret is.
+    pub(crate) typing: Option<Typing>,
+    pub(crate) typing_at: Rect,
+    pub(crate) caret: Rect,
+    /// The field to type in next: this one, or the next that is shown.
+    pub(crate) want: Option<u64>,
+    pub(crate) hop: bool,
+    /// The field that was shown last, in this pass.
+    pub(crate) last_field: u64,
+    /// The first of this menu.
+    pub(crate) first_field: u64,
+    /// Shift Tab left the first of a menu: the last is next.
+    pub(crate) turn: bool,
+    /// The next field that is typed in has all of its text selected.
+    pub(crate) whole: bool,
+    /// The number that is held has been moved.
+    pub(crate) dragged: bool,
+    /// When and where the left button was pressed last, and whether that was the second time in a row.
+    pub(crate) pressed_at: (f64, f32, f32),
+    pub(crate) second_press: bool,
+    /// The widget that was pressed last, and how often.
+    pub(crate) pressed_last: (u64, u32),
+    /// For the clipboard, if there is something: whoever runs the UI takes it.
+    pub copied: Option<String>,
+    /// A field wants the clipboard's text: give it to `on_paste`, and make this `false`.
+    pub pasting: bool,
+    /// How large everything is, as the user likes it: pixels in a point on an ordinary monitor.
+    pub zoom: f32,
+    look: String,
+    /// Headings that are folded.
+    folded: HashSet<u64>,
+    /// Seconds, from any moment on. Whoever runs the UI keeps it.
+    pub now: f64,
+    /// Show the UI again after this many seconds, though nothing happens.
+    pub wake: Option<f32>,
+    pub(crate) tipping: Option<(Rect, bool, String)>,
+    /// What the pointer rests on, and since when.
+    pub(crate) rest: (u64, f64),
+    /// How far each panel is scrolled down.
+    scrolls: HashMap<u64, f32>,
+    /// What the UI covered in the last pass, so that an app's own view can ignore the pointer there.
+    covered: Vec<Rect>,
+    covering: Vec<Rect>,
+    /// 0 arrow, 1 hand, 2 text, 3 sideways, 4 grabbing, 5 up and down, 6 cross: what the pointer should look like.
+    pub cursor: i32,
+    /// Something moved in this pass after it was drawn, so run one more.
+    pub again: bool,
+}
+
+pub(crate) fn hash(seed: u64, text: &str) -> u64 {
+    // The seed is spread first: or else 2 and "0" would be the same as 3 and "1".
+    let mut h = (seed ^ 0xcbf29ce484222325).wrapping_mul(0x9e3779b97f4a7c15);
+    h ^= h >> 29;
+    for b in text.as_bytes().iter() { h = (h ^ *b as u64).wrapping_mul(0x100000001b3); }
+    if h == 0 { 1 } else { h }
+}
+
+/// What a label shows: `Size##left` shows `Size`, and differs from `Size##right`.
+pub(crate) fn shown(label: &str) -> &str {
+    match label.rfind("##") { Some(i) => &label[..i], None => label }
+}
+
+/// The themes that come with the library.
+pub const THEMES: &[&str] = &["Dark", "Black", "Light"];
+/// How large the UI can be, in percent.
+pub const SIZES: &[&str] = &["75", "100", "125", "150", "175", "200"];
+
+impl Ui {
+    /// One of `THEMES`; `false` if it isn't.
+    pub fn set_theme(&mut self, name: &str) -> bool {
+        self.theme = match name { "Dark" => Theme::dark(), "Black" => Theme::black(), "Light" => Theme::light(), _ => return false };
+        self.look = name.to_string();
+        self.again = true;
+        true
+    }
+    pub fn theme_name(&self) -> &str { &self.look }
+    /// One of `SIZES`; `false` if it isn't.
+    pub fn set_size(&mut self, percent: &str) -> bool {
+        if !SIZES.iter().any(|s| *s == percent) { return false; }
+        self.zoom = percent.parse::<f32>().unwrap_or(100.0) / 100.0;
+        self.again = true;
+        true
+    }
+    pub fn size_name(&self) -> String { format!("{:.0}", self.zoom * 100.0) }
+    /// What an app's preferences have for the UI itself: whoever runs the UI keeps them.
+    pub fn preferences(&mut self) {
+        self.label("Theme");
+        self.split(THEMES.len());
+        for t in THEMES.iter() { let on = self.look.as_str() == *t; if self.tab(t, on) { self.set_theme(t); } }
+        self.label("Size");
+        self.split(SIZES.len());
+        let now = self.size_name();
+        for s in SIZES.iter() { if self.tab(&format!("{}%", s), now.as_str() == *s) { self.set_size(s); } }
+    }
+    pub fn new(atlas: Atlas) -> Ui {
+        Ui {
+            theme: Theme::dark(), input: Input::new(), draw: Draw::new(), atlas, widgets: Vec::new(),
+            held: 0, hovered: 0, grab_x: 0.0, grab_value: 0.0, columns: Vec::new(), last: (0, Rect::new(0.0, 0.0, 0.0, 0.0)), menu: None, layer: 0, typing: None, typing_at: Rect::new(0.0, 0.0, 0.0, 0.0), caret: Rect::new(0.0, 0.0, 0.0, 0.0), want: None, hop: false, last_field: 0, first_field: 0, turn: false, whole: true, dragged: false, pressed_at: (-9.0, 0.0, 0.0), second_press: false, pressed_last: (0, 0), copied: None, pasting: false, zoom: 1.0, look: "Dark".to_string(), folded: HashSet::new(), now: 0.0, wake: None, tipping: None, rest: (0, 0.0), scrolls: HashMap::new(), covered: Vec::new(), covering: Vec::new(), cursor: 0, again: false,
+        }
+    }
+    pub fn begin(&mut self, w: f32, h: f32) {
+        self.draw.start(Rect::new(0.0, 0.0, w, h));
+        self.widgets.clear();
+        self.columns.clear();
+        self.covering.clear();
+        self.hovered = 0;
+        self.cursor = 0;
+        self.again = false;
+        self.layer = 0;
+        self.wake = None;
+        self.begin_menu();
+    }
+    pub fn end(&mut self) {
+        // Whoever was held and isn't shown any more must not keep the pointer.
+        if !self.input.down[0] { self.held = 0; }
+        self.finish_typing();
+        self.finish_menu();
+        if self.hovered != self.rest.0 || self.held != 0 { self.rest = (self.hovered, self.now); }
+        self.show_tip();
+        self.draw.finish();
+        std::mem::swap(&mut self.covered, &mut self.covering);
+        self.input.passed();
+    }
+    /// Whoever holds the pointer loses it, as when Escape ends a drag.
+    pub fn let_go(&mut self) { self.held = 0; self.input.down[0] = false; }
+    /// A widget holds the pointer.
+    pub fn holds(&self) -> bool { self.held != 0 }
+    /// The pointer belongs to the UI: it is over a panel, or a widget holds it.
+    pub fn wants_pointer(&self) -> bool {
+        if self.held != 0 || self.menu.is_some() { return true; }
+        self.covered.iter().any(|r| r.has(self.input.x, self.input.y))
+    }
+
+    pub fn text_width(&self, text: &str) -> f32 { self.atlas.width(text, self.theme.size) }
+    /// From its left edge, centred in the height of `r`.
+    pub fn text(&mut self, r: Rect, text: &str, color: Color) {
+        let scale = self.draw.scale;
+        // Glyphs are drawn at the size that they have on the screen, and stand on whole pixels.
+        let px = self.theme.size * scale;
+        let (up, down) = (self.atlas.ascent(px), self.atlas.descent(px));
+        let y = ((r.y + r.h * 0.5) * scale + (up + down) * 0.5 + 0.5).floor();
+        let mut x = r.x * scale;
+        for c in text.chars() {
+            let g = self.atlas.find(c as u32);
+            if let Some(s) = self.atlas.slot(g, (px * 4.0) as u32) {
+                let k = 1.0 / self.atlas.side as f32;
+                let at = Rect::new((x + 0.5).floor() + s.left as f32, y + s.top as f32, s.w as f32, s.h as f32);
+                let uv = [s.x as f32 * k, s.y as f32 * k, (s.x + s.w) as f32 * k, (s.y + s.h) as f32 * k];
+                self.draw.glyph(at, uv, color);
+            }
+            x += self.atlas.advance(g, px);
+        }
+    }
+    /// Shortened with "…" if it doesn't fit.
+    pub fn text_fit(&mut self, r: Rect, text: &str, color: Color) {
+        if self.text_width(text) <= r.w { self.text(r, text, color); return; }
+        let mut s = String::new();
+        let dots = self.text_width("…");
+        let mut w = 0.0;
+        for c in text.chars() {
+            w += self.atlas.advance(self.atlas.glyph(c as u32), self.theme.size);
+            if w + dots > r.w { break; }
+            s.push(c);
+        }
+        if dots > r.w { return; }
+        s.push('…');
+        self.text(r, &s, color);
+    }
+    pub fn text_right(&mut self, r: Rect, text: &str, color: Color) {
+        let w = self.text_width(text);
+        self.text(Rect::new(r.x + r.w - w, r.y, w, r.h), text, color);
+    }
+    pub fn text_middle(&mut self, r: Rect, text: &str, color: Color) {
+        let w = self.text_width(text);
+        self.text(Rect::new(r.x + (r.w - w) * 0.5, r.y, w, r.h), text, color);
+    }
+
+    /// Hovered, held now, and clicked (let go over the widget that was pressed).
+    pub(crate) fn touch(&mut self, id: u64, r: Rect) -> (bool, bool, bool) {
+        self.last = (id, r);
+        // Under an open menu nothing else answers.
+        let over = self.is_over(r) && (self.layer == 1 || self.menu.is_none());
+        let hot = over && (self.held == 0 || self.held == id);
+        if hot { self.hovered = id; }
+        if hot && self.input.pressed[0] && self.held == 0 {
+            self.held = id;
+            self.grab_x = self.input.x;
+            self.dragged = false;
+            self.pressed_last = (id, if self.second_press && self.pressed_last.0 == id { 2 } else { 1 });
+        }
+        let held = self.held == id;
+        let clicked = held && self.input.released[0] && over;
+        (hot, held, clicked)
+    }
+    pub(crate) fn is_over(&self, r: Rect) -> bool { self.input.inside && r.has(self.input.x, self.input.y) && self.draw.clip().has(self.input.x, self.input.y) }
+    /// The last widget was pressed with the right button.
+    pub fn second(&self) -> bool { self.last.0 != 0 && self.hovered == self.last.0 && self.input.pressed[1] }
+    pub(crate) fn note(&mut self, kind: &'static str, label: &str, value: String, rect: Rect) {
+        let seen = rect.w > 0.0 && self.draw.clip().has(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let within = match self.columns.last() { Some(c) => c.area, None => self.draw.screen() };
+        self.widgets.push(Widget { seen, within, kind, label: shown(label).to_string(), value, rect });
+    }
+
+    /// Widgets go into it, top to bottom, until `end_panel`. The wheel scrolls it if they don't fit.
+    pub fn panel(&mut self, name: &str, r: Rect) {
+        let t = self.theme;
+        self.draw.rect(r, 0.0, t.panel);
+        self.covering.push(r);
+        self.draw.push_clip(r);
+        let id = hash(0, name);
+        let scroll = match self.scrolls.get(&id) { Some(s) => *s, None => 0.0 };
+        self.columns.push(Column { rect: r.inset(t.pad), x: r.x, y: r.y + t.pad - scroll, seed: id, panel: id, area: r, scroll, bar: false, jump: 0.0, cells: (0, 0) });
+    }
+    /// A strip, in which widgets go from left to right, each as wide as it needs. Until `end_panel`.
+    pub fn bar(&mut self, name: &str, r: Rect) {
+        let t = self.theme;
+        self.draw.rect(r, 0.0, t.panel);
+        self.covering.push(r);
+        self.draw.push_clip(r);
+        let id = hash(0, name);
+        let scroll = match self.scrolls.get(&id) { Some(s) => *s, None => 0.0 };
+        self.columns.push(Column { rect: r, x: r.x + 6.0 - scroll, y: r.y + ((r.h - t.row) * 0.5).floor(), seed: id, panel: id, area: r, scroll, bar: true, jump: 0.0, cells: (0, 0) });
+    }
+    /// A column in a menu, or whatever else isn't a panel.
+    pub(crate) fn column(&mut self, id: u64, r: Rect) { self.columns.push(Column { rect: r, x: r.x, y: r.y, seed: id, panel: id, area: r, scroll: 0.0, bar: false, jump: 0.0, cells: (0, 0) }); }
+    /// The pointer is the UI's here, and not the app's view's.
+    pub fn cover(&mut self, r: Rect) { self.covering.push(r); }
+    /// The next `n` widgets share one row.
+    pub fn split(&mut self, n: usize) { if let Some(c) = self.columns.last_mut() { if !c.bar { c.cells = (0, n); } } }
+    /// Where the next widget goes, which would like to be `wide`.
+    pub fn slot(&mut self, wide: f32) -> Rect {
+        let h = self.theme.row;
+        if let Some(c) = self.columns.last_mut() {
+            if c.bar { let r = Rect::new(c.x, c.y, wide, h); c.x += wide + 4.0; return r; }
+            if c.cells.1 > 1 {
+                let (i, n) = c.cells;
+                let w = (c.rect.w + 3.0) / n as f32;
+                let r = Rect::new(c.rect.x + w * i as f32, c.y, w - 3.0, h);
+                if i + 1 >= n { c.cells = (0, 0); c.y += h + 3.0; } else { c.cells = (i + 1, n); }
+                return r;
+            }
+        }
+        self.row(h)
+    }
+    /// A heading that folds what is under it away. `true` if that is shown.
+    pub fn section(&mut self, label: &str) -> bool {
+        self.space(4.0);
+        let r = self.row(self.theme.row + 2.0);
+        let id = self.id(label);
+        let (hot, _, clicked) = self.touch(id, r);
+        if clicked { if !self.folded.remove(&id) { self.folded.insert(id); } }
+        let open = !self.folded.contains(&id);
+        let t = self.theme;
+        self.note("section", label, if open { "open" } else { "folded" }.to_string(), r);
+        self.draw.rect(Rect::new(r.x - 4.0, r.y, r.w + 8.0, r.h), t.radius, if hot { t.widget } else { t.header });
+        let (x, y) = (r.x + 5.0, r.y + r.h * 0.5);
+        let c = t.dim;
+        if open { self.draw.line((x - 3.5, y - 2.0), (x, y + 1.5), 1.5, c); self.draw.line((x, y + 1.5), (x + 3.5, y - 2.0), 1.5, c); }
+        else { self.draw.line((x - 1.5, y - 3.5), (x + 2.0, y), 1.5, c); self.draw.line((x + 2.0, y), (x - 1.5, y + 3.5), 1.5, c); }
+        self.text_fit(Rect::new(r.x + 16.0, r.y, r.w - 16.0, r.h), shown(label), t.text);
+        self.space(2.0);
+        open
+    }
+    pub fn end_panel(&mut self) {
+        let c = match self.columns.pop() { Some(c) => c, None => return };
+        let content = if c.bar { c.x + c.scroll - c.area.x + 6.0 } else { c.y + c.scroll - c.area.y + self.theme.pad };
+        let most = (content - if c.bar { c.area.w } else { c.area.h }).max(0.0);
+        let mut to = c.scroll + c.jump;
+        if self.menu.is_none() && c.area.has(self.input.x, self.input.y) && self.input.scroll == self.input.scroll { to += self.input.scroll * 3.0; }
+        let to = to.max(0.0).min(most);
+        if to > 0.0 || c.scroll > 0.0 { self.scrolls.insert(c.panel, to); }
+        // One more pass shows it where it is now.
+        if to != c.scroll { self.again = true; }
+        if most > 0.0 && !c.bar {
+            let h = (c.area.h * c.area.h / content).max(16.0).min(c.area.h);
+            let y = c.area.y + (c.area.h - h) * to / most;
+            self.draw.rect(Rect::new(c.area.x + c.area.w - 5.0, y, 3.0, h), 1.5, self.theme.scroll);
+        }
+        self.draw.pop_clip();
+    }
+    /// Scrolls the panel, if `r` in it is out of view.
+    pub(crate) fn bring_into_view(&mut self, r: Rect) {
+        // How far, to have a to b between c and d; if there is no room for both ends, a.
+        let by = |a: f32, b: f32, c: f32, d: f32| if a < c || b - a > d - c { a - c } else if b > d { b - d } else { 0.0 };
+        if self.layer == 1 {
+            if let Some(m) = &mut self.menu { let k = by(r.y - 6.0, r.y + r.h + 6.0, m.rect().y, m.rect().y + m.rect().h); if k != 0.0 && m.rect().h > 0.0 { m.scroll_by(k); self.again = true; } }
+            return;
+        }
+        if let Some(c) = self.columns.last_mut() {
+            if c.area.h <= 0.0 || c.panel == 0 { return; }
+            c.jump = if c.bar { by(r.x - 6.0, r.x + r.w + 6.0, c.area.x, c.area.x + c.area.w) } else { by(r.y - 6.0, r.y + r.h + 6.0, c.area.y, c.area.y + c.area.h) };
+        }
+    }
+    /// The panel's next widgets belong to `thing`: a drag that began on another's isn't theirs.
+    pub fn about(&mut self, thing: u64) { if let Some(c) = self.columns.last_mut() { c.seed = c.panel ^ (thing.wrapping_add(1)).wrapping_mul(0x9e3779b97f4a7c15); } }
+    /// The next row of the panel, `h` high, and the seed of its ids.
+    pub fn row(&mut self, h: f32) -> Rect {
+        match self.columns.last_mut() {
+            Some(c) => { c.cells = (0, 0); let r = Rect::new(c.rect.x, c.y, c.rect.w, h); c.y += h + 3.0; r }
+            None => Rect::new(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+    /// Of the next `count` rows, `h` high: the first and the end of those in view. The others' space
+    /// is taken without them, so a list of a hundred thousand costs what is seen of it.
+    /// Show those rows, then call `end_rows` with what this gave.
+    pub fn rows(&mut self, count: usize, h: f32) -> (usize, usize) {
+        let step = h + 3.0;
+        match self.columns.last_mut() {
+            Some(c) if step > 0.0 => {
+                let first = (((c.area.y - c.y) / step).max(0.0) as usize).min(count);
+                let end = (((c.area.y + c.area.h - c.y) / step).max(0.0) as usize).saturating_add(1).min(count).max(first);
+                c.y += first as f32 * step;
+                (first, end)
+            }
+            _ => (0, 0),
+        }
+    }
+    pub fn end_rows(&mut self, count: usize, h: f32, seen: (usize, usize)) {
+        if let Some(c) = self.columns.last_mut() { c.y += count.saturating_sub(seen.1) as f32 * (h + 3.0); }
+    }
+    /// The ground of something that can be pressed.
+    pub(crate) fn ground(&mut self, r: Rect, radius: f32, c: Color) { self.draw.rect(r, radius, c); self.draw.border(r, radius, 1.0, self.theme.edge); }
+    pub(crate) fn grab_x_or_0(&self) -> f32 { if self.input.x == self.input.x { self.input.x } else { 0.0 } }
+    pub fn space(&mut self, h: f32) { if let Some(c) = self.columns.last_mut() { if c.bar { c.x += h; } else { c.y += h; } } }
+    pub(crate) fn id(&self, label: &str) -> u64 { hash(match self.columns.last() { Some(c) => c.seed, None => 0 }, label) }
+}

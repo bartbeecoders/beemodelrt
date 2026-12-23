@@ -1,0 +1,183 @@
+//! Finding a command by its name, and asking for its arguments.
+use crate::actions::{about, described, named, ACTIONS};
+use crate::BeeModel;
+use bee_ops::{quoted, Arg, Kind, COMMANDS};
+use bee_shell::{work_out, Color, Rect, Ui};
+
+/// A line of the list: what it is called, and the command. `asks`: its arguments are to be given first.
+pub struct Entry { pub label: String, pub order: String, pub asks: bool, /** Other words for it. */ words: &'static str }
+
+pub struct Search {
+    text: String,
+    /// It has just opened.
+    fresh: bool,
+    /// Every command, app's and document's.
+    pub all: Vec<Entry>,
+    /// The commands that were found here last.
+    recent: Vec<String>,
+    /// The command whose arguments are asked for, what they are so far, and what was wrong with them.
+    form: Option<(String, Vec<String>, String)>,
+    /// The argument to begin with.
+    first: usize,
+    /// What a command had to say, if it is more than the status bar holds.
+    answer: Vec<String>,
+}
+
+/// `view.front` is of the kind `View`, which its name begins with unless it says so itself.
+fn add(out: &mut Vec<Entry>, order: String, id: &str, label: &str, value: &str, asks: bool) {
+    let (name, words) = match named(&order) { Some(n) => (n.0.to_string(), n.1), None => match named(id) { Some(n) => (format!("{} {}", n.0, value), n.1), None => (format!("{} {}", label, value), "") } };
+    let kind = match id.find('.') { Some(i) => &id[..i], None => "app" };
+    let plain = kind == "app" || name.to_lowercase().contains(kind) || kind == "history" || kind == "edit" || kind == "scene";
+    let label = if plain { name.trim().to_string() } else { format!("{}{}: {}", kind[..1].to_uppercase(), &kind[1..], name.trim()) };
+    out.push(Entry { label: if asks { format!("{}…", label) } else { label }, order, asks, words });
+}
+fn entries(out: &mut Vec<Entry>, id: &str, label: &str, args: &[Arg]) {
+    if args.is_empty() { return add(out, id.to_string(), id, label, "", false); }
+    // One for each value of what it is about.
+    let one = match args[0].kind {
+        Kind::OneOf(all) => { for v in all.iter() { add(out, if v.contains(" ") { format!("{} {}=\"{}\"", id, args[0].name, v) } else { format!("{} {}={}", id, args[0].name, v) }, id, label, v, false); } true }
+        Kind::Flag if args.len() == 1 => { for v in ["true", "false"].iter() { add(out, format!("{} {}={}", id, args[0].name, v), id, label, v, false); } true }
+        _ => false,
+    };
+    if args.len() > 1 || !one { add(out, id.to_string(), id, label, "", true); }
+}
+fn list() -> Vec<Entry> {
+    let mut all = Vec::new();
+    for c in COMMANDS.iter() { entries(&mut all, c.id, c.label, c.args); }
+    for a in ACTIONS.iter() { entries(&mut all, a.id, a.label, a.args); }
+    all
+}
+
+/// How well it fits: 0 best. `None` if a word isn't in it.
+fn fit(e: &Entry, text: &str, words: &[&str]) -> Option<u32> {
+    let label = e.label.to_lowercase();
+    // Without its kind.
+    let name = match label.find(": ") { Some(i) => &label[i + 2..], None => label.as_str() };
+    if name == text || label.as_str() == text || e.words.split(' ').any(|w| w == text) { return Some(0); }
+    if name.starts_with(text) || label.starts_with(text) { return Some(1); }
+    let more = format!("{} {}", e.order, about(&e.order)).to_lowercase();
+    let mut worst = 2;
+    for w in words.iter() {
+        let starts = |t: &str| t.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(*w));
+        worst = worst.max(if starts(&label) || starts(e.words) { 2 } else if label.contains(*w) { 3 } else if more.contains(*w) { 4 } else { return None });
+    }
+    Some(worst)
+}
+
+/// An argument as a script has it. Numbers may be sums.
+fn written(a: &Arg, text: &str) -> Result<String, String> {
+    let t = text.trim();
+    let sum = |t: &str| match work_out(t) { Some(v) => Ok(v), None => Err(format!("{}: \"{}\" isn't a number", a.name, t)) };
+    Ok(match a.kind {
+        Kind::Number => format!("{}={}", a.name, sum(t)? as f32),
+        Kind::Whole => format!("{}={}", a.name, sum(t)?.round()),
+        Kind::Vector => {
+            let parts: Vec<&str> = if t.contains(",") { t.split(',').collect() } else { t.split(' ').filter(|p| !p.is_empty()).collect() };
+            let mut v = Vec::new();
+            for p in parts.iter() { v.push((sum(p)? as f32).to_string()); }
+            format!("{}={}", a.name, v.join(","))
+        }
+        Kind::Flag => format!("{}={}", a.name, match t.to_lowercase().as_str() { "yes" | "on" | "1" => "true".to_string(), "no" | "off" | "0" => "false".to_string(), t => t.to_string() }),
+        Kind::OneOf(all) => format!("{}=\"{}\"", a.name, match all.iter().find(|v| v.to_lowercase() == t.to_lowercase()) { Some(v) => *v, None => t }),
+        Kind::Text => format!("{}={}", a.name, quoted(text)),
+    })
+}
+fn hint(a: &Arg) -> String {
+    let kind = match a.kind { Kind::Number => "a number", Kind::Whole => "a whole number", Kind::Flag => "yes or no", Kind::Text => "text", Kind::Vector => "three numbers", Kind::OneOf(all) => return all.join(", ") };
+    format!("{}{}: {}", kind, if a.needed { "" } else { ", if you like" }, a.about)
+}
+
+impl Search {
+    pub fn new() -> Search { Search { text: String::new(), fresh: false, all: list(), recent: Vec::new(), form: None, first: 0, answer: Vec::new() } }
+    pub fn open(&mut self, ui: &mut Ui) {
+        self.text.clear();
+        self.fresh = true;
+        ui.open_dialog("search", 460.0);
+    }
+}
+
+impl BeeModel {
+    pub fn search_popups(&mut self, ui: &mut Ui) {
+        let mut chosen: Option<(String, bool)> = None;
+        if ui.popup("search") {
+            if self.search.fresh { ui.type_into("Search"); }
+            let changed = ui.field("Search", &mut self.search.text, "Type a command's name", true);
+            if changed || self.search.fresh { ui.first_item(); }
+            self.search.fresh = false;
+            let text = self.search.text.trim().to_lowercase();
+            let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+            let s = &self.search;
+            // On a tie: what was chosen lately, what runs at once, and what has a key.
+            let mut found: Vec<(u32, usize, bool, bool, usize)> = Vec::new();
+            for (i, e) in s.all.iter().enumerate() {
+                if e.order == "app.search" { continue; }
+                let fits = if text.is_empty() { Some(0) } else { fit(e, &text, &words) };
+                if let Some(f) = fits { found.push((f, s.recent.iter().position(|r| *r == e.order).unwrap_or(1000), e.asks, self.keys.of(&e.order).is_empty(), i)); }
+            }
+            found.sort();
+            for f in found.iter() {
+                let e = &s.all[f.4];
+                if ui.item(&e.label, &self.keys.of(&e.order)) { chosen = Some((e.order.clone(), e.asks)); }
+                ui.tip(about(&e.order));
+            }
+            if found.is_empty() { ui.group("No command has that in its name"); }
+            ui.end_menu();
+        }
+        if let Some((order, asks)) = chosen {
+            self.search.recent.retain(|r| *r != order);
+            self.search.recent.insert(0, order.clone());
+            self.search.recent.truncate(20);
+            if asks { let n = match described(&order) { Some(d) => d.2.len(), None => 0 }; self.search.form = Some((order, vec![String::new(); n], String::new())); self.search.fresh = true; self.search.first = 0; ui.open_dialog("form", 460.0); }
+            else { self.give_and_tell(ui, &order); }
+        }
+        self.form_popup(ui);
+        if ui.popup("answer") {
+            if ui.item("Copy all of it", "") { ui.copied = Some(self.search.answer.join("\n")); }
+            ui.group("");
+            // Lines that the arrow keys go along.
+            for (i, l) in self.search.answer.iter().enumerate() { ui.item(&format!("{}##{}", l, i), ""); }
+            ui.end_menu();
+        }
+    }
+
+    fn form_popup(&mut self, ui: &mut Ui) {
+        let mut run = false;
+        if ui.popup("form") {
+            if let Some((order, values, wrong)) = &mut self.search.form {
+                if let Some((label, about, args)) = described(order) {
+                    ui.group(&format!("{}: {}", label, about));
+                    for (i, a) in args.iter().enumerate() {
+                        if self.search.fresh && i == self.search.first { ui.type_into(a.name); }
+                        if i < values.len() { let r = ui.row(20.0); let ink = ui.theme.dim; ui.text_fit(Rect::new(r.x + 6.0, r.y, 74.0, r.h), a.name, ink); ui.field_in(Rect::new(r.x + 84.0, r.y, (r.w - 84.0).max(0.0), r.h), a.name, &mut values[i], &hint(a), true); }
+                    }
+                    // All of what the one that is typed in is for: the field may be too narrow for it.
+                    if let Some((a, _)) = args.iter().zip(values.iter()).find(|(a, v)| !v.is_empty() && ui.types_in(a.name)) { ui.group(&format!("{}: {}", a.name, hint(a))); }
+                    if !wrong.is_empty() { let r = ui.row(20.0); ui.text_fit(Rect::new(r.x + 6.0, r.y, r.w - 6.0, r.h), wrong, Color::hex(0xe8604c)); }
+                    run = ui.item(label, "Enter");
+                    ui.first_item();
+                }
+            }
+            self.search.fresh = false;
+            ui.end_menu();
+        }
+        if !run { return; }
+        let (order, values) = match &self.search.form { Some(f) => (f.0.clone(), f.1.clone()), None => return };
+        let mut text = order.clone();
+        let mut wrong = None;
+        if let Some(d) = described(&order) { for (i, (a, v)) in d.2.iter().zip(values.iter()).enumerate() {
+            self.search.first = i;
+            if v.trim().is_empty() { if a.needed { wrong = Some(format!("\"{}\" is needed", a.name)); break; } continue; }
+            match written(a, v) { Ok(w) => { text.push(' '); text.push_str(&w); } Err(e) => { wrong = Some(e); break; } }
+        } }
+        if wrong.is_none() { wrong = self.give_and_tell(ui, &text).err(); }
+        // Once more, with what is wrong.
+        match wrong { Some(e) => { if let Some(f) = &mut self.search.form { f.2 = e; } self.search.fresh = true; ui.open_dialog("form", 460.0); } None => self.search.form = None }
+    }
+
+    fn give_and_tell(&mut self, ui: &mut Ui, order: &str) -> Result<(), String> {
+        let said = self.give(ui, order)?;
+        // What only looks has its answer nowhere else.
+        if said.contains("\n") || (self.model.said.0 != said && !said.is_empty()) { self.search.answer = said.lines().take(1000).map(|l| l.to_string()).collect(); ui.open_dialog("answer", 420.0); }
+        Ok(())
+    }
+}

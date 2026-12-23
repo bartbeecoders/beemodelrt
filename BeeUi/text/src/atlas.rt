@@ -1,0 +1,220 @@
+//! Glyphs packed in rows into one image, each drawn the first time that it is asked for.
+use crate::font::Font;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Slot { pub x: u32, pub y: u32, pub w: u32, pub h: u32, pub left: i32, pub top: i32 }
+
+pub struct Atlas {
+    /// The first is the UI's own; what it lacks is looked for in the others.
+    fonts: Vec<Font>,
+    pub side: u32,
+    pub pixels: Vec<u8>,
+    /// The image has changed since the caller last cleared this.
+    pub dirty: bool,
+    /// A glyph didn't fit: `grow`, and show everything again.
+    pub full: bool,
+    /// Characters that no font has yet: the caller may `add` one that does.
+    pub missing: Vec<u32>,
+    asked: HashSet<u32>,
+    slots: HashMap<u64, Slot>,
+    x: u32,
+    y: u32,
+    row: u32,
+}
+/// A glyph's number has its font's place above these bits.
+const FONT: u32 = 24;
+const LARGEST: u32 = 4096;
+
+impl Atlas {
+    pub fn new(font: Font, side: u32) -> Atlas {
+        let n = side as usize * side as usize;
+        Atlas { fonts: vec![font], side, pixels: vec![0u8; n], dirty: true, full: false, missing: Vec::new(), asked: HashSet::new(), slots: HashMap::new(), x: 1, y: 1, row: 0 }
+    }
+    pub fn has_room(&self) -> bool { self.fonts.len() < 16 }
+    pub fn add(&mut self, font: Font) { if self.fonts.len() < 16 { self.fonts.push(font); } }
+    /// Empty again, and larger if it may be.
+    pub fn grow(&mut self) {
+        self.side = (self.side * 2).min(LARGEST.max(self.side));
+        self.pixels = vec![0u8; self.side as usize * self.side as usize];
+        self.slots.clear();
+        self.dirty = true;
+        self.full = false;
+        self.x = 1;
+        self.y = 1;
+        self.row = 0;
+    }
+    /// The glyph of a character in the first font that has it, or 0.
+    pub fn glyph(&self, ch: u32) -> u32 {
+        for i in 0..self.fonts.len() { let g = self.fonts[i].glyph(ch); if g != 0 && g < 1 << FONT { return (i as u32) << FONT | g; } }
+        0
+    }
+    /// The same, and it is `missing` if there is none; asked for once.
+    pub fn find(&mut self, ch: u32) -> u32 {
+        let g = self.glyph(ch);
+        if g == 0 && ch > 32 && self.asked.len() < 10000 && self.asked.insert(ch) { self.missing.push(ch); }
+        g
+    }
+    pub fn advance(&self, glyph: u32, px: f32) -> f32 { match self.fonts.get((glyph >> FONT) as usize) { Some(f) => f.advance(glyph & 0xffffff, px), None => 0.0 } }
+    pub fn width(&self, text: &str, px: f32) -> f32 { let mut w = 0.0; for c in text.chars() { w += self.advance(self.glyph(c as u32), px); } w }
+    pub fn ascent(&self, px: f32) -> f32 { self.fonts[0].ascent(px) }
+    pub fn descent(&self, px: f32) -> f32 { self.fonts[0].descent(px) }
+    /// Sizes are in quarters of a pixel. `None` if the glyph is blank, or the image is full.
+    pub fn slot(&mut self, glyph: u32, px4: u32) -> Option<Slot> {
+        let key = (px4 as u64) << 32 | glyph as u64;
+        if let Some(s) = self.slots.get(&key) { return if s.w == 0 { None } else { Some(*s) }; }
+        let b = match self.fonts.get((glyph >> FONT) as usize) { Some(f) => f.raster(glyph & 0xffffff, px4 as f32 / 4.0), None => return None };
+        let (w, h) = (b.w as u32, b.h as u32);
+        if self.x + w + 1 > self.side { self.x = 1; self.y += self.row + 1; self.row = 0; }
+        let fits = w > 0 && w + 2 <= self.side && self.y + h + 1 <= self.side;
+        if w > 0 && !fits && w + 2 <= self.side && h + 2 <= self.side { self.full = true; return None; }
+        let s = if fits { Slot { x: self.x, y: self.y, w, h, left: b.left, top: b.top } }
+                else { Slot { x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 } };
+        if fits {
+            for r in 0..b.h {
+                let to = (self.y as usize + r) * self.side as usize + self.x as usize;
+                self.pixels[to..to + b.w].copy_from_slice(&b.pixels[r * b.w..(r + 1) * b.w]);
+            }
+            self.x += w + 1;
+            self.row = self.row.max(h);
+            self.dirty = true;
+        }
+        self.slots.insert(key, s);
+        if fits { Some(s) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::raster::Outline;
+    use super::Atlas;
+    use crate::Font;
+
+    #[test]
+    fn a_square_covers_its_area() {
+        let mut o = Outline::new();
+        let p = [(1.25f32, 1.0f32), (4.75, 1.0), (4.75, 3.5), (1.25, 3.5)];
+        for i in 0..4 { o.line(p[i], p[(i + 1) % 4]); }
+        let b = o.fill();
+        let total: u32 = b.pixels.iter().map(|x| *x as u32).sum();
+        let area = total as f32 / 255.0;
+        assert!((area - 3.5 * 2.5).abs() < 0.05);
+        assert_eq!((b.left, b.top, b.w, b.h), (1, 1, 4, 3));
+    }
+    #[test]
+    fn slanted_edges_cover_half() {
+        let mut o = Outline::new();
+        o.line((0.0, 0.0), (16.0, 0.0)); o.line((16.0, 0.0), (0.0, 7.0)); o.line((0.0, 7.0), (0.0, 0.0));
+        let total: u32 = o.fill().pixels.iter().map(|x| *x as u32).sum();
+        assert!((total as f32 / 255.0 - 56.0).abs() < 0.6);
+    }
+    #[test]
+    fn junk_is_no_font() {
+        assert!(Font::parse(Vec::new()).is_none());
+        let mut junk = Vec::new();
+        for i in 0..4000u32 { junk.push((i.wrapping_mul(2654435761) >> 24) as u8); }
+        assert!(Font::parse(junk).is_none());
+    }
+
+    fn put(d: &mut Vec<u8>, bytes: usize, v: u32) { for i in (0..bytes).rev() { d.push((v >> (8 * i as u32) & 255) as u8); } }
+    fn index(d: &mut Vec<u8>, items: &[Vec<u8>]) {
+        put(d, 2, items.len() as u32);
+        if items.is_empty() { return; }
+        d.push(2);
+        let mut at = 1;
+        put(d, 2, at);
+        for i in items.iter() { at += i.len() as u32; put(d, 2, at); }
+        for i in items.iter() { d.extend_from_slice(i); }
+    }
+    /// A font of one letter, which is drawn by `program`, with one subroutine.
+    fn postscript(program: &[u8], sub: &[u8]) -> Vec<u8> {
+        // The dictionary's numbers are all of five bytes, so its size is known before they are.
+        let mut cff = vec![1u8, 0, 4, 2];
+        index(&mut cff, &[b"F".to_vec()]);
+        let top_len = 6 + 11;
+        let after = cff.len() + 2 + 1 + 4 + top_len + 2 + 2;
+        let mut chars = Vec::new();
+        index(&mut chars, &[vec![14u8], program.to_vec()]);
+        let mut top = vec![29u8];
+        put(&mut top, 4, after as u32); top.push(17);
+        top.push(29); put(&mut top, 4, 6); top.push(29); put(&mut top, 4, (after + chars.len()) as u32); top.push(18);
+        index(&mut cff, &[top]);
+        index(&mut cff, &[]); index(&mut cff, &[]);
+        assert_eq!(cff.len(), after);
+        cff.extend_from_slice(&chars);
+        cff.push(29); put(&mut cff, 4, 6); cff.push(19);
+        index(&mut cff, &[sub.to_vec()]);
+        let mut head = vec![0u8; 54]; head[18] = 4;
+        let mut hhea = vec![0u8; 36]; hhea[35] = 1;
+        let maxp = vec![0u8, 1, 0, 0, 0, 2];
+        let mut cmap = Vec::new();
+        put(&mut cmap, 4, 1); put(&mut cmap, 4, 3 << 16 | 10); put(&mut cmap, 4, 12);
+        for v in [12u32 << 16, 28, 0, 1, 0x20000, 0x20000, 1].iter() { put(&mut cmap, 4, *v); }
+        let tables: Vec<(u32, Vec<u8>)> = vec![(0x43464620, cff), (0x68656164, head), (0x68686561, hhea), (0x6d617870, maxp), (0x636d6170, cmap), (0x686d7478, vec![4, 0, 0, 0])];
+        let mut d = vec![0u8; 12 + tables.len() * 16];
+        d[5] = tables.len() as u8;
+        for (i, (name, t)) in tables.iter().enumerate() {
+            let mut e = Vec::new();
+            put(&mut e, 4, *name); put(&mut e, 4, 0); put(&mut e, 4, d.len() as u32); put(&mut e, 4, t.len() as u32);
+            d[12 + i * 16..28 + i * 16].copy_from_slice(&e);
+            d.extend_from_slice(t);
+        }
+        d
+    }
+    fn n(v: i32) -> Vec<u8> { vec![28, (v >> 8 & 255) as u8, (v & 255) as u8] }
+    #[test]
+    fn a_postscript_letter() {
+        // A square of 512 units: up to its corner, and its sides in a subroutine.
+        let mut p = n(256); p.extend_from_slice(&n(0)); p.push(21); p.extend_from_slice(&n(-107)); p.push(10); p.push(14);
+        let mut s = n(512); s.extend_from_slice(&n(512)); s.extend_from_slice(&n(-512)); s.push(6); s.push(11);
+        let f = Font::parse(postscript(&p, &s)).unwrap();
+        assert!(f.glyph(0x20000) == 1 && f.glyph(65) == 0);
+        let b = f.raster(1, 16.0);
+        assert_eq!((b.left, b.top, b.w, b.h), (4, -8, 8, 8));
+        assert!(b.pixels.iter().all(|p| *p == 255));
+        // Any program ends, whatever it does.
+        let mut seed = 7u32;
+        for round in 0..3000 {
+            let mut any = |k: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) % k };
+            let mut p: Vec<u8> = Vec::new();
+            for _ in 0..40 { if any(3) == 0 { p.push(any(32) as u8); } else { p.push(any(256) as u8); } }
+            let s: Vec<u8> = p.iter().rev().map(|b| *b).collect();
+            let mut font = postscript(&p, &s);
+            if round % 2 == 0 { for _ in 0..4 { let k = any(font.len() as u32) as usize; font[k] = any(256) as u8; } }
+            if let Some(f) = Font::parse(font) { for g in 0..3 { f.raster(g, 20.0); } }
+        }
+    }
+    #[test]
+    fn an_atlas_grows() {
+        let p = [n(1000), n(0), vec![21], n(900), n(900), n(-900), vec![6, 14]].concat();
+        let mut a = Atlas::new(Font::parse(postscript(&p, &[11])).unwrap(), 64);
+        assert!(a.find(66) == 0 && a.find(66) == 0 && a.missing == vec![66]);
+        let g = a.find(0x20000);
+        let mut size = 40;
+        while !a.full { a.slot(g, size); size += 4; assert!(size < 1000); }
+        a.grow();
+        assert!(a.side == 128 && !a.full && a.slot(g, size - 4).is_some());
+    }
+    #[test]
+    fn a_glyph_of_billions_of_parts_ends() {
+        // Glyph 1 is 64 times itself, five deep.
+        let mut glyf = vec![255u8, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+        for i in 0..64 { put(&mut glyf, 2, if i < 63 { 32 } else { 0 }); put(&mut glyf, 2, 1); put(&mut glyf, 2, 0); }
+        let mut font = postscript(&[14], &[11]);
+        // Its outlines go in the place of "CFF ", and where they are in one table more.
+        let at = font.len();
+        font.extend_from_slice(&glyf);
+        let loca = font.len();
+        for v in [0u32, 0, glyf.len() as u32 / 2].iter() { put(&mut font, 2, *v); }
+        let mut entry = |i: usize, name: u32, at: usize| { let mut e = Vec::new(); put(&mut e, 4, name); put(&mut e, 4, 0); put(&mut e, 4, at as u32); font[12 + i * 16..24 + i * 16].copy_from_slice(&e); };
+        entry(0, 0x676c7966, at);
+        let old = font.clone();
+        let mut d = old[..12].to_vec();
+        d[5] = 7;
+        for i in 0..6 { let e = 12 + i * 16; d.extend_from_slice(&old[e..e + 8]); let to = u32::from_be_bytes([old[e + 8], old[e + 9], old[e + 10], old[e + 11]]) + 16; put(&mut d, 4, to); put(&mut d, 4, 0); }
+        put(&mut d, 4, 0x6c6f6361); put(&mut d, 4, 0); put(&mut d, 4, loca as u32 + 16); put(&mut d, 4, 6);
+        d.extend_from_slice(&old[12 + 6 * 16..]);
+        let f = Font::parse(d).unwrap();
+        assert_eq!(f.raster(1, 20.0).w, 0);
+    }
+}

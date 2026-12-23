@@ -1,0 +1,332 @@
+//! The document, its history, the view, and what the user is in the middle of.
+use crate::command::{Command, Given, Run};
+use crate::table::{good_name, COMMANDS};
+use crate::transform::{Transform, Way};
+use bee_scene::{pick, within, Camera, History, Mesh, MeshId, Names, Object, ObjectId, Scene, Vec3};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Totals { pub objects: usize, pub selected: usize, pub points: usize, pub faces: usize }
+
+/// The document. Only `Model::edit` and the like hand it out to be changed.
+pub struct Doc {
+    pub scene: Scene,
+    /// What objects start from. Their points and faces are shared until they are changed.
+    primitives: Vec<(String, Mesh)>,
+}
+impl Doc {
+    pub fn primitive(&mut self, kind: &str) -> MeshId {
+        for p in self.primitives.iter() { if p.0.as_str() == kind { return self.scene.add_mesh(p.1.clone()); } }
+        let id = self.scene.add_mesh(match kind { "Sphere" => Mesh::uv_sphere(1.0, 64, 32), "Torus" => Mesh::torus(1.0, 0.3, 96, 32), _ => Mesh::cube(2.0) });
+        if let Some(m) = self.scene.shared(id) { self.primitives.push((kind.to_string(), m.clone())); }
+        id
+    }
+    /// Copies of these objects, selected: with meshes of their own, or with the same ones. Two that
+    /// share a mesh have copies that share one.
+    pub fn duplicate(&mut self, ids: &[ObjectId], linked: bool) -> usize {
+        let mut names = Names::of(&self.scene);
+        let mut meshes: HashMap<MeshId, MeshId> = HashMap::new();
+        let (mut new, mut active) = (Vec::new(), None);
+        for id in ids.iter() {
+            let mut o = match self.scene.get(*id) { Some(o) => o.clone(), None => continue };
+            o.name = names.take(&o.name);
+            let had = o.mesh();
+            let mesh = if linked { had } else { match meshes.get(&had) { Some(m) => *m, None => { let m = self.scene.copy_mesh(had); meshes.insert(had, m); m } } };
+            let n = self.scene.add(o.with_mesh(mesh));
+            if self.scene.active() == Some(*id) { active = Some(n); }
+            new.push(n);
+        }
+        self.scene.select_only(&new);
+        if active.is_some() { self.scene.set_active(active); }
+        new.len()
+    }
+    /// Of the objects' locations.
+    pub fn middle(&self, ids: &[ObjectId]) -> Vec3 {
+        let (mut sum, mut n) = (Vec3::zero(), 0.0f32);
+        for id in ids.iter() { if let Some(o) = self.scene.get(*id) { sum = sum.plus(o.at); n += 1.0; } }
+        if n > 0.0 { sum.times(1.0 / n) } else { sum }
+    }
+}
+
+/// How the scene is seen in one view. It isn't part of the document, and isn't undone.
+#[derive(Clone, Debug)]
+pub struct Eye {
+    /// The area that shows it.
+    pub id: u32,
+    pub camera: Camera,
+    pub spin: bool,
+    /// The view was turned to an axis, which made it flat: turning it away brings perspective back.
+    pub by_axis: bool,
+    /// The view's width, for a height of 1.
+    pub aspect: f32,
+}
+
+pub struct Model {
+    pub(crate) doc: Doc,
+    history: History,
+    /// Of the view that the pointer is in, or was in last: commands work on that one.
+    pub eye: Eye,
+    others: Vec<Eye>,
+    pub transform: Option<Transform>,
+    /// The pointer moved, and the objects haven't followed yet.
+    behind: bool,
+    /// The pointer, in pixels of the view, and the view's size.
+    pub pointer: (f32, f32),
+    pub size: (f32, f32),
+    /// What the last command had to say, and whether it is a complaint.
+    pub said: (String, bool),
+    /// The value that is being dragged in a panel.
+    tweaking: Option<String>,
+    totals: (u64, Totals),
+}
+
+impl Model {
+    /// With a cube in it, as Blender starts.
+    pub fn new() -> Model {
+        let mut m = Model {
+            doc: Doc { scene: Scene::new(), primitives: Vec::new() }, history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, aspect: 1.5 }, transform: None, behind: false,
+            pointer: (400.0, 300.0), size: (800.0, 600.0), said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }),
+        };
+        let mut o = Object::new("Cube", m.doc.primitive("Cube"));
+        o.at.z = 1.0;
+        let id = m.doc.scene.add(o);
+        m.doc.scene.select_only(&[id]);
+        m.doc.scene.commit("");
+        m
+    }
+    pub fn scene(&self) -> &Scene { &self.doc.scene }
+    pub fn history(&self) -> &History { &self.history }
+
+    // ---- views
+    /// From now on commands work on the view in this area; a new one starts as a copy of the last.
+    /// `false` while something follows the pointer in another.
+    pub fn focus(&mut self, id: u32, size: (f32, f32)) -> bool {
+        if id != self.eye.id {
+            if self.transform.is_some() { return false; }
+            let new = match self.others.iter().position(|e| e.id == id) { Some(i) => self.others.swap_remove(i), None => { let mut e = self.eye.clone(); e.id = id; e } };
+            let old = std::mem::replace(&mut self.eye, new);
+            if old.id != 0 { self.others.push(old); }
+        }
+        self.size = size;
+        self.eye.aspect = size.0.max(1.0) / size.1.max(1.0);
+        true
+    }
+    pub fn eye_of(&self, id: u32) -> Option<&Eye> { if self.eye.id == id { Some(&self.eye) } else { self.others.iter().find(|e| e.id == id) } }
+    pub fn eye_of_mut(&mut self, id: u32) -> Option<&mut Eye> { if self.eye.id == id { Some(&mut self.eye) } else { self.others.iter_mut().find(|e| e.id == id) } }
+    /// Drops the views of areas that are gone.
+    pub fn keep_eyes<F: Fn(u32) -> bool>(&mut self, keep: F) { self.others.retain(|e| keep(e.id)); }
+
+    // ---- the only ways into the document
+    /// One step to undo: all of it, or nothing if it fails or leaves something that can't be drawn.
+    pub fn edit<F: FnOnce(&mut Doc, &Eye) -> Result<String, String>>(&mut self, name: &str, f: F) -> Result<String, String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.end_tweak();
+        match f(&mut self.doc, &self.eye) { Ok(s) => { self.keep(name)?; Ok(s) } Err(e) => { self.doc.scene.roll_back(); Err(e) } }
+    }
+    /// Ends the open transaction. `true` if it changed anything.
+    fn keep(&mut self, name: &str) -> Result<bool, String> {
+        if !self.doc.scene.is_sound() { self.doc.scene.roll_back(); return Err("that is too large or too far away: nothing was changed".to_string()); }
+        let c = self.doc.scene.commit(name);
+        let any = c.is_some();
+        self.history.push(c);
+        Ok(any)
+    }
+    pub(crate) fn undo(&mut self) -> Option<String> { self.history.undo(&mut self.doc.scene) }
+    pub(crate) fn redo(&mut self) -> Option<String> { self.history.redo(&mut self.doc.scene) }
+
+    // ---- commands
+    /// From text, as in `object.move by=1,0,0`.
+    pub fn run_text(&mut self, text: &str) -> Result<String, String> {
+        let text = text.trim();
+        let (id, rest) = match text.find(' ') { Some(i) => (&text[..i], &text[i + 1..]), None => (text, "") };
+        let c = match COMMANDS.iter().find(|c| c.id == id) { Some(c) => c, None => return Err(format!("no command \"{}\": try \"commands\"", id)) };
+        let given = match Given::read(c.id, c.args, rest) { Ok(g) => g, Err(e) => { self.said = (e.clone(), true); return Err(e); } };
+        self.run(c, &given)
+    }
+    /// `text` is one of ours: what it says is kept in `said`.
+    pub fn order(&mut self, text: &str) { let _ = self.run_text(text); }
+    pub fn run(&mut self, c: &Command, given: &Given) -> Result<String, String> {
+        let r = match &c.run {
+            Run::Look(f) => return f(self, given),
+            Run::View(f) => f(&mut self.eye, &self.doc.scene, given),
+            Run::Edit(f) => self.edit(c.label, |d, e| f(d, e, given)),
+            Run::Flow(f) => if self.transform.is_some() { Err("finish or cancel the move first".to_string()) } else { self.end_tweak(); f(self, given) },
+        };
+        self.said = match &r { Ok(s) => (s.clone(), false), Err(e) => (e.clone(), true) };
+        r
+    }
+    /// A number is added to the name if another object has it.
+    pub fn rename(&mut self, id: ObjectId, new: &str) {
+        if self.doc.scene.get(id).map(|o| o.name.as_str() == new) != Some(false) { return; }
+        let r = self.edit("Rename", |d, _| {
+            good_name(new)?;
+            let mut names = Names::of(&d.scene);
+            // Its own name now is free for it.
+            if let Some(o) = d.scene.get(id) { names.free(&o.name); }
+            let name = names.take(new);
+            let said = format!("Renamed to {}", name);
+            if let Some(o) = d.scene.edit(id) { o.name = name; }
+            Ok(said)
+        });
+        self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
+    }
+
+    // ---- values dragged in a panel: one change from the first to the last
+    /// To give an object new values from a panel. `end_tweak` ends it.
+    pub fn tweak(&mut self, id: ObjectId, new: &Object, name: &str) {
+        if self.transform.is_some() || !new.is_sound() { return; }
+        if self.doc.scene.get(id).map(|o| o.mesh() == new.mesh()) != Some(true) { return; }
+        if let Some(o) = self.doc.scene.edit(id) { *o = new.clone(); }
+        self.tweaking = Some(name.to_string());
+    }
+    pub fn tweaks(&self) -> bool { self.tweaking.is_some() }
+    /// As if the drag hadn't been.
+    pub fn drop_tweak(&mut self) { if self.tweaking.take().is_some() { self.doc.scene.roll_back(); } }
+    pub fn end_tweak(&mut self) {
+        if let Some(name) = self.tweaking.take() { if let Err(e) = self.keep(&name) { self.said = (e, true); } }
+    }
+
+    // ---- the pointer in the view
+    /// Selects what is under it, or nothing. `extend` adds it, or takes it away if it was active already.
+    pub fn click(&mut self, extend: bool) {
+        let ray = self.eye.camera.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
+        match pick(&self.doc.scene, ray) { Some((id, _)) => self.choose(id, extend), None => if !extend { self.order("select.none"); } }
+    }
+    /// Selects an object that was clicked, here or in a list.
+    pub fn choose(&mut self, id: ObjectId, extend: bool) {
+        let r = self.edit("Select", |d, _| {
+            let s = &mut d.scene;
+            if s.get(id).map(|o| o.visible) != Some(true) { return Err("it is hidden: Alt H shows it".to_string()); }
+            if !extend { s.select_only(&[id]); }
+            else if s.is_selected(id) && s.active() == Some(id) { s.select(id, false); }
+            else { s.select(id, true); s.set_active(Some(id)); }
+            Ok(String::new())
+        });
+        self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
+    }
+    /// All that a list has from the active one to this one, as Shift does.
+    pub fn choose_to(&mut self, id: ObjectId, all: &[ObjectId]) {
+        let place = |id: Option<ObjectId>| all.iter().position(|i| Some(*i) == id);
+        let (a, b) = match (place(self.doc.scene.active()), place(Some(id))) { (Some(a), Some(b)) => (a.min(b), a.max(b)), _ => return self.choose(id, true) };
+        let ids: Vec<ObjectId> = all[a..b + 1].iter().map(|i| *i).collect();
+        let _ = self.edit("Select", |d, _| { for i in ids.iter() { if d.scene.get(*i).map(|o| o.visible) == Some(true) { d.scene.select(*i, true); } } Ok(String::new()) });
+    }
+    /// Selects these; or of these, what isn't selected. For a list that doesn't show everything.
+    pub fn choose_these(&mut self, ids: &[ObjectId], invert: bool) {
+        let r = self.edit(if invert { "Invert selection" } else { "Select all" }, |d, _| {
+            let s = &mut d.scene;
+            // What the list doesn't show isn't selected then: or else Delete would take it unseen.
+            let kept: Vec<ObjectId> = if invert { ids.iter().filter(|i| s.is_selected(**i)).map(|i| *i).collect() } else { Vec::new() };
+            s.select_only(&[]);
+            for id in ids.iter() { if s.get(*id).map(|o| o.visible) == Some(true) { if !kept.contains(id) { s.select(*id, true); } } }
+            Ok(String::new())
+        });
+        if let Err(e) = r { self.said = (e, true); }
+    }
+    /// The eye in a list. What is hidden isn't selected.
+    pub fn set_visible(&mut self, id: ObjectId, on: bool) {
+        let r = self.edit(if on { "Show" } else { "Hide" }, |d, _| { if let Some(o) = d.scene.edit(id) { o.visible = on; } if !on { d.scene.select(id, false); } Ok(String::new()) });
+        if let Err(e) = r { self.said = (e, true); }
+    }
+    /// By a box from `a` to the pointer: 0 selects only what is in it, 1 adds that, 2 takes it away.
+    pub fn box_select(&mut self, a: (f32, f32), how: i32) {
+        let (b, (w, h)) = (self.pointer, self.size);
+        let x = |v: f32| (v / w.max(1.0) * 2.0 - 1.0).max(-1.0).min(1.0);
+        let y = |v: f32| (1.0 - v / h.max(1.0) * 2.0).max(-1.0).min(1.0);
+        let ids = within(&self.doc.scene, &self.eye.camera.view_projection(w / h.max(1.0)), (x(a.0.min(b.0)), y(a.1.max(b.1))), (x(a.0.max(b.0)), y(a.1.min(b.1))));
+        let _ = self.edit("Box select", |d, _| {
+            let s = &mut d.scene;
+            let kept = match s.active() { Some(i) => ids.iter().any(|j| *j == i), None => false };
+            if how == 0 { s.select_only(&[]); }
+            for id in ids.iter() { s.select(*id, how != 2); }
+            if how != 2 && !kept { if let Some(id) = ids.last() { s.set_active(Some(*id)); } }
+            Ok(String::new())
+        });
+    }
+
+    // ---- following the pointer
+    pub fn start(&mut self, way: Way) -> Result<String, String> {
+        let ids = self.doc.scene.selected();
+        if ids.is_empty() { return Err("nothing is selected".to_string()); }
+        let middle = self.doc.middle(&ids);
+        self.transform = Some(Transform::new(way, &self.doc.scene, &ids, middle, self.pointer));
+        self.follow();
+        Ok(String::new())
+    }
+    /// Puts the objects where the pointer, or what was typed, says.
+    fn follow(&mut self) {
+        self.behind = false;
+        if let Some(t) = &mut self.transform { t.apply(&mut self.doc.scene, &self.eye.camera, self.size); }
+    }
+    /// Before the scene is shown: a fast mouse moves many times in a frame, and only the last counts.
+    pub fn settle(&mut self) { if self.behind { self.follow(); } }
+    pub fn moved(&mut self, x: f32, y: f32) {
+        self.pointer = (x, y);
+        if let Some(t) = &mut self.transform { t.moved(x, y, &self.eye.camera, self.size); self.behind = true; }
+    }
+    /// A key while something follows the pointer. All of them are taken.
+    pub fn transform_key(&mut self, chord: &str, sym: u32, down: bool) {
+        let t = match &mut self.transform { Some(t) => t, None => return };
+        match sym { 0xffe1 | 0xffe2 => t.shift = down, 0xffe3 | 0xffe4 => t.ctrl = down, _ => {} }
+        if down {
+            // Ctrl Z is meant for something else than the Z axis.
+            let command = chord.contains("ctrl+") || chord.contains("alt+");
+            let bare = match chord.rfind('+') { Some(i) if i + 1 < chord.len() => &chord[i + 1..], _ => chord };
+            match bare {
+                "Escape" => { self.finish(false); return; }
+                "Enter" => { self.finish(true); return; }
+                _ if command => {}
+                "G" | "R" | "S" => t.become_(match bare { "G" => Way::Move, "R" => Way::Rotate, _ => Way::Scale }, &mut self.doc.scene),
+                _ => t.key(bare, chord.contains("shift+")),
+            }
+        }
+        self.follow();
+    }
+    pub fn finish(&mut self, keep: bool) {
+        self.settle();
+        let t = match self.transform.take() { Some(t) => t, None => return };
+        self.said = (String::new(), false);
+        if !keep { self.doc.scene.roll_back(); return; }
+        match self.keep(t.way.name()) { Ok(any) => if any && t.joins { self.history.join(); }, Err(e) => self.said = (e, true) }
+    }
+    pub fn totals(&mut self) -> Totals {
+        if self.totals.0 != self.doc.scene.version() {
+            let mut t = Totals { objects: 0, selected: 0, points: 0, faces: 0 };
+            for id in self.doc.scene.ids().iter() {
+                if let Some(o) = self.doc.scene.get(*id) { t.objects += 1; let m = self.doc.scene.mesh(o); t.points += m.points().len(); t.faces += m.count(); }
+                if self.doc.scene.is_selected(*id) { t.selected += 1; }
+            }
+            self.totals = (self.doc.scene.version(), t);
+        }
+        self.totals.1
+    }
+}
+
+impl Eye {
+    pub fn look(&mut self, yaw: f32, pitch: f32) -> Result<String, String> {
+        self.camera.yaw = yaw;
+        self.camera.pitch = pitch;
+        if !self.camera.flat { self.camera.flat = true; self.by_axis = true; }
+        Ok(String::new())
+    }
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 { return; }
+        self.camera.orbit(dx, dy);
+        if self.by_axis { self.camera.flat = false; self.by_axis = false; }
+    }
+    /// Everything that is shown, or what is selected.
+    pub fn frame(&mut self, scene: &Scene, all: bool) -> Result<String, String> {
+        let mut balls: Vec<(Vec3, f32)> = Vec::new();
+        for id in scene.ids().iter() {
+            if !all && !scene.is_selected(*id) { continue; }
+            if let Some(o) = scene.get(*id) { if o.visible { balls.push(scene.ball(o)); } }
+        }
+        if balls.is_empty() { return Err(if all { "there is nothing to show" } else { "nothing is selected" }.to_string()); }
+        let mut middle = Vec3::zero();
+        for b in balls.iter() { middle = middle.plus(b.0.times(1.0 / balls.len() as f32)); }
+        let mut radius = 0.0f32;
+        for b in balls.iter() { radius = radius.max(b.0.minus(middle).length() + b.1); }
+        self.camera.frame(middle, radius, self.aspect);
+        Ok(String::new())
+    }
+}
