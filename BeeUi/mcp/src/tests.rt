@@ -1,0 +1,48 @@
+use crate::{answer, manual, order, Json, Server, Tool};
+use bee_commands::{About, Arg, Given, Kind, Touches};
+
+fn server() -> Server { Server { name: "t", version: "1", about: "hello".to_string(), tools: vec![Tool { name: "look", title: "Look", about: "looks".to_string(), given: Json::read(b"{\"properties\":{\"n\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"k\":{\"type\":\"integer\"}}}").unwrap(), reads: true }] } }
+fn ask(text: &str) -> Json { let mut call = |_: &Json, n: &str, _: &Json| answer(n, false, Some(b"foo")); match server().take(text.as_bytes(), &mut call) { Some(t) => Json::read(t.as_bytes()).unwrap(), None => Json::Null } }
+fn at<'a>(j: &'a Json, path: &str) -> &'a Json { let mut j = j; for p in path.split('/') { j = match p.parse::<usize>() { Ok(i) => &j.as_list().unwrap()[i], Err(_) => j.get(p).unwrap() }; } j }
+
+#[test]
+fn old_and_new_programs_are_understood() {
+    let r = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
+    assert_eq!(at(&r, "result/protocolVersion").as_text(), Some("2025-06-18"));
+    let r = ask("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}");
+    assert_eq!(at(&r, "result/protocolVersion").as_text(), Some("2025-11-25"));
+    let r = ask("{\"id\":\"a\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}");
+    assert_eq!(at(&r, "result/supportedVersions/0").as_text(), Some("2026-07-28"));
+    assert_eq!(at(&r, "id").as_text(), Some("a"));
+    let r = ask("{\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\"}}}");
+    assert_eq!(at(&r, "error/code").as_number(), Some(-32022.0));
+}
+#[test]
+fn tools_are_listed_and_called() {
+    assert_eq!(at(&ask("{\"id\":1,\"method\":\"tools/list\"}"), "result/tools/0/annotations/readOnlyHint"), &Json::Bool(true));
+    let r = ask("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look\"}}");
+    assert_eq!(at(&r, "result/content/0/text").as_text(), Some("look"));
+    assert_eq!(at(&r, "result/content/1/data").as_text(), Some("Zm9v"));
+    assert_eq!(at(&ask("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"no\"}}"), "error/code").as_number(), Some(-32602.0));
+    assert_eq!(at(&ask("{\"id\":1,\"method\":\"no\"}"), "error/code").as_number(), Some(-32601.0));
+    assert_eq!(at(&ask("{"), "error/code").as_number(), Some(-32700.0));
+    for (with, wrong) in [("{\"n\":[\"a\"],\"k\":2}", false), ("{\"n\":null}", false), ("{\"m\":1}", true), ("{\"n\":[1]}", true), ("{\"n\":\"a\"}", true), ("{\"k\":1.5}", true), ("[]", true)].iter() {
+        assert_eq!(at(&ask(&format!("{{\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"look\",\"arguments\":{}}}}}", with)), "result/isError"), &Json::Bool(*wrong), "{}", with);
+    }
+    // Nobody waits for an answer to these.
+    assert_eq!(ask("{\"method\":\"notifications/initialized\"}"), Json::Null);
+    assert_eq!(ask("{\"id\":4,\"result\":{}}"), Json::Null);
+}
+const ARGS: &[Arg] = &[Arg { name: "name", kind: Kind::Text, needed: true, about: "which" }, Arg { name: "at", kind: Kind::Vector, needed: false, about: "where" }];
+#[test]
+fn a_command_is_read_as_any_other() {
+    let all = [About { id: "a.b", label: "B", about: "Does b.", args: ARGS, touches: Touches::Document, own: false }];
+    let o = |t: &str| order(&Json::read(t.as_bytes()).unwrap(), &all);
+    let r = o("{\"do\":\"a.b\",\"name\":\"My \\\"big\\\" at=1 \\\\ one\",\"at\":[1,-0.5,2e-3],\"on\":[\"x\",\"y\"]}").unwrap();
+    assert_eq!(r.on.unwrap().len(), 2);
+    let g = Given::read("a.b", ARGS, &r.text[4..]).unwrap();
+    assert_eq!(g.text("name"), Some("My \"big\" at=1 \\ one"));
+    assert_eq!(g.vector("at"), Some([1.0, -0.5, 0.002]));
+    for bad in ["{}", "{\"do\":\"a.c\"}", "{\"do\":\"a.b\",\"nam\":1}", "{\"do\":\"a.b\",\"at\":[\"x\"]}", "{\"do\":\"a.b\",\"on\":3}", "[]"].iter() { assert!(o(bad).is_err(), "{}", bad); }
+    assert!(manual(&all).contains("name needed (text: which)"));
+}

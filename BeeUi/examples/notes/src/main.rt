@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+//! A list of things to do: a whole app on BeeUi, with commands, search, keys that can be changed, files, undo,
+//! and work that comes back after a crash. It is meant to be read, and copied.
+use bee_shell::{chord, described, full, parted, quoted, About, Action, App, Arg, Called, Color, Commands, Document, Event, Files, Given, Keys, Kind, List, Lost, Named, Pressed, Rect, Touches, Stats, Ui, Usual, LATEST};
+
+// ---- the document
+
+#[derive(Clone, PartialEq)]
+struct Note { text: String, done: bool }
+
+struct Notes { list: Vec<Note>, state: u64, last: u64, past: Vec<(Vec<Note>, u64)>, future: Vec<(Vec<Note>, u64)>, said: (String, bool) }
+
+impl Notes {
+    fn new() -> Notes { Notes { list: Vec::new(), state: 1, last: 1, past: Vec::new(), future: Vec::new(), said: (String::new(), false) } }
+    /// One step to undo.
+    fn change<F: FnOnce(&mut Vec<Note>)>(&mut self, f: F) {
+        let before = self.list.clone();
+        f(&mut self.list);
+        if self.list == before { return; }
+        self.past.push((before, self.state));
+        self.future.clear();
+        self.last += 1;
+        self.state = self.last;
+    }
+    fn step(&mut self, back: bool) -> Result<String, String> {
+        let there = match if back { self.past.pop() } else { self.future.pop() } { Some(p) => p, None => return Err(if back { "nothing to undo" } else { "nothing to redo" }.to_string()) };
+        let here = (std::mem::replace(&mut self.list, there.0), std::mem::replace(&mut self.state, there.1));
+        if back { self.future.push(here); } else { self.past.push(here); }
+        Ok(String::new())
+    }
+    fn replace(&mut self, list: Vec<Note>) { self.list = list; self.last += 1; self.state = self.last; self.past.clear(); self.future.clear(); }
+}
+
+const FIRST: &str = "BeeUi notes 1";
+/// All that the library has to know, to open and save it, and to take care of what isn't saved.
+impl Document for Notes {
+    /// The notes, and how many other lines there were.
+    type Data = (Vec<Note>, usize);
+    type Snap = Vec<Note>;
+    fn state(&self) -> u64 { self.state }
+    fn settled(&self) -> bool { true }
+    fn fresh(&mut self) { self.replace(Vec::new()); }
+    fn snap(&self) -> (Vec<Note>, u64) { (self.list.clone(), self.state) }
+    fn write(snap: &Vec<Note>, of: &str) -> Vec<u8> {
+        let mut out = format!("{}\n", FIRST);
+        if !of.is_empty() { out.push_str(&format!("of {}\n", of.replace("\n", " "))); }
+        for n in snap.iter() { out.push_str(&format!("[{}] {}\n", if n.done { "x" } else { " " }, n.text)); }
+        out.into_bytes()
+    }
+    fn read(data: &[u8]) -> Result<(Vec<Note>, usize), String> {
+        let text = String::from_utf8_lossy(data).into_owned();
+        let mut lines = text.lines();
+        if lines.next() != Some(FIRST) { return Err("it isn't a file with notes".to_string()); }
+        let (mut list, mut others) = (Vec::new(), 0);
+        for l in lines {
+            let done = l.starts_with("[x] ") || l.starts_with("[X] ");
+            if done || l.starts_with("[ ] ") { list.push(Note { text: l[4..].to_string(), done }); } else if !l.is_empty() && !l.starts_with("of ") { others += 1; }
+        }
+        Ok((list, others))
+    }
+    // What isn't kept has to be told: then Save doesn't write over the file.
+    fn put(&mut self, data: (Vec<Note>, usize)) -> Lost { self.replace(data.0); Lost { old: false, what: if data.1 == 0 { Vec::new() } else { vec![format!("{} lines that aren't notes", data.1)] } } }
+    fn may_replace(start: &[u8]) -> Result<(), String> { if start.starts_with(format!("{}\n", FIRST).as_bytes()) { Ok(()) } else { Err("that file isn't one with notes: choose another name".to_string()) } }
+    fn copy_of(start: &[u8]) -> Option<String> { let t = String::from_utf8_lossy(start).into_owned(); t.lines().nth(1)?.strip_prefix("of ").map(|p| p.to_string()) }
+    fn say(&mut self, text: String, bad: bool) { self.said = (text, bad); }
+}
+
+// ---- what it can do: each once, for menus, keys, search and scripts
+
+type Runs = fn(&mut Demo, &mut Ui, &Given) -> Result<String, String>;
+const fn act(id: &'static str, label: &'static str, about: &'static str, args: &'static [Arg], own: bool, run: Runs) -> Action<Demo> { Action { about: About { id, label, about, args, touches: if own { Touches::Files } else { Touches::Document }, own }, run } }
+const ADD: &[Arg] = &[
+    Arg { name: "text", kind: Kind::Text, needed: true, about: "what is to be done" },
+    Arg { name: "where", kind: Kind::OneOf(&["Top", "Bottom"]), needed: false, about: "at the bottom if you don't say" },
+    Arg { name: "done", kind: Kind::Flag, needed: false, about: "whether it is done already" },
+];
+const SAVE: &[Arg] = &[Arg { name: "path", kind: Kind::Text, needed: false, about: "where; without it you choose" }, Arg { name: "replace", kind: Kind::Flag, needed: false, about: "write over a file that is there" }];
+const PATH: &[Arg] = &[Arg { name: "path", kind: Kind::Text, needed: false, about: "which file; without it you choose" }];
+
+static ACTIONS: &[Action<Demo>] = &[
+    act("note.add", "Add a note", "Puts one more in the list.", ADD, false, |m, _, g| {
+        let n = Note { text: g.text("text").unwrap_or("").replace("\n", " "), done: g.flag("done") == Some(true) };
+        let top = g.text("where") == Some("Top");
+        m.notes.change(|l| if top { l.insert(0, n) } else { l.push(n) });
+        Ok(String::new())
+    }),
+    act("note.new", "New note", "Adds an empty one, to type in.", &[], false, |m, _, _| { m.notes.change(|l| l.push(Note { text: String::new(), done: false })); m.fresh = true; m.keys = false; Ok(String::new()) }),
+    act("note.tidy", "Remove what is done", "Takes the notes that are done out of the list.", &[], false, |m, _, _| {
+        let n = m.notes.list.iter().filter(|n| n.done).count();
+        if n == 0 { return Err("nothing is done yet".to_string()); }
+        m.notes.change(|l| l.retain(|n| !n.done));
+        Ok(format!("Removed {}", n))
+    }),
+    act("note.list", "List the notes", "All of them as text.", &[], false, |m, _, _| Ok(m.notes.list.iter().map(|n| format!("{} {}", if n.done { "done" } else { "to do" }, quoted(&n.text))).collect::<Vec<String>>().join("\n"))),
+    act("edit.undo", "Undo", "Takes back the last change.", &[], false, |m, _, _| m.notes.step(true)),
+    act("edit.redo", "Redo", "Does again what was undone.", &[], false, |m, _, _| m.notes.step(false)),
+    act("file.new", "New", "Starts another list.", &[], true, |m, ui, _| m.files.start_anew(ui, &mut m.notes, false)),
+    act("file.open", "Open", "Opens a file with notes.", PATH, true, |m, ui, g| m.files.open(ui, &mut m.notes, g.text("path"), false)),
+    act("file.save", "Save", "Writes the notes to their file.", &[], true, |m, ui, _| m.files.save(ui, &mut m.notes, false)),
+    act("file.save_as", "Save as", "Writes the notes to another file.", SAVE, true, |m, ui, g| m.files.save_as(ui, &mut m.notes, g.text("path"), g.flag("replace") == Some(true))),
+    act("file.recover", "Recover", "Brings back what wasn't saved when it ended badly.", &[], true, |m, ui, _| m.files.recover(ui, &mut m.notes, false)),
+    act("app.search", "Search", "Finds any command, and runs it.", &[], true, |m, ui, _| { m.commands.search(ui); Ok(String::new()) }),
+    act("app.keys", "Keys", "Shows the keys, to change them; or the notes again.", &[], true, |m, _, _| { m.keys = !m.keys; Ok(String::new()) }),
+    act("app.preferences", "Preferences", "The theme, and the size of the UI.", &[], true, |_, ui, _| { ui.open_dialog("preferences", 360.0); Ok(String::new()) }),
+    act("app.quit", "Quit", "Closes the window.", &[], true, |m, ui, _| m.files.leave(ui, &mut m.notes, false)),
+];
+static KEYS: Usual = &[("", "ctrl+N", "file.new"), ("", "ctrl+O", "file.open"), ("", "ctrl+S", "file.save"), ("", "ctrl+shift+S", "file.save_as"), ("", "ctrl+Q", "app.quit"), ("", "ctrl+Z", "edit.undo"), ("", "ctrl+shift+Z", "edit.redo"), ("", "F3", "app.search"), ("", "A", "note.new")];
+static NAMES: Named = &[("app.keys", "Keys", "shortcuts hotkeys"), ("app.quit", "Quit", "exit close"), ("file.open", "Open a file", "load")];
+const CALLED: Called = Called { app: "Notes", what: "list", end: ".notes", folder: "beeui-notes", copies: "BEEUI_NOTES_COPIES", before: "An older Notes" };
+
+// ---- the window
+
+struct Demo { notes: Notes, commands: Commands, files: Files<Notes, ()>, /** The last note is to be typed in. */ fresh: bool, keys: bool }
+
+impl Demo {
+    fn give(&mut self, ui: &mut Ui, order: &str) -> Result<String, String> {
+        let (id, rest) = parted(order);
+        if id == "commands" { return Ok(ACTIONS.iter().map(|a| described(&a.about, &self.commands.keys)).collect::<Vec<String>>().join("")); }
+        let r = match ACTIONS.iter().find(|a| a.about.id == id) { Some(a) => match Given::read(id, a.about.args, rest) { Ok(g) => (a.run)(self, ui, &g), Err(e) => Err(e) }, None => Err(format!("no command \"{}\"", id)) };
+        self.notes.said = match &r { Ok(s) => (s.lines().next().unwrap_or("").to_string(), false), Err(e) => (e.clone(), true) };
+        r
+    }
+    fn item(&mut self, ui: &mut Ui, label: &str, order: &str) { if self.commands.item(ui, label, order) { let _ = self.give(ui, order); } }
+    fn list(&mut self, ui: &mut Ui) {
+        let row = ui.theme.row;
+        let mut change: Option<(usize, Option<Note>)> = None;
+        for (i, n) in self.notes.list.iter().enumerate() {
+            let (r, mut new) = (ui.row(row), n.clone());
+            ui.about(i as u64);
+            if ui.button_in(Rect::new(r.x, r.y, 46.0, r.h), if n.done { "Done" } else { "To do" }) { new.done = !new.done; }
+            if self.fresh && i + 1 == self.notes.list.len() { self.fresh = false; ui.type_into("Note"); }
+            ui.field_in(Rect::new(r.x + 50.0, r.y, (r.w - 78.0).max(0.0), r.h), "Note", &mut new.text, "What is to be done?", false);
+            if ui.button_in(Rect::new(r.x + r.w - 24.0, r.y, 24.0, r.h), "×") { change = Some((i, None)); } else if new != *n { change = Some((i, Some(new))); }
+        }
+        match change { Some((i, Some(n))) => self.notes.change(|l| l[i] = n), Some((i, None)) => self.notes.change(|l| { l.remove(i); }), None => {} }
+        ui.about(u64::MAX);
+        if ui.button("New note") { let _ = self.give(ui, "note.new"); }
+    }
+}
+
+impl App for Demo {
+    fn pass(&mut self, ui: &mut Ui, _: &Stats) {
+        let s = ui.draw.clip();
+        let body = Rect::new(0.0, 28.0, s.w, (s.h - 50.0).max(1.0));
+        if self.files.browser.is_open() { self.files.browse(ui, &mut self.notes, Rect::new(0.0, 0.0, s.w, (s.h - 22.0).max(1.0))); }
+        else {
+            ui.bar("top", Rect::new(0.0, 0.0, s.w, 28.0));
+            if ui.menu("File") {
+                for (label, order) in [("New", "file.new"), ("Open…", "file.open"), ("Save", "file.save"), ("Save as…", "file.save_as"), ("Quit", "app.quit")].iter() { self.item(ui, label, order); }
+                ui.end_menu();
+            }
+            if ui.menu("Edit") {
+                for (label, order) in [("Undo", "edit.undo"), ("Redo", "edit.redo"), ("Remove what is done", "note.tidy"), ("Search…", "app.search"), ("Keys", "app.keys"), ("Preferences…", "app.preferences")].iter() { self.item(ui, label, order); }
+                ui.end_menu();
+            }
+            ui.space(12.0);
+            let label = self.files.label(&self.notes);
+            ui.label(&label);
+            ui.end_panel();
+            ui.panel(if self.keys { "keys" } else { "notes" }, body);
+            if self.keys {
+                if ui.button("Back to the notes") { self.keys = false; }
+                self.commands.key_editor(ui, &[], |_| "");
+            } else { self.list(ui); }
+            ui.end_panel();
+            if let Some(o) = self.commands.show(ui) { let r = self.give(ui, &o); self.commands.ran(ui, r, &self.notes.said.0); }
+        }
+        self.files.popups(ui, &mut self.notes);
+        if ui.popup("preferences") { ui.preferences(); ui.end_menu(); }
+        let (r, t) = (Rect::new(0.0, s.h - 22.0, s.w, 22.0), ui.theme);
+        ui.draw.rect(r, 0.0, t.panel);
+        let hint = format!("{}: any command    {}: another note", self.commands.keys.of("app.search"), self.commands.keys.of("note.new"));
+        let text = if self.commands.asks_key() { "Press the new key    Esc: leave it" } else if self.notes.said.0.is_empty() { &hint } else { &self.notes.said.0 };
+        ui.text_fit(Rect::new(10.0, r.y, r.w - 20.0, r.h), text, if self.notes.said.1 && !self.notes.said.0.is_empty() { Color::hex(0xff9a6b) } else { t.dim });
+    }
+    fn event(&mut self, event: Event, ui: &mut Ui) {
+        if self.files.browser.is_open() { return; }
+        if let Event::Button(_, true, _) = event { self.notes.said.0.clear(); }
+        if let Event::Key(sym, true, mods) = event {
+            match self.commands.key("", &chord(sym, mods)) {
+                Pressed::Run(o) => { let _ = self.give(ui, &o); }
+                Pressed::Say(w) => self.notes.said = (w, true),
+                Pressed::Nothing => {}
+            }
+        }
+    }
+    fn command(&mut self, text: &str, ui: &mut Ui) -> Result<String, String> { self.give(ui, text) }
+    fn busy(&self) -> bool { false }
+    fn done(&self) -> bool { self.files.quit }
+    // The rest only passes on what the library keeps.
+    fn start(&mut self, live: bool) { self.files.start(&self.notes, live); }
+    fn argument(&mut self, word: &str) -> bool { if self.files.works() { return false; } self.files.open_now(&self.notes, &full(word)); true }
+    fn tick(&mut self, ui: &mut Ui) -> Option<f32> { self.files.tick(ui, &mut self.notes).0 }
+    fn working(&self) -> bool { self.files.works() }
+    fn outcome(&mut self) -> Option<Result<String, String>> { self.files.ended() }
+    fn title(&self) -> String { self.files.title(&self.notes) }
+    fn close(&mut self, ui: &mut Ui) -> bool { self.files.close(ui, &mut self.notes) }
+    fn ending(&mut self, _: &mut Ui) { self.files.ending(&self.notes); }
+    fn preferences(&self) -> String { format!("{}{}", self.commands.keys.write(), self.files.write()) }
+    fn latest(&self) -> &'static str { LATEST }
+    fn prefer(&mut self, line: &str) -> bool { self.files.read(line) || self.commands.keys.read(line) }
+}
+
+fn main() {
+    let list = List::new(ACTIONS.iter().map(|a| a.about).collect(), &[NAMES], &["app", "edit", "file", "note"]);
+    let mut app = Demo { notes: Notes::new(), commands: Commands::new(list, Keys::new(&[KEYS])), files: Files::new(CALLED), fresh: false, keys: false };
+    std::process::exit(bee_shell::run("Notes", "beeui-notes", &mut app) as i32);
+}

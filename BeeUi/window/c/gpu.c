@@ -310,6 +310,27 @@ size_t bee_pixels(uint8_t *out, size_t n) {
     bee_buf_free(&shot);
     return want;
 }
+// The content alone, without the UI, at a size of its own, whether or not the window is seen: w * h * 3 bytes of
+// RGB from the top. It waits for the GPU. What the content shows has to be set for it before, and again after.
+int32_t bee_picture(const float *clear, size_t clear_n, uint32_t w, uint32_t h, uint8_t *out, size_t n) {
+    if (lost || !dev || !content || clear_n != 4 || w < 16 || h < 16 || w > 4096 || h > 4096 || n != (size_t)w * h * 3) return 0;
+    vkDeviceWaitIdle(dev);
+    Img t = {}; Buf b = {}; VkCommandBuffer c;
+    const VkImageAspectFlags a = VK_IMAGE_ASPECT_COLOR_BIT; const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+    bool r = bee_img_new(&t, (int)w, (int)h, FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SAMPLE_COUNT_1_BIT) &&
+        bee_buf_new(&b, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) && content->prepare((int)w, (int)h, turn) && now_begin(&c);
+    if (r) {
+        bee_barrier(c, t.i, a, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0, cs, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        content->record(c, t.v, clear, turn);
+        bee_barrier(c, t.i, a, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cs, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
+        vkCmdCopyImageToBuffer(c, t.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.b, 1, &(VkBufferImageCopy){.imageSubresource = {a, 0, 0, 1}, .imageExtent = {w, h, 1}});
+        vkCmdPipelineBarrier2(c, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = copy, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT}});
+        r = now_end(c);
+        if (r) for (size_t i = 0; i < (size_t)w * h; i++) memcpy(out + i * 3, (const uint8_t *)b.p + i * 4, 3);
+    }
+    bee_buf_free(&b); bee_img_free(&t);
+    return r;
+}
 float bee_gpu_ms(void) { return gpu_ms; }
 size_t bee_gpu_name(uint8_t *out, size_t n) { size_t k = strlen(device_name); if (k > n) k = n; memcpy(out, device_name, k); return k; }
 

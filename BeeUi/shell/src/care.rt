@@ -1,0 +1,656 @@
+//! The care for a document in files: opening and saving, the questions before anything is lost, and the copy that a
+//! crash leaves. Disks are read and written on other threads.
+use crate::browser::{Asks, Browser, Picked};
+use crate::disk::{ago, home, look, short, Look, Ready};
+use crate::job::{soon, Job};
+use bee_commands::Document;
+use bee_ui::{Rect, Ui};
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// How an app calls its things.
+#[derive(Clone, Copy)]
+pub struct Called {
+    /// As in "BeeModel".
+    pub app: &'static str,
+    /// What it edits, as in "scene".
+    pub what: &'static str,
+    /// How its files end, as in ".bee": one dot, and small letters.
+    pub end: &'static str,
+    /// The one that `run` gets too. The folder with its copies for a crash, in the user's `~/.local/state`; and the variable of the environment
+    /// that says where else, for tests.
+    pub folder: &'static str,
+    pub copies: &'static str,
+    /// Whose files `Lost::old` is about, as in "The old BeeModel".
+    pub before: &'static str,
+}
+
+/// How long a change may be in memory only, in seconds. A large scene's copy takes a while, so then it is
+/// ten times what that took, but never more than a minute.
+const OFTEN: f64 = 30.0;
+/// After this many seconds, whoever waits for a disk may stop waiting.
+const SLOW: f64 = 10.0;
+
+/// Which file it was when we last read or wrote it: another program may have written it since.
+type Stamp = Option<(u64, Option<SystemTime>)>;
+fn stamp(path: &Path) -> Stamp { match std::fs::metadata(path.to_path_buf()) { Ok(m) => Some((m.len(), m.modified().ok())), Err(_) => None } }
+
+enum Did<D: Document, O> {
+    Opened(PathBuf, Result<(D::Data, Stamp), String>, /** The state of the document when it began. */ u64),
+    Recovered(Crash, Result<D::Data, String>, u64),
+    Saved(PathBuf, u64, Result<Done, String>),
+    /// Someone else wrote or moved it: nothing was done.
+    Changed(PathBuf),
+    /// What the app does with other files.
+    Other(O),
+}
+
+/// `kept`: the one before is there as `.bee1`, if there was one.
+struct Done { stamp: Stamp, kept: bool }
+
+/// What a session left that didn't end well. Nobody else can take it while we have its lock.
+pub struct Crash { lock: File, stem: PathBuf, of: String, when: Option<SystemTime> }
+
+/// What waits for the answer to a question, or for a save.
+#[derive(Clone)]
+enum Then { New, Open(Option<String>), Recover, /** It may ask. */ Quit, QuitAnyway }
+
+/// What the browser is open for.
+#[derive(Clone, Copy, PartialEq)]
+enum For { Open, Save, /** The app's. */ Other(usize) }
+
+/// `O`: what the app's own work with other files gives.
+pub struct Files<D: Document, O> {
+    called: Called,
+    /// The app may end.
+    pub quit: bool,
+    /// What the last file had that we can't keep, and whether that is an older program's.
+    lost: (String, bool),
+    why: For,
+    pub path: Option<PathBuf>,
+    /// It holds what we can't keep, or is a copy: it has to be saved as another.
+    guarded: bool,
+    /// What a scene without a file was: its name and folder are offered.
+    was: Option<PathBuf>,
+    stamp: Stamp,
+    /// The document's state that is on the disk.
+    saved: u64,
+    work: Option<Job<Did<D, O>>>,
+    /// What it does, as in "Saving x.bee"; whether it writes; and what tells it that nobody waits for it.
+    doing: String,
+    saving: bool,
+    stop: Arc<AtomicBool>,
+    pub browser: Browser,
+    /// What is being done was chosen there: if it fails, the page comes back.
+    chosen: bool,
+    pub recent: Vec<String>,
+    /// What waits until the question about unsaved changes is answered.
+    then: Option<Then>,
+    /// What the save that goes on was for: only an answer to that question sets it.
+    after: Option<Then>,
+    /// These questions are on the screen: one that is gone without an answer was left with Escape.
+    asks: bool,
+    asks_changed: bool,
+    /// How the last work ended.
+    ended: Option<Result<String, String>>,
+    // ---- the copy for a crash
+    folder: Option<PathBuf>,
+    /// This session's own: its lock, and its name without an ending.
+    mine: Option<(File, PathBuf)>,
+    copying: Option<Job<Result<u64, String>>>,
+    copied: u64,
+    /// The first state of this document: a copy of an older one isn't of it.
+    born: u64,
+    /// The next copy doesn't wait.
+    soon: bool,
+    /// The last copy failed.
+    bare: bool,
+    /// The state that the user agreed to lose for a copy.
+    agreed: Option<u64>,
+    /// Brought back: they go once this session has a copy of its own.
+    held: Vec<Crash>,
+    copied_at: f64,
+    often: f64,
+    crashes: Vec<Crash>,
+    ask_crashes: bool,
+}
+
+fn may_replace<D: Document>(path: &Path) -> Result<(), String> {
+    if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
+    let f = match File::open(path.to_path_buf()) { Ok(f) => f, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e.to_string()) };
+    let b = match head(f, 64) { Ok(b) => b, Err(e) => return Err(e.to_string()) };
+    if b.is_empty() { Ok(()) } else { D::may_replace(&b) }
+}
+fn head(mut f: File, most: usize) -> std::io::Result<Vec<u8>> {
+    let mut b = vec![0u8; most];
+    let mut n = 0;
+    while n < most { match f.read(&mut b[n..])? { 0 => break, k => n += k } }
+    b.truncate(n);
+    Ok(b)
+}
+/// The one that is replaced stays beside it with a 1 after its name, as in Blender. Until the new one is whole and on the
+/// disk, neither of them changes.
+fn save<D: Document>(path: &Path, data: &[u8], stop: &AtomicBool, never: &Option<PathBuf>) -> Result<Done, String> {
+    // By whatever name.
+    if let Some(n) = never { if let (Ok(a), Ok(b)) = (std::fs::canonicalize(n), std::fs::canonicalize(path)) { if a == b { return Err("it holds more than this program can keep: choose another name".to_string()); } } }
+    may_replace::<D>(path)?;
+    let new = match Ready::new(path, data, true, false) { Ok(n) => n, Err(e) => return Err(e.to_string()) };
+    if stop.load(Ordering::SeqCst) { new.leave(); return Err("it was stopped".to_string()); }
+    let kept = !new.path().exists() || keep::<D>(new.path());
+    // The disk may have woken after we were told that nobody waits.
+    if stop.load(Ordering::SeqCst) { new.leave(); return Err("it was stopped".to_string()); }
+    match new.place() { Ok(_) => Ok(Done { stamp: stamp(path), kept }), Err(e) => Err(e.to_string()) }
+}
+fn keep<D: Document>(path: &Path) -> bool {
+    let old = path.with_file_name(format!("{}1", name(path)));
+    if may_replace::<D>(&old).is_err() { return false; }
+    let tmp = path.with_file_name(format!(".{}.{}.old.part", name(path).chars().take(60).collect::<String>(), std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    // Not every disk has links.
+    let there = std::fs::hard_link(path, &tmp).is_ok() || std::fs::copy(path, &tmp).is_ok();
+    let kept = there && std::fs::rename(&tmp, &old).is_ok();
+    let _ = std::fs::remove_file(&tmp);
+    kept
+}
+fn read<D: Document>(path: &Path) -> Result<D::Data, String> {
+    // A pipe or a device could keep us waiting for ever.
+    if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
+    match std::fs::read(path.to_path_buf()) { Ok(d) => D::read(&d), Err(e) => Err(e.to_string()) }
+}
+fn name(path: &Path) -> String { match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() } }
+fn big(s: &str) -> String { match s.chars().next() { Some(c) => format!("{}{}", c.to_uppercase(), &s[c.len_utf8()..]), None => String::new() } }
+
+impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
+    pub fn new(called: Called) -> Files<D, O> {
+        // Or else no file would be known for its own.
+        assert!(called.end.len() > 1 && called.end.rfind('.') == Some(0) && called.end.to_lowercase() == called.end, "Called.end should be as in .bee");
+        Files { called, quit: false, lost: (String::new(), false), why: For::Open, path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(), chosen: false, recent: Vec::new(), then: None, ended: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), ask_crashes: false }
+    }
+    /// For the preferences, and one of those lines back. Lines of what was used lately begin with `LATEST`.
+    pub fn write(&self) -> String { let mut out = String::new(); for r in self.recent.iter() { if !r.contains("\n") { out.push_str(&format!("{}{}\n", LATEST, r)); } } out.push_str(&self.browser.write()); out }
+    pub fn read(&mut self, line: &str) -> bool {
+        if line.starts_with("recent /") { if self.recent.len() < 10 { self.recent.push(line[LATEST.len()..].to_string()); } return true; }
+        self.browser.read(line)
+    }
+    fn used(&mut self, path: &Path) {
+        let p = path.to_string_lossy().into_owned();
+        self.recent.retain(|r| *r != p);
+        self.recent.insert(0, p);
+        self.recent.truncate(10);
+    }
+    /// Where to look first.
+    pub fn folder_of(&self) -> PathBuf {
+        for p in [&self.path, &self.was].iter() { if let Some(p) = p { if let Some(d) = p.parent() { if look(d) == Look::Folder { return d.to_path_buf(); } } } }
+        if let Some(r) = self.recent.first() { if let Some(d) = Path::new(r.as_str()).parent() { if look(d) == Look::Folder { return d.to_path_buf(); } } }
+        home().unwrap_or(PathBuf::from("/"))
+    }
+    /// What a document without a file was, if it is known.
+    pub fn was(&self) -> &Option<PathBuf> { &self.was }
+    fn drop_copy(&mut self) { if let Some((_, stem)) = &self.mine { let _ = std::fs::remove_file(stem.with_extension(self.ext())); } self.drop_held(); }
+    fn drop_held(&mut self) { for c in self.held.drain(..) { c.delete(self.called.end); } }
+    /// Something would be lost if it ended now.
+    pub fn unsaved(&self, doc: &D) -> bool { doc.state() != self.saved }
+    /// What the window is called.
+    pub fn title(&self, doc: &D) -> String {
+        let n = match &self.path { Some(p) => name(p), None => "Untitled".to_string() };
+        format!("{}{} - {}", if self.unsaved(doc) { "* " } else { "" }, n, self.called.app)
+    }
+    /// Its name, and what is being done with it.
+    pub fn label(&self, doc: &D) -> String {
+        let bare = self.folder.is_some() && self.unsaved(doc) && (self.bare || self.mine.is_none());
+        format!("{}{}{}{}", match &self.path { Some(p) => name(p), None => "Untitled".to_string() }, if self.unsaved(doc) { " *" } else { "" }, if self.work.is_some() { format!("   {}…", self.doing) } else { String::new() }, if bare { "   (no copy for a crash)" } else { "" })
+    }
+
+    // ---- commands. An empty answer: it goes on elsewhere, or there is a question on the screen
+    /// `true`: go on. If not, `then` follows the answer to the question.
+    fn may_lose(&mut self, ui: &mut Ui, doc: &D, then: Then, discard: bool) -> bool {
+        if !self.unsaved(doc) || discard { return true; }
+        self.ask_first(ui, then);
+        false
+    }
+    fn ask_first(&mut self, ui: &mut Ui, then: Then) { self.then = Some(then); self.asks = false; ui.open_dialog("unsaved", 380.0); }
+    fn go(&mut self, ui: &mut Ui, doc: &mut D, then: Then) {
+        let r = if !doc.settled() { Err("Finish what you are doing first".to_string()) } else { match then {
+            Then::New => self.start_anew(ui, doc, true),
+            Then::Open(p) => self.open(ui, doc, p.as_deref(), true),
+            Then::Recover => self.recover(ui, doc, true),
+            Then::Quit => self.leave(ui, doc, false),
+            Then::QuitAnyway => self.leave(ui, doc, true),
+        } };
+        told(doc, &r);
+    }
+    /// Another file can be read or written now. A disk that doesn't answer isn't waited for for ever.
+    pub fn free(&mut self, ui: &mut Ui) -> Result<(), String> {
+        match &self.work {
+            None => { self.after = None; Ok(()) }
+            Some(j) => { if j.age() > SLOW { ui.open_dialog("slow", 420.0); } Err(format!("Wait: {}", self.doing)) }
+        }
+    }
+    /// The app ends, now or after a question or a save: then `quit` is true.
+    pub fn leave(&mut self, ui: &mut Ui, doc: &mut D, discard: bool) -> Result<String, String> {
+        if self.work.is_some() && self.saving {
+            let _ = self.free(ui);
+            self.after = Some(Then::Quit);
+            return Ok(format!("{} closes when that is written", self.called.app));
+        }
+        if !self.may_lose(ui, doc, Then::QuitAnyway, discard) { return Ok(String::new()); }
+        self.quit = true;
+        Ok(String::new())
+    }
+    /// Someone closes the window. `true`: it may.
+    pub fn close(&mut self, ui: &mut Ui, doc: &mut D) -> bool {
+        let r = self.leave(ui, doc, false);
+        told(doc, &r);
+        if self.quit { self.end(); }
+        self.quit
+    }
+    pub fn start_anew(&mut self, ui: &mut Ui, doc: &mut D, discard: bool) -> Result<String, String> {
+        self.free(ui)?;
+        if !self.may_lose(ui, doc, Then::New, discard) { return Ok(String::new()); }
+        doc.fresh();
+        self.became(doc, None, false, None);
+        Ok(String::new())
+    }
+    /// Another document is there, which is on the disk as it is.
+    fn became(&mut self, doc: &D, path: Option<PathBuf>, guarded: bool, stamp: Stamp) {
+        self.path = path; self.guarded = guarded; self.stamp = stamp; self.was = None; self.then = None; self.after = None;
+        self.saved = doc.state();
+        self.copied = self.saved;
+        self.born = self.saved;
+        self.drop_copy();
+    }
+    /// Without a path the user chooses.
+    pub fn open(&mut self, ui: &mut Ui, doc: &mut D, path: Option<&str>, discard: bool) -> Result<String, String> {
+        self.free(ui)?;
+        if !self.may_lose(ui, doc, Then::Open(path.map(|p| p.to_string())), discard) { return Ok(String::new()); }
+        match path {
+            Some(p) => self.open_now(doc, &full(p)),
+            None => { let n = match &self.path { Some(p) => name(p), None => String::new() }; self.choose(ui, For::Open, "Open", &n); }
+        }
+        Ok(String::new())
+    }
+    fn choose(&mut self, ui: &mut Ui, why: For, verb: &'static str, name: &str) {
+        let (d, recent) = (self.folder_of(), self.recent.clone());
+        self.why = why;
+        self.browser.open(ui, Asks::new(verb, why == For::Save, self.called.what, self.called.end), &d, name, &recent);
+    }
+    /// For a file that the program is started with.
+    pub fn open_now(&mut self, doc: &D, path: &Path) {
+        let (path, state) = (path.to_path_buf(), doc.state());
+        let doing = format!("Opening {}", name(&path));
+        // Before it is read: what is written while we read is another.
+        self.begin(doing, false, Job::start(move || { let s = stamp(&path); let r = read::<D>(&path).map(|o| (o, s)); Did::Opened(path, r, state) }));
+    }
+    /// `replace`: also if another program has changed the file.
+    pub fn save(&mut self, ui: &mut Ui, doc: &mut D, replace: bool) -> Result<String, String> {
+        self.free(ui)?;
+        match self.path.clone() {
+            Some(p) if !self.guarded => { self.start_save(doc, p, !replace); Ok(String::new()) }
+            _ => self.save_as(ui, doc, None, replace),
+        }
+    }
+    pub fn save_as(&mut self, ui: &mut Ui, doc: &mut D, path: Option<&str>, replace: bool) -> Result<String, String> {
+        self.free(ui)?;
+        let end = self.called.end;
+        if let Some(p) = path {
+            let p = full(p);
+            let p = if name(&p).to_lowercase().ends_with(end) { p } else { p.with_file_name(format!("{}{}", name(&p), end)) };
+            let own = self.path.as_ref() == Some(&p);
+            if look(&p) != Look::Nothing && !replace && !own { return Err(format!("{} is there already: replace=true writes over it", short(&p))); }
+            self.start_save(doc, p, own && !replace);
+            return Ok(String::new());
+        }
+        let stem = |p: &PathBuf| match p.file_stem() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() };
+        let n = match (&self.path, &self.was) { (Some(p), _) if self.guarded => format!("{} new{}", stem(p), end), (Some(p), _) => name(p), (None, Some(w)) => name(w), _ => String::new() };
+        self.choose(ui, For::Save, "Save", &n);
+        Ok(String::new())
+    }
+    /// `careful`: not if another program wrote the file since we did.
+    fn start_save(&mut self, doc: &D, path: PathBuf, careful: bool) {
+        let ((snap, state), was) = (doc.snap(), self.stamp);
+        let doing = format!("Saving {}", name(&path));
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        let never = if self.guarded { self.path.clone() } else { None };
+        self.begin(doing, true, Job::start(move || {
+            let now = stamp(&path);
+            if careful && now != was { return Did::Changed(path); }
+            let r = save::<D>(&path, &D::write(&snap, ""), &stop, &never);
+            Did::Saved(path, state, r)
+        }));
+    }
+    /// The question about what a crash left, if there is anything.
+    pub fn recover(&mut self, ui: &mut Ui, doc: &mut D, discard: bool) -> Result<String, String> {
+        self.free(ui)?;
+        if self.crashes.is_empty() { self.find_crashes(); }
+        if self.crashes.is_empty() { return Err("there is no copy of anything that was lost".to_string()); }
+        if !self.may_lose(ui, doc, Then::Recover, discard) { return Ok(String::new()); }
+        self.agreed = Some(doc.state());
+        ui.open_dialog("crash", 480.0);
+        Ok(String::new())
+    }
+
+    // ---- what the app does with other files
+    /// The browser, for something of the app's: `browse` gives the file that is chosen, with `what`.
+    pub fn ask(&mut self, ui: &mut Ui, what: usize, asks: Asks, folder: &Path, name: &str) { self.why = For::Other(what); self.browser.open(ui, asks, folder, name, &[]); }
+    pub fn asks_for(&self, what: usize) -> bool { self.browser.is_open() && self.why == For::Other(what) }
+    /// Work on another thread. `tick` gives what came of it; then call `over`. `writes`: the app doesn't end
+    /// before it is done. It gets a flag that is set when nobody waits for it any more.
+    /// `free` says first whether it can.
+    pub fn begin_other<F: FnOnce(&AtomicBool) -> O + Send + 'static>(&mut self, doing: String, writes: bool, work: F) -> Result<(), String> {
+        if self.work.is_some() { return Err(format!("Wait: {}", self.doing)); }
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        self.begin(doing, writes, Job::start(move || Did::Other(work(&stop))));
+        Ok(())
+    }
+    /// How that work ended.
+    pub fn over(&mut self, ui: &mut Ui, doc: &mut D, r: Result<String, String>) {
+        let failed = r.is_err();
+        self.tell(doc, r);
+        self.page_again(ui, doc, failed);
+        if failed { self.after = None; } else if let Some(t) = self.after.take() { self.go(ui, doc, t); }
+    }
+    /// It couldn't begin.
+    pub fn refuse(&mut self, ui: &mut Ui, why: &str) { self.chosen = false; self.browser.again(ui, why); }
+    /// What failed was chosen in the browser: the page comes back, with the reason.
+    fn page_again(&mut self, ui: &mut Ui, doc: &mut D, failed: bool) {
+        if failed && self.chosen { if let Some(Err(e)) = &self.ended { let why = e.clone(); doc.say(String::new(), false); self.browser.again(ui, &why); } }
+        self.chosen = false;
+    }
+    fn begin(&mut self, doing: String, saving: bool, job: Job<Did<D, O>>) { self.doing = doing; self.saving = saving; self.work = Some(job); }
+    // ---- what other threads did
+    fn tell(&mut self, doc: &mut D, r: Result<String, String>) { match &r { Ok(s) => doc.say(s.clone(), false), Err(e) => doc.say(e.clone(), true) } self.ended = Some(r); }
+    /// Whenever the window wakes. Gives in how many seconds it wants that again, and what the app's own work gave.
+    pub fn tick(&mut self, ui: &mut Ui, doc: &mut D) -> (Option<f32>, Option<O>) {
+        let mut other = None;
+        if let Some(d) = match &self.work { Some(j) => j.take(), None => None } {
+            self.work = None;
+            match d {
+                Did::Other(o) => other = Some(o),
+                d => { let failed = match &d { Did::Opened(_, Err(_), _) | Did::Saved(_, _, Err(_)) => true, _ => false }; self.finished(ui, doc, d); self.page_again(ui, doc, failed); }
+            }
+        }
+        if self.quit { self.end(); }
+        // What it gave may change the document, so whether a copy is due is found out right after that.
+        if other.is_some() { return (Some(0.0), other); }
+        (self.copy_tick(ui, doc), None)
+    }
+    /// Gives in how many seconds a copy is due.
+    fn copy_tick(&mut self, ui: &mut Ui, doc: &mut D) -> Option<f32> {
+        let done = match &self.copying { Some(j) => match j.take() { Some(r) => Some((r, j.age())), None => None }, None => None };
+        let done_now = done.is_some();
+        if let Some((r, took)) = done {
+            self.copying = None;
+            self.copied_at = ui.now;
+            self.often = (took * 10.0).min(60.0 - took).max(OFTEN);
+            match r {
+                Ok(state) if state < self.born => {}
+                Ok(state) => { self.copied = state; self.bare = false; self.drop_held(); }
+                Err(e) => { if !self.bare { doc.say(format!("There is no copy for a crash: {}", e), true); } self.bare = true; }
+            }
+        }
+        if self.copying.is_none() && !self.unsaved(doc) { if done_now { self.drop_copy(); } return None; }
+        let state = doc.state();
+        if self.folder.is_none() || self.copying.is_some() || state == self.copied { return None; }
+        let rest = if self.soon { 0.0 } else { self.copied_at + self.often - ui.now };
+        if rest > 0.0 { return Some(rest as f32 + 0.01); }
+        self.soon = false;
+        if self.mine.is_none() { self.lock(); }
+        if self.mine.is_none() { self.bare = true; self.copied_at = ui.now; return Some(OFTEN as f32); }
+        if let Some((_, stem)) = &self.mine {
+            let to = stem.with_extension(self.ext());
+            let of = self.of();
+            let (snap, state) = doc.snap();
+            self.copying = Some(Job::start(move || copy(&to, &D::write(&snap, &of)).map(|_| state)));
+        }
+        None
+    }
+    fn ext(&self) -> &'static str { &self.called.end[1..] }
+    fn of(&self) -> String { match (&self.path, &self.was) { (Some(p), _) | (None, Some(p)) => p.to_string_lossy().into_owned(), _ => "Untitled".to_string() } }
+    /// Nothing changed since then, and nothing is changing.
+    fn as_then(&self, doc: &D, state: u64) -> bool { doc.state() == state && doc.settled() }
+    fn finished(&mut self, ui: &mut Ui, doc: &mut D, d: Did<D, O>) {
+        match d {
+            Did::Opened(path, Ok((o, stamp)), state) => {
+                if !self.as_then(doc, state) { return self.tell(doc, Err(format!("The {} was changed while {} opened: open it again", self.called.what, name(&path)))); }
+                let l = doc.put(o);
+                let (old, lost) = (l.old, l.what.join(", "));
+                self.used(&path);
+                let n = name(&path);
+                let backup = !n.to_lowercase().ends_with(self.called.end);
+                self.became(doc, Some(path), old || backup || !lost.is_empty(), stamp);
+                self.tell(doc, Ok(if lost.is_empty() { format!("Opened {}", n) } else { format!("Opened {}, without its {}", n, lost) }));
+                if old || !lost.is_empty() { ui.open_dialog("old", 460.0); self.lost = (lost, old); }
+            }
+            Did::Opened(path, Err(e), _) => { let p = path.to_string_lossy().into_owned(); if look(&path) == Look::Nothing { self.recent.retain(|r| *r != p); } self.tell(doc, Err(format!("{} can't be opened: {}", name(&path), e))); }
+            Did::Recovered(c, Ok(o), state) => {
+                if !self.as_then(doc, state) { self.crashes.push(c); return self.tell(doc, Err(format!("The {} was changed meanwhile: use Recover in the search to bring the copy back", self.called.what))); }
+                doc.put(o);
+                self.became(doc, None, false, None);
+                // It is nowhere on a disk but in that copy, which goes when we have our own.
+                let of = c.of.clone();
+                self.saved = 0; self.copied = 0; self.soon = true;
+                self.was = if of.starts_with("/") { Some(PathBuf::from(of.clone())) } else { None };
+                self.held.push(c);
+                self.tell(doc, Ok(format!("This is the copy of {}. Save it to keep it.", name(Path::new(of.as_str())))));
+            }
+            Did::Recovered(c, Err(e), _) => { let p = short(&c.stem.with_extension(self.ext())); self.tell(doc, Err(format!("The copy can't be read: {}. It is still in {}", e, p))); }
+            Did::Saved(path, state, Ok(done)) => {
+                self.used(&path);
+                self.stamp = done.stamp; self.saved = state; self.guarded = false; self.was = None;
+                let n = name(&path);
+                self.path = Some(path);
+                if !self.unsaved(doc) { self.drop_copy(); self.copied = state; }
+                self.tell(doc, Ok(if done.kept { format!("Saved {}", n) } else { format!("Saved {}. The one before it couldn't be kept as {}1", n, n) }));
+                match self.after.take() { None => {} Some(Then::Quit) => self.go(ui, doc, Then::Quit), Some(t) => if self.unsaved(doc) { self.ask_first(ui, t); } else { self.go(ui, doc, t); } }
+            }
+            Did::Saved(path, _, Err(e)) => { self.after = None; self.tell(doc, Err(format!("{} wasn't saved: {}", name(&path), e))); }
+            Did::Changed(path) => { self.tell(doc, Err(format!("{} wasn't saved: another program has changed or moved it", name(&path)))); self.asks_changed = false; ui.open_dialog("changed", 420.0); }
+            Did::Other(_) => {}
+        }
+    }
+    /// A script waits for this.
+    pub fn works(&self) -> bool { self.work.is_some() || self.browser.busy() }
+    pub fn ended(&mut self) -> Option<Result<String, String>> { self.ended.take() }
+
+    // ---- questions
+    /// The page for choosing a file, while `browser.is_open()`, in place of all the rest. Gives a file that was
+    /// chosen for the app, and what `ask` was given.
+    pub fn browse(&mut self, ui: &mut Ui, doc: &mut D, r: Rect) -> Option<(usize, PathBuf)> {
+        match self.browser.show(ui, r) {
+            Picked::No => {}
+            // What waited for a save doesn't happen.
+            Picked::Left => self.after = None,
+            Picked::Yes(p) | Picked::Over(p) => {
+                self.chosen = true;
+                match self.why { For::Open => self.open_now(doc, &p), For::Save => self.start_save(doc, p, false), For::Other(what) => return Some((what, p)) }
+            }
+        }
+        None
+    }
+    /// Call it at the end of each pass.
+    pub fn popups(&mut self, ui: &mut Ui, doc: &mut D) {
+        if ui.popup("unsaved") {
+            self.asks = true;
+            ui.group(&format!("{} has changes that aren't saved.", match &self.path { Some(p) => name(p), None => format!("This {}", self.called.what) }));
+            let (save, lose) = (ui.item("Save them", ""), ui.item("Don't save", ""));
+            let stay = ui.item("Go back", "Esc");
+            ui.end_menu();
+            if save || lose || stay {
+                self.asks = false;
+                let then = self.then.take();
+                if save { let r = self.save(ui, doc, false); told(doc, &r); if r.is_ok() { self.after = then; } }
+                else if lose { if let Some(t) = then { self.go(ui, doc, t); } }
+            }
+        } else if self.asks && !ui.again { self.asks = false; self.then = None; }
+        if ui.popup("changed") {
+            self.asks_changed = true;
+            ui.group("Another program has changed or moved the file since you opened it.");
+            let other = ui.item("Save as another", "");
+            let over = ui.item(&format!("Write this {} there", self.called.what), "");
+            let stay = ui.item("Go back", "Esc");
+            ui.end_menu();
+            if over || other || stay {
+                self.asks_changed = false;
+                let after = self.after.take();
+                if !stay { let r = if over { self.save(ui, doc, true) } else { self.save_as(ui, doc, None, false) }; told(doc, &r); if r.is_ok() { self.after = after; } }
+            }
+        } else if self.asks_changed && !ui.again { self.asks_changed = false; self.after = None; }
+        if ui.popup("slow") {
+            ui.group(&format!("{} takes long. The disk may not answer.", self.doing));
+            ui.item("Keep waiting", "Esc");
+            let stop = ui.item("Stop waiting", "");
+            ui.end_menu();
+            if stop && self.work.is_some() {
+                self.stop.store(true, Ordering::SeqCst);
+                self.work = None;
+                self.after = None;
+                let what = format!("{} was stopped", self.doing);
+                self.tell(doc, Err(what));
+            }
+        }
+        if ui.popup("old") {
+            ui.group(&if self.lost.1 { format!("{} made this file.", self.called.before) } else { format!("This file holds more than this {} knows.", self.called.app) });
+            ui.group(&format!("Not here yet: {}.", if self.lost.0.is_empty() { "nothing" } else { self.lost.0.as_str() }));
+            ui.group("The file stays as it is: Save makes another.");
+            ui.item("Go on", "Enter");
+            ui.end_menu();
+        }
+        if self.ask_crashes && self.work.is_none() && !ui.has_menu() && !self.browser.is_open() { self.ask_crashes = false; if !self.crashes.is_empty() { ui.open_dialog("crash", 480.0); } }
+        if ui.popup("crash") {
+            ui.group(&format!("{} didn't end well. There is a copy of what wasn't saved:", self.called.app));
+            let mut take = None;
+            for (i, c) in self.crashes.iter().enumerate() { if ui.item(&format!("Bring back {}##{}", name(Path::new(c.of.as_str())), i), &match c.when { Some(w) => ago(w), None => String::new() }) { take = Some(i); } ui.tip(&c.of); }
+            ui.group("");
+            let later = ui.item("Ask again next time", "Esc");
+            let lose = ui.item(if self.crashes.len() == 1 { "Delete the copy" } else { "Delete the copies" }, "");
+            ui.end_menu();
+            if let Some(i) = take { self.bring_back(ui, doc, i); }
+            if lose { ui.open_dialog("crash lose", 380.0); }
+            // Our hold on them ends with us, so they are there for the next.
+            let _ = later;
+        }
+        if ui.popup("crash lose") {
+            ui.group("What is in them can't be brought back after this.");
+            ui.item("Keep", "Esc");
+            let yes = ui.item("Delete", "");
+            ui.end_menu();
+            if yes { for c in self.crashes.drain(..) { c.delete(self.called.end); } }
+        }
+    }
+    fn bring_back(&mut self, ui: &mut Ui, doc: &mut D, i: usize) {
+        if i >= self.crashes.len() { return; }
+        if let Err(e) = self.free(ui) { doc.say(e, true); return; }
+        // Something may have been made while the question was on its way.
+        if self.unsaved(doc) && self.agreed != Some(doc.state()) { self.ask_first(ui, Then::Recover); return; }
+        let (c, ext) = (self.crashes.remove(i), self.ext());
+        let state = doc.state();
+        self.begin("Bringing it back".to_string(), false, Job::start(move || { let r = read::<D>(&c.stem.with_extension(ext)); Did::Recovered(c, r, state) }));
+    }
+
+    // ---- crashes
+    /// Once, before anything else. `live`: in a window, not from a script.
+    pub fn start(&mut self, doc: &D, live: bool) {
+        self.saved = doc.state();
+        self.copied = self.saved;
+        self.born = self.saved;
+        // A script leaves nothing behind, unless it is given a place for it.
+        let given = std::env::var(self.called.copies).ok().filter(|d| d.starts_with("/")).map(|d| PathBuf::from(d));
+        let own = match std::env::var("XDG_STATE_HOME") { Ok(d) if d.starts_with("/") => Some(PathBuf::from(d)), _ => home().map(|h| h.join(".local/state")) };
+        self.folder = match given { Some(d) => Some(d), None => if live { own.map(|d| d.join(self.called.folder).join("copies")) } else { None } };
+        self.find_crashes();
+        self.ask_crashes = !self.crashes.is_empty();
+        self.lock();
+    }
+    /// Takes a name for our copies, and the lock that says that we live.
+    fn lock(&mut self) {
+        let d = match &self.folder { Some(d) => d.clone(), None => return };
+        let _ = std::fs::create_dir_all(d.clone());
+        // What is copied may have come from where only the user can read.
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+        let when = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) { Ok(t) => t.as_millis() as u64, Err(_) => 0 };
+        let stem = d.join(format!("{}-{}", std::process::id(), when));
+        match File::create(stem.with_extension("lock")) {
+            Ok(f) => if f.try_lock().is_ok() { self.mine = Some((f, stem)); },
+            Err(e) => eprintln!("{}: there is no copy for a crash: {}: {}", self.called.app, d.display(), e),
+        }
+    }
+    /// The kernel lets go of a session's lock however it ends, so one that can be taken is of a session that
+    /// is over; and it leaves no copy if it ended well.
+    fn find_crashes(&mut self) {
+        let d = match &self.folder { Some(d) => d.clone(), None => return };
+        let all = match std::fs::read_dir(d) { Ok(a) => a, Err(_) => return };
+        let mut stems: Vec<PathBuf> = Vec::new();
+        let mut parts: Vec<PathBuf> = Vec::new();
+        for e in all {
+            let p = match e { Ok(e) => e.path(), Err(_) => continue };
+            let n = name(&p);
+            if n.starts_with(".") && n.ends_with(".part") { parts.push(p); continue; }
+            if n.starts_with(".") || !(n.ends_with(".lock") || n.ends_with(self.called.end)) { continue; }
+            let stem = p.with_extension("");
+            if !stems.contains(&stem) { stems.push(stem); }
+        }
+        for stem in stems {
+            if let Some((_, m)) = &self.mine { if *m == stem { continue; } }
+            if self.crashes.iter().chain(self.held.iter()).any(|c| c.stem == stem) { continue; }
+            let (lock, copy) = (stem.with_extension("lock"), stem.with_extension(self.ext()));
+            let f = match File::open(lock.clone()) { Ok(f) => f, Err(_) => match File::create(lock.clone()) { Ok(f) => f, Err(_) => continue } };
+            if f.try_lock().is_err() { continue; }
+            // What it was writing when it ended.
+            let start = format!(".{}.", name(&copy));
+            for p in parts.iter() { if name(p).starts_with(start.as_str()) { let _ = std::fs::remove_file(p); } }
+            if !copy.exists() {
+                // One this young may be of a session that is about to take it.
+                let young = match std::fs::metadata(&lock) { Ok(m) => match m.modified() { Ok(t) => match SystemTime::now().duration_since(t) { Ok(d) => d.as_secs() < 10, Err(_) => true }, Err(_) => true }, Err(_) => true };
+                if !young { let _ = std::fs::remove_file(&lock); }
+                continue;
+            }
+            let when = match std::fs::metadata(&copy) { Ok(m) => m.modified().ok(), Err(_) => None };
+            // Its name is near the start.
+            let b = match File::open(copy) { Ok(c) => head(c, 5000).unwrap_or(Vec::new()), Err(_) => Vec::new() };
+            let of = D::copy_of(&b).unwrap_or("Untitled".to_string());
+            self.crashes.push(Crash { lock: f, stem, of, when });
+        }
+        self.crashes.sort_by(|a, b| b.when.cmp(&a.when));
+    }
+    /// It ends now, whatever is going on: what isn't saved is copied, and the copy stays.
+    pub fn ending(&mut self, doc: &D) {
+        let wait = |age: f64| { std::thread::sleep(std::time::Duration::from_millis(2)); age < 20.0 };
+        if self.saving { if let Some(j) = self.work.take() { let from = j.age(); loop { if let Some(d) = j.take() { if let Did::Saved(_, state, Ok(_)) = d { self.saved = state; } break; } if !wait(j.age() - from) { break; } } } }
+        if let Some(j) = self.copying.take() { let from = j.age(); while j.take().is_none() && wait(j.age() - from) {} }
+        if !self.unsaved(doc) { return self.end(); }
+        if self.mine.is_none() { self.lock(); }
+        let of = self.of();
+        let (snap, _) = doc.snap();
+        if let Some((_, stem)) = &self.mine { match copy(&stem.with_extension(self.ext()), &D::write(&snap, &of)) { Ok(_) => self.drop_held(), Err(e) => eprintln!("{}: what wasn't saved couldn't be copied: {}", self.called.app, e) } }
+    }
+    /// It ends well: nothing is left behind.
+    fn end(&mut self) {
+        if let Some(j) = self.copying.take() { while j.take().is_none() && j.age() < 60.0 { std::thread::sleep(std::time::Duration::from_millis(2)); } }
+        self.drop_copy();
+        if let Some((_, stem)) = self.mine.take() { let _ = std::fs::remove_file(stem.with_extension("lock")); }
+    }
+}
+
+/// As a command leaves it in the status bar.
+fn told<D: Document>(doc: &mut D, r: &Result<String, String>) { match r { Ok(s) => doc.say(s.clone(), false), Err(e) => doc.say(e.clone(), true) } }
+impl Crash { fn delete(self, end: &str) { let _ = std::fs::remove_file(self.stem.with_extension(&end[1..])); let _ = std::fs::remove_file(self.stem.with_extension("lock")); } }
+/// How the lines of the preferences with what was used lately begin.
+pub const LATEST: &str = "recent ";
+
+/// Only its owner can read it.
+fn copy(to: &Path, data: &[u8]) -> Result<(), String> { match Ready::new(to, data, true, true) { Ok(r) => match r.place() { Ok(_) => Ok(()), Err(e) => Err(e.to_string()) }, Err(e) => Err(e.to_string()) } }
+
+/// A path as it is typed: from here, or from the home folder with `~/`.
+pub fn full(p: &str) -> PathBuf {
+    let p = match home() { Some(h) if p.starts_with("~/") => h.join(&p[2..]), _ => PathBuf::from(p) };
+    let p = if p.is_absolute() { p } else { match std::env::current_dir() { Ok(d) => d.join(p), Err(_) => p } };
+    // One file, one name: without what goes up and down again.
+    match (p.parent(), p.file_name()) { (Some(d), Some(n)) => { let d = d.to_path_buf(); match soon(move || std::fs::canonicalize(d)) { Some(Ok(d)) => d.join(n), _ => p.clone() } }, _ => p.clone() }
+}

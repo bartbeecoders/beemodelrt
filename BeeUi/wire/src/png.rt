@@ -1,0 +1,103 @@
+//! Pictures as PNG. Small enough to send, and simple: runs that were there before, and fixed codes.
+
+struct Bits { out: Vec<u8>, held: u64, n: u32 }
+impl Bits {
+    /// The lowest bit first.
+    fn put(&mut self, v: u32, bits: u32) {
+        self.held |= (v as u64).wrapping_shl(self.n);
+        self.n = self.n.wrapping_add(bits);
+        while self.n >= 8 { self.out.push(self.held as u8); self.held >>= 8; self.n = self.n.wrapping_sub(8); }
+    }
+    /// A code: its highest bit first.
+    fn code(&mut self, v: u32, bits: u32) { self.put(v.reverse_bits().wrapping_shr(32u32.wrapping_sub(bits)), bits); }
+    fn symbol(&mut self, s: u32) {
+        if s < 144 { self.code(s.wrapping_add(0x30), 8); } else if s < 256 { self.code(s.wrapping_add(0x100), 9); } else if s < 280 { self.code(s.wrapping_sub(256), 7); } else { self.code(s.wrapping_sub(88), 8); }
+    }
+    /// `len` bytes (3 to 258) as they were `far` (1 to 32768) back.
+    fn again(&mut self, len: u32, far: u32) {
+        if len >= 258 { self.symbol(285); } else {
+            let l = len.wrapping_sub(3);
+            if l < 8 { self.symbol(l.wrapping_add(257)); } else {
+                // Four codes for each power of two, and the rest in extra bits.
+                let e = 29u32.wrapping_sub(l.leading_zeros());
+                self.symbol((l.wrapping_shr(e) & 3).wrapping_add(e.wrapping_mul(4)).wrapping_add(261));
+                self.put(l & 1u32.wrapping_shl(e).wrapping_sub(1), e);
+            }
+        }
+        let d = far.wrapping_sub(1);
+        if d < 4 { self.code(d, 5); } else {
+            let e = 30u32.wrapping_sub(d.leading_zeros());
+            self.code((d.wrapping_shr(e) & 1).wrapping_add(e.wrapping_mul(2)).wrapping_add(2), 5);
+            self.put(d & 1u32.wrapping_shl(e).wrapping_sub(1), e);
+        }
+    }
+}
+
+fn deflate(d: &[u8]) -> Vec<u8> {
+    let mut b = Bits { out: vec![0x78, 0x01], held: 0, n: 0 };
+    b.put(3, 3); // one block, the last, with the fixed codes
+    let mut last: Vec<u32> = Vec::new();
+    last.resize(1 << 15, u32::MAX);
+    let mut rest = d;
+    let mut at = 0u32;
+    while let [first, after @ ..] = rest {
+        let mut len = 0u32;
+        let mut far = 0u32;
+        if let [p, q, r, s, ..] = rest {
+            let h = (u32::from_le_bytes([*p, *q, *r, *s]).wrapping_mul(2654435761) >> 17) as usize;
+            if let Some(l) = last.get_mut(h) {
+                far = at.wrapping_sub(*l);
+                if *l != u32::MAX && far > 0 && far <= 32768 {
+                    if let Some(old) = d.get(*l as usize..) { for (x, y) in old.iter().zip(rest.iter()) { if *x != *y || len >= 258 { break; } len = len.wrapping_add(1); } }
+                }
+                *l = at;
+            }
+        }
+        if len >= 4 {
+            b.again(len, far);
+            at = at.wrapping_add(len);
+            rest = match rest.get(len as usize..) { Some(r) => r, None => &[] };
+        } else { b.symbol(*first as u32); at = at.wrapping_add(1); rest = after; }
+    }
+    b.symbol(256);
+    b.put(0, 7);
+    let (mut p, mut q) = (1u32, 0u32);
+    for v in d.iter() { p = p.wrapping_add(*v as u32); if p >= 65521 { p = p.wrapping_sub(65521); } q = q.wrapping_add(p); if q >= 65521 { q = q.wrapping_sub(65521); } }
+    let mut out = b.out;
+    for v in (q << 16 | p).to_be_bytes().iter() { out.push(*v); }
+    out
+}
+fn part(name: &[u8], data: &[u8], out: &mut Vec<u8>) {
+    let mut table: Vec<u32> = Vec::new();
+    for i in 0u32..256 { let mut c = i; for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xedb88320 } else { c >> 1 }; } table.push(c); }
+    let mut sum = u32::MAX;
+    for v in name.iter().chain(data.iter()) { sum = sum >> 8 ^ match table.get(((sum ^ *v as u32) & 255) as usize) { Some(t) => *t, None => 0 }; }
+    for v in (data.len() as u32).to_be_bytes().iter() { out.push(*v); }
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    for v in (!sum).to_be_bytes().iter() { out.push(*v); }
+}
+
+/// From RGB bytes, row by row from the top. `None` if there aren't as many as that takes.
+pub fn png(w: u32, h: u32, rgb: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || rgb.len() as u64 != (w as u64).wrapping_mul(h as u64).wrapping_mul(3) { return None; }
+    // Each byte less the one of the pixel before it: a plain area is then all zeros.
+    let mut d: Vec<u8> = Vec::new();
+    let mut rest = rgb;
+    for _ in 0..h {
+        let (row, more) = match (rest.get(..w.wrapping_mul(3) as usize), rest.get(w.wrapping_mul(3) as usize..)) { (Some(a), Some(b)) => (a, b), _ => return None };
+        d.push(1);
+        let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+        let mut row = row;
+        while let [x, y, z, next @ ..] = row { d.push(x.wrapping_sub(r)); d.push(y.wrapping_sub(g)); d.push(z.wrapping_sub(b)); r = *x; g = *y; b = *z; row = next; }
+        rest = more;
+    }
+    let mut head: Vec<u8> = Vec::new();
+    for v in w.to_be_bytes().iter().chain(h.to_be_bytes().iter()) { head.push(*v); }
+    head.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+    part(b"IHDR", &head, &mut out);
+    part(b"IDAT", &deflate(&d), &mut out);
+    part(b"IEND", &[], &mut out);
+    Some(out)
+}

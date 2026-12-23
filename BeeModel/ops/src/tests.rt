@@ -1,5 +1,6 @@
 //! Commands as keys and scripts use them.
 use crate::*;
+use bee_commands::{chord, quoted, Keys};
 use bee_scene::Vec3;
 
 fn model() -> Model { let mut m = Model::new(); m.size = (800.0, 600.0); m.eye.camera.target = Vec3::new(0.0, 0.0, 1.0); m.pointer = (500.0, 300.0); m }
@@ -22,7 +23,7 @@ fn every_command_is_sound() {
             let before = m.doc.scene.clone();
             let r = m.run_text(c.id);
             if m.transform.is_some() { m.finish(false); }
-            if r.is_err() || c.touches() != "document" { assert!(m.doc.scene == before); }
+            if r.is_err() || (c.touches() != bee_commands::Touches::Document && c.touches() != bee_commands::Touches::Hands) { assert!(m.doc.scene == before); }
             assert!(!m.doc.scene.is_open());
         }
     }
@@ -476,4 +477,88 @@ fn what_is_exported_comes_back() {
         assert!(n.history().state() == empty && n.scene().ids().is_empty());
     }
     assert!(m.snapshot().export(Form::Glb, &How { selected: false, y_up: true, scale: 1.0 }, "x").unwrap().data.starts_with(b"glTF"));
+}
+
+fn order(on: &[&str], text: &str) -> bee_commands::Order { bee_commands::Order { on: if on.is_empty() { None } else { Some(on.iter().map(|n| n.to_string()).collect()) }, text: text.to_string() } }
+#[test]
+fn what_an_ai_does_is_one_step_and_leaves_the_selection() {
+    let mut m = Model::new();
+    let (cube, steps) = (m.scene().active(), m.history().done().len());
+    let d = m.agent("Table", &[order(&[], "object.add name=Top at=0,0,1 size=2,1,0.1"), order(&[], "object.add name=Leg size=0.1,0.1,1"), order(&["Leg"], "object.move by=1,0,0"), order(&["Leg"], "object.duplicate")]).unwrap();
+    assert_eq!((d.added.len(), d.changed.len(), d.removed.len(), d.joined), (3, 0, 0, false));
+    assert_eq!((m.scene().selected(), m.scene().active()), (cube.into_iter().collect::<Vec<_>>(), cube));
+    let (a, b) = crate::reach(m.scene(), m.scene().get(d.added[0]).unwrap());
+    assert!((b.x - a.x - 2.0).abs() < 1.0e-5 && (b.z - a.z - 0.1).abs() < 1.0e-5 && (a.z - 0.95).abs() < 1.0e-5);
+    // More of the same is the same step.
+    let d = m.agent("Table", &[order(&["Leg", "Top"], "object.shade smooth=true")]).unwrap();
+    assert!(d.joined && d.changed.len() == 2);
+    assert_eq!(m.history().done().len(), steps + 1);
+    // Another is another, and only the AI's own is taken back.
+    m.agent("Chair", &[order(&[], "object.add")]).unwrap();
+    m.agent_undo().unwrap();
+    assert_eq!(m.scene().ids().len(), 4);
+    assert!(!m.changed_since());
+    m.order("object.move by=0,0,1");
+    assert!(m.changed_since() && m.agent_undo().is_err());
+    m.order("edit.undo");
+    // That the user clicks something changes none of this.
+    m.order("select.all"); m.order("select.none");
+    assert!(!m.changed_since());
+    assert!(m.agent("Table", &[order(&["Top"], "object.move by=0,0,1")]).unwrap().joined == false);
+    m.order("select.all");
+    assert!(m.agent("Table", &[order(&["Top"], "object.move by=0,0,1")]).unwrap().joined);
+    assert_eq!(m.scene().selected().len(), 4);
+    m.agent_undo().unwrap();
+    m.order("select.all");
+    m.agent_undo().unwrap();
+    assert_eq!((m.scene().ids().len(), m.history().done().len()), (1, steps));
+    // What the user did in between isn't joined with it.
+    m.agent("Table", &[order(&[], "object.add")]).unwrap();
+    m.order("object.add");
+    assert!(!m.agent("Table", &[order(&[], "object.add")]).unwrap().joined);
+}
+#[test]
+fn an_ai_that_goes_wrong_changes_nothing() {
+    let mut m = Model::new();
+    m.order("object.add"); m.order("edit.undo");
+    let (before, eye) = (m.doc.scene.clone(), m.eye.clone());
+    for bad in ["edit.undo", "transform.move", "history.jump to=0", "object.add kind=Cow", "object.move by=9e5,9e5,9e5", "nope", "object.set name=Nobody", "object.add size=0,1,1", "object.add color=2,0,0"].iter() {
+        let r = m.agent("x", &[order(&[], "object.add"), order(&["Cube"], "object.delete"), order(&[], "view.front"), order(&[], bad)]);
+        if *bad == "object.move by=9e5,9e5,9e5" { if r.is_ok() { m.agent_undo().unwrap(); } continue; }
+        assert!(r.is_err(), "{}", bad);
+        assert!(m.doc.scene == before && m.eye.camera == eye.camera);
+    }
+    assert!(m.agent("x", &[order(&["Nobody"], "object.delete")]).is_err());
+}
+#[test]
+fn an_ai_gets_no_command_of_the_hands() {
+    for a in crate::for_agents().iter() { assert!(!a.id.starts_with("edit.") && !a.id.starts_with("transform.") && !a.id.starts_with("history.jump"), "{}", a.id); }
+}
+
+#[test]
+fn an_ai_works_on_what_it_just_made_and_not_on_the_users() {
+    let mut m = Model::new();
+    let cube = m.scene().active().unwrap();
+    let at = m.scene().get(cube).unwrap().at;
+    let d = m.agent("x", &[order(&[], "object.add name=New"), order(&[], "object.move by=0,0,10"), order(&[], "object.duplicate by=1,0,0"), order(&[], "object.set color=1,0,0 rename=Red")]).unwrap();
+    assert!(m.scene().get(cube).unwrap().at == at && m.scene().active() == Some(cube) && m.scene().selected().len() == 1);
+    let red = m.scene().get(d.added[1]).unwrap();
+    assert!(red.name.as_str() == "Red" && red.at.x == 1.0 && red.at.z == 10.0);
+    // One call selects for itself only.
+    let n = m.history().done().len();
+    m.agent("x", &[order(&[], "select.none")]).unwrap();
+    assert!(m.history().done().len() == n && m.scene().selected().len() == 1);
+    m.agent("x", &[order(&["New", "Red"], "view.selected")]).unwrap();
+    assert!(m.eye.camera.target.z > 5.0);
+}
+#[test]
+fn many_are_set_at_once() {
+    let mut m = Model::new();
+    for k in ["Cylinder", "Cone", "Plane"].iter() { m.run_text(&format!("object.add kind={} size=1,2,3 at=0,0,5", k)).unwrap(); }
+    m.order("select.all");
+    m.run_text("object.set color=0,1,0 rename=Part").unwrap();
+    assert!(m.scene().ids().iter().all(|i| { let o = m.scene().get(*i).unwrap(); o.color == [0.0, 1.0, 0.0] && o.name.starts_with("Part") }));
+    assert!(m.run_text("object.set size=1,1,1 scale=1,1,1").is_err());
+    m.order("select.none");
+    assert!(m.run_text("object.set color=0,1,0").is_err());
 }

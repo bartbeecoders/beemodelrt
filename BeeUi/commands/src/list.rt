@@ -1,0 +1,114 @@
+//! All commands of an app, as search shows them: finding one by its name, and writing it with its arguments.
+use crate::command::{parted, quoted, About, Arg, Kind};
+use crate::keys::Keys;
+use bee_calc::work_out;
+
+/// A command, perhaps with arguments; how search shows it, if its own label isn't clear on its own; and other
+/// words for it.
+pub type Named = &'static [(&'static str, &'static str, &'static str)];
+
+/// A line of the search: what it is called, and the command. `asks`: its arguments are to be given first.
+pub struct Entry { pub label: String, pub order: String, pub asks: bool, words: &'static str }
+
+pub struct List { pub all: Vec<About>, pub entries: Vec<Entry>, names: Vec<Named>, plain: Vec<&'static str> }
+
+impl List {
+    /// `plain`: the kinds that are clear without their name. Of others it is shown, as in "View: Front".
+    pub fn new(all: Vec<About>, names: &[Named], plain: &[&'static str]) -> List {
+        let mut l = List { all, entries: Vec::new(), names: names.to_vec(), plain: plain.to_vec() };
+        for a in l.all.to_vec().iter() { l.enter(a); }
+        l
+    }
+    /// The command that an order is of.
+    pub fn of(&self, order: &str) -> Option<&About> { let (id, _) = parted(order); self.all.iter().find(|a| a.id == id) }
+    pub fn about(&self, order: &str) -> &'static str { match self.of(order) { Some(a) => a.about, None => "" } }
+    /// An order as search shows it.
+    pub fn called(&self, order: &str) -> String { match self.entries.iter().find(|e| e.order.as_str() == order) { Some(e) => e.label.clone(), None => order.to_string() } }
+
+    fn named(&self, order: &str) -> Option<(&'static str, &'static str)> {
+        for t in self.names.iter() { if let Some(n) = t.iter().find(|n| n.0 == order) { return Some((n.1, n.2)); } }
+        None
+    }
+    /// `view.front` is of the kind `View`, which its name begins with unless it says so itself.
+    fn add(&mut self, order: String, a: &About, value: &str, asks: bool) {
+        let (name, words) = match self.named(&order) { Some(n) => (n.0.to_string(), n.1), None => match self.named(a.id) { Some(n) => (format!("{} {}", n.0, value), n.1), None => (format!("{} {}", a.label, value), "") } };
+        let kind = match a.id.find('.') { Some(i) => &a.id[..i], None => "" };
+        let clear = kind.is_empty() || self.plain.iter().any(|p| *p == kind) || name.to_lowercase().contains(kind);
+        let label = if clear { name.trim().to_string() } else { format!("{}{}: {}", kind[..1].to_uppercase(), &kind[1..], name.trim()) };
+        self.entries.push(Entry { label: if asks { format!("{}…", label) } else { label }, order, asks, words });
+    }
+    fn enter(&mut self, a: &About) {
+        if a.args.is_empty() || a.own { return self.add(a.id.to_string(), a, "", false); }
+        // One for each value of what it is about.
+        let first = &a.args[0];
+        let one = match first.kind {
+            Kind::OneOf(all) => { for v in all.iter() { self.add(if v.contains(" ") { format!("{} {}=\"{}\"", a.id, first.name, v) } else { format!("{} {}={}", a.id, first.name, v) }, a, v, false); } true }
+            Kind::Flag if a.args.len() == 1 => { for v in ["true", "false"].iter() { self.add(format!("{} {}={}", a.id, first.name, v), a, v, false); } true }
+            _ => false,
+        };
+        if a.args.len() > 1 || !one { self.add(a.id.to_string(), a, "", true); }
+    }
+
+    /// The entries that have all the words of `text`, by their place in the list, the best first. On a tie:
+    /// what was chosen lately, what runs at once, and what has a key.
+    pub fn find(&self, text: &str, recent: &[String], keys: &Keys) -> Vec<usize> {
+        let text = text.trim().to_lowercase();
+        let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+        let mut found: Vec<(u32, usize, bool, bool, usize)> = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let fits = if text.is_empty() { Some(0) } else { fit(e, self.about(&e.order), &text, &words) };
+            if let Some(f) = fits { found.push((f, recent.iter().position(|r| *r == e.order).unwrap_or(1000), e.asks, keys.of(&e.order).is_empty(), i)); }
+        }
+        found.sort();
+        found.iter().map(|f| f.4).collect()
+    }
+    /// A command with what was typed for each of its arguments. If something is wrong: with which one, and what.
+    pub fn written(&self, order: &str, values: &[String]) -> Result<String, (usize, String)> {
+        let mut text = order.to_string();
+        if let Some(d) = self.of(order) { for (i, (a, v)) in d.args.iter().zip(values.iter()).enumerate() {
+            if v.trim().is_empty() { if a.needed { return Err((i, format!("\"{}\" is needed", a.name))); } continue; }
+            match written(a, v) { Ok(w) => { text.push(' '); text.push_str(&w); } Err(e) => return Err((i, e)) }
+        } }
+        Ok(text)
+    }
+}
+
+/// How well it fits: 0 best. `None` if a word isn't in it.
+fn fit(e: &Entry, about: &str, text: &str, words: &[&str]) -> Option<u32> {
+    let label = e.label.to_lowercase();
+    // Without its kind.
+    let name = match label.find(": ") { Some(i) => &label[i + 2..], None => label.as_str() };
+    if name == text || label.as_str() == text || e.words.split(' ').any(|w| w == text) { return Some(0); }
+    if name.starts_with(text) || label.starts_with(text) { return Some(1); }
+    let more = format!("{} {}", e.order, about).to_lowercase();
+    let mut worst = 2;
+    for w in words.iter() {
+        let starts = |t: &str| t.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(*w));
+        worst = worst.max(if starts(&label) || starts(e.words) { 2 } else if label.contains(*w) { 3 } else if more.contains(*w) { 4 } else { return None });
+    }
+    Some(worst)
+}
+
+/// An argument as a script has it. Numbers may be sums.
+fn written(a: &Arg, text: &str) -> Result<String, String> {
+    let t = text.trim();
+    let sum = |t: &str| match work_out(t) { Some(v) => Ok(v), None => Err(format!("{}: \"{}\" isn't a number", a.name, t)) };
+    Ok(match a.kind {
+        Kind::Number => format!("{}={}", a.name, sum(t)? as f32),
+        Kind::Whole => format!("{}={}", a.name, sum(t)?.round()),
+        Kind::Vector => {
+            let parts: Vec<&str> = if t.contains(",") { t.split(',').collect() } else { t.split(' ').filter(|p| !p.is_empty()).collect() };
+            let mut v = Vec::new();
+            for p in parts.iter() { v.push((sum(p)? as f32).to_string()); }
+            format!("{}={}", a.name, v.join(","))
+        }
+        Kind::Flag => format!("{}={}", a.name, match t.to_lowercase().as_str() { "yes" | "on" | "1" => "true".to_string(), "no" | "off" | "0" => "false".to_string(), t => t.to_string() }),
+        Kind::OneOf(all) => format!("{}=\"{}\"", a.name, match all.iter().find(|v| v.to_lowercase() == t.to_lowercase()) { Some(v) => *v, None => t }),
+        Kind::Text => format!("{}={}", a.name, quoted(text)),
+    })
+}
+/// What to type for it.
+pub fn hint(a: &Arg) -> String {
+    let kind = match a.kind { Kind::Number => "a number", Kind::Whole => "a whole number", Kind::Flag => "yes or no", Kind::Text => "text", Kind::Vector => "three numbers", Kind::OneOf(all) => return all.join(", ") };
+    format!("{}{}: {}", kind, if a.needed { "" } else { ", if you like" }, a.about)
+}
