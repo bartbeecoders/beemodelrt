@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,6 +60,12 @@ static void sized(void) {
 }
 
 // ---- events: a ring that drops the newest when it is full, but never a release or a close
+static _Atomic int wake_fd = -1; // other threads write to it
+// From any thread: `bee_wait` returns, now or the next time it is called.
+void bee_wake(void) { int fd = wake_fd; uint64_t one = 1; if (fd >= 0) while (write(fd, &one, 8) < 0 && errno == EINTR) {} }
+static _Atomic int was_told;
+static void told(int sig) { (void)sig; int e = errno; was_told = 1; bee_wake(); errno = e; }
+int32_t bee_told(void) { return was_told; }
 static int32_t ring[1024][4];
 static unsigned ring_head, ring_n;
 bool bee_push(int kind, int a, int b, int c) {
@@ -252,6 +259,12 @@ int32_t bee_open(const uint8_t *title, size_t n, int32_t w, int32_t h, int32_t h
     bee_w = w < 1 ? 1 : w > 8192 ? 8192 : w; bee_h = h < 1 ? 1 : h > 8192 ? 8192 : h;
     bee_headless = headless != 0;
     sized();
+    if (!bee_headless) {
+        struct sigaction a = {.sa_handler = told, .sa_flags = SA_RESETHAND | SA_RESTART};
+        const int ends[3] = {SIGTERM, SIGINT, SIGHUP};
+        // One that is ignored stays so, as under nohup.
+        for (int i = 0; i < 3; i++) { struct sigaction was; if (!sigaction(ends[i], 0, &was) && was.sa_handler != SIG_IGN) sigaction(ends[i], &a, 0); }
+    }
     signal(SIGPIPE, SIG_IGN); // who reads our clipboard may stop halfway
     if (!bee_headless) {
         bee_display = wl_display_connect(0);
@@ -262,6 +275,8 @@ int32_t bee_open(const uint8_t *title, size_t n, int32_t w, int32_t h, int32_t h
         if (!locale || !*locale) locale = getenv("LANG");
         struct xkb_compose_table *table = xkb ? xkb_compose_table_new_from_locale(xkb, locale && *locale ? locale : "C", XKB_COMPOSE_COMPILE_NO_FLAGS) : 0;
         if (table) { compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS); xkb_compose_table_unref(table); }
+        wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd < 0) return 2;
         repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
         wl_registry_add_listener(wl_display_get_registry(bee_display), &reg_l, 0);
         wl_display_roundtrip(bee_display);
@@ -285,6 +300,14 @@ int32_t bee_open(const uint8_t *title, size_t n, int32_t w, int32_t h, int32_t h
     return gpu_open() ? 0 : 3;
 }
 
+void bee_title(const uint8_t *title, size_t n) {
+    if (!toplevel) return;
+    char name[512];
+    if (n > 511) { n = 511; while (n && (title[n] & 0xc0) == 0x80) n--; } // not in the middle of a character
+    memcpy(name, title, n); name[n] = 0;
+    xdg_toplevel_set_title(toplevel, name);
+}
+
 // Waits up to `ms` (-1: until something happens) and reads what came. 0: the connection is lost.
 int32_t bee_wait(int32_t ms) {
     if (bee_headless) return 1;
@@ -297,8 +320,8 @@ int32_t bee_wait(int32_t ms) {
     if (ring_n) ms = 0;
     bool behind = wl_display_flush(bee_display) < 0;
     if (behind && errno != EAGAIN) { wl_display_cancel_read(bee_display); return 0; }
-    struct pollfd f[2 + BEE_CLIP_FDS] = {{wl_display_get_fd(bee_display), (short)(POLLIN | (behind ? POLLOUT : 0)), 0}, {repeat_fd, POLLIN, 0}};
-    int got = poll(f, (nfds_t)(2 + bee_clip_fds(f + 2)), ms);
+    struct pollfd f[3 + BEE_CLIP_FDS] = {{wl_display_get_fd(bee_display), (short)(POLLIN | (behind ? POLLOUT : 0)), 0}, {repeat_fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+    int got = poll(f, (nfds_t)(3 + bee_clip_fds(f + 3)), ms);
     if (got > 0 && (f[0].revents & ~POLLOUT)) { if (wl_display_read_events(bee_display) < 0) return 0; }
     else wl_display_cancel_read(bee_display);
     // First what came: the key may have been let go already, and then it doesn't repeat.
@@ -307,6 +330,7 @@ int32_t bee_wait(int32_t ms) {
         uint64_t times = 0;
         if (read(repeat_fd, &times, 8) == 8 && repeat_key) press(repeat_key, 2);
     }
+    if (got > 0 && (f[2].revents & POLLIN)) { uint64_t times; if (read(wake_fd, &times, 8) == 8) bee_push(EV_WAKE, 0, 0, 0); }
     bee_clip_run();
     return wl_display_dispatch_pending(bee_display) >= 0;
 }

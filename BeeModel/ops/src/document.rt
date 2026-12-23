@@ -1,0 +1,89 @@
+//! The document, to and from the plain data of a file. Both can be done on another thread.
+use crate::model::Model;
+use bee_files::{File, Thing, View, Writer};
+use bee_scene::{Camera, Mesh, MeshId, Names, Object, Scene, Vec3};
+use std::collections::HashMap;
+
+fn three(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+fn vec(v: [f32; 3]) -> Vec3 { Vec3::new(v[0], v[1], v[2]) }
+
+/// The document as it was at one moment. It shares its meshes with the document, so it costs little.
+pub struct Snapshot { scene: Scene, camera: Camera, /** See `History::state`. */ pub state: u64 }
+impl Snapshot {
+    /// As a file. `of`: it is a copy of that one, for a crash; or "".
+    pub fn write(&self, of: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        if !of.is_empty() { w.of(of); }
+        let c = &self.camera;
+        let active = match self.scene.active() { Some(a) => self.scene.ids().iter().position(|i| *i == a).map(|i| i as u32), None => None };
+        w.view(&View { target: three(c.target), distance: c.distance, yaw: c.yaw, pitch: c.pitch, fov: c.fov, flat: c.flat }, active);
+        let mut places: HashMap<MeshId, u32> = HashMap::new();
+        let mut things = Vec::new();
+        for id in self.scene.ids().iter() {
+            let o = match self.scene.get(*id) { Some(o) => o, None => continue };
+            let next = places.len() as u32;
+            let shape = *places.entry(o.mesh()).or_insert_with(|| {
+                let m = self.scene.mesh(o);
+                let points: Vec<[f32; 3]> = m.points().iter().map(|p| three(*p)).collect();
+                w.shape(&points, &m.faces().starts, &m.faces().corners);
+                next
+            });
+            things.push(Thing { name: o.name.clone(), shape, at: three(o.at), turn: three(o.turn), scale: three(o.scale), color: o.color, selected: self.scene.is_selected(*id), smooth: o.smooth, visible: o.visible });
+        }
+        w.things(&things);
+        w.done()
+    }
+}
+
+/// What a file held, ready to be the document.
+pub struct Opened {
+    scene: Scene,
+    camera: Option<Camera>,
+    /// Which file it is a rescued copy of, or "".
+    pub of: String,
+    /// It is the Zig version's: nothing may be written over it.
+    pub old: bool,
+    pub lost: Vec<&'static str>,
+}
+impl Opened {
+    pub fn read(data: &[u8]) -> Result<Opened, String> { match bee_files::read(data) { Ok(f) => Ok(Opened::from(f)), Err(w) => Err(w.says().to_string()) } }
+    fn from(f: File) -> Opened {
+        let mut lost = f.lost;
+        let mut s = Scene::new();
+        let mut used = vec![false; f.shapes.len()];
+        for t in f.things.iter() { if let Some(u) = used.get_mut(t.shape as usize) { *u = true; } }
+        let mut meshes: Vec<Option<MeshId>> = Vec::new();
+        for (i, sh) in f.shapes.into_iter().enumerate() {
+            if !used[i] { meshes.push(None); continue; }
+            let points = sh.points.iter().map(|p| vec(*p)).collect();
+            meshes.push(Mesh::from_parts(points, sh.starts, sh.corners).map(|m| s.add_mesh(m)));
+        }
+        let mut names = Names::of(&s);
+        let (mut selected, mut active) = (Vec::new(), None);
+        for (i, t) in f.things.into_iter().enumerate() {
+            let mesh = match meshes.get(t.shape as usize) { Some(Some(m)) => *m, _ => { lost.push("objects without a shape"); continue; } };
+            let mut o = Object::new(&names.take(&t.name), mesh);
+            o.at = vec(t.at); o.turn = vec(t.turn); o.scale = vec(t.scale);
+            o.color = t.color; o.smooth = t.smooth; o.visible = t.visible;
+            let id = s.add(o);
+            if t.selected && t.visible { selected.push(id); }
+            if f.active == Some(i as u32) { active = Some(id); }
+        }
+        s.select_only(&selected);
+        s.set_active(active);
+        s.commit("");
+        Opened { scene: s, camera: f.view.map(|v| Camera { target: vec(v.target), distance: v.distance, yaw: v.yaw, pitch: v.pitch, fov: v.fov, flat: v.flat }), of: f.of, old: f.old, lost }
+    }
+}
+
+impl Model {
+    pub fn snapshot(&self) -> Snapshot {
+        // Something may be following the pointer: then it is where it was before.
+        Snapshot { scene: self.scene().before(), camera: self.eye.camera, state: self.history().state() }
+    }
+    /// It is the document now, with a history of its own.
+    pub fn open(&mut self, o: Opened) {
+        self.replace(o.scene);
+        if let Some(c) = o.camera { self.eye.camera = c; self.eye.by_axis = false; self.eye.spin = false; }
+    }
+}

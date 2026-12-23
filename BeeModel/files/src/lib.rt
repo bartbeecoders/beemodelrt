@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+#![never_panics]
+//! What is in a file, as plain data: no scene, no disk. A file may hold anything, and a panic would end
+//! the program with the open scene in it, so the second line above promises that there is none:
+//! `./run.sh prove` checks that for every input.
+
+mod bytes;
+mod new;
+mod old;
+
+pub use bytes::sum;
+pub use new::{write, Writer};
+
+/// Points, and faces as runs of corners: face `f` has those from `starts[f]` to `starts[f + 1]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape { pub points: Vec<[f32; 3]>, pub starts: Vec<u32>, pub corners: Vec<u32> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thing {
+    pub name: String,
+    /// Its place among the shapes.
+    pub shape: u32,
+    pub at: [f32; 3],
+    /// Degrees about X, then Y, then Z.
+    pub turn: [f32; 3],
+    pub scale: [f32; 3],
+    /// As the screen shows it, from 0 to 1.
+    pub color: [f32; 3],
+    pub selected: bool,
+    pub smooth: bool,
+    pub visible: bool,
+}
+
+/// How it was seen last.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View { pub target: [f32; 3], pub distance: f32, pub yaw: f32, pub pitch: f32, pub fov: f32, pub flat: bool }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub shapes: Vec<Shape>,
+    pub things: Vec<Thing>,
+    pub active: Option<u32>,
+    pub view: Option<View>,
+    /// Which file it is a rescued copy of; "" for an ordinary one.
+    pub of: String,
+    /// It is the Zig version's, which holds more than we can keep: nothing may be written over it.
+    pub old: bool,
+    /// What was in the file and isn't here.
+    pub lost: Vec<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wrong { NotOurs, Newer, Packed, Damaged }
+impl Wrong {
+    pub fn says(self) -> &'static str {
+        match self {
+            Wrong::NotOurs => "it isn't a BeeModel file",
+            Wrong::Newer => "a newer BeeModel made it",
+            Wrong::Packed => "it is packed (version 2), which can't be read yet",
+            Wrong::Damaged => "it is damaged",
+        }
+    }
+}
+
+/// Of a file, from its first 8 bytes: 1 and 2 are the Zig version's.
+pub fn version(start: &[u8]) -> Option<u32> { if bytes::word(start, 0)? == bytes::MAGIC { bytes::word(start, 4) } else { None } }
+
+/// Which file this is a rescued copy of, from the first bytes of it.
+pub fn copy_of(start: &[u8]) -> Option<String> { if version(start)? == 3 { new::of(start) } else { None } }
+
+pub fn read(data: &[u8]) -> Result<File, Wrong> {
+    match version(data) {
+        None | Some(0) => Err(Wrong::NotOurs),
+        Some(1) => match old::read(data) { Some(f) => Ok(f), None => Err(Wrong::Damaged) },
+        Some(2) => Err(Wrong::Packed),
+        Some(3) => match new::read(data) { Some(f) => Ok(f), None => Err(Wrong::Damaged) },
+        Some(_) => Err(Wrong::Newer),
+    }
+}
+
+fn lose(lost: &mut Vec<&'static str>, what: &'static str) { for l in lost.iter() { if *l == what { return; } } lost.push(what); }
+
+const FAR: &str = "places beyond a million metres";
+fn far(v: [f32; 3]) -> bool { let [x, y, z] = v; !(x.abs() <= 1.0e6 && y.abs() <= 1.0e6 && z.abs() <= 1.0e6) }
+/// Numbers that a scene can hold; `other` for what isn't one, or is too large.
+fn sound(v: [f32; 3], other: f32) -> [f32; 3] { let [x, y, z] = v; let one = |v: f32| if v.abs() <= 1.0e6 { v + 0.0 } else { other }; [one(x), one(y), one(z)] }
+
+/// A name that can be shown: no control characters, at most 200 characters, and never none.
+fn name(data: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(data).chars().take(200) { if c >= ' ' && c != '\u{7f}' { out.push(c); } }
+    if out.trim().is_empty() { "Object".to_string() } else { out }
+}
+
+/// A shape from its parts in the file, with only the faces that can be drawn: corners that are there,
+/// three or more of them. `false` with it if some weren't.
+fn shape(points: Vec<[f32; 3]>, starts: &[u8], corners: &[u8]) -> (Shape, bool) {
+    let count = points.len() as u64;
+    let mut s = Shape { points, starts: Vec::new(), corners: Vec::new() };
+    s.starts.push(0);
+    let mut whole = true;
+    let mut from = 0u32;
+    let mut first = true;
+    for w in starts.chunks_exact(4) {
+        let to = bytes::word(w, 0).unwrap_or(0);
+        if first { first = false; from = to; if to != 0 { whole = false; } continue; }
+        let face = match corners.get((from as usize).saturating_mul(4)..(to as usize).saturating_mul(4)) { Some(f) => f, None => { whole = false; from = to; continue; } };
+        from = to;
+        let had = s.corners.len();
+        let mut good = face.len() >= 12;
+        for c in face.chunks_exact(4) { let c = bytes::word(c, 0).unwrap_or(u32::MAX); if (c as u64) < count { s.corners.push(c); } else { good = false; } }
+        if good && s.corners.len() <= 0xffff_ffff { s.starts.push(s.corners.len() as u32); } else { s.corners.truncate(had); whole = false; }
+    }
+    (s, whole)
+}
