@@ -1,0 +1,114 @@
+use bee_exchange::*;
+
+fn stl(t: &[[[f32; 3]; 3]]) -> Vec<u8> {
+    let mut d = b"solid but in bytes".to_vec();
+    d.resize(80, 0);
+    d.extend_from_slice(&(t.len() as u32).to_le_bytes());
+    for t in t.iter() { for v in [[0.0; 3], t[0], t[1], t[2]].iter() { for x in v.iter() { d.extend_from_slice(&x.to_le_bytes()); } } d.push(0); d.push(0); }
+    d
+}
+const A: [f32; 3] = [0.0, 0.0, 0.0];
+const B: [f32; 3] = [1.0, 0.0, 0.0];
+const C: [f32; 3] = [0.0, 1.0, 0.0];
+const D: [f32; 3] = [0.0, 0.0, 1.0];
+
+#[test]
+fn an_obj_is_read() {
+    let t = b"# x\nmtllib a b.mtl\r\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n\no First one\nusemtl Red\ns 1\nf 1/1/1 2/2/1 3//1 -1\no Second\nusemtl Blue\nf 2 3 \\\n 4\nf 1 2 9\nf 1 1 2\nvt 0 0\nl 1 2\nusemtl Red\n";
+    let f = read_obj(t, "file").unwrap();
+    assert_eq!(f.libraries, ["a b.mtl"]);
+    assert_eq!(f.parts.len(), 2);
+    let (a, b) = (&f.parts[0], &f.parts[1]);
+    assert_eq!((a.name.as_str(), a.material.as_str(), a.smooth, a.starts.as_slice(), a.corners.as_slice()), ("First one", "Red", true, &[0u32, 4][..], &[0u32, 1, 2, 3][..]));
+    assert_eq!((b.name.as_str(), b.material.as_str(), b.points.as_slice(), b.starts.as_slice()), ("Second", "Blue", &[[1.0f32, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]][..], &[0u32, 3][..]));
+    assert_eq!(f.lost, ["faces with fewer than three corners", "UV maps", "lines and loose points", "faces with corners that aren't there"]);
+    // Without a name it is called as the file; a face may come before its points.
+    let f = read_obj(b"f 1 2 3\nv 1e0 +2.5 -3.\nv .5E-1 0 0\nv 7 8 9", "file").unwrap();
+    assert_eq!((f.parts[0].name.as_str(), f.parts[0].points.as_slice()), ("file", &[[1.0f32, 2.5, -3.0], [0.05, 0.0, 0.0], [7.0, 8.0, 9.0]][..]));
+    for bad in [&b""[..], b"hello", b"v 0 0 0", b"v 0 0 0\nf 1 1 1", b"v 0 x 0\nv 1 1 1\nv 2 2 2\nf 1 2 3", b"f 0 1 2", b"\\", b"f 99999999999999999999 1 2"].iter() { assert!(read_obj(bad, "x").is_err()); }
+}
+#[test]
+fn an_obj_says_what_holds_now() {
+    let t = b"\xef\xbb\xbfv 0 0 0\rv 1 0 0\rv 1 1 0\ro A\\\rusemtl red\rs 1\rf 1 2 3\rusemtl blue\rs off\rf 1 2 3\ro B\rf 1 \\\r2 3";
+    for t in [t.to_vec(), String::from_utf8_lossy(t).replace("\r", "\r\n").into_bytes()].iter() {
+        let f = read_obj(t, "x").unwrap();
+        let p: Vec<(&str, &str, bool)> = f.parts.iter().map(|p| (p.name.as_str(), p.material.as_str(), p.smooth)).collect();
+        assert_eq!(p, [("A\\", "red", true), ("B", "blue", false)]);
+        assert_eq!(f.lost, ["second materials (an object has one here)", "mix of smooth and flat faces in one object"]);
+    }
+    let text = b"\xef\xbb\xbf\n\n  solid\rvertex 0 0 0\rvertex 1 0 0\rvertex 0 1 0\rendloop";
+    assert_eq!(read_stl(text, "x").unwrap().parts.len(), 1);
+}
+#[test]
+fn numbers_are_exact() {
+    // Every kind of number that is written is the same when it is read.
+    let mut h = 88172645463325252u64;
+    let mut text = String::new();
+    let mut all = Vec::new();
+    for _ in 0..30000 {
+        h ^= h << 13; h ^= h >> 7; h ^= h << 17;
+        let v = f32::from_bits(h as u32);
+        if !v.is_finite() { continue; }
+        all.push(v);
+        text.push_str(&if h >> 40 & 1 == 0 { format!("v {} 0 0\n", v) } else { format!("v {:e} 0 0\n", v) });
+    }
+    let n = all.len();
+    for i in 1..n - 1 { text.push_str(&format!("f {} {} {}\n", i, i + 1, i + 2)); }
+    let f = read_obj(text.as_bytes(), "x").unwrap();
+    for (a, b) in all.iter().zip(f.parts[0].points.iter()) { assert_eq!(a.to_bits(), b[0].to_bits()); }
+}
+#[test]
+fn an_stl_is_read() {
+    let t = [[A, C, B], [A, B, D], [B, C, D], [C, A, [-0.0, 0.0, 1.0]]];
+    let f = read_stl(&stl(&t), "file").unwrap();
+    assert_eq!((f.parts.len(), f.parts[0].points.len(), f.parts[0].starts.as_slice()), (1, 4, &[0u32, 3, 6, 9, 12][..]));
+    let mut text = String::new();
+    for name in ["One", ""].iter() {
+        text.push_str(&format!("solid {}\n", name));
+        for t in t.iter() { text.push_str("  facet normal 0 0 0\n\touter loop\n"); for v in t.iter() { text.push_str(&format!("vertex {} {} {:e}\n", v[0], v[1], v[2])); } text.push_str("endloop\nendfacet\n"); }
+        text.push_str("endsolid\n");
+    }
+    let g = read_stl(text.as_bytes(), "file").unwrap();
+    assert_eq!(g.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["One", "file"]);
+    for p in g.parts.iter() { assert_eq!((&p.points, &p.corners), (&f.parts[0].points, &f.parts[0].corners)); }
+    let d = stl(&t);
+    for i in 0..d.len() { assert!(read_stl(&d[..i], "x").is_err()); }
+    let f = read_stl(&stl(&[[A, B, B], [A, B, C], [A, B, [f32::NAN, 0.0, 0.0]]]), "x").unwrap();
+    assert_eq!((f.parts[0].starts.len(), f.lost.len()), (2, 2));
+}
+#[test]
+fn many_points_are_welded() {
+    let mut t = Vec::new();
+    for x in 0..60 { for y in 0..60 { let (x, y) = (x as f32 * 0.1, y as f32 * 0.1); let (u, v) = (x + 1.0, y + 1.0); t.push([[x, y, 0.0], [u, y, 0.0], [u, v, 0.0]]); } }
+    let f = read_stl(&stl(&t), "x").unwrap();
+    let p = &f.parts[0];
+    let mut seen: Vec<[u32; 3]> = p.points.iter().map(|p| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]).collect();
+    seen.sort(); seen.dedup();
+    assert_eq!(seen.len(), p.points.len());
+    for (i, t) in t.iter().enumerate() { for k in 0..3 { assert_eq!(p.points[p.corners[i * 3 + k] as usize], t[k]); } }
+}
+#[test]
+fn colours_are_read() {
+    let (c, pictures) = colors(b"newmtl A b\nKa 1 1 1\nKd 0.5 0.25 2\nnewmtl C\nKd 0.5\nmap_Kd x.png\nnewmtl D");
+    assert_eq!(c, [("A b".to_string(), [0.5, 0.25, 1.0]), ("C".to_string(), [0.5; 3]), ("D".to_string(), [0.8; 3])]);
+    assert!(pictures);
+}
+#[test]
+fn damage_does_no_harm() {
+    let t = [[A, C, B], [A, B, D], [B, C, D], [C, A, D]];
+    let obj = b"mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\no A\nusemtl R\ns 1\nf 1/1/1 2/2/1 3//1 -1\no B\nf 2 3 \\\n 4\nnewmtl x\nKd 1 1 1\n".to_vec();
+    let mut h = 88172645463325252u64;
+    let mut rnd = |n: usize| { h ^= h << 13; h ^= h >> 7; h ^= h << 17; (h >> 8) as usize % n };
+    for i in 0..20000 {
+        let mut d = if i % 2 == 0 { obj.clone() } else { stl(&t) };
+        for _ in 0..rnd(6) { let k = rnd(d.len()); d[k] = [b' ', b'\n', b'\\', b'-', b'/', b'9', b'e', 255, 0, rnd(256) as u8][rnd(10)]; }
+        if rnd(4) == 0 { let k = rnd(d.len()); d.truncate(k); }
+        for f in [read_obj(&d, "x"), read_stl(&d, "x")].into_iter() {
+            if let Ok(f) = f { for p in f.parts.iter() {
+                assert!(p.starts[0] == 0 && *p.starts.last().unwrap() as usize == p.corners.len() && p.starts.windows(2).all(|w| w[1] >= w[0] + 3));
+                assert!(p.corners.iter().all(|c| (*c as usize) < p.points.len()) && p.points.iter().all(|p| p.iter().all(|x| x.is_finite())));
+            } }
+        }
+        let _ = colors(&d);
+    }
+}

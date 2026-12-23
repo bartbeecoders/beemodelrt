@@ -13,6 +13,33 @@ use std::time::{Instant, SystemTime};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Picked { No, Yes(PathBuf), /** To save over: the user agreed. */ Over(PathBuf), Left }
 
+/// Something to choose beside the file, such as a scale.
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub label: &'static str,
+    pub values: &'static [&'static str],
+    pub at: usize,
+    pub about: &'static str,
+    /// For which forms it matters, by their places; none for all.
+    pub forms: &'static [usize],
+}
+/// What the browser is opened for.
+#[derive(Clone, Debug)]
+pub struct Asks {
+    /// What the button says, as in "Open".
+    pub verb: &'static str,
+    /// A file to write, not one to read.
+    pub saving: bool,
+    /// What the files are called, and how they end, as in ("Scene", ".bee").
+    pub forms: Vec<(&'static str, &'static str)>,
+    /// The one that a file gets.
+    pub form: usize,
+    pub choices: Vec<Choice>,
+    /// Their backups can be shown: they have a 1 at their end.
+    pub backups: bool,
+}
+impl Asks { pub fn new(verb: &'static str, saving: bool, name: &'static str, ends: &'static str) -> Asks { Asks { verb, saving, forms: vec![(name, ends)], form: 0, choices: Vec::new(), backups: true } } }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum By { Name, Size, When }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +54,9 @@ struct Been { folder: PathBuf, find: String, mark: String }
 struct About { path: PathBuf, folder: bool, favourite: Option<usize> }
 
 pub struct Browser {
+    /// What the app says beside the choices.
+    pub note: String,
+    asks: Asks,
     saving: bool,
     on: bool,
     sort: Sort,
@@ -116,22 +146,30 @@ fn clean(p: &Path) -> PathBuf {
 }
 /// The place where we are, less loudly than what is chosen. Always `true`.
 fn soft(ui: &mut Ui, r: Rect, here: bool) -> bool { let t = ui.theme; if here { ui.draw.rect(r, t.radius, t.widget); } true }
+/// Beside what it names, which has the same label.
+fn said(ui: &mut Ui, text: &str) { let (w, dim) = (ui.text_width(text) + 2.0, ui.theme.dim); let s = ui.slot(w); ui.text_fit(s, text, dim); }
 fn seed(s: &str) -> u64 { let mut h = 0xcbf29ce484222325u64; for b in s.bytes() { h = (h ^ b as u64).wrapping_mul(0x100000001b3); } h }
 fn is_path(t: &str) -> bool { t.contains("/") || t == "~" || t == ".." || t == "." }
 
 impl Browser {
-    /// `ends`: as in ".bee". Other files aren't shown, and a name to save as gets it.
-    pub fn new(ends: &str) -> Browser {
+    pub fn new() -> Browser {
         Browser {
-            saving: false, on: false, sort: Sort { ends: ends.to_string(), backups: false, hidden: false }, by: By::Name, down: false, inside: true, favourites: Vec::new(), gone: Vec::new(), recent: Vec::new(),
+            note: String::new(), asks: Asks::new("Open", false, "", ""),
+            saving: false, on: false, sort: Sort { ends: Vec::new(), backups: false, hidden: false }, by: By::Name, down: false, inside: true, favourites: Vec::new(), gone: Vec::new(), recent: Vec::new(),
             folder: PathBuf::new(), back: Vec::new(), forward: Vec::new(), find: String::new(), typed_at: Instant::now(), best: true, name: String::new(), own_name: String::new(), types: Types::Find, anew: false, end: false, list: Vec::new(), why: String::new(), job: None, walk: None, deep: Vec::new(),
             ahead: Vec::new(), ahead_of: PathBuf::new(), ahead_job: None, rows: Vec::new(), tall: 0.0, stale: true, fuller: true, at: None, moved: false, follow: false, land: String::new(), land_moved: false, kept: (String::new(), false), own: Vec::new(), disks: Vec::new(), finding: None,
             kids: HashMap::new(), asked: HashSet::new(), asking: Vec::new(), open: HashSet::new(), tree_follows: false, menu: None, had_menu: false, making: String::new(), fresh: false, says: String::new(), over: None, looked: None,
         }
     }
     /// `name`: what it may be saved as, or the one to mark. `recent`: files that were used lately, for their folders.
-    pub fn open(&mut self, ui: &mut Ui, saving: bool, folder: &Path, name: &str, recent: &[String]) {
+    pub fn open(&mut self, ui: &mut Ui, asks: Asks, folder: &Path, name: &str, recent: &[String]) {
+        let saving = asks.saving;
+        self.asks = asks;
+        self.note.clear();
+        self.asks.form = self.asks.form.min(self.asks.forms.len().saturating_sub(1));
         self.saving = saving;
+        if !self.asks.backups { self.sort.backups = false; }
+        self.sift();
         self.name = if saving { name.to_string() } else { String::new() };
         self.own_name = self.name.clone();
         self.types = if saving { Types::Name } else { Types::Find };
@@ -168,6 +206,27 @@ impl Browser {
         self.land_moved = self.kept.1;
         self.says = why.to_string();
         ui.again = true;
+    }
+    /// What was asked, with what the user chose.
+    pub fn asks(&self) -> &Asks { &self.asks }
+    fn ending(&self) -> &'static str { match self.asks.forms.get(self.asks.form) { Some(f) => f.1, None => "" } }
+    /// The form that a name has by its ending.
+    fn form_of(&self, name: &str) -> Option<usize> { let n = name.to_lowercase(); self.asks.forms.iter().position(|f| n.ends_with(f.1)) }
+    fn sift(&mut self) { self.sort.ends = if self.saving { vec![self.ending().to_string()] } else { self.asks.forms.iter().map(|f| f.1.to_string()).collect() }; }
+    /// The files are of this form from now on, and so is the name.
+    fn set_form(&mut self, i: usize) {
+        if i == self.asks.form { return; }
+        let old = self.ending();
+        self.asks.form = i;
+        let new = self.ending();
+        if self.own_name.to_lowercase().ends_with(old) { let n = self.own_name.len() - old.len(); if self.own_name.is_char_boundary(n) { self.own_name = format!("{}{}", &self.own_name[..n], new); } }
+        self.name = self.own_name.clone();
+        self.anew = true;
+        self.at = None;
+        self.moved = false;
+        self.says.clear();
+        self.sift();
+        self.reload();
     }
     pub fn is_open(&self) -> bool { self.on }
     /// It asks for a file to save as, not for one to open.
@@ -283,7 +342,7 @@ impl Browser {
         if let Some((asked, means, l)) = &self.looked { if *asked == p { return (means.clone(), *l); } }
         let mut found = (p.clone(), look(&p));
         if !self.saving && found.1 == Look::Nothing {
-            if let Some(n) = p.file_name() { let q = p.with_file_name(format!("{}{}", n.to_string_lossy(), self.sort.ends)); if look(&q) == Look::Other { found = (q, Look::Other); } }
+            if let Some(n) = p.file_name() { for e in self.sort.ends.iter() { let q = p.with_file_name(format!("{}{}", n.to_string_lossy(), e)); if look(&q) == Look::Other { found = (q, Look::Other); break; } } }
         }
         self.looked = Some((p, found.0.clone(), found.1));
         found
@@ -331,7 +390,7 @@ impl Browser {
     fn take(&mut self, f: PathBuf) -> Picked {
         if !self.saving { self.close(); return Picked::Yes(f); }
         let name = called(&f);
-        let f = if name.to_lowercase().ends_with(self.sort.ends.as_str()) { f } else { f.with_file_name(format!("{}{}", name, self.sort.ends)) };
+        let f = match self.form_of(&name) { Some(i) => { self.asks.form = i; self.sift(); f } None => f.with_file_name(format!("{}{}", name, self.ending())) };
         if let Some(d) = f.parent() { match look(d) { Look::Folder => {} Look::Silent => { self.says = "The disk doesn't answer".to_string(); return Picked::No; } _ => { self.says = "There is no such folder".to_string(); return Picked::No; } } }
         match look(&f) {
             Look::Nothing => { self.close(); return Picked::Yes(f); }
@@ -400,7 +459,7 @@ impl Browser {
                     if deep && e.depth == 0 { continue; }
                     let way = e.name.to_lowercase();
                     let base = match way.rfind('/') { Some(i) => &way[i + 1..], None => way.as_str() };
-                    let fits = if let (Of::Ahead, Some((_, start))) = (of, &ahead) { if base.starts_with(start.as_str()) { 1 } else { continue } } else if words.is_empty() { 3 } else if base == text || (!e.folder && base.strip_suffix(self.sort.ends.as_str()) == Some(text.as_str())) { 0 } else if base.starts_with(text.as_str()) { 1 } else if base.contains(text.as_str()) { 2 }
+                    let fits = if let (Of::Ahead, Some((_, start))) = (of, &ahead) { if base.starts_with(start.as_str()) { 1 } else { continue } } else if words.is_empty() { 3 } else if base == text || (!e.folder && self.sort.ends.iter().any(|e| base.strip_suffix(e.as_str()) == Some(text.as_str()))) { 0 } else if base.starts_with(text.as_str()) { 1 } else if base.contains(text.as_str()) { 2 }
                         else if words.iter().all(|w| way.contains(*w)) && words.iter().any(|w| base.contains(*w)) { 3 } else { continue };
                     let n = match self.by { By::Name => 0, By::Size => e.size, By::When => match e.when { Some(w) => match w.duration_since(old) { Ok(d) => d.as_millis() as u64, Err(_) => 0 }, None => 0 } };
                     // Folders have no size of their own.
@@ -444,7 +503,9 @@ impl Browser {
         let t = ui.theme;
         let line = |ui: &mut Ui, x: f32, y: f32, w: f32, h: f32| ui.draw.rect(Rect::new(x, y, w, h), 0.0, t.outline);
         let (top, foot) = (r.y + 66.0, 40.0f32);
-        let low = (r.h - 66.0 - foot).max(1.0);
+        let form = self.asks.form;
+        let more = if (self.saving && self.asks.forms.len() > 1) || self.asks.choices.iter().any(|c| c.forms.is_empty() || c.forms.contains(&form)) { 33.0f32 } else { 0.0 };
+        let low = (r.h - 66.0 - foot - more).max(1.0);
         let side = if r.w < 420.0 { 0.0 } else { (r.w * 0.24).max(150.0).min(260.0) };
         self.head(ui, Rect::new(r.x, r.y, r.w, 33.0));
         self.tools(ui, Rect::new(r.x, r.y + 33.0, r.w, 33.0), side <= 0.0);
@@ -462,7 +523,8 @@ impl Browser {
         line(ui, r.x, top - 1.0, r.w, 1.0);
         line(ui, r.x + side, top, 1.0, low);
         line(ui, r.x, top + low, r.w, 1.0);
-        let p = self.foot(ui, Rect::new(r.x, top + low + 1.0, r.w, foot - 1.0));
+        if more > 0.0 { self.choose(ui, Rect::new(r.x, top + low + 1.0, r.w, more)); }
+        let p = self.foot(ui, Rect::new(r.x, top + low + more + 1.0, r.w, foot - 1.0));
         if p != Picked::No { picked = p; }
         let p = self.questions(ui);
         if p != Picked::No { picked = p; }
@@ -599,7 +661,7 @@ impl Browser {
         if ui.menu("Show") {
             if narrow && ui.item_if("Search in subfolders", "", true, self.inside) { self.inside = !self.inside; self.stop_walk(); self.sifted(); }
             if ui.item_if("Hidden folders and files", "Ctrl H", true, self.sort.hidden) { self.sort.hidden = !self.sort.hidden; self.forget(); }
-            if ui.item_if(&format!("Backups ({}1)", self.sort.ends), "", true, self.sort.backups) { self.sort.backups = !self.sort.backups; self.keep_mark(); self.reload(); }
+            if self.asks.backups && ui.item_if(&format!("Backups ({}1)", self.ending()), "", true, self.sort.backups) { self.sort.backups = !self.sort.backups; self.keep_mark(); self.reload(); }
             ui.end_menu();
         }
         ui.end_panel();
@@ -752,7 +814,7 @@ impl Browser {
             if on && !self.moved { self.at = None; }
             else if self.at.is_none() && n > 0 { self.at = Some(0); ui.again = true; }
         } else if self.rows.is_empty() {
-            let text = if !self.why.is_empty() { self.why.clone() } else if searching { "Searching…".to_string() } else if !find.is_empty() { format!("Nothing {} has \"{}\" in its name", if self.inside { "in here or below" } else { "in this folder" }, find) } else { format!("There are no folders or {} files here", self.sort.ends) };
+            let text = if !self.why.is_empty() { self.why.clone() } else if searching { "Searching…".to_string() } else if !find.is_empty() { format!("Nothing {} has \"{}\" in its name", if self.inside { "in here or below" } else { "in this folder" }, find) } else { format!("There are no folders or {} files here", self.sort.ends.join(" or ")) };
             let s = ui.row(row);
             ui.text_fit(s, &text, t.dim);
         }
@@ -790,6 +852,33 @@ impl Browser {
         if let Some(i) = act { picked = self.take_row(i); ui.let_go(); ui.again = true; }
         picked
     }
+    /// The form of the file, and what else there is to choose.
+    fn choose(&mut self, ui: &mut Ui, r: Rect) {
+        ui.bar("browser choose", r);
+        ui.space(4.0);
+        let narrow = r.w < 520.0;
+        let mut form = self.asks.form;
+        if self.saving && self.asks.forms.len() > 1 {
+            if !narrow { said(ui, "Format"); }
+            if ui.chooser("Format", match self.asks.forms.get(form) { Some(f) => f.0, None => "" }) {
+                for (i, f) in self.asks.forms.iter().enumerate() { if ui.item_if(&format!("{} ({})", f.0, f.1), "", true, i == self.asks.form) { form = i; } }
+                ui.end_menu();
+            }
+        }
+        for c in self.asks.choices.iter_mut() {
+            if !c.forms.is_empty() && !c.forms.contains(&self.asks.form) { continue; }
+            ui.space(6.0);
+            if !narrow { said(ui, c.label); }
+            if ui.chooser(c.label, c.values.get(c.at).unwrap_or(&"")) {
+                ui.group(c.about);
+                for (i, v) in c.values.iter().enumerate() { if ui.item_if(v, "", true, i == c.at) { c.at = i; ui.again = true; } }
+                ui.end_menu();
+            }
+        }
+        if !self.note.is_empty() { ui.space(10.0); said(ui, &self.note); }
+        ui.end_panel();
+        if form != self.asks.form { self.set_form(form); ui.again = true; }
+    }
     fn foot(&mut self, ui: &mut Ui, r: Rect) -> Picked {
         let t = ui.theme;
         let mut picked = Picked::No;
@@ -814,7 +903,10 @@ impl Browser {
             let mut name = self.name.clone();
             ui.field_in(s, "File name", &mut name, "A name for it", true);
             if !had && ui.types_in("File name") { self.types = Types::Name; }
-            if name != self.name { self.name = name; self.own_name = self.name.clone(); self.says.clear(); self.moved = false; self.at = None; ui.again = true; }
+            if name != self.name { self.name = name; self.own_name = self.name.clone();
+                // An ending that is typed chooses the form too.
+                if let Some(i) = self.form_of(self.name.trim()) { if i != self.asks.form { self.asks.form = i; self.sift(); self.reload(); } }
+                 self.says.clear(); self.moved = false; self.at = None; ui.again = true; }
         }
         let left = (room - field - 8.0).min(wide);
         // A message is worth less than nothing if it is only its beginning.
@@ -826,7 +918,7 @@ impl Browser {
         if ui.button_in(s, "Cancel") { self.close(); picked = Picked::Left; }
         let s = ui.slot(half - 2.0);
         let into = self.saving && self.moved && match self.at { Some(i) => match self.entry(i) { Some(e) => e.folder, None => false }, None => false };
-        let (what, on) = if into { ("Open", true) } else if self.saving { ("Save", !self.name.trim().is_empty()) } else { ("Open", self.at.is_some() || is_path(self.find.trim())) };
+        let (what, on) = if into { ("Open", true) } else if self.saving { (self.asks.verb, !self.name.trim().is_empty()) } else { (self.asks.verb, self.at.is_some() || is_path(self.find.trim())) };
         if ui.main_button_in(s, what, on) {
             if self.saving && !self.moved { self.types = Types::Name; }
             picked = self.enter();
@@ -839,7 +931,7 @@ impl Browser {
         if ui.popup("browser row") {
             if let Some(a) = self.menu.clone() {
                 let is = self.favourites.contains(&a.path);
-                if ui.item(if a.folder { "Open" } else if self.saving { "Save over it" } else { "Open" }, "Enter") { if a.folder { self.go(a.path.clone()); } else { picked = self.take(a.path.clone()); } }
+                if ui.item(if a.folder { "Open" } else if self.saving { "Write over it" } else { self.asks.verb }, "Enter") { if a.folder { self.go(a.path.clone()); } else { picked = self.take(a.path.clone()); } }
                 if !a.folder && a.path.parent() != Some(self.folder.as_path()) && ui.item("Go to its folder", "") { if let Some(d) = a.path.parent() { self.go(d.to_path_buf()); self.land = called(&a.path); } }
                 if a.folder && ui.item(if is { "Take out of favourites" } else { "Add to favourites" }, "") { self.toggle_favourite(&a.path); }
                 if let Some(i) = a.favourite {

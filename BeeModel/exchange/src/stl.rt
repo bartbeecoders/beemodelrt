@@ -1,0 +1,106 @@
+//! STL: triangles that know nothing of each other, in bytes or in words. Corners at the same place are
+//! one point here.
+use crate::words::{line, name, sound, three, trim, unmarked, word};
+use crate::{close, lose, Found, Part};
+
+fn long(d: &[u8], at: usize) -> Option<u32> { match d.get(at..at.checked_add(4)?)? { [a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d])), _ => None } }
+
+/// Finds the point at a place: a table with room, in which a place has its slot or the next free one.
+struct Weld { points: Vec<[f32; 3]>, slots: Vec<u32> }
+const NONE: u32 = 0xffff_ffff;
+fn hash(p: &[f32; 3]) -> u64 {
+    let [x, y, z] = p;
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    for v in [x.to_bits(), y.to_bits(), z.to_bits()].iter() { h = (h ^ *v as u64).wrapping_mul(0xff51_afd7_ed55_8ccd); h ^= h >> 32; }
+    h
+}
+impl Weld {
+    fn new() -> Weld { let mut slots = Vec::new(); slots.resize(1024, NONE); Weld { points: Vec::new(), slots } }
+    fn put(slots: &mut Vec<u32>, points: &[[f32; 3]], p: &[f32; 3], new: u32) -> u32 {
+        let n = slots.len();
+        if n == 0 { return new; }
+        let mut at = (hash(p) % n as u64) as usize;
+        for _ in 0..n {
+            match slots.get_mut(at) {
+                Some(s) if *s == NONE => { *s = new; return new; }
+                Some(s) => if let Some(q) = points.get(*s as usize) { if q == p { return *s; } }
+                None => {}
+            }
+            at = at.wrapping_add(1);
+            if at >= n { at = 0; }
+        }
+        new
+    }
+    fn find(&mut self, p: &[f32; 3]) -> u32 {
+        // -0 is where 0 is.
+        let [x, y, z] = p;
+        let p = [*x + 0.0, *y + 0.0, *z + 0.0];
+        if self.points.len() >= self.slots.len() / 2 {
+            let mut slots: Vec<u32> = Vec::new();
+            slots.resize(self.slots.len().saturating_mul(4), NONE);
+            let mut i = 0u32;
+            for q in self.points.iter() { Weld::put(&mut slots, &self.points, q, i); i = i.saturating_add(1); }
+            self.slots = slots;
+        }
+        let new = self.points.len() as u32;
+        let i = Weld::put(&mut self.slots, &self.points, &p, new);
+        if i == new { self.points.push(p); }
+        i
+    }
+}
+
+struct Open { name: String, weld: Weld, starts: Vec<u32>, corners: Vec<u32> }
+impl Open {
+    fn new(name: String) -> Open { let mut starts = Vec::new(); starts.push(0); Open { name, weld: Weld::new(), starts, corners: Vec::new() } }
+    fn face(&mut self, f: &[[f32; 3]], lost: &mut Vec<&'static str>) {
+        if !f.iter().all(sound) { return lose(lost, "faces with corners that aren't numbers"); }
+        let mut c: Vec<u32> = Vec::with_capacity(4);
+        for p in f.iter() { c.push(self.weld.find(p)); }
+        if !close(&mut self.starts, &mut self.corners, &c) { lose(lost, "faces without an area"); }
+    }
+    fn done(self, parts: &mut Vec<Part>) { if !self.corners.is_empty() { parts.push(Part { name: self.name, points: self.weld.points, starts: self.starts, corners: self.corners, smooth: false, material: String::new() }); } }
+}
+
+/// `called`: the name of an object that has none in the file.
+pub fn read_stl(data: &[u8], called: &str) -> Result<Found, &'static str> {
+    let mut lost: Vec<&'static str> = Vec::new();
+    let mut parts: Vec<Part> = Vec::new();
+    let count = match long(data, 80) { Some(n) => n as u64, None => 0 };
+    let size = count.saturating_mul(50).saturating_add(84);
+    let mut text = unmarked(data);
+    while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = text { text = rest; }
+    let (first, _) = line(text.get(..80).unwrap_or(text));
+    let (first, _) = word(first);
+    // Some that are in bytes begin with "solid" too; their size tells.
+    if data.len() as u64 != size && first.eq_ignore_ascii_case(b"solid") {
+        let mut now = Open::new(called.to_string());
+        let mut face: Vec<[f32; 3]> = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (l, after) = line(rest);
+            rest = after;
+            let (what, args) = word(l);
+            if what.eq_ignore_ascii_case(b"vertex") { face.push(three(args)); }
+            else if what.eq_ignore_ascii_case(b"endloop") { now.face(&face, &mut lost); face.clear(); }
+            else if what.eq_ignore_ascii_case(b"solid") {
+                let n = name(args);
+                let old = std::mem::replace(&mut now, Open::new(if trim(args).is_empty() { called.to_string() } else { n }));
+                old.done(&mut parts);
+            }
+        }
+        if !face.is_empty() { lose(&mut lost, "a face at its end, which was cut off"); }
+        now.done(&mut parts);
+    } else {
+        if count == 0 { return Err("it isn't an STL file"); }
+        if size > data.len() as u64 { return Err("it was cut off, or isn't an STL file"); }
+        let mut now = Open::new(called.to_string());
+        let body = match data.get(84..) { Some(b) => b, None => &[] };
+        for t in body.chunks_exact(50).take(count as usize) {
+            let at = |i: usize| match long(t, i) { Some(v) => f32::from_bits(v), None => f32::NAN };
+            now.face(&[[at(12), at(16), at(20)], [at(24), at(28), at(32)], [at(36), at(40), at(44)]], &mut lost);
+        }
+        now.done(&mut parts);
+    }
+    if parts.is_empty() { return Err("there are no faces in it"); }
+    Ok(Found { parts, libraries: Vec::new(), lost })
+}

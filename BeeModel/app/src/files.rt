@@ -1,7 +1,8 @@
 //! Opening and saving, and the copy that a crash leaves. Disks are read and written on other threads.
 use crate::BeeModel;
-use bee_ops::{Given, Opened};
-use bee_shell::{ago, home, short, look, soon, Browser, Job, Look, Picked, Ready, Rect, Ui};
+use bee_ops::{Exported, Form, Given, How, Incoming, Opened};
+use bee_shell::{ago, Asks, Choice, home, short, look, soon, Browser, Job, Look, Picked, Ready, Rect, Ui};
+use bee_scene::Vec3;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -24,6 +25,8 @@ enum Did {
     Opened(PathBuf, Result<(Opened, Stamp), String>, /** The state of the document when it began. */ u64),
     Recovered(Crash, Result<Opened, String>, u64),
     Saved(PathBuf, u64, Result<Done, String>),
+    Exported(PathBuf, Result<(usize, usize, usize), String>),
+    Imported(PathBuf, Result<Incoming, String>),
     /// Someone else wrote or moved it: nothing was done.
     Changed(PathBuf),
 }
@@ -34,7 +37,18 @@ struct Done { stamp: Stamp, kept: bool }
 /// What a session left that didn't end well. Nobody else can take it while we have its lock.
 pub struct Crash { lock: File, stem: PathBuf, of: String, when: Option<SystemTime> }
 
+/// What the browser is open for.
+#[derive(Clone, Copy, PartialEq)]
+enum For { Open, Save, Export, Import }
+
 pub struct Files {
+    why: For,
+    /// Where the last export or import was, and how: the next one begins there.
+    traded: Option<PathBuf>,
+    /// How large all is, and what is selected.
+    reach: [Option<Vec3>; 2],
+    last_export: (usize, [usize; 3]),
+    last_import: [usize; 2],
     pub path: Option<PathBuf>,
     /// It holds what we can't keep, or is a copy: it has to be saved as another.
     guarded: bool,
@@ -124,6 +138,43 @@ fn keep(path: &Path) -> bool {
     let _ = std::fs::remove_file(&tmp);
     kept
 }
+pub const UPS: &[&str] = &["Usual", "Y", "Z"];
+/// The same, as the page shows them.
+const UPS_SHOWN: &[&str] = &["Usual (Y, in STL Z)", "Y", "Z"];
+const SCALES: &[&str] = &["× 1", "× 1000 (metres to mm)", "× 0.001 (mm to metres)"];
+fn how(form: Form, selected: bool, up: &str, scale: f32) -> Result<How, String> {
+    if !(scale > 0.0 && scale <= 1.0e6) { return Err("the scale has to be more than 0, and at most a million".to_string()); }
+    Ok(How { selected, y_up: match up { "Y" => true, "Z" => false, _ => form != Form::Stl }, scale })
+}
+fn import(path: &Path, form: Form, how: &How) -> Result<Incoming, String> {
+    if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
+    let data = match std::fs::read(path.to_path_buf()) { Ok(d) => d, Err(e) => return Err(e.to_string()) };
+    let called = match path.file_stem() { Some(s) => s.to_string_lossy().into_owned(), None => "Object".to_string() };
+    // Only from the same folder, or one in it: a file has no business elsewhere.
+    Incoming::read(form, &data, how, &called, |n| {
+        let n = n.replace("\\", "/");
+        if n.starts_with("/") || n.split('/').any(|p| p == "..") { return None; }
+        let p = path.with_file_name(&n);
+        match std::fs::metadata(&p) { Ok(m) if m.is_file() && m.len() < 100_000_000 => std::fs::read(p).ok(), _ => None }
+    })
+}
+/// Whole or not at all. The colours of an OBJ go first: without them it would be wrong.
+fn export(path: &Path, e: &Exported, stop: &AtomicBool) -> Result<(), String> {
+    let mut new = Vec::new();
+    if let Some(c) = &e.colors {
+        let p = path.with_extension("mtl");
+        // Whoever agreed to replace the OBJ knows that its colours go too, but only if they are ours.
+        if p.exists() {
+            if !path.exists() { return Err(format!("its colours go in {}, which is there already: choose another name", name(&p))); }
+            match std::fs::read(&p) { Ok(d) if d.starts_with(b"# BeeModel") => {} _ => return Err(format!("{} beside it is another program's: choose another name", name(&p))) }
+        }
+        match Ready::new(&p, c, true, false) { Ok(n) => new.push(n), Err(e) => return Err(e.to_string()) }
+    }
+    match Ready::new(path, &e.data, true, false) { Ok(n) => new.push(n), Err(e) => { for n in new.into_iter() { n.leave(); } return Err(e.to_string()); } }
+    if stop.load(Ordering::SeqCst) { for n in new.into_iter() { n.leave(); } return Err("it was stopped".to_string()); }
+    for n in new.into_iter() { if let Err(e) = n.place() { return Err(e.to_string()); } }
+    Ok(())
+}
 fn read(path: &Path) -> Result<Opened, String> {
     // A pipe or a device could keep us waiting for ever.
     if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
@@ -131,7 +182,14 @@ fn read(path: &Path) -> Result<Opened, String> {
 fn name(path: &Path) -> String { match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() } }
 
 impl Files {
-    pub fn new() -> Files { Files { path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(".bee"), chosen: false, recent: Vec::new(), then: None, ended: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), from_old: false, ask_crashes: false } }
+    /// How the last export and import were, for the next time that BeeModel runs.
+    pub fn write(&self) -> String { let ((f, [a, b, c]), [d, e]) = (self.last_export, self.last_import); if f + a + b + c + d + e == 0 { String::new() } else { format!("exchange {} {} {} {} {} {}\n", f, a, b, c, d, e) } }
+    pub fn read(&mut self, line: &str) -> bool {
+        let n: Vec<usize> = match line.strip_prefix("exchange ") { Some(l) => l.split(' ').filter_map(|w| w.parse().ok()).collect(), None => return false };
+        if n.len() == 6 && n.iter().all(|n| *n < 3) && n[1] < 2 { self.last_export = (n[0], [n[1], n[2], n[3]]); self.last_import = [n[4], n[5]]; }
+        true
+    }
+    pub fn new() -> Files { Files { why: For::Open, traded: None, reach: [None, None], last_export: (0, [0; 3]), last_import: [0; 2], path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(), chosen: false, recent: Vec::new(), then: None, ended: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), from_old: false, ask_crashes: false } }
     fn used(&mut self, path: &Path) {
         let p = path.to_string_lossy().into_owned();
         self.recent.retain(|r| *r != p);
@@ -181,7 +239,7 @@ impl BeeModel {
         if self.files.work.is_some() && self.files.saving {
             self.free_or_slow(ui);
             self.files.after = Some("app.quit".to_string());
-            return Ok("BeeModel closes when the scene is saved".to_string());
+            return Ok("BeeModel closes when that is written".to_string());
         }
         if self.unsaved() && !discard { self.ask_first(ui, "app.quit discard=true".to_string()); return Ok(String::new()); }
         self.quit = true;
@@ -209,7 +267,7 @@ impl BeeModel {
         let path = g.text("path").map(|p| p.to_string());
         let again = match &path { Some(p) => format!("file.open discard=true path={}", bee_ops::quoted(p)), None => "file.open discard=true".to_string() };
         if !self.may_lose(ui, again, g) { return Ok(String::new()); }
-        match path { Some(p) => self.start_open(&full(&p)), None => { let d = self.files.folder_of(); let n = match &self.files.path { Some(p) => name(p), None => String::new() }; let recent = self.files.recent.clone(); self.files.browser.open(ui, false, &d, &n, &recent); } }
+        match path { Some(p) => self.start_open(&full(&p)), None => { let d = self.files.folder_of(); let n = match &self.files.path { Some(p) => name(p), None => String::new() }; let recent = self.files.recent.clone(); self.files.why = For::Open; self.files.browser.open(ui, Asks::new("Open", false, "Scene", ".bee"), &d, &n, &recent); } }
         Ok(String::new())
     }
     pub fn start_open(&mut self, path: &Path) {
@@ -239,8 +297,69 @@ impl BeeModel {
         let stem = |p: &PathBuf| match p.file_stem() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() };
         let n = match (&self.files.path, &self.files.was) { (Some(p), _) if self.files.guarded => format!("{} new.bee", stem(p)), (Some(p), _) => name(p), (None, Some(w)) => name(w), _ => String::new() };
         let recent = self.files.recent.clone();
-        self.files.browser.open(ui, true, &d, &n, &recent);
+        self.files.why = For::Save;
+        self.files.browser.open(ui, Asks::new("Save", true, "Scene", ".bee"), &d, &n, &recent);
         Ok(String::new())
+    }
+    // ---- other programs' files
+    fn trade_folder(&self) -> PathBuf { match &self.files.traded { Some(d) if look(d) == Look::Folder => d.clone(), _ => self.files.folder_of() } }
+    pub fn file_import(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        self.free(ui)?;
+        if let Some(p) = g.text("path") {
+            let p = full(p);
+            return self.start_import(p, g.text("up").unwrap_or("Usual"), g.number("scale").unwrap_or(1.0)).map(|_| String::new());
+        }
+        let [up, scale] = self.files.last_import;
+        let asks = Asks { verb: "Import", saving: false, forms: vec![("OBJ", ".obj"), ("STL", ".stl")], form: 0, backups: false, choices: vec![
+            Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up in the file", forms: &[] },
+            Choice { label: "Scale", values: SCALES, at: scale, about: "One unit here is a metre", forms: &[] },
+        ] };
+        let d = self.trade_folder();
+        self.files.why = For::Import;
+        self.files.browser.open(ui, asks, &d, "", &[]);
+        Ok(String::new())
+    }
+    pub fn file_export(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        self.free(ui)?;
+        if let Some(p) = g.text("path") {
+            let p = full(p);
+            if look(&p) != Look::Nothing && g.flag("replace") != Some(true) { return Err(format!("{} is there already: replace=true writes over it", short(&p))); }
+            return self.start_export(p, g.text("objects") == Some("Selected"), g.text("up").unwrap_or("Usual"), g.number("scale").unwrap_or(1.0)).map(|_| String::new());
+        }
+        let (form, [what, up, scale]) = self.files.last_export;
+        let asks = Asks { verb: "Export", saving: true, forms: vec![("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl")], form, backups: false, choices: vec![
+            Choice { label: "Objects", values: &["All shown", "Selected"], at: what, about: "What goes into the file", forms: &[] },
+            Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up in the file", forms: &[1, 2] },
+            Choice { label: "Scale", values: SCALES, at: scale, about: "One unit here is a metre", forms: &[1, 2] },
+        ] };
+        let ends = asks.forms.get(form).map(|f| f.1).unwrap_or("");
+        let n = match (&self.files.path, &self.files.was) { (Some(p), _) | (None, Some(p)) => match p.file_stem() { Some(s) => format!("{}{}", s.to_string_lossy(), ends), None => String::new() }, _ => String::new() };
+        let d = self.trade_folder();
+        self.files.why = For::Export;
+        self.files.reach = [self.model.reach(false), self.model.reach(true)];
+        self.files.browser.open(ui, asks, &d, &n, &[]);
+        Ok(String::new())
+    }
+    fn start_import(&mut self, path: PathBuf, up: &str, scale: f32) -> Result<(), String> {
+        let form = match Form::of(&name(&path)) { Some(f) if f != Form::Glb => f, _ => return Err("only OBJ and STL files can be imported yet".to_string()) };
+        let how = how(form, false, up, scale)?;
+        let doing = format!("Importing {}", name(&path));
+        self.files.begin(doing, false, Job::start(move || { let r = import(&path, form, &how); Did::Imported(path, r) }));
+        Ok(())
+    }
+    fn start_export(&mut self, path: PathBuf, selected: bool, up: &str, scale: f32) -> Result<(), String> {
+        let form = match Form::of(&name(&path)) { Some(f) => f, None => return Err("its name has to end with .glb, .obj or .stl".to_string()) };
+        let how = how(form, selected, up, scale)?;
+        let snap = self.model.snapshot();
+        let doing = format!("Exporting {}", name(&path));
+        self.files.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.files.stop.clone();
+        self.files.begin(doing, true, Job::start(move || {
+            let stem = match path.file_stem() { Some(s) => s.to_string_lossy().into_owned(), None => String::new() };
+            let r = match snap.export(form, &how, &stem) { Ok(e) => export(&path, &e, &stop).map(|_| (e.objects, e.open, e.crossed)), Err(e) => Err(e) };
+            Did::Exported(path, r)
+        }));
+        Ok(())
     }
     /// `careful`: not if another program wrote the file since we did.
     fn start_save(&mut self, path: PathBuf, careful: bool) {
@@ -268,7 +387,7 @@ impl BeeModel {
         let did = match &self.files.work { Some(j) => j.take(), None => None };
         if let Some(d) = did {
             self.files.work = None;
-            let failed = match &d { Did::Opened(_, Err(_), _) | Did::Saved(_, _, Err(_)) => true, _ => false };
+            let failed = match &d { Did::Opened(_, Err(_), _) | Did::Saved(_, _, Err(_)) | Did::Exported(_, Err(_)) | Did::Imported(_, Err(_)) => true, _ => false };
             self.finished(ui, d);
             let chosen = self.files.chosen;
             self.files.chosen = false;
@@ -343,6 +462,22 @@ impl BeeModel {
                 if let Some(o) = self.files.after.take() { if self.unsaved() && o != "app.quit" { self.ask_first(ui, o); } else { let _ = self.give(ui, &o); } }
             }
             Did::Saved(path, _, Err(e)) => { self.files.after = None; self.tell(Err(format!("{} wasn't saved: {}", name(&path), e))); }
+            Did::Exported(path, Ok((objects, open, crossed))) => {
+                if let Some(d) = path.parent() { self.files.traded = Some(d.to_path_buf()); }
+                let what = format!("Exported {} object{} to {}", objects, if objects == 1 { "" } else { "s" }, name(&path));
+                self.tell(Ok(if open == 0 { what } else { format!("{}. {} of them {} holes, so {} can't be 3D printed as {}", what, open, if open == 1 { "has" } else { "have" }, if open == 1 { "it" } else { "they" }, if open == 1 { "it is" } else { "they are" }) }));
+                if crossed > 0 { if let Some(Ok(s)) = self.files.ended.take() { self.tell(Ok(format!("{}. {}, and may look wrong", s, if crossed == 1 { "1 face crosses itself".to_string() } else { format!("{} faces cross themselves", crossed) }))); } }
+                // It was for a question about unsaved work only if it saved.
+                if let Some(o) = self.files.after.take() { let _ = self.give(ui, &o); }
+            }
+            Did::Exported(path, Err(e)) => { self.files.after = None; self.tell(Err(format!("{} wasn't exported: {}", name(&path), e))); }
+            Did::Imported(path, Ok(c)) => {
+                if let Some(d) = path.parent() { self.files.traded = Some(d.to_path_buf()); }
+                let lost = c.lost.join(", ");
+                let r = self.model.bring(c, &name(&path));
+                self.tell(match r { Ok(s) if !lost.is_empty() => Ok(format!("{}, without its {}", s, lost)), r => r });
+            }
+            Did::Imported(path, Err(e)) => self.tell(Err(format!("{} can't be imported: {}", name(&path), e))),
             Did::Changed(path) => { self.tell(Err(format!("{} wasn't saved: another program has changed or moved it", name(&path)))); self.files.asks_changed = false; ui.open_dialog("changed", 420.0); }
         }
     }
@@ -353,12 +488,33 @@ impl BeeModel {
     // ---- questions
     /// The page for choosing a file, in place of the editors.
     pub fn browse(&mut self, ui: &mut Ui, r: Rect) {
-        let saves = self.files.browser.saves();
+        if self.files.why == For::Export {
+            let a = self.files.browser.asks();
+            let at = |i: usize| a.choices.get(i).map(|c| c.at).unwrap_or(0);
+            let k = if a.form == 0 { 1.0 } else { match at(2) { 1 => 1000.0, 2 => 0.001, _ => 1.0f32 } };
+            // A printer's program takes the numbers in an STL for millimetres.
+            let unit = if a.form == 2 { " mm in a slicer" } else if k == 1000.0 { " mm" } else { " m" };
+            let short = |v: f32| { let t = format!("{:.*}", if v >= 100.0 { 0 } else if v >= 1.0 { 2 } else { 4 }, v); if t.contains(".") { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t } };
+            let note = match self.files.reach[at(0).min(1)] { Some(v) => format!("Size: {} × {} × {}{}", short(v.x * k), short(v.y * k), short(v.z * k), unit), None => "Nothing to export".to_string() };
+            self.files.browser.note = note;
+        }
         match self.files.browser.show(ui, r) {
             Picked::No => {}
             // What waited for a save doesn't happen.
             Picked::Left => self.files.after = None,
-            Picked::Yes(p) | Picked::Over(p) => { self.files.chosen = true; if saves { self.start_save(p, false); } else { self.start_open(&p); } }
+            Picked::Yes(p) | Picked::Over(p) => {
+                self.files.chosen = true;
+                let (form, at): (usize, Vec<usize>) = (self.files.browser.asks().form, self.files.browser.asks().choices.iter().map(|c| c.at).collect());
+                let scale = |i: Option<&usize>| match i { Some(1) => 1000.0, Some(2) => 0.001, _ => 1.0 };
+                let up = |i: Option<&usize>| match i { Some(i) => UPS.get(*i).map(|u| *u).unwrap_or("Usual"), None => "Usual" };
+                let r = match self.files.why {
+                    For::Open => { self.start_open(&p); Ok(()) }
+                    For::Save => { self.start_save(p, false); Ok(()) }
+                    For::Export => { if at.len() == 3 { self.files.last_export = (form, [at[0], at[1], at[2]]); } self.start_export(p, at.first() == Some(&1), up(at.get(1)), scale(at.get(2))) }
+                    For::Import => { if at.len() == 2 { self.files.last_import = [at[0], at[1]]; } self.start_import(p, up(at.first()), scale(at.get(1))) }
+                };
+                if let Err(e) = r { self.files.chosen = false; self.files.browser.again(ui, &e); }
+            }
         }
     }
     pub fn file_popups(&mut self, ui: &mut Ui) {

@@ -1,0 +1,272 @@
+//! The document in the files of other programs: GLB, OBJ and STL out, OBJ and STL in.
+//! BeeModel's Z is up and a unit is a metre. In GLB, and mostly in OBJ, Y is up.
+use crate::document::Snapshot;
+use crate::model::Model;
+use bee_exchange::{read_obj, read_stl, Found};
+use bee_scene::{Mat4, Mesh, MeshId, Names, Object, ObjectId, Vec3, LIMIT};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Form { Glb, Obj, Stl }
+impl Form {
+    pub fn of(name: &str) -> Option<Form> { let n = name.to_lowercase(); if n.ends_with(".glb") { Some(Form::Glb) } else if n.ends_with(".obj") { Some(Form::Obj) } else if n.ends_with(".stl") { Some(Form::Stl) } else { None } }
+}
+
+/// `y_up`: which axis is up in the file. A GLB's is always Y, and its unit a metre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct How { pub selected: bool, pub y_up: bool, pub scale: f32 }
+
+pub struct Exported {
+    pub data: Vec<u8>,
+    /// The colours for an OBJ, in a file beside it.
+    pub colors: Option<Vec<u8>>,
+    pub objects: usize,
+    /// Meshes with holes, which a 3D printer can't make sense of. Only for STL.
+    pub open: usize,
+    /// Faces that cross themselves, which can't be cut in triangles rightly.
+    pub crossed: usize,
+}
+
+fn to_y(v: Vec3) -> Vec3 { Vec3::new(v.x, v.z, -v.y) }
+fn from_y(v: Vec3) -> Vec3 { Vec3::new(v.x, -v.z, v.y) }
+/// Colours are kept as the screen shows them; other programs calculate with light.
+fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
+fn shown(c: f32) -> f32 { (if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }).max(0.0).min(1.0) }
+/// It turns the inside out.
+fn mirrors(m: &Mat4) -> bool { let c = |i: usize| Vec3::new(m.m[i], m.m[i + 1], m.m[i + 2]); c(0).cross(c(4)).dot(c(8)) < 0.0 }
+
+impl Snapshot {
+    /// `name`: of the file, without its ending; an OBJ says there where its colours are.
+    pub fn export(&self, form: Form, how: &How, name: &str) -> Result<Exported, String> {
+        let s = &self.scene;
+        let ids: Vec<ObjectId> = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.visible && s.mesh(o).count() > 0 && (!how.selected || s.is_selected(**i)), None => false }).map(|i| *i).collect();
+        if ids.is_empty() { return Err(if how.selected { "nothing with a shape is selected".to_string() } else { "there is nothing to export".to_string() }); }
+        let mut open = 0;
+        let mut crossed = 0;
+        if form != Form::Obj {
+            let mut seen: HashMap<MeshId, usize> = HashMap::new();
+            let mut cut = Vec::new();
+            for id in ids.iter() { if let Some(o) = s.get(*id) { crossed += *seen.entry(o.mesh()).or_insert_with(|| { let m = s.mesh(o); (0..m.count()).filter(|f| m.face(*f).len() > 4 && !m.cut(*f, &mut cut)).count() }); } }
+        }
+        let (data, colors) = match form {
+            Form::Glb => (self.glb(&ids)?, None),
+            Form::Obj => { let (d, c) = self.obj(&ids, how, name); (d, Some(c)) }
+            Form::Stl => {
+                let mut closed: HashMap<MeshId, bool> = HashMap::new();
+                for id in ids.iter() { if let Some(o) = s.get(*id) { if !*closed.entry(o.mesh()).or_insert_with(|| s.mesh(o).is_closed()) { open += 1; } } }
+                (self.stl(&ids, how)?, None)
+            }
+        };
+        Ok(Exported { data, colors, objects: ids.len(), open, crossed })
+    }
+    /// Where its points are in the file, and whether its faces run the other way there.
+    fn placed(&self, o: &Object, how: &How) -> (Vec<Vec3>, bool) {
+        let m = o.matrix();
+        let points = self.scene.mesh(o).points().iter().map(|p| { let v = m.point(*p).times(how.scale); if how.y_up { to_y(v) } else { v } }).collect();
+        (points, mirrors(&m))
+    }
+    fn stl(&self, ids: &[ObjectId], how: &How) -> Result<Vec<u8>, String> {
+        let mut out: Vec<u8> = vec![0; 84];
+        let title = b"BeeModel";
+        out[..title.len()].copy_from_slice(title);
+        let (mut n, mut cut) = (0u64, Vec::new());
+        for id in ids.iter() {
+            let o = match self.scene.get(*id) { Some(o) => o, None => continue };
+            let (points, turned) = self.placed(o, how);
+            let mesh = self.scene.mesh(o);
+            for f in 0..mesh.count() {
+                let c = mesh.face(f);
+                mesh.cut(f, &mut cut);
+                for t in cut.iter() {
+                    let at = |i: usize| points[c[t[i] as usize] as usize];
+                    let (a, b, c) = if turned { (at(0), at(2), at(1)) } else { (at(0), at(1), at(2)) };
+                    for v in [b.minus(a).cross(c.minus(a)).unit(), a, b, c].iter() { for x in [v.x, v.y, v.z].iter() { out.extend_from_slice(&x.to_le_bytes()); } }
+                    out.push(0); out.push(0);
+                    n += 1;
+                }
+            }
+        }
+        if n > u32::MAX as u64 { return Err("an STL file can't hold that many faces".to_string()); }
+        out[80..84].copy_from_slice(&(n as u32).to_le_bytes());
+        Ok(out)
+    }
+    fn obj(&self, ids: &[ObjectId], how: &How, name: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut out = format!("# BeeModel\nmtllib {}.mtl\n", name);
+        let mut paints = String::from("# BeeModel\n");
+        let mut known: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut first = 1u64;
+        for id in ids.iter() {
+            let o = match self.scene.get(*id) { Some(o) => o, None => continue };
+            let (points, turned) = self.placed(o, how);
+            out.push_str(&format!("o {}\n", one_line(&o.name)));
+            for p in points.iter() { out.push_str(&format!("v {} {} {}\n", p.x + 0.0, p.y + 0.0, p.z + 0.0)); }
+            let n = known.len() + 1;
+            let [r, g, b] = o.color;
+            let m = *known.entry([r.to_bits(), g.to_bits(), b.to_bits()]).or_insert_with(|| { paints.push_str(&format!("newmtl Color {}\nKd {} {} {}\n", n, light(r), light(g), light(b))); n });
+            out.push_str(&format!("usemtl Color {}\ns {}\n", m, if o.smooth { "1" } else { "off" }));
+            let mesh = self.scene.mesh(o);
+            for f in 0..mesh.count() {
+                out.push('f');
+                let c = mesh.face(f);
+                for i in 0..c.len() { let v = if turned { c[c.len() - 1 - i] } else { c[i] }; out.push(' '); out.push_str(&(first + v as u64).to_string()); }
+                out.push('\n');
+            }
+            first += points.len() as u64;
+        }
+        (out.into_bytes(), paints.into_bytes())
+    }
+    fn glb(&self, ids: &[ObjectId]) -> Result<Vec<u8>, String> {
+        let mut g = Glb { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
+        let (mut meshes, mut nodes, mut paints) = (Vec::new(), Vec::new(), Vec::new());
+        // Objects that share a mesh share it in the file, also if their colours differ.
+        let mut shapes: HashMap<(MeshId, bool), (usize, usize, usize)> = HashMap::new();
+        let mut colors: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut made: HashMap<(MeshId, bool, usize), usize> = HashMap::new();
+        for id in ids.iter() {
+            let o = match self.scene.get(*id) { Some(o) => o, None => continue };
+            let [r, gr, b] = o.color;
+            let next = colors.len();
+            let paint = *colors.entry([r.to_bits(), gr.to_bits(), b.to_bits()]).or_insert_with(|| {
+                paints.push(format!("{{\"name\":\"Color {}\",\"doubleSided\":true,\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},1],\"metallicFactor\":0,\"roughnessFactor\":0.5}}}}", next + 1, light(r), light(gr), light(b)));
+                next
+            });
+            let shape = *shapes.entry((o.mesh(), o.smooth)).or_insert_with(|| g.shape(self.scene.mesh(o), o.smooth));
+            let next = meshes.len();
+            let mesh = *made.entry((o.mesh(), o.smooth, paint)).or_insert_with(|| {
+                meshes.push(format!("{{\"name\":{},\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":{}}}]}}", quoted(&o.name), shape.0, shape.1, shape.2, paint));
+                next
+            });
+            let (at, q) = (to_y(o.at), quaternion(o.turn));
+            nodes.push(format!("{{\"name\":{},\"mesh\":{},\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]}}", quoted(&o.name), mesh, at.x, at.y, at.z, q[0], q[2], -q[1], q[3], o.scale.x, o.scale.z, o.scale.y));
+        }
+        let all: Vec<String> = (0..nodes.len()).map(|i| i.to_string()).collect();
+        let mut json = format!("{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"BeeModel\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]}}",
+            all.join(","), nodes.join(","), meshes.join(","), paints.join(","), g.accessors.join(","), g.views.join(","), g.bin.len()).into_bytes();
+        while json.len() % 4 != 0 { json.push(b' '); }
+        let size = 12 + 8 + json.len() as u64 + 8 + g.bin.len() as u64;
+        if size > u32::MAX as u64 { return Err("a GLB file can't be larger than 4 GB: export a part of the scene".to_string()); }
+        let mut out: Vec<u8> = Vec::with_capacity(size as usize);
+        for v in [0x4654_6c67u32, 2, size as u32, json.len() as u32, 0x4e4f_534a].iter() { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&json);
+        for v in [g.bin.len() as u32, 0x004e_4942].iter() { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&g.bin);
+        Ok(out)
+    }
+}
+
+/// The part of a GLB that isn't text, and what tells where everything is in it.
+struct Glb { bin: Vec<u8>, views: Vec<String>, accessors: Vec<String> }
+impl Glb {
+    fn view(&mut self, from: usize, target: u32) -> usize { self.views.push(format!("{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":{}}}", from, self.bin.len() - from, target)); self.views.len() - 1 }
+    fn vectors(&mut self, all: &[Vec3], bounds: bool) -> usize {
+        let from = self.bin.len();
+        let (mut low, mut high) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY), Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+        for v in all.iter() {
+            low = Vec3::new(low.x.min(v.x), low.y.min(v.y), low.z.min(v.z));
+            high = Vec3::new(high.x.max(v.x), high.y.max(v.y), high.z.max(v.z));
+            for x in [v.x, v.y, v.z].iter() { self.bin.extend_from_slice(&x.to_le_bytes()); }
+        }
+        let v = self.view(from, 34962);
+        let more = if bounds { let e = |v: f32| v as f64; format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", e(low.x), e(low.y), e(low.z), e(high.x), e(high.y), e(high.z)) } else { String::new() };
+        self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"{}}}", v, all.len(), more));
+        self.accessors.len() - 1
+    }
+    /// Its places, normals and triangles.
+    fn shape(&mut self, m: &Mesh, smooth: bool) -> (usize, usize, usize) {
+        let mut sums = vec![Vec3::zero(); if smooth { m.points().len() } else { 0 }];
+        let (mut points, mut normals): (Vec<Vec3>, Vec<Vec3>) = (Vec::new(), Vec::new());
+        for f in 0..m.count() {
+            let n = m.normal(f);
+            for c in m.face(f).iter() { if smooth { sums[*c as usize] = sums[*c as usize].plus(n); } else { points.push(to_y(m.points()[*c as usize])); normals.push(to_y(n)); } }
+        }
+        if smooth { for (p, n) in m.points().iter().zip(sums.iter()) { points.push(to_y(*p)); normals.push(to_y(n.unit())); } }
+        // One that has none must still be one long.
+        for n in normals.iter_mut() { if n.length() < 0.5 { *n = Vec3::new(0.0, 1.0, 0.0); } }
+        let (p, n) = (self.vectors(&points, true), self.vectors(&normals, false));
+        let from = self.bin.len();
+        let (_, triangles) = m.triangles(smooth);
+        for i in triangles.iter() { self.bin.extend_from_slice(&i.to_le_bytes()); }
+        let v = self.view(from, 34963);
+        self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}", v, triangles.len()));
+        (p, n, self.accessors.len() - 1)
+    }
+}
+/// Of a turn about X, then Y, then Z: x, y, z and w.
+fn quaternion(turn: Vec3) -> [f64; 4] {
+    let half = |d: f32| (d as f64 * 0.5).to_radians().sin_cos();
+    let ((sx, cx), (sy, cy), (sz, cz)) = (half(turn.x), half(turn.y), half(turn.z));
+    [sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz]
+}
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() { match c { '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), c if c < ' ' => out.push(' '), c => out.push(c) } }
+    out.push('"');
+    out
+}
+/// A line of an OBJ that ends with \ goes on in the next.
+fn one_line(s: &str) -> String { let t: String = s.chars().map(|c| if c < ' ' { ' ' } else { c }).collect(); t.trim_end_matches('\\').to_string() }
+
+/// Objects from another program's file, ready to be added.
+struct Comes { name: String, at: Vec3, smooth: bool, color: Option<[f32; 3]>, mesh: Mesh }
+pub struct Incoming { parts: Vec<Comes>, pub lost: Vec<&'static str> }
+impl Incoming {
+    /// `called`: for objects without a name. `beside`: gives the file of that name in the same folder.
+    pub fn read<F: Fn(&str) -> Option<Vec<u8>>>(form: Form, data: &[u8], how: &How, called: &str, beside: F) -> Result<Incoming, String> {
+        let found = match form { Form::Obj => read_obj(data, called), Form::Stl => read_stl(data, called), Form::Glb => Err("GLB files can't be read yet") };
+        let Found { parts, libraries, mut lost } = match found { Ok(f) => f, Err(e) => return Err(e.to_string()) };
+        let mut colors: HashMap<String, [f32; 3]> = HashMap::new();
+        // Several may be on one line, and some programs leave the line out if it has the file's own name.
+        let mut files = Vec::new();
+        for l in libraries.iter() { match beside(l) { Some(d) => files.push(d), None => for w in l.split_whitespace() { if let Some(d) = beside(w) { files.push(d); } } } }
+        if files.is_empty() && form == Form::Obj { if let Some(d) = beside(&format!("{}.mtl", called)) { files.push(d); } }
+        for d in files.iter() { let (all, pictures) = bee_exchange::colors(d); if pictures && !lost.contains(&"textures") { lost.push("textures"); } for (n, c) in all.into_iter() { colors.insert(n, c); } }
+        if parts.iter().any(|p| !p.material.is_empty() && !colors.contains_key(&p.material)) { lost.push(if files.is_empty() { "colours (their file isn't there)" } else { "colours that their file doesn't have" }); }
+        let mut out = Vec::new();
+        for p in parts.into_iter() {
+            let mut points: Vec<Vec3> = p.points.iter().map(|v| { let v = Vec3::new(v[0], v[1], v[2]).times(how.scale); if how.y_up { from_y(v) } else { v } }).collect();
+            if points.iter().any(|v| !(v.x.abs() <= LIMIT && v.y.abs() <= LIMIT && v.z.abs() <= LIMIT)) { return Err("it reaches farther than a million metres: import it smaller".to_string()); }
+            // Its place is its middle, or it would turn about a point that may be far away.
+            let (mut low, mut high) = (points[0], points[0]);
+            for v in points.iter() { low = Vec3::new(low.x.min(v.x), low.y.min(v.y), low.z.min(v.z)); high = Vec3::new(high.x.max(v.x), high.y.max(v.y), high.z.max(v.z)); }
+            let middle = low.plus(high).times(0.5);
+            for v in points.iter_mut() { *v = v.minus(middle); }
+            let mesh = match Mesh::from_parts(points, p.starts, p.corners) { Some(m) => m, None => return Err("it is damaged".to_string()) };
+            let color = match colors.get(&p.material) { Some(c) => Some([shown(c[0]), shown(c[1]), shown(c[2])]), None => None };
+            out.push(Comes { name: if p.name.is_empty() { called.to_string() } else { p.name }, at: middle, smooth: p.smooth, color, mesh });
+        }
+        Ok(Incoming { parts: out, lost })
+    }
+}
+impl Model {
+    /// How large what would be exported is, along X, Y and Z.
+    pub fn reach(&self, selected: bool) -> Option<Vec3> {
+        let s = self.scene();
+        let mut box_: Option<(Vec3, Vec3)> = None;
+        for id in s.ids().iter() {
+            let o = match s.get(*id) { Some(o) if o.visible && (!selected || s.is_selected(*id)) => o, _ => continue };
+            let m = o.matrix();
+            for p in s.mesh(o).points().iter() {
+                let v = m.point(*p);
+                box_ = Some(match box_ { None => (v, v), Some((a, b)) => (Vec3::new(a.x.min(v.x), a.y.min(v.y), a.z.min(v.z)), Vec3::new(b.x.max(v.x), b.y.max(v.y), b.z.max(v.z))) });
+            }
+        }
+        box_.map(|(a, b)| b.minus(a))
+    }
+    /// Adds them, selected, as one step to undo.
+    pub fn bring(&mut self, from: Incoming, what: &str) -> Result<String, String> {
+        self.edit(&format!("Import {}", what), |d, _| {
+            let mut names = Names::of(&d.scene);
+            let mut new = Vec::new();
+            for c in from.parts.into_iter() {
+                let mut o = Object::new(&names.take(&c.name), d.scene.add_mesh(c.mesh));
+                o.at = c.at;
+                o.smooth = c.smooth;
+                if let Some(c) = c.color { o.color = c; }
+                new.push(d.scene.add(o));
+            }
+            d.scene.select_only(&new);
+            d.scene.set_active(new.last().map(|i| *i));
+            Ok(format!("Imported {} object{} from {}", new.len(), if new.len() == 1 { "" } else { "s" }, what))
+        })
+    }
+}
