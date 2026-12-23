@@ -21,6 +21,10 @@ if [[ ! -x third_party/rattle/rattle/build/rattle ]]; then
 fi
 bazel_in() { (cd "$1" && shift && bazel "$@" --noshow_progress --show_result=0 --ui_event_filters=-info,-warning); }
 what="${1:-app}"; shift || true
+# BeeModel shows it beside its version, with a + if something was changed since.
+BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+[[ -z "$(git status --porcelain -- BeeUi BeeModel 2>/dev/null)" ]] || BEEMODEL_COMMIT+="+"
+export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;

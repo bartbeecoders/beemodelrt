@@ -146,15 +146,15 @@ fn clicks_and_boxes() {
     m.eye.camera.distance = 30.0;
     let p = m.eye.camera.pixel(Vec3::new(0.0, 0.0, 1.0), 800.0, 600.0).unwrap();
     m.pointer = p;
-    m.click(false);
+    m.click(false, false);
     assert!(m.doc.scene.selected() == vec![m.doc.scene.ids()[0]]);
     m.pointer = m.eye.camera.pixel(Vec3::new(6.0, 0.0, 1.0), 800.0, 600.0).unwrap();
-    m.click(true);
+    m.click(true, false);
     assert_eq!(m.doc.scene.selected().len(), 2);
-    m.click(true);
+    m.click(true, false);
     assert_eq!(m.doc.scene.selected().len(), 1);
     m.pointer = (1.0, 1.0);
-    m.click(false);
+    m.click(false, false);
     assert!(m.doc.scene.selected().is_empty());
     m.pointer = (799.0, 599.0);
     m.box_select((0.0, 0.0), 0);
@@ -219,7 +219,7 @@ fn a_random_session_can_be_undone() {
             5 | 6 => { let k = ["X", "Y", "Z", "shift+X", "1", "5", ".", "-", "Tab", "Backspace", "G", "R", "S", "Escape"][any(14) as usize]; m.transform_key(k, 0, true); }
             7 => m.transform_key("Enter", 0, true),
             8 => { m.moved(any(800) as f32, any(600) as f32); if any(2) == 0 { m.settle(); } }
-            9 => { m.moved(any(800) as f32, any(600) as f32); m.click(any(2) == 0); }
+            9 => { m.moved(any(800) as f32, any(600) as f32); m.click(any(2) == 0, any(3) == 0); }
             10 => m.box_select((any(800) as f32, any(600) as f32), any(3) as i32),
             _ => if let Some(id) = m.doc.scene.active() { let mut o = m.doc.scene.get(id).unwrap().clone(); o.at.z += 1.0; m.tweak(id, &o, "Location Z"); m.tweak(id, &o, "Location Z"); if any(2) == 0 { m.end_tweak(); } },
         }
@@ -324,7 +324,7 @@ fn a_list_selects_from_here_to_there() {
     let mut m = model();
     for _ in 0..4 { m.run_text("object.add").unwrap(); }
     let ids: Vec<bee_scene::ObjectId> = m.scene().ids().iter().map(|i| *i).collect();
-    m.set_visible(ids[2], false);
+    m.set_visible(&[ids[2]], false);
     m.choose(ids[1], false);
     m.choose_to(ids[3], &ids);
     assert!(m.scene().selected() == vec![ids[1], ids[3]] && m.scene().active() == Some(ids[1]));
@@ -561,4 +561,181 @@ fn many_are_set_at_once() {
     assert!(m.run_text("object.set size=1,1,1 scale=1,1,1").is_err());
     m.order("select.none");
     assert!(m.run_text("object.set color=0,1,0").is_err());
+}
+
+fn by_name(m: &Model, n: &str) -> bee_scene::ObjectId { crate::named_all(m.scene(), &[n.to_string()]).unwrap()[0] }
+#[test]
+fn a_group_is_one_thing() {
+    let mut m = Model::new();
+    m.order("edit.undo"); m.order("select.all"); m.order("object.delete");
+    m.run_text("object.add name=Seat group=Chair at=0,0,1").unwrap();
+    m.run_text("object.add name=Back group=Chair at=0,1,2").unwrap();
+    m.run_text("object.add name=Lamp at=9,0,0").unwrap();
+    assert!(m.run_text("object.add name=x group=Lamp").is_err());
+    // An object doesn't get a group's name.
+    assert_eq!(m.run_text("object.add name=Chair at=20,0,0").unwrap(), "Chair.001");
+    m.order("select.group name=Chair");
+    assert_eq!(m.scene().selected().len(), 2);
+    m.order("object.duplicate by=3,0,0");
+    assert_eq!((m.scene().members("Chair").len(), m.scene().members("Chair.002").len()), (2, 2));
+    // A copy of a part stays with it.
+    m.order("select.object name=Seat"); m.order("object.duplicate");
+    assert_eq!(m.scene().members("Chair").len(), 3);
+    m.order("edit.undo");
+    // By a click on one of them, and a part alone.
+    m.order("select.none");
+    let (seat, all) = (by_name(&m, "Seat"), m.scene().members("Chair"));
+    m.choose_all(seat, &all, false);
+    assert!(m.scene().selected().len() == 2 && m.scene().active() == Some(seat));
+    m.choose_all(seat, &all, true);
+    assert!(m.scene().selected().is_empty());
+    m.rename_group("Chair", "Stool");
+    assert_eq!((m.scene().members("Stool").len(), m.scene().members("Chair").len()), (2, 0));
+    m.rename_group("Stool", "Lamp");
+    assert!(m.said.1 && m.scene().members("Stool").len() == 2);
+    let n = m.scene().ids().len();
+    let o = crate::Opened::read(&m.snapshot().write("")).unwrap();
+    assert!(o.lost.is_empty() && !o.old);
+    m.open(o);
+    assert_eq!((m.scene().ids().len(), m.scene().members("Stool").len(), m.scene().members("Chair.002").len()), (n, 2, 2));
+    let glb = m.snapshot().export(Form::Glb, &How { selected: false, y_up: true, scale: 1.0 }, "x").unwrap().data;
+    assert!(String::from_utf8_lossy(&glb).contains("{\"name\":\"Stool\",\"children\":[0,1]}"));
+    m.order("select.group name=Stool"); m.order("object.ungroup");
+    assert!(m.scene().members("Stool").is_empty() && m.run_text("object.ungroup").is_err() && m.run_text("select.group name=Stool").is_err());
+}
+#[test]
+fn what_isnt_the_ais_is_only_proposed() {
+    use crate::Verdict;
+    let mut m = Model::new();
+    let cube = by_name(&m, "Cube");
+    let n = m.history().done().len();
+    // Its own at once.
+    assert!(!m.agent("Lamp", &[order(&[], "object.add name=Lamp")]).unwrap().proposed);
+    assert!(!m.agent("Lamp", &[order(&["Lamp"], "object.move by=0,0,1")]).unwrap().proposed);
+    // The user's, with all else in that call, not.
+    let d = m.agent("Red", &[order(&["Cube"], "object.set color=1,0,0"), order(&["Lamp"], "object.delete"), order(&[], "object.add name=New")]).unwrap();
+    assert_eq!((d.proposed, d.changed.len(), d.removed.len(), d.added.len()), (true, 1, 1, 1));
+    assert!(m.scene().get(cube).unwrap().color[1] > 0.5 && m.scene().ids().len() == 2 && m.history().done().len() == n + 1);
+    { let p = m.proposal().unwrap(); assert!(p.scene.get(cube).unwrap().color == [1.0, 0.0, 0.0] && p.scene.selected().len() == 2 && p.scene.version() != m.scene().version()); }
+    assert!(m.agent("Other", &[order(&[], "object.add")]).is_err());
+    // More under that name goes with it; one that fails leaves it as it was.
+    assert!(m.agent("Red", &[order(&["New"], "object.move by=0,0,5")]).unwrap().proposed);
+    assert!(m.agent("Red", &[order(&["Nobody"], "object.delete")]).unwrap_err().starts_with("Command 1,"));
+    m.accept().unwrap();
+    assert!(m.scene().get(cube).unwrap().color == [1.0, 0.0, 0.0] && m.scene().get(by_name(&m, "New")).unwrap().at.z > 4.0 && m.scene().active() == Some(cube));
+    assert_eq!((m.history().done().len(), m.verdict().unwrap().1, m.verdict()), (n + 2, Verdict::Accepted, None));
+    // It stays the user's; and what the user changed is so from then on.
+    assert!(m.agent("a", &[order(&["Cube"], "object.move by=1,0,0")]).unwrap().proposed);
+    m.reject().unwrap();
+    assert_eq!(m.verdict().unwrap().1, Verdict::Rejected);
+    assert!(!m.agent("b", &[order(&["New"], "object.move by=1,0,0")]).unwrap().proposed);
+    m.order("select.object name=New"); m.order("object.move by=1,0,0");
+    assert!(m.agent("b", &[order(&["New"], "object.move by=1,0,0")]).unwrap().proposed);
+    assert!(m.agent_undo().unwrap().contains("proposal"));
+    assert!(m.proposal().is_none() && m.verdict().is_none());
+}
+#[test]
+fn a_proposal_follows_what_the_user_does() {
+    use crate::Verdict;
+    let mut m = Model::new();
+    m.run_text("object.add name=B at=5,0,0").unwrap();
+    m.order("select.object name=Cube");
+    // About what was selected then, whatever is selected later.
+    m.agent("x", &[order(&[], "object.set color=1,0,0")]).unwrap();
+    m.order("select.object name=B");
+    let first = m.proposal().unwrap().number;
+    m.refresh_proposal();
+    assert_eq!(m.proposal().unwrap().number, first);
+    m.order("object.move by=0,0,1");
+    m.refresh_proposal();
+    assert!(m.proposal().unwrap().number > first);
+    let b = by_name(&m, "B");
+    assert!(m.proposal().unwrap().scene.get(b).unwrap().at.z == 1.0);
+    m.accept().unwrap();
+    assert!(m.scene().get(b).unwrap().color[1] > 0.5 && m.scene().get(by_name(&m, "Cube")).unwrap().color[1] == 0.0 && m.scene().active() == Some(b));
+    m.order("edit.undo");
+    assert!(m.scene().get(by_name(&m, "Cube")).unwrap().color[1] > 0.5);
+    m.verdict();
+    m.agent("y", &[order(&["B"], "object.delete")]).unwrap();
+    m.order("object.delete");
+    m.refresh_proposal();
+    assert!(m.proposal().is_none());
+    match m.verdict() { Some((_, Verdict::Fell(_))) => {} v => panic!("{:?}", v) }
+    m.agent("y", &[order(&["Cube"], "object.delete")]).unwrap();
+    m.start_anew();
+    assert!(m.proposal().is_none() && m.agent("y", &[order(&["Cube"], "object.delete")]).unwrap().proposed);
+}
+#[test]
+fn an_undone_step_leaves_the_ai_its_own() {
+    let mut m = Model::new();
+    m.agent("a", &[order(&[], "object.add name=A")]).unwrap();
+    m.agent("b", &[order(&["A"], "object.move by=0,0,1")]).unwrap();
+    m.agent_undo().unwrap();
+    assert!(!m.agent("c", &[order(&["A"], "object.move by=0,0,2")]).unwrap().proposed);
+}
+#[test]
+fn facts_say_what_touches() {
+    let mut m = Model::new();
+    m.order("object.delete");
+    let d = m.agent("t", &[order(&[], "object.add name=Top at=0,0,0.75 size=1,1,0.1"), order(&[], "object.add name=Leg at=0,0,0.35 size=0.1,0.1,0.7"), order(&[], "object.add name=Short at=0.4,0,0.34 size=0.1,0.1,0.7"), order(&[], "object.add name=Sheet kind=Plane at=9,0,0")]).unwrap();
+    let f = crate::facts(m.scene(), &d.added);
+    assert_eq!((f[0].touches.join(","), f[1].touches.join(",")), ("Leg".to_string(), "Top".to_string()));
+    assert!(f[2].touches.is_empty() && f[2].gaps.len() == 1 && (f[2].gaps[0].1 - 0.01).abs() < 1.0e-4, "{:?}", f[2]);
+    assert!((f[0].volume.unwrap() - 0.1).abs() < 1.0e-5 && f[0].closed && !f[3].closed && f[3].volume.is_none() && !f[3].unsure);
+}
+#[test]
+fn many_names_stay_different() {
+    let mut m = Model::new();
+    let mut all = Vec::new();
+    for i in 0..40 { all.push(order(&[], if i % 3 == 0 { "object.add name=Cube" } else { "object.add name=Leg group=Chair" })); if i == 20 { all.push(order(&[], "object.set rename=Leg.030")); all.push(order(&[], "object.duplicate")); } }
+    m.agent("x", &all).unwrap();
+    let mut names: Vec<String> = m.scene().ids().iter().map(|i| m.scene().get(*i).unwrap().name.clone()).collect();
+    names.sort(); let n = names.len(); names.dedup();
+    assert_eq!((names.len(), n), (42, 42));
+}
+#[test]
+fn an_ai_asks_before_it_joins_the_users_group() {
+    let mut m = Model::new();
+    m.order("object.group name=House");
+    assert!(m.agent("a", &[order(&[], "object.add name=Door group=House")]).unwrap().proposed);
+    m.accept().unwrap();
+    // The user accepted it, so the AI doesn't take it back.
+    assert!(m.agent_undo().is_err() && m.scene().members("House").len() == 2);
+    assert!(!m.agent("b", &[order(&["House"], "object.duplicate by=9,0,0")]).unwrap().proposed);
+    assert!(m.agent("b", &[order(&["Cube"], "object.duplicate")]).unwrap().proposed);
+    m.agent_leaves();
+    assert!(m.proposal().is_none() && m.agent("c", &[order(&["House.001"], "object.delete")]).unwrap().proposed);
+    m.agent_looks();
+    assert!(m.proposal().is_none() && m.verdict().is_some());
+}
+#[test]
+fn a_group_is_copied_without_what_is_hidden() {
+    let mut m = Model::new();
+    m.order("object.duplicate by=3,0,0"); m.order("select.all"); m.order("object.group name=G");
+    m.order("select.object name=Cube.001"); m.order("object.hide"); m.order("select.group name=G"); m.order("object.duplicate");
+    assert_eq!((m.scene().members("G").len(), m.scene().members("G.001").len()), (2, 1));
+}
+#[test]
+fn many_round_things_are_told_of() {
+    let mut m = Model::new();
+    let all: Vec<bee_commands::Order> = (0..40).map(|i| order(&[], &format!("object.add kind=Torus name=T{} at={},{},50", i, (i % 10) as f32 * 1.9, (i / 10) as f32 * 1.9))).collect();
+    let d = m.agent("t", &all).unwrap();
+    let f = crate::facts(m.scene(), &d.added);
+    assert!(f.iter().all(|f| !f.unsure && f.touches.len() >= 2), "{}", f.iter().filter(|f| f.unsure).count());
+    for a in f.iter() { let n = m.scene().get(a.id).unwrap().name.clone(); for t in a.touches.iter() { let b = by_name(&m, t); assert!(f.iter().find(|f| f.id == b).unwrap().touches.contains(&n)); } }
+}
+#[test]
+fn what_the_user_undid_isnt_in_the_ais_way() {
+    let mut m = Model::new();
+    m.agent("a", &[order(&[], "object.add name=A")]).unwrap();
+    m.agent("b", &[order(&[], "object.add name=B")]).unwrap();
+    m.order("edit.undo");
+    m.agent_undo().unwrap();
+    assert_eq!(m.scene().ids().len(), 1);
+    m.agent("a   \u{2003} x", &[order(&[], "object.add name=A group=G"), order(&[], "object.add name=C group=H")]).unwrap();
+    assert_eq!(m.history().done().last().unwrap().name.as_str(), "AI: a x");
+    m.rename_group("G", "H");
+    assert!(m.said.1 && m.scene().members("G").len() == 1);
+    m.rename_group("G", " ");
+    assert!(m.said.1 && m.scene().members("G").len() == 1);
 }

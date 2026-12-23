@@ -15,8 +15,12 @@ pub struct Doc {
     pub scene: Scene,
     /// What objects start from. Their points and faces are shared until they are changed.
     primitives: Vec<(String, Mesh)>,
+    /// The names in use, while many commands follow each other: finding them out for each takes long.
+    pub(crate) names: Option<Names>,
+    pub(crate) in_a_row: bool,
 }
 impl Doc {
+    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), names: None, in_a_row: false } }
     pub fn primitive(&mut self, kind: &str) -> MeshId {
         for p in self.primitives.iter() { if p.0.as_str() == kind { return self.scene.add_mesh(p.1.clone()); } }
         let id = self.scene.add_mesh(match kind { "Sphere" => Mesh::uv_sphere(1.0, 64, 32), "Torus" => Mesh::torus(1.0, 0.3, 96, 32), "Cylinder" => Mesh::cylinder(64, 1.0), "Cone" => Mesh::cylinder(64, 0.0), "Plane" => Mesh::plane(2.0), _ => Mesh::cube(2.0) });
@@ -29,9 +33,19 @@ impl Doc {
         let mut names = Names::of(&self.scene);
         let mut meshes: HashMap<MeshId, MeshId> = HashMap::new();
         let (mut new, mut active) = (Vec::new(), None);
+        let mut groups: HashMap<String, String> = HashMap::new();
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for id in ids.iter() { if let Some(o) = self.scene.get(*id) { if !o.group.is_empty() { *count.entry(o.group.as_str()).or_insert(0) += 1; } } }
+        if !count.is_empty() {
+            let mut all: HashMap<&str, usize> = HashMap::new();
+            for id in self.scene.ids().iter() { if let Some(o) = self.scene.get(*id) { if o.visible { *all.entry(o.group.as_str()).or_insert(0) += 1; } } }
+            for id in ids.iter() { if let Some(o) = self.scene.get(*id) { if !groups.contains_key(&o.group) && count.get(o.group.as_str()).is_some() && count.get(o.group.as_str()) == all.get(o.group.as_str()) { groups.insert(o.group.clone(), names.take(&o.group)); } } }
+        }
         for id in ids.iter() {
             let mut o = match self.scene.get(*id) { Some(o) => o.clone(), None => continue };
             o.name = names.take(&o.name);
+            // A copy of a whole group is a group of its own; one of a part belongs with it.
+            if let Some(g) = groups.get(&o.group) { o.group = g.clone(); }
             let had = o.mesh();
             let mesh = if linked { had } else { match meshes.get(&had) { Some(m) => *m, None => { let m = self.scene.copy_mesh(had); meshes.insert(had, m); m } } };
             let n = self.scene.add(o.with_mesh(mesh));
@@ -41,6 +55,17 @@ impl Doc {
         self.scene.select_only(&new);
         if active.is_some() { self.scene.set_active(active); }
         new.len()
+    }
+    /// Puts these in the group of that name, which may be there already; or with "" in none.
+    pub fn group(&mut self, ids: &[ObjectId], name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if !name.is_empty() {
+            good_name(name)?;
+            if self.scene.ids().iter().any(|i| match self.scene.get(*i) { Some(o) => o.name.as_str() == name, None => false }) { return Err(format!("an object is called {} already: give the group another name", name)); }
+        }
+        for id in ids.iter() { if self.scene.get(*id).map(|o| o.group.as_str() == name) == Some(false) { if let Some(o) = self.scene.edit(*id) { o.group = name.to_string(); } } }
+        if !ids.is_empty() { self.names = None; }
+        Ok(name.to_string())
     }
     /// Of the objects' locations.
     pub fn middle(&self, ids: &[ObjectId]) -> Vec3 {
@@ -87,7 +112,7 @@ impl Model {
     /// With a cube in it, as Blender starts.
     pub fn new() -> Model {
         let mut m = Model {
-            doc: Doc { scene: Scene::new(), primitives: Vec::new() }, history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, aspect: 1.5 }, transform: None, behind: false,
+            doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, aspect: 1.5 }, transform: None, behind: false,
             pointer: (400.0, 300.0), size: (800.0, 600.0), said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(),
         };
         m.start_anew();
@@ -108,7 +133,8 @@ impl Model {
         self.transform = None;
         self.behind = false;
         self.tweaking = None;
-        self.doc = Doc { scene, primitives: Vec::new() };
+        self.doc = Doc::new(scene);
+        self.agent.elsewhere();
         // Numbers go on, so that no state of the last document is taken for one of this.
         self.history = self.history.fresh();
         self.totals.0 = u64::MAX;
@@ -190,6 +216,18 @@ impl Model {
         self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
     }
 
+    /// Another name for a whole group.
+    pub fn rename_group(&mut self, old: &str, new: &str) {
+        if old == new { return; }
+        let r = self.edit("Rename group", |d, _| { good_name(new)?; if !d.scene.members(new.trim()).is_empty() { return Err(format!("there is a group {} already", new.trim())); } let ids = d.scene.members(old); d.group(&ids, new).map(|g| format!("The group is {} now", g)) });
+        self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
+    }
+    /// Puts an object in the group of that name, or with "" in none.
+    pub fn put_in_group(&mut self, id: ObjectId, group: &str) {
+        let r = self.edit("Group", |d, _| { d.group(&[id], group)?; Ok(String::new()) });
+        self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
+    }
+
     // ---- values dragged in a panel: one change from the first to the last
     /// To give an object new values from a panel. `end_tweak` ends it.
     pub fn tweak(&mut self, id: ObjectId, new: &Object, name: &str) {
@@ -206,19 +244,23 @@ impl Model {
     }
 
     // ---- the pointer in the view
-    /// Selects what is under it, or nothing. `extend` adds it, or takes it away if it was active already.
-    pub fn click(&mut self, extend: bool) {
+    /// Selects what is under it with all of its group, or nothing. `extend` adds it, or takes it away if it was
+    /// active already. `part`: without its group.
+    pub fn click(&mut self, extend: bool, part: bool) {
         let ray = self.eye.camera.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
-        match pick(&self.doc.scene, ray) { Some((id, _)) => self.choose(id, extend), None => if !extend { self.order("select.none"); } }
+        match pick(&self.doc.scene, ray) { Some((id, _)) => { let ids = if part { vec![id] } else { self.doc.scene.whole(&[id]) }; self.choose_all(id, &ids, extend) } None => if !extend { self.order("select.none"); } }
     }
     /// Selects an object that was clicked, here or in a list.
-    pub fn choose(&mut self, id: ObjectId, extend: bool) {
+    pub fn choose(&mut self, id: ObjectId, extend: bool) { self.choose_all(id, &[id], extend) }
+    /// These at once, as for a group. `id` is one of them, and becomes the active one.
+    pub fn choose_all(&mut self, id: ObjectId, ids: &[ObjectId], extend: bool) {
         let r = self.edit("Select", |d, _| {
             let s = &mut d.scene;
-            if s.get(id).map(|o| o.visible) != Some(true) { return Err("it is hidden: Alt H shows it".to_string()); }
-            if !extend { s.select_only(&[id]); }
-            else if s.is_selected(id) && s.active() == Some(id) { s.select(id, false); }
-            else { s.select(id, true); s.set_active(Some(id)); }
+            let ids: Vec<ObjectId> = ids.iter().filter(|i| s.get(**i).map(|o| o.visible) == Some(true)).map(|i| *i).collect();
+            let id = if ids.contains(&id) { id } else { match ids.first() { Some(i) => *i, None => return Err("it is hidden: Alt H shows it".to_string()) } };
+            if !extend { s.select_only(&ids); s.set_active(Some(id)); }
+            else if s.active().map(|a| ids.contains(&a)) == Some(true) && ids.iter().all(|i| s.is_selected(*i)) { for i in ids.iter() { s.select(*i, false); } }
+            else { for i in ids.iter() { s.select(*i, true); } s.set_active(Some(id)); }
             Ok(String::new())
         });
         self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
@@ -243,8 +285,8 @@ impl Model {
         if let Err(e) = r { self.said = (e, true); }
     }
     /// The eye in a list. What is hidden isn't selected.
-    pub fn set_visible(&mut self, id: ObjectId, on: bool) {
-        let r = self.edit(if on { "Show" } else { "Hide" }, |d, _| { if let Some(o) = d.scene.edit(id) { o.visible = on; } if !on { d.scene.select(id, false); } Ok(String::new()) });
+    pub fn set_visible(&mut self, ids: &[ObjectId], on: bool) {
+        let r = self.edit(if on { "Show" } else { "Hide" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.visible = on; } if !on { d.scene.select(*id, false); } } Ok(String::new()) });
         if let Err(e) = r { self.said = (e, true); }
     }
     /// By a box from `a` to the pointer: 0 selects only what is in it, 1 adds that, 2 takes it away.
@@ -255,6 +297,7 @@ impl Model {
         let ids = within(&self.doc.scene, &self.eye.camera.view_projection(w / h.max(1.0)), (x(a.0.min(b.0)), y(a.1.max(b.1))), (x(a.0.max(b.0)), y(a.1.min(b.1))));
         let _ = self.edit("Box select", |d, _| {
             let s = &mut d.scene;
+            let ids: Vec<ObjectId> = s.whole(&ids).into_iter().filter(|i| s.get(*i).map(|o| o.visible) == Some(true)).collect();
             let kept = match s.active() { Some(i) => ids.iter().any(|j| *j == i), None => false };
             if how == 0 { s.select_only(&[]); }
             for id in ids.iter() { s.select(*id, how != 2); }

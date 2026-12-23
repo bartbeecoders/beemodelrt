@@ -12,7 +12,7 @@ use bee_ops::Model;
 use bee_scene::ObjectId;
 use bee_shell::{chord, full, quoted, App, Area, Areas, Called, Color, Commands, Event, Files, Rect, Stats, Ui, Window, LATEST};
 use bee_view::View;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const TOP: f32 = 28.0;
@@ -53,6 +53,10 @@ struct BeeModel {
     renaming: Option<(ObjectId, String, bool)>,
     /// The Outliner where that is; 0: in a window of its own.
     renaming_in: u32,
+    /// The same for a group, by the name it has.
+    renaming_group: Option<(String, String, bool)>,
+    /// The groups whose parts the Outliners show.
+    opened: HashSet<String>,
     /// What the Outliners show, and the one whose field is to be typed in.
     filters: HashMap<u32, Filter>,
     filter_in: Option<u32>,
@@ -61,8 +65,16 @@ struct BeeModel {
     files: Files<Model, Traded>,
     exchange: Exchange,
     ai: ai::Ai,
+    /// As the line at the bottom shows it.
+    version: String,
 }
 
+/// The step of the plan, and which delivery of it: 0.6.2 is step 6b. It goes up with each one.
+pub const VERSION: &str = "0.6.2";
+/// With the commit it was built from, if run.sh started it; a + says that there were changes since that commit.
+fn version() -> String {
+    match std::env::var("BEEMODEL_COMMIT") { Ok(c) if !c.is_empty() && c.len() <= 41 && c.chars().all(|c| c.is_ascii_hexdigit() || c == '+') => format!("{} ({})", VERSION, c), _ => VERSION.to_string() }
+}
 // The folder isn't "beemodel": that is the Zig version's, with its preferences and secrets.
 const FOLDER: &str = "beemodelrt";
 const CALLED: Called = Called { app: "BeeModel", what: "scene", end: ".bee", folder: FOLDER, copies: "BEEMODEL_COPIES", before: "The old BeeModel" };
@@ -76,7 +88,7 @@ fn standard(four: bool, wide: f32) -> String {
 
 impl BeeModel {
     fn new() -> BeeModel {
-        BeeModel { model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new() }
+        BeeModel { version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new() }
     }
     /// A name that is typed in the dialog counts when it ends, as one in a panel does.
     fn keep_name(&mut self, ui: &Ui) { if self.renaming_in == 0 && ui.has_popup("rename") { if let Some((id, name, _)) = self.renaming.take() { self.model.rename(id, &name); } } }
@@ -181,7 +193,7 @@ impl BeeModel {
     }
     fn add_items(&mut self, ui: &mut Ui) { for (label, order) in [("Cube", "object.add kind=Cube"), ("Sphere", "object.add kind=Sphere"), ("Cylinder", "object.add kind=Cylinder"), ("Cone", "object.add kind=Cone"), ("Plane", "object.add kind=Plane"), ("Torus", "object.add kind=Torus")].iter() { self.item(ui, label, order); } }
     fn object_items(&mut self, ui: &mut Ui) {
-        for (label, order) in [("Move", "transform.move"), ("Rotate", "transform.rotate"), ("Scale", "transform.scale"), ("", ""), ("Duplicate", "object.duplicate_move"), ("Duplicate linked", "object.duplicate_linked_move"), ("Make mesh single", "object.unlink"), ("", ""),
+        for (label, order) in [("Move", "transform.move"), ("Rotate", "transform.rotate"), ("Scale", "transform.scale"), ("", ""), ("Duplicate", "object.duplicate_move"), ("Duplicate linked", "object.duplicate_linked_move"), ("Make mesh single", "object.unlink"), ("Group", "object.group"), ("Ungroup", "object.ungroup"), ("", ""),
             ("Shade smooth", "object.shade smooth=true"), ("Shade flat", "object.shade smooth=false"), ("", ""), ("Hide", "object.hide"), ("Show hidden", "object.show_all"), ("", ""), ("Delete", "object.delete")].iter() {
             if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
         }
@@ -192,7 +204,10 @@ impl BeeModel {
         let warn = Color::hex(0xff9a6b);
         ui.draw.rect(r, 0.0, t.panel);
         ui.cover(r);
-        let at = Rect::new(10.0, r.y, r.w - 20.0, r.h);
+        // Which version this is stays in sight, also while something is said.
+        let wide = ui.text_width(&self.version).ceil();
+        ui.text_fit(Rect::new(r.w - wide - 10.0, r.y, wide + 1.0, r.h), &self.version.clone(), t.dim);
+        let at = Rect::new(10.0, r.y, (r.w - wide - 40.0).max(0.0), r.h);
         let left = match &self.view { Some(v) => v.left_out, None => 0 };
         if self.said.0 != self.model.said.0 { self.said = (self.model.said.0.clone(), ui.now); }
         if !self.said.0.is_empty() {
@@ -242,7 +257,9 @@ impl App for BeeModel {
             self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
             return;
         }
-        let body = Rect::new(0.0, TOP + 1.0, c.w, (c.h - TOP - STATUS - 2.0).max(1.0));
+        self.model.refresh_proposal();
+        let strip = if self.model.proposal().is_some() { ai::strip(c.w) } else { 0.0 };
+        let body = Rect::new(0.0, TOP + 1.0, c.w, (c.h - TOP - STATUS - 2.0 - strip).max(1.0));
         ui.draw.rect(Rect::new(0.0, TOP, c.w, 1.0), 0.0, ui.theme.outline);
         ui.draw.rect(Rect::new(0.0, c.h - STATUS - 1.0, c.w, 1.0), 0.0, ui.theme.outline);
         if !ui.holds() { self.fov = self.model.eye.camera.fov; }
@@ -267,6 +284,7 @@ impl App for BeeModel {
             let r = self.give(ui, &o);
             self.commands.ran(ui, r, &self.model.said.0);
         }
+        if strip > 0.0 { self.proposal_strip(ui, Rect::new(0.0, c.h - STATUS - 1.0 - strip, c.w, strip)); }
         self.files.popups(ui, &mut self.model);
         self.other_popups(ui);
         self.told = match &self.view { Some(v) => v.left_out, None => 0 };
@@ -324,7 +342,8 @@ impl App for BeeModel {
             }
         }
         self.last = if spins { Some(now) } else { None };
-        if let Some(v) = &mut self.view { v.show(self.model.scene(), &views); }
+        let after = self.shows_proposal();
+        if let Some(v) = &mut self.view { v.show(match self.model.proposal() { Some(p) if after => &p.scene, _ => self.model.scene() }, &views); }
     }
     fn busy(&self) -> bool {
         self.shown.iter().any(|a| a.kind == 0 && match self.model.eye_of(a.id) { Some(e) => e.spin, None => false }) || match &self.view { Some(v) => v.unfinished() || v.left_out != self.told, None => false }
@@ -335,8 +354,7 @@ impl App for BeeModel {
     fn tick(&mut self, ui: &mut Ui) -> Option<f32> {
         let (next, other) = self.files.tick(ui, &mut self.model);
         if let Some(o) = other { self.traded(ui, o); }
-        self.serve_ai(ui);
-        next
+        match (self.serve_ai(ui), next) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
     }
     fn working(&self) -> bool { self.files.works() }
     fn outcome(&mut self) -> Option<Result<String, String>> { self.files.ended() }
@@ -390,6 +408,7 @@ impl App for BeeModel {
 fn pixels(r: Rect, k: f32) -> Rect { let (x, y) = ((r.x * k).round(), (r.y * k).round()); Rect::new(x, y, ((r.x + r.w) * k).round() - x, ((r.y + r.h) * k).round() - y) }
 
 fn main() {
+    if std::env::args_os().nth(1).map(|a| a.to_string_lossy().as_ref() == "--version") == Some(true) { println!("BeeModel {}", version()); return; }
     // Started by an AI program, and not by the user: no window, only what goes between them.
     if std::env::args_os().nth(1).map(|a| a.to_string_lossy().as_ref() == "--mcp") == Some(true) { std::process::exit(ai::bridge() as i32); }
     let mut app = BeeModel::new();
