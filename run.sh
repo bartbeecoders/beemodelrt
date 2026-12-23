@@ -5,6 +5,7 @@
 #   ./run.sh                 BeeModel
 #   ./run.sh app FILE.bee    BeeModel, with a scene
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
+#   ./run.sh notes           a small app on BeeUi alone: search, keys, files and recovery
 #   ./run.sh test            every test
 #   ./run.sh rust            the proved crates with plain rustc, to keep that way out open
 #   ./run.sh prove           prove every crate that has no foreign code
@@ -23,13 +24,14 @@ what="${1:-app}"; shift || true
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
-    test) bazel_in BeeUi test //calc:test //text:test //ui:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //scene:test //ops:test & b=$!; wait $a; wait $b ;;
-    prove) bazel_in BeeUi build //calc:bee_calc //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //scene:bee_scene //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_text bee_ui bee_scene bee_ops, and bee_files and bee_exchange, which also never panic" ;;
+    notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;
+    test) bazel_in BeeUi test //calc:test //commands:test //text:test //ui:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //scene:test //ops:test & b=$!; wait $a; wait $b ;;
+    prove) bazel_in BeeUi build //calc:bee_calc //commands:bee_commands //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //scene:bee_scene //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_commands bee_text bee_ui bee_scene bee_ops, and bee_files and bee_exchange, which also never panic" ;;
     bench) bazel_in BeeModel build //bench; exec BeeModel/bazel-bin/bench/bench ;;
     rust)
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         libs=()
-        for c in BeeUi/calc BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/exchange BeeModel/exchange_test BeeModel/scene BeeModel/ops; do
+        for c in BeeUi/calc BeeUi/commands BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/exchange BeeModel/exchange_test BeeModel/scene BeeModel/ops; do
             n="bee_$(basename "$c")"; mkdir "$tmp/$n"
             for f in "$c"/src/*.rt; do sed '/^#!\[\(dialect(Rust)\|never_panics\)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
             rustc --edition 2024 -O -Awarnings --crate-type rlib --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -o "$tmp/lib$n.rlib"
@@ -43,5 +45,5 @@ case "$what" in
         bazel_in BeeModel build //app:beemodel
         BeeModel/bazel-bin/app/beemodel --do "click Add; click Torus; shot $tmp" "$@"
         magick "$tmp" "$out" ;;
-    *) sed -n '2,13p' "$0"; exit 2 ;;
+    *) sed -n '2,14p' "$0"; exit 2 ;;
 esac

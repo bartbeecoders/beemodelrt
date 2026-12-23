@@ -1,0 +1,141 @@
+//! How a command is declared, and how its arguments are read.
+use crate::keys::Keys;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Kind { Number, Whole, Flag, Text, Vector, OneOf(&'static [&'static str]) }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Arg { pub name: &'static str, pub kind: Kind, pub needed: bool, pub about: &'static str }
+
+/// A command, but for what it does.
+#[derive(Clone, Copy, Debug)]
+pub struct About {
+    /// As in `object.add`: its kind, and its name.
+    pub id: &'static str,
+    /// For menus, buttons and an undo history.
+    pub label: &'static str,
+    pub about: &'static str,
+    pub args: &'static [Arg],
+    /// "nothing", "view", "document" or "app": for whoever decides what an AI or a script may do.
+    pub touches: &'static str,
+    /// It asks for what it isn't given by itself, so search runs it at once.
+    pub own: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Value { Number(f32), Whole(i32), Flag(bool), Text(String), Vector([f32; 3]) }
+
+/// Arguments that fit what the command declares.
+pub struct Given { list: Vec<(&'static str, Value)> }
+
+impl Given {
+    fn find(&self, name: &str) -> Option<&Value> { for p in self.list.iter() { if p.0 == name { return Some(&p.1); } } None }
+    pub fn number(&self, name: &str) -> Option<f32> { match self.find(name) { Some(Value::Number(v)) => Some(*v), _ => None } }
+    pub fn whole(&self, name: &str) -> Option<i32> { match self.find(name) { Some(Value::Whole(v)) => Some(*v), _ => None } }
+    pub fn flag(&self, name: &str) -> Option<bool> { match self.find(name) { Some(Value::Flag(v)) => Some(*v), _ => None } }
+    pub fn text(&self, name: &str) -> Option<&str> { match self.find(name) { Some(Value::Text(v)) => Some(v.as_str()), _ => None } }
+    pub fn vector(&self, name: &str) -> Option<[f32; 3]> { match self.find(name) { Some(Value::Vector(v)) => Some(*v), _ => None } }
+
+    /// From `at=1,0,2 name="My cube"`. What isn't declared, or doesn't fit, is refused.
+    pub fn read(id: &str, args: &[Arg], text: &str) -> Result<Given, String> {
+        let mut list: Vec<(&'static str, Value)> = Vec::new();
+        for word in words(text)?.iter() {
+            let i = match word.find('=') { Some(i) => i, None => return Err(format!("{}: \"{}\" should be NAME=VALUE", id, word)) };
+            let (name, value) = (&word[..i], &word[i + 1..]);
+            let arg = match args.iter().find(|a| a.name == name) { Some(a) => a, None => return Err(format!("{} has no \"{}\"", id, name)) };
+            if list.iter().any(|p| p.0 == arg.name) { return Err(format!("{}: \"{}\" is given twice", id, name)); }
+            let bad = |want: &str| format!("{}: {} should be {}, not \"{}\"", id, name, want, value);
+            let v = match arg.kind {
+                Kind::Number => match finite(value) { Some(v) => Value::Number(v), None => return Err(bad(if value.parse::<f32>().is_ok() { "a number up to a million" } else { "a number" })) },
+                Kind::Whole => match value.parse::<i32>() { Ok(v) => Value::Whole(v), Err(_) => return Err(bad("a whole number")) },
+                Kind::Flag => match value { "true" => Value::Flag(true), "false" => Value::Flag(false), _ => return Err(bad("true or false")) },
+                Kind::Text => Value::Text(value.to_string()),
+                Kind::Vector => {
+                    let mut p: Vec<f32> = Vec::new();
+                    for s in value.split(',') { match finite(s) { Some(v) => p.push(v), None => return Err(bad("three numbers, as in 1,0,2")) } }
+                    if p.len() != 3 { return Err(bad("three numbers, as in 1,0,2")); }
+                    Value::Vector([p[0], p[1], p[2]])
+                }
+                Kind::OneOf(all) => {
+                    if !all.iter().any(|a| *a == value) { return Err(bad(&format!("one of {}", all.join(", ")))); }
+                    Value::Text(value.to_string())
+                }
+            };
+            list.push((arg.name, v));
+        }
+        for a in args.iter() { if a.needed && !list.iter().any(|p| p.0 == a.name) { return Err(format!("{} needs \"{}\"", id, a.name)); } }
+        Ok(Given { list })
+    }
+}
+
+/// The most that a number may be: further on, 32 bits are too few for small steps.
+pub const LIMIT: f32 = 1.0e6;
+fn finite(s: &str) -> Option<f32> { match s.trim().parse::<f32>() { Ok(v) if v.abs() <= LIMIT => Some(v), _ => None } }
+
+/// A command as text: its id, and its arguments.
+pub fn parted(order: &str) -> (&str, &str) { let order = order.trim(); match order.find(' ') { Some(i) => (&order[..i], &order[i + 1..]), None => (order, "") } }
+/// One command, as a list of them for people and agents has it, with its keys as they are now.
+pub fn described(a: &About, keys: &Keys) -> String {
+    let mut out = format!("{}  [{}]  {}  {}\n", a.id, keys.chords(a.id).join(" "), a.touches, a.about);
+    for a in a.args.iter() {
+        let kind = match a.kind { Kind::OneOf(all) => all.join("|"), k => format!("{:?}", k) };
+        out.push_str(&format!("    {}={}{}  {}\n", a.name, kind, if a.needed { ", needed" } else { "" }, a.about));
+    }
+    out
+}
+
+/// Between quotes, as `words` reads it.
+pub fn quoted(text: &str) -> String { format!("\"{}\"", text.replace("\\", "\\\\").replace("\"", "\\\"")) }
+/// Split at spaces, except between double quotes. There a quote is written \", and a backslash \\.
+fn words(text: &str) -> Result<Vec<String>, String> {
+    let (mut out, mut word, mut quoted, mut any, mut escaped) = (Vec::new(), String::new(), false, false, false);
+    for c in text.chars() {
+        if escaped { if c != '"' && c != '\\' { word.push('\\'); } word.push(c); escaped = false; }
+        else if c == '\\' && quoted { escaped = true; }
+        else if c == '"' { quoted = !quoted; any = true; }
+        else if c == ' ' && !quoted { if any { out.push(std::mem::take(&mut word)); any = false; } }
+        else { word.push(c); any = true; }
+    }
+    if quoted { return Err("a quote isn't closed".to_string()); }
+    if any { out.push(word); }
+    Ok(out)
+}
+
+/// An XKB keysym and modifiers (1 shift, 2 ctrl, 4 alt) as keys are written in the table: `ctrl+shift+Z`.
+/// The number pad's keys are those they show. "" for a key with no name.
+pub fn chord(sym: u32, mods: i32) -> String {
+    let name = match sym {
+        0xffff | 0xff9f => "Delete".to_string(),
+        0xff50 | 0xff95 => "Home".to_string(),
+        0xff1b => "Escape".to_string(),
+        0xff0d | 0xff8d => "Enter".to_string(),
+        0xff08 => "Backspace".to_string(),
+        0xff09 | 0xfe20 => "Tab".to_string(),
+        0xffb0..=0xffb9 => char::from_u32(sym - 0xffb0 + 48).unwrap_or('0').to_string(),
+        0xffae | 0xffac => ".".to_string(),
+        0xffad => "-".to_string(),
+        0xffaa => "*".to_string(),
+        0xffaf => "/".to_string(),
+        0xffab => "+".to_string(),
+        0x61..=0x7a => char::from_u32(sym - 32).unwrap_or(' ').to_string(),
+        0x20 => "Space".to_string(),
+        0xff51 | 0xff96 => "Left".to_string(),
+        0xff52 | 0xff97 => "Up".to_string(),
+        0xff53 | 0xff98 => "Right".to_string(),
+        0xff54 | 0xff99 => "Down".to_string(),
+        0xff55 | 0xff9a => "Page Up".to_string(),
+        0xff56 | 0xff9b => "Page Down".to_string(),
+        0xff57 | 0xff9c => "End".to_string(),
+        0xff63 | 0xff9e => "Insert".to_string(),
+        0xffbe..=0xffc9 => format!("F{}", sym - 0xffbd),
+        0x21..=0x7e => char::from_u32(sym).unwrap_or(' ').to_string(),
+        _ => return String::new(),
+    };
+    let mut out = String::new();
+    if mods & 2 != 0 { out.push_str("ctrl+"); }
+    if mods & 4 != 0 { out.push_str("alt+"); }
+    // For a sign, shift is only how it is typed.
+    if mods & 1 != 0 && (name.len() > 1 || name.as_bytes()[0].is_ascii_alphabetic()) { out.push_str("shift+"); }
+    out.push_str(&name);
+    out
+}

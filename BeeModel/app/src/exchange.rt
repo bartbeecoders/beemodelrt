@@ -1,0 +1,176 @@
+//! Import and export: other programs' files, read and written on another thread.
+use crate::BeeModel;
+use bee_ops::{Exported, Form, How, Incoming};
+use bee_scene::Vec3;
+use bee_shell::{full, look, short, Asks, Choice, Given, Look, Ready, Rect, Ui};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// What that work gave.
+pub enum Traded { Exported(PathBuf, Result<Wrote, String>), Imported(PathBuf, Result<Incoming, String>) }
+/// How many objects went into the file, how many of them have holes, and how many faces cross themselves.
+pub struct Wrote { objects: usize, open: usize, crossed: usize }
+
+pub struct Exchange {
+    /// Where the last export or import was, and how: the next one begins there.
+    folder: Option<PathBuf>,
+    last_export: (usize, [usize; 3]),
+    last_import: [usize; 2],
+    /// How large all is, and what is selected.
+    reach: [Option<Vec3>; 2],
+}
+
+// What the browser is asked for.
+const IMPORT: usize = 0;
+const EXPORT: usize = 1;
+
+pub const UPS: &[&str] = &["Usual", "Y", "Z"];
+/// The same, as the page shows them.
+const UPS_SHOWN: &[&str] = &["Usual (Y, in STL Z)", "Y", "Z"];
+const SCALES: &[&str] = &["× 1", "× 1000 (metres to mm)", "× 0.001 (mm to metres)"];
+fn how(form: Form, selected: bool, up: &str, scale: f32) -> Result<How, String> {
+    if !(scale > 0.0 && scale <= 1.0e6) { return Err("the scale has to be more than 0, and at most a million".to_string()); }
+    Ok(How { selected, y_up: match up { "Y" => true, "Z" => false, _ => form != Form::Stl }, scale })
+}
+fn import(path: &Path, form: Form, how: &How) -> Result<Incoming, String> {
+    if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
+    let data = match std::fs::read(path.to_path_buf()) { Ok(d) => d, Err(e) => return Err(e.to_string()) };
+    let called = match path.file_stem() { Some(s) => s.to_string_lossy().into_owned(), None => "Object".to_string() };
+    // Only from the same folder, or one in it: a file has no business elsewhere.
+    Incoming::read(form, &data, how, &called, |n| {
+        let n = n.replace("\\", "/");
+        if n.starts_with("/") || n.split('/').any(|p| p == "..") { return None; }
+        let p = path.with_file_name(&n);
+        match std::fs::metadata(&p) { Ok(m) if m.is_file() && m.len() < 100_000_000 => std::fs::read(p).ok(), _ => None }
+    })
+}
+/// Whole or not at all. The colours of an OBJ go first: without them it would be wrong.
+fn export(path: &Path, e: &Exported, stop: &AtomicBool) -> Result<(), String> {
+    let mut new = Vec::new();
+    if let Some(c) = &e.colors {
+        let p = path.with_extension("mtl");
+        // Whoever agreed to replace the OBJ knows that its colours go too, but only if they are ours.
+        if p.exists() {
+            if !path.exists() { return Err(format!("its colours go in {}, which is there already: choose another name", name(&p))); }
+            match std::fs::read(&p) { Ok(d) if d.starts_with(b"# BeeModel") => {} _ => return Err(format!("{} beside it is another program's: choose another name", name(&p))) }
+        }
+        match Ready::new(&p, c, true, false) { Ok(n) => new.push(n), Err(e) => return Err(e.to_string()) }
+    }
+    match Ready::new(path, &e.data, true, false) { Ok(n) => new.push(n), Err(e) => { for n in new.into_iter() { n.leave(); } return Err(e.to_string()); } }
+    if stop.load(Ordering::SeqCst) { for n in new.into_iter() { n.leave(); } return Err("it was stopped".to_string()); }
+    for n in new.into_iter() { if let Err(e) = n.place() { return Err(e.to_string()); } }
+    Ok(())
+}
+fn name(path: &Path) -> String { match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() } }
+
+impl Exchange {
+    pub fn new() -> Exchange { Exchange { folder: None, last_export: (0, [0; 3]), last_import: [0; 2], reach: [None, None] } }
+    /// How the last export and import were, for the next time that BeeModel runs.
+    pub fn write(&self) -> String { let ((f, [a, b, c]), [d, e]) = (self.last_export, self.last_import); if f + a + b + c + d + e == 0 { String::new() } else { format!("exchange {} {} {} {} {} {}\n", f, a, b, c, d, e) } }
+    pub fn read(&mut self, line: &str) -> bool {
+        let n: Vec<usize> = match line.strip_prefix("exchange ") { Some(l) => l.split(' ').filter_map(|w| w.parse().ok()).collect(), None => return false };
+        if n.len() == 6 && n.iter().all(|n| *n < 3) && n[1] < 2 { self.last_export = (n[0], [n[1], n[2], n[3]]); self.last_import = [n[4], n[5]]; }
+        true
+    }
+}
+
+impl BeeModel {
+    fn trade_folder(&self) -> PathBuf { match &self.exchange.folder { Some(d) if look(d) == Look::Folder => d.clone(), _ => self.files.folder_of() } }
+    pub fn file_import(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        self.files.free(ui)?;
+        if let Some(p) = g.text("path") {
+            let p = full(p);
+            return self.start_import(p, g.text("up").unwrap_or("Usual"), g.number("scale").unwrap_or(1.0)).map(|_| String::new());
+        }
+        let [up, scale] = self.exchange.last_import;
+        let asks = Asks { verb: "Import", saving: false, forms: vec![("OBJ", ".obj"), ("STL", ".stl")], form: 0, backups: false, choices: vec![
+            Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up in the file", forms: &[] },
+            Choice { label: "Scale", values: SCALES, at: scale, about: "One unit here is a metre", forms: &[] },
+        ] };
+        let d = self.trade_folder();
+        self.files.ask(ui, IMPORT, asks, &d, "");
+        Ok(String::new())
+    }
+    pub fn file_export(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        self.files.free(ui)?;
+        if let Some(p) = g.text("path") {
+            let p = full(p);
+            if look(&p) != Look::Nothing && g.flag("replace") != Some(true) { return Err(format!("{} is there already: replace=true writes over it", short(&p))); }
+            return self.start_export(p, g.text("objects") == Some("Selected"), g.text("up").unwrap_or("Usual"), g.number("scale").unwrap_or(1.0)).map(|_| String::new());
+        }
+        let (form, [what, up, scale]) = self.exchange.last_export;
+        let asks = Asks { verb: "Export", saving: true, forms: vec![("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl")], form, backups: false, choices: vec![
+            Choice { label: "Objects", values: &["All shown", "Selected"], at: what, about: "What goes into the file", forms: &[] },
+            Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up in the file", forms: &[1, 2] },
+            Choice { label: "Scale", values: SCALES, at: scale, about: "One unit here is a metre", forms: &[1, 2] },
+        ] };
+        let ends = asks.forms.get(form).map(|f| f.1).unwrap_or("");
+        let n = match (&self.files.path, self.files.was()) { (Some(p), _) | (None, Some(p)) => match p.file_stem() { Some(s) => format!("{}{}", s.to_string_lossy(), ends), None => String::new() }, _ => String::new() };
+        let d = self.trade_folder();
+        self.exchange.reach = [self.model.reach(false), self.model.reach(true)];
+        self.files.ask(ui, EXPORT, asks, &d, &n);
+        Ok(String::new())
+    }
+    fn start_import(&mut self, path: PathBuf, up: &str, scale: f32) -> Result<(), String> {
+        let form = match Form::of(&name(&path)) { Some(f) if f != Form::Glb => f, _ => return Err("only OBJ and STL files can be imported yet".to_string()) };
+        let how = how(form, false, up, scale)?;
+        let doing = format!("Importing {}", name(&path));
+        self.files.begin_other(doing, false, move |_| { let r = import(&path, form, &how); Traded::Imported(path, r) })
+    }
+    fn start_export(&mut self, path: PathBuf, selected: bool, up: &str, scale: f32) -> Result<(), String> {
+        let form = match Form::of(&name(&path)) { Some(f) => f, None => return Err("its name has to end with .glb, .obj or .stl".to_string()) };
+        let how = how(form, selected, up, scale)?;
+        let snap = self.model.snapshot();
+        let doing = format!("Exporting {}", name(&path));
+        self.files.begin_other(doing, true, move |stop| {
+            let stem = match path.file_stem() { Some(s) => s.to_string_lossy().into_owned(), None => String::new() };
+            let r = match snap.export(form, &how, &stem) { Ok(e) => export(&path, &e, stop).map(|_| Wrote { objects: e.objects, open: e.open, crossed: e.crossed }), Err(e) => Err(e) };
+            Traded::Exported(path, r)
+        })
+    }
+    /// The page for choosing a file, in place of the editors.
+    pub fn browse(&mut self, ui: &mut Ui, r: Rect) {
+        if self.files.asks_for(EXPORT) {
+            let a = self.files.browser.asks();
+            let at = |i: usize| a.choices.get(i).map(|c| c.at).unwrap_or(0);
+            let k = if a.form == 0 { 1.0 } else { match at(2) { 1 => 1000.0, 2 => 0.001, _ => 1.0f32 } };
+            // A printer's program takes the numbers in an STL for millimetres.
+            let unit = if a.form == 2 { " mm in a slicer" } else if k == 1000.0 { " mm" } else { " m" };
+            let short = |v: f32| { let t = format!("{:.*}", if v >= 100.0 { 0 } else if v >= 1.0 { 2 } else { 4 }, v); if t.contains(".") { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t } };
+            let note = match self.exchange.reach[at(0).min(1)] { Some(v) => format!("Size: {} × {} × {}{}", short(v.x * k), short(v.y * k), short(v.z * k), unit), None => "Nothing to export".to_string() };
+            self.files.browser.note = note;
+        }
+        let (what, p) = match self.files.browse(ui, &mut self.model, r) { Some(c) => c, None => return };
+        let (form, at): (usize, Vec<usize>) = (self.files.browser.asks().form, self.files.browser.asks().choices.iter().map(|c| c.at).collect());
+        let scale = |i: Option<&usize>| match i { Some(1) => 1000.0, Some(2) => 0.001, _ => 1.0 };
+        let up = |i: Option<&usize>| match i { Some(i) => UPS.get(*i).map(|u| *u).unwrap_or("Usual"), None => "Usual" };
+        let r = if what == EXPORT {
+            if at.len() == 3 { self.exchange.last_export = (form, [at[0], at[1], at[2]]); }
+            self.start_export(p, at.first() == Some(&1), up(at.get(1)), scale(at.get(2)))
+        } else {
+            if at.len() == 2 { self.exchange.last_import = [at[0], at[1]]; }
+            self.start_import(p, up(at.first()), scale(at.get(1)))
+        };
+        if let Err(e) = r { self.files.refuse(ui, &e); }
+    }
+    /// What another thread did.
+    pub fn traded(&mut self, ui: &mut Ui, t: Traded) {
+        let (path, r) = match t {
+            Traded::Exported(path, Ok(w)) => {
+                let what = format!("Exported {} object{} to {}", w.objects, if w.objects == 1 { "" } else { "s" }, name(&path));
+                let holes = if w.open == 0 { String::new() } else if w.open == 1 { ". 1 of them has holes, so it can't be 3D printed as it is".to_string() } else { format!(". {} of them have holes, so they can't be 3D printed as they are", w.open) };
+                let crossed = if w.crossed == 0 { String::new() } else { format!(". {}, and may look wrong", if w.crossed == 1 { "1 face crosses itself".to_string() } else { format!("{} faces cross themselves", w.crossed) }) };
+                (path, Ok(format!("{}{}{}", what, holes, crossed)))
+            }
+            Traded::Exported(path, Err(e)) => { let n = name(&path); (path, Err(format!("{} wasn't exported: {}", n, e))) }
+            Traded::Imported(path, Ok(c)) => {
+                let lost = c.lost.join(", ");
+                let r = self.model.bring(c, &name(&path));
+                (path, match r { Ok(s) if !lost.is_empty() => Ok(format!("{}, without its {}", s, lost)), r => r })
+            }
+            Traded::Imported(path, Err(e)) => { let n = name(&path); (path, Err(format!("{} can't be imported: {}", n, e))) }
+        };
+        if let (Ok(_), Some(d)) = (&r, path.parent()) { self.exchange.folder = Some(d.to_path_buf()); }
+        self.files.over(ui, &mut self.model, r);
+    }
+}

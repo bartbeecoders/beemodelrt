@@ -1,0 +1,223 @@
+//! The commands of an app on the screen: finding one by its name, asking for its arguments, and which key gives it.
+use bee_commands::{hint, pretty, About, Given, Keys, Kind, List};
+use bee_ui::{Color, Rect, Ui};
+use std::collections::HashSet;
+
+/// A command that the app does by itself: how it is declared, and what it does.
+pub struct Action<A: 'static> { pub about: About, pub run: fn(&mut A, &mut Ui, &Given) -> Result<String, String> }
+
+pub struct Commands {
+    pub list: List,
+    pub keys: Keys,
+    text: String,
+    /// The search, or a form, has just opened.
+    fresh: bool,
+    /// The commands that were found here last.
+    recent: Vec<String>,
+    form: Option<Form>,
+    /// What is run now came from a form: if it fails, the form comes back.
+    from_form: bool,
+    /// What a command had to say, if it is more than a status bar holds.
+    answer: Vec<String>,
+    /// The key that is being changed: its place in the list. The next press gives it.
+    asking: Option<usize>,
+    /// The one whose menu is open.
+    key_menu: usize,
+    key_filter: String,
+    /// The list of keys was shown in this pass.
+    listed: bool,
+}
+
+/// What a key is for.
+pub enum Pressed { Nothing, /** For the status bar. */ Say(String), /** Run this command. */ Run(String) }
+
+/// A command whose arguments are asked for, what they are so far, and what was wrong with them.
+struct Form { order: String, values: Vec<String>, wrong: String, /** The argument to begin with. */ first: usize }
+
+const YES: &[&str] = &["Yes", "No"];
+
+impl Commands {
+    pub fn new(list: List, keys: Keys) -> Commands { Commands { list, keys, text: String::new(), fresh: false, recent: Vec::new(), form: None, from_form: false, answer: Vec::new(), asking: None, key_menu: 0, key_filter: String::new(), listed: false } }
+
+    /// A line of a menu for a command, with its key. `true`: run it.
+    pub fn item(&self, ui: &mut Ui, label: &str, order: &str) -> bool {
+        let yes = ui.item(label, &self.keys.of(order));
+        ui.tip(self.list.about(order));
+        yes
+    }
+
+    // ---- search and forms
+    /// The app's own command `app.search` should do this.
+    pub fn search(&mut self, ui: &mut Ui) {
+        self.text.clear();
+        self.fresh = true;
+        ui.open_dialog("search", 460.0);
+    }
+    /// Call it at the end of a pass. If it gives a command, run that, and tell `ran` what came of it.
+    pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+        // A press on something else, or a list that is gone: then no key is waited for any more.
+        if !self.listed || ui.input.pressed.iter().any(|p| *p) { self.asking = None; }
+        self.listed = false;
+        self.key_popup(ui);
+        let mut chosen: Option<(String, bool)> = None;
+        if ui.popup("search") {
+            if self.fresh { ui.type_into("Search"); }
+            let changed = ui.field("Search", &mut self.text, "Type a command's name", true);
+            if changed || self.fresh { ui.first_item(); }
+            self.fresh = false;
+            let mut any = false;
+            for i in self.list.find(&self.text, &self.recent, &self.keys).iter() {
+                let e = &self.list.entries[*i];
+                if e.order.as_str() == "app.search" { continue; }
+                any = true;
+                if self.item(ui, &e.label, &e.order) { chosen = Some((e.order.clone(), e.asks)); }
+            }
+            if !any { ui.group("No command has that in its name"); }
+            ui.end_menu();
+        }
+        if let Some((order, asks)) = chosen {
+            self.recent.retain(|r| *r != order);
+            self.recent.insert(0, order.clone());
+            self.recent.truncate(20);
+            self.from_form = false;
+            if !asks { return Some(order); }
+            let n = match self.list.of(&order) { Some(a) => a.args.len(), None => 0 };
+            self.form = Some(Form { order, values: vec![String::new(); n], wrong: String::new(), first: 0 });
+            self.fresh = true;
+            ui.open_dialog("form", 460.0);
+        }
+        let run = self.form_popup(ui);
+        if ui.popup("answer") {
+            if ui.item("Copy all of it", "") { ui.copied = Some(self.answer.join("\n")); }
+            ui.group("");
+            // Lines that the arrow keys go along.
+            for (i, l) in self.answer.iter().enumerate() { ui.item(&format!("{}##{}", l, i), ""); }
+            ui.end_menu();
+        }
+        run
+    }
+    /// What came of a command that `show` gave. `status`: what the status bar shows now.
+    pub fn ran(&mut self, ui: &mut Ui, r: Result<String, String>, status: &str) {
+        match r {
+            Ok(said) => {
+                if self.from_form { self.form = None; }
+                // What only looks has its answer nowhere else.
+                if said.contains("\n") || (said.as_str() != status && !said.is_empty()) { self.answer = said.lines().take(1000).map(|l| l.to_string()).collect(); ui.open_dialog("answer", 420.0); }
+            }
+            Err(e) => if self.from_form { self.form_again(ui, e); }
+        }
+        self.from_form = false;
+    }
+    fn form_again(&mut self, ui: &mut Ui, wrong: String) { if let Some(f) = &mut self.form { f.wrong = wrong; self.fresh = true; ui.open_dialog("form", 460.0); } }
+
+    fn form_popup(&mut self, ui: &mut Ui) -> Option<String> {
+        const LEFT: f32 = 84.0;
+        let mut run = false;
+        if ui.popup("form") {
+            if let Some(f) = &mut self.form {
+                if let Some(c) = self.list.of(&f.order) {
+                    ui.group(&format!("{}: {}", c.label, c.about));
+                    let mut about = String::new();
+                    for (i, (a, v)) in c.args.iter().zip(f.values.iter_mut()).enumerate() {
+                        if self.fresh && i == f.first { ui.type_into(a.name); }
+                        let values = match a.kind { Kind::OneOf(all) => all, Kind::Flag => YES, _ => &[] };
+                        if values.is_empty() {
+                            let r = ui.row(20.0);
+                            let ink = ui.theme.dim;
+                            ui.text_fit(Rect::new(r.x + 6.0, r.y, LEFT - 10.0, r.h), a.name, ink);
+                            ui.field_in(Rect::new(r.x + LEFT, r.y, (r.w - LEFT).max(0.0), r.h), a.name, v, &hint(a), true);
+                        } else {
+                            let mut at = values.iter().position(|o| *o == v.as_str());
+                            if ui.pick(a.name, LEFT, values, &mut at, a.needed) { *v = match at { Some(i) => values[i].to_string(), None => String::new() }; }
+                        }
+                        if ui.types_in(a.name) { about = if values.is_empty() { hint(a) } else { if a.needed { a.about.to_string() } else { format!("if you like: {}", a.about) } }; }
+                    }
+                    // All of what the one that is typed in is for: the field may be too narrow for that. This line is
+                    // always there, so that nothing moves away from under the pointer.
+                    { let (r, ink) = (ui.row(20.0), ui.theme.dim); ui.text_fit(Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h), &about, ink); }
+                    if !f.wrong.is_empty() { let r = ui.row(20.0); ui.text_fit(Rect::new(r.x + 6.0, r.y, r.w - 6.0, r.h), &f.wrong, Color::hex(0xe8604c)); }
+                    run = ui.item(c.label, "Enter");
+                    ui.enter_first();
+                }
+            }
+            self.fresh = false;
+            ui.end_menu();
+        }
+        if !run { return None; }
+        let r = match &self.form { Some(f) => self.list.written(&f.order, &f.values), None => return None };
+        match r {
+            Ok(order) => { self.from_form = true; Some(order) }
+            // Once more, with what is wrong.
+            Err((i, e)) => { if let Some(f) = &mut self.form { f.first = i; } self.form_again(ui, e); None }
+        }
+    }
+
+    // ---- keys
+    /// A key that no widget took, as `chord` writes it, while the pointer is in the editor `place` (or "").
+    pub fn key(&mut self, place: &str, chord: &str) -> Pressed {
+        if self.asks_key() { return match self.press(chord) { Some(s) => Pressed::Say(s), None => Pressed::Nothing }; }
+        match self.keys.find(place, chord) { Some(o) => Pressed::Run(o.to_string()), None => Pressed::Nothing }
+    }
+    /// The next key that is pressed is for the list of keys: give it to `press`.
+    pub fn asks_key(&self) -> bool { self.asking.is_some() }
+    /// The key that was asked for, as `chord` writes it. Gives what the user should know about it, if anything.
+    pub fn press(&mut self, chord: &str) -> Option<String> {
+        if chord.is_empty() { return None; }
+        let i = self.asking.take()?;
+        if chord == "Escape" { return None; }
+        if let Some(o) = self.keys.set(i, chord) { return Some(format!("\"{}\" had that key, and has none now", self.list.called(&o))); }
+        let o = self.keys.clash(i)?;
+        Some(if o.place.is_empty() { format!("In this editor it goes before \"{}\"", self.list.called(&o.order)) } else { format!("In the {} it still gives \"{}\"", o.place, self.list.called(&o.order)) })
+    }
+    /// All commands with their keys, in a panel of the app's. `places`: its editors that have keys of their own;
+    /// and in which of them a command gets a key that has none yet ("" is everywhere). `true`: every key is as it came.
+    pub fn key_editor(&mut self, ui: &mut Ui, places: &[&str], place_of: fn(&str) -> &'static str) -> bool {
+        self.listed = true;
+        ui.field("Find a key", &mut self.key_filter, "Find a key or a command", true);
+        let find = self.key_filter.trim().to_lowercase();
+        let has = |label: &str, key: &str| find.is_empty() || label.to_lowercase().contains(find.as_str()) || key.to_lowercase().contains(find.as_str());
+        for place in [""].iter().chain(places.iter()) {
+            if !ui.section(if place.is_empty() { "Everywhere" } else { place }) { continue; }
+            for i in 0..self.keys.all().len() {
+                let k = self.keys.all()[i].clone();
+                let (label, key) = (self.list.called(&k.order), pretty(&k.chord));
+                if k.place.as_str() != *place || !has(&label, &key) { continue; }
+                let shown = if self.asking == Some(i) { "Press a key" } else if key.is_empty() { "none" } else { &key };
+                let (hit, second) = key_line(ui, &label, shown, i, self.list.about(&k.order));
+                if hit { self.asking = if self.asking == Some(i) { None } else { Some(i) }; }
+                if second { self.key_menu = i; ui.open_popup("key"); }
+            }
+        }
+        if ui.section("Without a key") {
+            let used: HashSet<String> = self.keys.all().iter().map(|k| k.order.clone()).collect();
+            for (i, e) in self.list.entries.iter().enumerate() {
+                if e.asks || !has(&e.label, "") || used.contains(&e.order) { continue; }
+                if key_line(ui, &e.label, "none", 10000 + i, self.list.about(&e.order)).0 { self.asking = Some(self.keys.add(place_of(&e.order), &e.order)); }
+            }
+        }
+        let all = find.is_empty() && ui.button("Reset all keys");
+        if all { self.keys.reset(); self.asking = None; }
+        all
+    }
+    fn key_popup(&mut self, ui: &mut Ui) {
+        if !ui.popup("key") { return; }
+        let i = self.key_menu;
+        if let Some(k) = self.keys.all().get(i).map(|k| k.clone()) {
+            if ui.item("Another key…", "") { self.asking = Some(i); }
+            if ui.item_if("No key", "", !k.chord.is_empty(), false) { self.keys.set(i, ""); }
+            if ui.item_if("As it came", &pretty(&k.usual), k.chord != k.usual, false) { self.keys.set(i, &k.usual); }
+        }
+        ui.end_menu();
+    }
+}
+
+/// Clicked, and with the right button.
+fn key_line(ui: &mut Ui, label: &str, key: &str, number: usize, tip: &str) -> (bool, bool) {
+    let (r, ink) = (ui.row(ui.theme.row), ui.theme.text);
+    let wide = 104.0f32.min(r.w * 0.5);
+    ui.text_fit(Rect::new(r.x + 2.0, r.y, (r.w - wide - 8.0).max(0.0), r.h), label, ink);
+    let hit = ui.button_in(Rect::new(r.x + r.w - wide, r.y, wide, r.h), &format!("{}##key{}", key, number));
+    let second = ui.second();
+    ui.tip(tip);
+    (hit, second)
+}
