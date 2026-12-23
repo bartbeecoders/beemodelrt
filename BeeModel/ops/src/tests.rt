@@ -941,3 +941,169 @@ fn inside_out_is_told() {
     let f = facts(m.scene(), &[a]);
     assert!(f[0].touches.is_empty() && f[0].gaps.len() == 1, "{:?} {:?}", f[0].touches, f[0].gaps);
 }
+
+// ---- the larger tools
+fn point(m: &mut Model, p: (f32, f32, f32)) { let (x, y) = m.eye.camera.pixel(Vec3::new(p.0, p.1, p.2), 800.0, 600.0).unwrap(); m.moved(x, y); }
+fn editing() -> Model { let mut m = model(); m.size = (800.0, 600.0); m.run_text("view.all").unwrap(); mode(&mut m, "Tab"); m }
+#[test]
+fn a_bevel_by_keys() {
+    let mut m = editing();
+    let z = m.scene().get(m.scene().active().unwrap()).unwrap().at.z;
+    mode(&mut m, "3 TOP ctrl+B . 1 Enter");
+    assert!(mesh(&m).is_closed() && faces(&mut m) == 6 + 4 && mesh(&m).volume() < 8.0, "{} {}", faces(&mut m), z);
+    assert_eq!(m.last(), Some("mesh.bevel width=0.1 segments=1"));
+    m.again("mesh.bevel width=0.2 segments=4");
+    assert!(mesh(&m).is_closed() && faces(&mut m) == 6 + 16);
+    mode(&mut m, "ctrl+Z");
+    assert_eq!(faces(&mut m), 6);
+    // The wheel makes it rounder; without a width nothing is left of it.
+    let steps = m.history().done().len();
+    mode(&mut m, "ctrl+B");
+    m.wheel(true);
+    m.wheel(true);
+    assert_eq!(mesh(&m).count(), 6 + 4 * 3);
+    m.wheel(false);
+    m.press();
+    assert!(mesh(&m).count() == 6 && m.history().done().len() == steps && m.transform.is_none());
+    mode(&mut m, "ctrl+B . 1");
+    m.wheel(true);
+    mode(&mut m, "Enter");
+    assert!(m.last() == Some("mesh.bevel width=0.1 segments=2") && mesh(&m).count() == 6 + 8);
+}
+#[test]
+fn a_loop_cut_follows_the_pointer() {
+    let mut m = editing();
+    let h = m.scene().get(m.scene().active().unwrap()).unwrap().at.z;
+    mode(&mut m, "ctrl+R");
+    point(&mut m, (1.0, -1.0, h + 0.2));
+    m.settle();
+    assert!(mesh(&m).count() == 10 && m.transform.is_some());
+    // Another edge gives another one, and more with the wheel.
+    point(&mut m, (0.1, -1.0, h + 1.0));
+    m.wheel(true);
+    assert!(mesh(&m).count() == 14 && mesh(&m).is_closed());
+    m.wheel(false);
+    m.press();
+    assert_eq!(m.transform.as_ref().unwrap().way, Way::Slide);
+    mode(&mut m, ". 5 Enter");
+    let l = m.last().unwrap().to_string();
+    assert!(l.starts_with("mesh.loop_cut edge=") && l.ends_with("cuts=1 slide=0.5") && mesh(&m).is_closed(), "{}", l);
+    assert_eq!(mesh(&m).points().iter().filter(|p| (p.x.abs() - 0.5).abs() < 1.0e-5).count(), 4);
+    m.again(&l.replace("cuts=1", "cuts=3"));
+    assert_eq!(mesh(&m).count(), 18);
+    mode(&mut m, "ctrl+Z");
+    // The second button leaves it in the middle; Escape leaves nothing.
+    for (back, count) in [(true, 10), (false, 6)].iter() {
+        mode(&mut m, "ctrl+R");
+        point(&mut m, (0.1, -1.0, h + 1.0));
+        m.press();
+        point(&mut m, (0.9, -1.0, h + 1.0));
+        if *back { m.back(); } else { mode(&mut m, "Escape"); }
+        assert!(mesh(&m).count() == *count && m.transform.is_none());
+        if *back { assert_eq!(mesh(&m).points().iter().filter(|p| p.x.abs() < 1.0e-5).count(), 4); mode(&mut m, "ctrl+Z"); }
+    }
+    assert_eq!(mesh(&m).count(), 6);
+}
+#[test]
+fn the_knife_draws_on() {
+    let mut m = editing();
+    let h = m.scene().get(m.scene().active().unwrap()).unwrap().at.z;
+    mode(&mut m, "K");
+    for p in [(-0.3, -1.0, h + 1.0), (0.0, 0.0, h + 1.0), (1.0, 0.2, h + 1.0), (1.0, 0.1, h - 1.0)].iter() { point(&mut m, *p); m.press(); }
+    assert!(m.transform.is_some());
+    mode(&mut m, "Enter");
+    assert!(mesh(&m).count() == 8 && mesh(&m).is_closed() && (mesh(&m).volume() - 8.0).abs() < 1.0e-3, "{}", mesh(&m).count());
+    assert!(m.last().is_none());
+    mode(&mut m, "ctrl+Z");
+    assert_eq!(mesh(&m).count(), 6);
+    mode(&mut m, "K");
+    point(&mut m, (0.0, 0.0, h + 1.0));
+    m.press();
+    mode(&mut m, "Enter");
+    assert!(m.said.1 && mesh(&m).count() == 6);
+}
+#[test]
+fn merge_dissolve_fill_and_connect() {
+    let mut m = editing();
+    mode(&mut m, "3 TOP");
+    m.run_text("mesh.merge how=Centre").unwrap();
+    assert!(mesh(&m).is_closed() && mesh(&m).count() == 5 && (mesh(&m).volume() - 8.0 / 3.0).abs() < 1.0e-3);
+    mode(&mut m, "ctrl+Z DF");
+    assert!(!mesh(&m).is_closed());
+    // The hole's own edges; the vertices around it do as well.
+    mode(&mut m, "1");
+    m.run_text("mesh.select_all").unwrap();
+    assert!(m.run_text("mesh.fill").is_ok() && mesh(&m).is_closed());
+    mode(&mut m, "2");
+    m.run_text("mesh.loop_cut edge=0 cuts=2 slide=0").unwrap();
+    m.run_text("mesh.dissolve what=Edges").unwrap();
+    assert!(mesh(&m).is_closed() && mesh(&m).count() == 6 && mesh(&m).points().len() == 8);
+    assert!(m.run_text("mesh.connect").is_err() && m.run_text("mesh.fill").is_err());
+    m.run_text("mesh.select_all").unwrap();
+    assert_eq!(m.run_text("mesh.merge how=Distance within=0.0001").unwrap().as_str(), "No vertices were merged");
+    m.again("mesh.merge how=Distance within=9");
+    assert!(mesh(&m).count() == 0 || m.said.1);
+}
+#[test]
+fn what_is_near_goes_along() {
+    let mut m = editing();
+    m.run_text("mesh.loop_cut edge=0 cuts=3 slide=0").unwrap();
+    let was = mesh(&m).points().to_vec();
+    mode(&mut m, "3 TOP O");
+    m.reach = 5.0;
+    mode(&mut m, "G Z 1");
+    m.wheel(true);
+    mode(&mut m, "Enter");
+    let l = m.last().unwrap().to_string();
+    assert!(l.starts_with("mesh.move by=0,0,1 reach=5.5"), "{}", l);
+    let now = mesh(&m).points().to_vec();
+    let up: Vec<f32> = was.iter().zip(now.iter()).map(|(a, b)| b.z - a.z).collect();
+    assert!(up.iter().any(|z| (*z - 1.0).abs() < 1.0e-5) && up.iter().any(|z| *z > 0.1 && *z < 0.95));
+    // The command does the same.
+    m.again(&l);
+    for (a, b) in mesh(&m).points().iter().zip(now.iter()) { assert!(a.minus(*b).length() < 1.0e-4); }
+    // A reach that shrinks lets go again.
+    mode(&mut m, "G Z 1");
+    for _ in 0..100 { m.wheel(false); }
+    mode(&mut m, "Enter");
+    let after = mesh(&m).points().to_vec();
+    assert!(after.iter().zip(now.iter()).any(|(a, b)| a.z == b.z));
+}
+#[test]
+fn a_wrong_click_costs_one_click() {
+    let mut m = editing();
+    let h = m.scene().get(m.scene().active().unwrap()).unwrap().at.z;
+    mode(&mut m, "K");
+    for p in [(-0.3, -1.0, h + 1.0), (-0.3, 1.0, h + 1.0)].iter() { point(&mut m, *p); m.press(); }
+    assert_eq!(mesh(&m).count(), 7);
+    point(&mut m, (1.0, 0.5, h + 1.0));
+    m.press();
+    assert_eq!(mesh(&m).count(), 8);
+    mode(&mut m, "ctrl+Z");
+    assert!(m.transform.is_some() && mesh(&m).count() == 7);
+    // The second button starts another line.
+    m.back();
+    for p in [(1.0, -0.5, h + 1.0), (0.4, 0.0, h + 1.0)].iter() { point(&mut m, *p); m.press(); }
+    mode(&mut m, "Enter");
+    assert!(mesh(&m).count() == 7 && mesh(&m).is_closed() && m.said.0.contains("left out"), "{} {}", mesh(&m).count(), m.said.0);
+    mode(&mut m, "ctrl+Z");
+    assert_eq!(mesh(&m).count(), 6);
+}
+#[test]
+fn others_can_join_a_move_that_goes_on() {
+    let mut m = editing();
+    m.run_text("mesh.loop_cut edge=0 cuts=3 slide=0").unwrap();
+    m.reach = 5.0;
+    let was = mesh(&m).points().to_vec();
+    let moved = |m: &Model| mesh(m).points().iter().zip(was.iter()).filter(|p| p.0.minus(*p.1).length() > 1.0e-4).count();
+    mode(&mut m, "3 TOP G Z 1");
+    let few = moved(&m);
+    mode(&mut m, "O");
+    assert!(moved(&m) > few && m.wide);
+    mode(&mut m, "O");
+    assert!(moved(&m) == few && !m.wide);
+    mode(&mut m, "O Enter");
+    assert!(m.last().unwrap().contains("reach=5"));
+    mode(&mut m, "O ctrl+Z");
+    assert!(moved(&m) == 0);
+}
