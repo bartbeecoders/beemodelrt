@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy)]
 struct Pack { v: [[f32; 4]; 9], id: [u32; 4] }
 struct Body { tree: Tree, packs: Vec<Pack>, /** Of smooth ones: a direction for each point, and the points of each triangle. */ round: Option<(Vec<Vec3>, Vec<[u32; 3]>)>, /** Where the corners of each triangle are in a picture, if the mesh says so. */ map: Option<Vec<[[f32; 2]; 3]>> }
-struct Item { /** A picture on it, what that comes down to, and the object's scale. */ cover: Option<(bee_scene::Cover, [f32; 4], Vec3)>, body: u32, to: Mat4, back: Mat4, matter: u32, /** Which light it is, or `NONE`. */ lamp: u32, /** The rays that it is there for. */ rays: u32, /** The net of nodes on it, and the box that is for. */ net: Option<(Arc<Tape>, Box01)> }
+struct Item { /** A picture on it, what that comes down to, and the object's scale. */ cover: Option<(bee_scene::Cover, [f32; 4], Vec3)>, body: u32, to: Mat4, back: Mat4, matter: u32, /** Which light it is, or `NONE`. */ lamp: u32, /** The rays that it is there for. */ rays: u32, /** The net of nodes on it, and the box that is for. */ net: Option<(Arc<Tape>, Box01, Vec3)> }
 pub const NONE: u32 = u32::MAX;
 /// Of something with more triangles the light is only found by chance.
 const GLOWING: usize = 400_000;
@@ -37,7 +37,7 @@ pub struct Stage {
     pub triangles: usize,
 }
 /// A place on a surface.
-pub struct Spot { pub at: Vec3, /** Where the triangle looks, and where it seems to if it is smooth: both to the side of the ray. */ pub flat: Vec3, pub looks: Vec3, /** Where light is asked from: a little off a smooth thing with few faces, whose own edges would throw steps of shadow. */ pub round: Vec3, pub matter: u32, /** By which its colour is multiplied, if a picture is on it; and how much is seen of it. */ pub tint: Option<Vec3>, pub alpha: f32, /** What its net says of this place, if it has one: only from `look`. */ pub feel: Option<Feel>, item: u32, /** For that: in the space of the object. */ own: Vec3, own_looks: Vec3, map: [f32; 2], pub lamp: u32, /** The ray comes from the side where its faces look. */ pub out: bool, pub far: f32, /** What rounding may have moved it by. */ pub slack: f32 }
+pub struct Spot { pub at: Vec3, /** Where the triangle looks, and where it seems to if it is smooth: both to the side of the ray. */ pub flat: Vec3, pub looks: Vec3, /** Where light is asked from: a little off a smooth thing with few faces, whose own edges would throw steps of shadow. */ pub round: Vec3, pub matter: u32, /** By which its colour is multiplied, if a picture is on it; and how much is seen of it. */ pub tint: Option<Vec3>, pub alpha: f32, /** What its net says of this place, if it has one: only from `look`. */ pub feel: Option<Feel>, /** How its map goes on there. */ lean: [Vec3; 2], item: u32, /** For that: in the space of the object. */ own: Vec3, own_looks: Vec3, map: [f32; 2], pub lamp: u32, /** The ray comes from the side where its faces look. */ pub out: bool, pub far: f32, /** What rounding may have moved it by. */ pub slack: f32 }
 /// What each thread needs for itself.
 pub struct Room { top: Later, low: Later }
 impl Room { pub fn new() -> Room { Room { top: Vec::with_capacity(128), low: Vec::with_capacity(128) } } }
@@ -95,7 +95,7 @@ pub const SHADOW: u32 = 4;
 /// What a tracer has to know of a scene, but for the triangles: on the processor they go in trees, and the GPU makes its own.
 pub struct Set { pub items: Vec<Placed>, pub matters: Vec<Matter>, pub lamps: Vec<Lit>, /** No lamp, not even one that is turned down to nothing. */ dark: bool }
 /// An object, or what is of one slot of it.
-pub struct Placed { pub id: ObjectId, pub smooth: bool, pub part: Option<u16>, cover: Option<(bee_scene::Cover, [f32; 4])>, size: Vec3, pub to: Mat4, pub back: Mat4, pub matter: u32, pub lamp: u32, pub rays: u32, pub net: Option<(Arc<Tape>, Box01)>, /** The same for the GPU, or 0. */ pub wear: u32 }
+pub struct Placed { pub id: ObjectId, pub smooth: bool, pub part: Option<u16>, cover: Option<(bee_scene::Cover, [f32; 4])>, size: Vec3, pub to: Mat4, pub back: Mat4, pub matter: u32, pub lamp: u32, pub rays: u32, pub net: Option<(Arc<Tape>, Box01, Vec3)>, /** The same for the GPU, or 0. */ pub wear: u32 }
 impl Placed { pub fn cover(&self) -> Option<&(bee_scene::Cover, [f32; 4])> { self.cover.as_ref() } pub fn size(&self) -> Vec3 { self.size } }
 /// Its triangles, by their points.
 fn cut(m: &Mesh, part: Option<u16>, mut each: impl FnMut([u32; 3])) {
@@ -135,7 +135,7 @@ impl Set {
                     matters.push(Matter { base: lights(look.color), metallic: look.metallic, roughness: look.roughness, ior: ior.max(1.001), glass: p.glass, coat: p.coat, coat_roughness: p.coat_roughness, alpha: p.alpha, glow: lights(p.glow).times(p.strength) });
                     matters.len() as u32 - 1
                 });
-                let net = if look.net.is_some() { let own = s.mesh(o); worn.tape(&look).map(|(_, t)| (t, worn.around(own))) } else { None };
+                let net = if look.net.is_some() { let own = s.mesh(o); worn.tape(&look).map(|(_, t)| (t, worn.around(own), Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()))) } else { None };
                 let wear = if net.is_some() { worn.wear(&look, s.mesh(o), s.shown(*id).map().is_some()) } else { 0 };
                 out.items.push(Placed { net, wear, id: *id, smooth: o.smooth, part, cover: look.cover.map(|c| { let c = c.on(s.shown(*id)); let k = c.steps(); (c, k) }), size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()), to: to.clone(), back: back.clone(), matter, lamp: NONE, rays: if o.unseen { 0 } else { CAMERA } | ONWARD | if o.shadowless { 0 } else { SHADOW } });
             }
@@ -290,6 +290,10 @@ impl Stage {
             None => [0.0; 2],
         };
         let own_looks = if item.net.is_none() { Vec3::zero() } else { match &body.round { Some((n, t)) => { let t = t[pack.id[i] as usize]; n[t[0] as usize].times(1.0 - best.3 - best.4).plus(n[t[1] as usize].times(best.3)).plus(n[t[2] as usize].times(best.4)) } None => e.cross(g) }.unit() };
+        let lean = match (&item.net, &body.map) {
+            (Some((_, _, s)), Some(m)) => { let [a, b, d] = m[pack.id[i] as usize]; let far = |v: Vec3| Vec3::new(v.x * s.x, v.y * s.y, v.z * s.z); Point::lean_of(far(e), far(g), [b[0] - a[0], b[1] - a[1]], [d[0] - a[0], d[1] - a[1]]) }
+            _ => [Vec3::zero(); 2],
+        };
         let tint = match &item.cover { Some((c, k, s)) => {
             let n = e.cross(g);
             let (u, v) = match &body.map {
@@ -300,7 +304,7 @@ impl Stage {
             alpha *= a;
             Some(Vec3::new(r.min(1.0), g.min(1.0), b.min(1.0)))
         } None => None };
-        Some(Spot { feel: None, item: best.1, own: local, own_looks, map, tint, alpha, at, flat, looks, round: at.plus(off), matter: item.matter, lamp: item.lamp, out, far: best.0, slack: (most(at) + (most(a) + most(e) + most(g)) * big) * 1.0e-6 + 1.0e-9 })
+        Some(Spot { feel: None, lean, item: best.1, own: local, own_looks, map, tint, alpha, at, flat, looks, round: at.plus(off), matter: item.matter, lamp: item.lamp, out, far: best.0, slack: (most(at) + (most(a) + most(e) + most(g)) * big) * 1.0e-6 + 1.0e-9 })
     }
     /// The same, past what lets the ray pass this time. How far it is counts from where the ray began.
     pub fn look(&self, from: Vec3, dir: Vec3, rays: u32, dice: &mut Dice, room: &mut Room) -> Option<Spot> {
@@ -310,7 +314,23 @@ impl Stage {
             let a = s.alpha;
             if a >= 1.0 || dice.one() < a {
                 s.far += gone;
-                if let Some((t, b)) = &self.items[s.item as usize].net { s.feel = Some(t.run(&Point { own: s.own, whole: b.at(s.own), map: s.map, normal: s.own_looks })); }
+                let item = &self.items[s.item as usize];
+                if let Some((t, b, size)) = &item.net {
+                    let f = t.run(&Point { own: s.own, whole: b.at(s.own), map: s.map, normal: s.own_looks, size: *size, part: b.times, long: b.long, lean: s.lean });
+                    // Bent, it still doesn't look away from who sees it, nor into itself.
+                    if let Some(n) = f.normal {
+                        let m = &item.to.m;
+                        let axis = |k: usize, v: f32, s: f32| if s > 0.0 { Vec3::new(m[k], m[k + 1], m[k + 2]).times(v / s) } else { Vec3::zero() };
+                        let w = axis(0, n.x, size.x).plus(axis(4, n.y, size.y)).plus(axis(8, n.z, size.z));
+                        if w.length() > 0.0 {
+                            let mut w = if s.out { w.unit() } else { w.unit().times(-1.0) };
+                            let c = -w.dot(dir);
+                            if c < 0.01 { w = w.plus(dir.times(c - 0.01)).unit(); }
+                            if w.dot(s.flat) > 0.0 { s.looks = w; }
+                        }
+                    }
+                    s.feel = Some(f);
+                }
                 return Some(s);
             }
             let next = s.at.minus(s.flat.times(s.slack * 4.0));

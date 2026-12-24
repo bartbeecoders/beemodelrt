@@ -3,6 +3,7 @@
 #include "common.glsl"
 #include "pictures.glsl"
 #define NET(i) nets[i]
+#define NET_SMALL
 #include "net.glsl"
 layout(location=0) in vec3 n; layout(location=1) flat in vec3 color; layout(location=2) flat in uint mirror; layout(location=3) in vec3 at; layout(location=4) flat in vec4 surface; layout(location=5) in vec3 own; layout(location=6) flat in vec4 cover;
 layout(location=7) in vec2 mapped; layout(location=8) flat in uint which;
@@ -32,13 +33,16 @@ vec3 covered(vec3 base) {
     if (t.a < 0.5) discard; // a hole
     return base * t.rgb;
 }
-vec3 material(vec3 m, vec3 view) {
+vec3 material(vec3 m, vec3 view, bool behind) {
     vec3 base = pow(color, vec3(2.2));
     float metal = surface.x, rough = surface.y;
     uint wear = floatBitsToUint(objects[which].wear.x);
     if (wear != 0u) {
         mat3 to = transpose(mat3(objects[which].row0.xyz, objects[which].row1.xyz, objects[which].row2.xyz)); // its columns: the object's axes
-        Feel f = net_run(wear, own / max(vec3(length(to[0]), length(to[1]), length(to[2])), 1e-30), mapped, normalize(n * to));
+        vec3 size = vec3(length(to[0]), length(to[1]), length(to[2])), safe = max(size, vec3(1e-30)), on = n * to, u, v;
+        lean_of(dFdx(own), dFdy(own), dFdx(mapped), dFdy(mapped), u, v);
+        Feel f = net_run(wear, own / safe, mapped, dot(on, on) > 0.0 ? normalize(on) : vec3(0, 0, 1), size, u, v);
+        if (f.bent) { vec3 w = to * (f.normal / safe) * (behind ? -1.0 : 1.0); if (dot(w, w) > 0.0) { w = normalize(w); float c = dot(w, view); m = c < 0.01 ? normalize(w + view * (0.01 - c)) : w; } }
         base = f.color; metal = f.metallic; rough = f.roughness;
     }
     base = covered(base);
@@ -65,7 +69,8 @@ vec3 material(vec3 m, vec3 view) {
 }
 void main() {
     vec3 m = normalize(n);
-    if (gl_FrontFacing == (mirror == 1u)) m = -m; // the inside of an open mesh
+    const bool behind = gl_FrontFacing == (mirror == 1u);
+    if (behind) m = -m; // the inside of an open mesh
     if (cam.eye.w > 1.5) {
         vec3 view = cam.eye.xyz - at;
         if (cam.lens.x > 0.5) {
@@ -74,7 +79,7 @@ void main() {
             vec3 right = normalize(vec3(cam.vp[0][0], cam.vp[1][0], cam.vp[2][0])), up = normalize(vec3(cam.vp[0][1], cam.vp[1][1], cam.vp[2][1]));
             view = cam.eye.xyz - 0.35 * (p.x * right + p.y * up);
         }
-        o = vec4(material(m, normalize(view)), 1); return;
+        o = vec4(material(m, normalize(view), behind), 1); return;
     }
     float key = max(dot(m, normalize(vec3(-0.4, -0.55, 0.75))), 0.0);
     float fill = max(dot(m, normalize(vec3(0.7, 0.3, 0.2))), 0.0);

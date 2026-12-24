@@ -2,10 +2,13 @@
 //! It is worked out to a row of orders, a `Tape`, that is run for each place: here, and the same in net.glsl on the GPU.
 //! The patterns are Blender's: the same settings give the same picture there.
 use crate::math::Vec3;
+use crate::picture::Picture;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-/// What goes through a line. A number is the same three times.
+/// What goes through a line. A number is the same three times; a normal is where a surface looks, in the object's own directions.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Flows { Number, Color, Vector }
+pub enum Flows { Number, Color, Vector, Normal }
 pub struct In { pub name: &'static str, pub sort: Flows, pub usual: [f32; 3], /** Without a line it is the place on the object. */ pub place: bool }
 /// What a kind of node is.
 pub struct About { pub id: &'static str, pub ins: &'static [In], pub outs: &'static [(&'static str, Flows)], pub ways: &'static [&'static str] }
@@ -13,22 +16,26 @@ const fn num(name: &'static str, v: f32) -> In { In { name, sort: Flows::Number,
 const fn col(name: &'static str, v: f32) -> In { In { name, sort: Flows::Color, usual: [v; 3], place: false } }
 const fn vec3(name: &'static str, v: f32) -> In { In { name, sort: Flows::Vector, usual: [v; 3], place: false } }
 const AT: In = In { name: "Vector", sort: Flows::Vector, usual: [0.0; 3], place: true };
+const LOOKS_: In = In { name: "Normal", sort: Flows::Normal, usual: [0.0; 3], place: true };
+const N: (&str, Flows) = ("Normal", Flows::Normal);
 const F: (&str, Flows) = ("Factor", Flows::Number);
 const C: (&str, Flows) = ("Color", Flows::Color);
 const V: (&str, Flows) = ("Value", Flows::Number);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind { Surface, Value, Color, Place, Mapping, Noise, Voronoi, Wave, Checker, Gradient, Brick, Magic, Ramp, Mix, Math, Range, Hue, Bright, Invert, Gamma, Split, Join }
-pub const KINDS: &[Kind] = &[Kind::Surface, Kind::Value, Kind::Color, Kind::Place, Kind::Mapping, Kind::Noise, Kind::Voronoi, Kind::Wave, Kind::Checker, Kind::Gradient, Kind::Brick, Kind::Magic, Kind::Ramp, Kind::Mix, Kind::Math, Kind::Range, Kind::Hue, Kind::Bright, Kind::Invert, Kind::Gamma, Kind::Split, Kind::Join];
+pub enum Kind { Surface, Value, Color, Place, Mapping, Noise, Voronoi, Wave, Checker, Gradient, Brick, Magic, Ramp, Mix, Math, Range, Hue, Bright, Invert, Gamma, Split, Join, Picture, Bump, Relief }
+pub const KINDS: &[Kind] = &[Kind::Surface, Kind::Value, Kind::Color, Kind::Place, Kind::Mapping, Kind::Noise, Kind::Voronoi, Kind::Wave, Kind::Checker, Kind::Gradient, Kind::Brick, Kind::Magic, Kind::Ramp, Kind::Mix, Kind::Math, Kind::Range, Kind::Hue, Kind::Bright, Kind::Invert, Kind::Gamma, Kind::Split, Kind::Join, Kind::Picture, Kind::Bump, Kind::Relief];
 pub const GRADIENTS: &[&str] = &["Linear", "Quadratic", "Easing", "Diagonal", "Radial", "Quadratic Sphere", "Sphere"];
 pub const MIXES: &[&str] = &["Mix", "Darken", "Multiply", "Burn", "Lighten", "Screen", "Dodge", "Add", "Overlay", "Soft Light", "Linear Light", "Difference", "Exclusion", "Subtract", "Divide", "Hue", "Saturation", "Color", "Value"];
 pub const SUMS: &[&str] = &["Add", "Subtract", "Multiply", "Divide", "Multiply Add", "Power", "Logarithm", "Square Root", "Absolute", "Minimum", "Maximum", "Less Than", "Greater Than", "Round", "Floor", "Ceil", "Fraction", "Modulo", "Sine", "Cosine", "Tangent", "Arctangent"];
+/// How a picture lies, and whether it is of colours or of numbers, as heights and normals are.
+pub const LIES: &[&str] = &["Flat", "Flat Numbers", "Box", "Box Numbers", "Ball", "Ball Numbers"];
 /// First the kind, then which way: a band along an axis or a ring about one, each as a sine, a saw or a triangle.
 pub const WAVES: &[&str] = &["Bands X", "Bands Y", "Bands Z", "Bands Diagonal", "Rings X", "Rings Y", "Rings Z", "Rings Sphere", "Saw Bands X", "Saw Bands Y", "Saw Bands Z", "Saw Bands Diagonal", "Saw Rings X", "Saw Rings Y", "Saw Rings Z", "Saw Rings Sphere", "Triangle Bands X", "Triangle Bands Y", "Triangle Bands Z", "Triangle Bands Diagonal", "Triangle Rings X", "Triangle Rings Y", "Triangle Rings Z", "Triangle Rings Sphere"];
 impl Kind {
     pub fn about(self) -> &'static About {
         const LIST: &[About] = &[
-            About { id: "Surface", ins: &[col("Color", 0.8), num("Metallic", 0.0), num("Roughness", 0.5)], outs: &[], ways: &[] },
+            About { id: "Surface", ins: &[col("Color", 0.8), num("Metallic", 0.0), num("Roughness", 0.5), LOOKS_], outs: &[], ways: &[] },
             About { id: "Value", ins: &[num("Value", 0.5)], outs: &[V], ways: &[] },
             About { id: "Color", ins: &[col("Color", 0.5)], outs: &[C], ways: &[] },
             About { id: "Place", ins: &[], outs: &[("Generated", Flows::Vector), ("Object", Flows::Vector), ("Map", Flows::Vector), ("Normal", Flows::Vector)], ways: &[] },
@@ -50,6 +57,9 @@ impl Kind {
             About { id: "Gamma", ins: &[col("Color", 1.0), num("Gamma", 1.0)], outs: &[C], ways: &[] },
             About { id: "Split", ins: &[vec3("Vector", 0.0)], outs: &[("X", Flows::Number), ("Y", Flows::Number), ("Z", Flows::Number)], ways: &[] },
             About { id: "Join", ins: &[num("X", 0.0), num("Y", 0.0), num("Z", 0.0)], outs: &[("Vector", Flows::Vector)], ways: &[] },
+            About { id: "Picture", ins: &[AT], outs: &[C, ("Alpha", Flows::Number)], ways: LIES },
+            About { id: "Bump", ins: &[num("Strength", 1.0), num("Distance", 0.02), num("Height", 1.0), LOOKS_], outs: &[N], ways: &["Out", "In"] },
+            About { id: "Normal Map", ins: &[num("Strength", 1.0), col("Color", 0.5)], outs: &[N], ways: &[] },
         ];
         &LIST[self as usize]
     }
@@ -71,10 +81,12 @@ pub struct Node {
     pub stops: Vec<(f32, [f32; 3])>,
     /// Where it is drawn.
     pub at: (f32, f32),
+    /// Of a Picture: which one, if it has one yet.
+    pub picture: Option<Arc<Picture>>,
 }
 impl Node {
     pub fn new(id: u32, kind: Kind) -> Node {
-        Node { id, kind, way: 0, ins: kind.about().ins.iter().map(|i| Input { value: i.usual, from: None }).collect(), stops: if kind == Kind::Ramp { vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])] } else { Vec::new() }, at: (0.0, 0.0) }
+        Node { id, kind, way: 0, ins: kind.about().ins.iter().map(|i| Input { value: i.usual, from: None }).collect(), stops: if kind == Kind::Ramp { vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])] } else { Vec::new() }, at: (0.0, 0.0), picture: None }
     }
 }
 /// How many nodes, and stops of a ramp, there can be.
@@ -124,6 +136,7 @@ impl Net {
             let a = n.kind.about();
             if n.ins.len() != a.ins.len() || n.way as usize >= a.ways.len().max(1) || n.stops.len() > STOPS || (n.kind == Kind::Ramp) != !n.stops.is_empty() || self.nodes[..k].iter().any(|o| o.id == n.id) { return false; }
             if !n.stops.iter().all(|s| s.0 >= 0.0 && s.0 <= 1.0 && s.1.iter().all(|c| c.is_finite())) || n.stops.windows(2).any(|w| w[0].0 > w[1].0) || !n.at.0.is_finite() || !n.at.1.is_finite() { return false; }
+            if n.picture.is_some() && n.kind != Kind::Picture { return false; }
             for i in n.ins.iter() {
                 if !i.value.iter().all(|v| v.is_finite()) { return false; }
                 if let Some((f, o)) = i.from { match self.get(f) { Some(s) if (o as usize) < s.kind.about().outs.len() => {} _ => return false } }
@@ -141,19 +154,25 @@ impl Net {
             if done.len() == had { return false; }
         }
     }
-    /// For a file.
-    pub fn words(&self) -> Vec<u32> {
+    /// The pictures in it.
+    pub fn pictures(&self) -> impl Iterator<Item = &Arc<Picture>> { self.nodes.iter().filter_map(|n| n.picture.as_ref()) }
+    /// For a file, that has its pictures elsewhere: `kept` tells their number there, from 1.
+    pub fn words(&self, kept: &mut dyn FnMut(&Arc<Picture>) -> u32) -> Vec<u32> {
         let mut w = vec![self.nodes.len() as u32];
         for n in self.nodes.iter() {
-            w.extend_from_slice(&[n.id, n.kind as u32, n.way as u32, n.at.0.to_bits(), n.at.1.to_bits(), n.ins.len() as u32]);
-            for i in n.ins.iter() { for v in i.value.iter() { w.push(v.to_bits()); } let (f, o) = match i.from { Some((f, o)) => (f.wrapping_add(1), o as u32), None => (0, 0) }; w.push(f); w.push(o); }
+            w.extend_from_slice(&[n.id, n.kind as u32, n.way as u32, n.at.0.to_bits(), n.at.1.to_bits()]);
+            // A surface that nothing bends is written as before there were bumps, so that older versions read it.
+            let many = if n.kind == Kind::Surface && n.ins[3..].iter().all(|i| i.from.is_none()) { 3 } else { n.ins.len() };
+            w.push(many as u32);
+            for i in n.ins.iter().take(many) { for v in i.value.iter() { w.push(v.to_bits()); } let (f, o) = match i.from { Some((f, o)) => (f.wrapping_add(1), o as u32), None => (0, 0) }; w.push(f); w.push(o); }
             w.push(n.stops.len() as u32);
             for s in n.stops.iter() { w.push(s.0.to_bits()); for v in s.1.iter() { w.push(v.to_bits()); } }
+            if n.kind == Kind::Picture { w.push(match &n.picture { Some(p) => kept(p), None => 0 }); }
         }
         w
     }
     /// `None` for what this version doesn't know, or can't be.
-    pub fn of_words(w: &[u32]) -> Option<Net> {
+    pub fn of_words(w: &[u32], pictures: &[Option<Arc<Picture>>]) -> Option<Net> {
         let mut at = 0usize;
         let mut next = || { let v = w.get(at).copied(); at += 1; v };
         let many = next()? as usize;
@@ -163,61 +182,107 @@ impl Net {
             let (id, kind, way) = (next()?, *KINDS.get(next()? as usize)?, next()?);
             let place = (f32::from_bits(next()?), f32::from_bits(next()?));
             if way > 255 || id == u32::MAX { return None; }
-            let mut n = Node { id, kind, way: way as u8, ins: Vec::new(), stops: Vec::new(), at: place };
+            let mut n = Node { id, kind, way: way as u8, ins: Vec::new(), stops: Vec::new(), at: place, picture: None };
             // A later version may know more of a node than this one.
-            if next()? as usize != kind.about().ins.len() { return None; }
-            for about in kind.about().ins.iter() {
+            let had = next()? as usize;
+            if had > kind.about().ins.len() || had < kind.about().ins.len() && (kind != Kind::Surface || had < 3) { return None; }
+            for about in kind.about().ins.iter().take(had) {
                 let mut value = [f32::from_bits(next()?), f32::from_bits(next()?), f32::from_bits(next()?)];
                 if about.sort == Flows::Number { value = [value[0]; 3]; }
                 let (f, o) = (next()?, next()?);
                 n.ins.push(Input { value, from: if f == 0 { None } else { Some((f - 1, o.min(255) as u8)) } });
             }
+            for about in kind.about().ins.iter().skip(had) { n.ins.push(Input { value: about.usual, from: None }); }
             let stops = next()? as usize;
             if stops > STOPS { return None; }
             for _ in 0..stops { let p = f32::from_bits(next()?); n.stops.push((p, [f32::from_bits(next()?), f32::from_bits(next()?), f32::from_bits(next()?)])); }
+            // One that couldn't be read is told of elsewhere: the node stays without.
+            if kind == Kind::Picture { let k = next()? as usize; if k > 0 { n.picture = pictures.get(k - 1).cloned().flatten(); } }
             nodes.push(n);
         }
         let n = Net { nodes };
         if n.is_sound() { Some(n) } else { None }
     }
+    /// Which nodes give something else a little further on. A normal is only asked for at the place itself.
+    fn moves(&self) -> Vec<bool> {
+        let mut moves: Vec<bool> = self.nodes.iter().map(|n| n.kind == Kind::Place || n.ins.iter().zip(n.kind.about().ins.iter()).any(|(i, a)| a.place && i.from.is_none())).collect();
+        let bent = |n: &Node| n.kind == Kind::Bump || n.kind == Kind::Relief;
+        for (m, n) in moves.iter_mut().zip(self.nodes.iter()) { if bent(n) { *m = false; } }
+        loop {
+            let mut still = true;
+            for k in 0..self.nodes.len() {
+                if moves[k] || bent(&self.nodes[k]) { continue; }
+                if self.nodes[k].ins.iter().any(|i| i.from.and_then(|f| self.index(f.0)).map(|j| moves[j]) == Some(true)) { moves[k] = true; still = false; }
+            }
+            if still { return moves; }
+        }
+    }
     /// Worked out. `Err` if that is more than can be run for each place.
     pub fn tape(&self) -> Result<Tape, String> {
-        let mut t = Tape { code: Vec::new(), numbers: Vec::new(), outs: [0; 3] };
+        let mut t = Tape { code: Vec::new(), numbers: Vec::new(), outs: [0; 4], pictures: Vec::new() };
+        let moves = self.moves();
+        // What a picture is in: for a height it is read more finely than for a colour, also at the place itself (3).
+        let mut fine: Vec<bool> = self.nodes.iter().zip(moves.iter()).map(|(n, m)| *m && n.kind == Kind::Picture && n.picture.is_some()).collect();
+        loop {
+            let mut still = true;
+            for k in 0..self.nodes.len() { if !fine[k] && moves[k] && self.nodes[k].ins.iter().any(|i| i.from.and_then(|f| self.index(f.0)).map(|j| fine[j]) == Some(true)) { fine[k] = true; still = false; } }
+            if still { break; }
+        }
+        // What a node takes: which of its inputs, and where: at the place itself, or a little further on (1 and 2), as a bump
+        // has to know how high it is there.
+        let takes = |k: usize, near: u8| -> Vec<(usize, u8)> {
+            let mut l: Vec<(usize, u8)> = (0..self.nodes[k].ins.len()).map(|i| (i, near)).collect();
+            if self.nodes[k].kind == Kind::Bump { l[2].1 = 3; l.push((2, 1)); l.push((2, 2)); }
+            l
+        };
+        // Which node that is, and where that one is run.
+        let from = |k: usize, i: usize, near: u8| -> Option<((usize, u8), u8)> { let (f, o) = self.nodes[k].ins[i].from?; let j = self.index(f)?; Some(((j, if !moves[j] || near == 3 && !fine[j] { 0 } else { near }), o)) };
         // From the surface back: what gives a value comes before what needs it.
-        let (mut order, mut had) = (Vec::new(), vec![false; self.nodes.len()]);
-        let mut todo = vec![(0usize, false)];
-        while let Some((k, done)) = todo.pop() {
-            if done { order.push(k); continue; }
-            if had[k] { continue; }
-            had[k] = true;
-            todo.push((k, true));
-            for i in self.nodes[k].ins.iter() { if let Some(j) = i.from.and_then(|f| self.index(f.0)) { if !had[j] { todo.push((j, false)); } } }
+        let mut order: Vec<(usize, u8)> = Vec::new();
+        let mut had = vec![[false; 4]; self.nodes.len()];
+        let mut todo = vec![((0usize, 0u8), false)];
+        while let Some(((k, near), done)) = todo.pop() {
+            if done { order.push((k, near)); continue; }
+            if had[k][near as usize] { continue; }
+            had[k][near as usize] = true;
+            todo.push(((k, near), true));
+            for (i, w) in takes(k, near).into_iter() { if let Some((j, _)) = from(k, i, w) { if !had[j.0][j.1 as usize] { todo.push((j, false)); } } }
         }
         // Until when each output is needed; after that its place is free.
-        let after = |k: usize, o: u8| { let id = self.nodes[k].id; order.iter().rposition(|n| self.nodes[*n].ins.iter().any(|i| i.from == Some((id, o)))) };
-        let mut held: Vec<Option<(usize, u8, usize)>> = vec![None; PLACES];
-        for (step, k) in order.iter().enumerate() {
+        let mut last: HashMap<((usize, u8), u8), usize> = HashMap::new();
+        for (step, (k, near)) in order.iter().enumerate() { for (i, w) in takes(*k, *near).into_iter() { if let Some(f) = from(*k, i, w) { last.insert(f, step); } } }
+        let mut held: Vec<Option<(((usize, u8), u8), usize)>> = vec![None; PLACES];
+        for (step, (k, near)) in order.iter().enumerate() {
             let n = &self.nodes[*k];
             let mut args = Vec::with_capacity(n.ins.len() + 2);
-            for (i, a) in n.ins.iter().zip(n.kind.about().ins.iter()) {
-                let got = match i.from.and_then(|f| self.index(f.0).map(|j| (j, f.1))) {
-                    Some((j, o)) => { let at = match held.iter().position(|h| h.map(|h| (h.0, h.1)) == Some((j, o))) { Some(p) => p as u32, None => return Err("the net goes round in a circle".to_string()) }; at | change(self.nodes[j].kind.about().outs[o as usize].1, a.sort) }
+            for (i, w) in takes(*k, *near).into_iter() {
+                let a = &n.kind.about().ins[i];
+                let got = match from(*k, i, w) {
+                    Some(f) => { let at = match held.iter().position(|h| h.map(|h| h.0) == Some(f)) { Some(p) => p as u32, None => return Err("the net goes round in a circle".to_string()) }; at | change(self.nodes[(f.0).0].kind.about().outs[f.1 as usize].1, a.sort) }
+                    None if a.sort == Flows::Normal => LOOKS,
+                    // Flat on something is by its map, as in Blender.
+                    None if a.place && n.kind == Kind::Picture && n.way < 2 => MAPPED,
                     None if a.place => PLACE,
-                    None => t.number(i.value),
+                    None => t.number(n.ins[i].value),
                 };
                 args.push(got);
             }
             if n.kind == Kind::Surface { for (o, a) in t.outs.iter_mut().zip(args.iter()) { *o = *a; } continue; }
             if n.kind == Kind::Ramp { let first = t.numbers.len() as u32; for s in n.stops.iter() { t.numbers.push([s.0, 0.0, 0.0]); t.numbers.push(s.1); } args.push(first); args.push(n.stops.len() as u32); }
-            for h in held.iter_mut() { if h.map(|h| h.2 < step) == Some(true) { *h = None; } }
+            let mut way = n.way;
+            if n.kind == Kind::Picture {
+                args.push(match &n.picture { Some(p) => { if p.light { way &= !1; } t.pictures.push((0, p.clone())); t.pictures.len() as u32 } None => 0 });
+            }
+            for h in held.iter_mut() { if h.map(|h| h.1 < step) == Some(true) { *h = None; } }
             for o in 0..n.kind.about().outs.len() as u8 {
-                let last = match after(*k, o) { Some(l) => l, None => continue };
+                let until = match last.get(&((*k, *near), o)) { Some(l) => *l, None => continue };
                 // What it needs itself can go now, but not before it is read: so its own places aren't those.
                 let at = match held.iter().position(|h| h.is_none()) { Some(p) => p, None => return Err("too much of this net is needed at the same time".to_string()) };
-                held[at] = Some((*k, o, last));
-                t.code.push(n.kind as u32 | (n.way as u32) << 8 | (o as u32) << 16 | (args.len() as u32) << 24);
+                held[at] = Some((((*k, *near), o), until));
+                t.code.push(n.kind as u32 | (*near as u32) << 6 | (way as u32) << 8 | (o as u32) << 16 | (args.len() as u32) << 24);
                 t.code.push(at as u32);
                 t.code.extend_from_slice(&args);
+                if n.kind == Kind::Picture && n.picture.is_some() { let (at, p) = (t.code.len() - 1, args[args.len() - 1] as usize); if t.pictures[p - 1].0 == 0 { t.pictures[p - 1].0 = at; } else { let q = t.pictures[p - 1].1.clone(); t.pictures.push((at, q)); let n = t.pictures.len() as u32; t.code[at] = n; } }
             }
         }
         if t.code.len() > ORDERS || t.numbers.len() >= NUMBERS { return Err("this net is too large".to_string()); }
@@ -234,42 +299,94 @@ const NUMBER: u32 = 1 << 16;
 const PLACE: u32 = 1 << 17;
 const GREY: u32 = 1 << 18;
 const MEAN: u32 = 1 << 19;
+/// Or where the surface looks there, or where that is in the mesh's own map.
+const LOOKS: u32 = 1 << 20;
+const MAPPED: u32 = 1 << 21;
 /// As Blender does it: a colour that is used as a number is how bright it is, and a vector the mean.
-fn change(from: Flows, to: Flows) -> u32 { if to != Flows::Number { 0 } else { match from { Flows::Number => 0, Flows::Color => GREY, Flows::Vector => MEAN } } }
+fn change(from: Flows, to: Flows) -> u32 { if to != Flows::Number { 0 } else { match from { Flows::Number => 0, Flows::Color => GREY, Flows::Vector | Flows::Normal => MEAN } } }
 
 /// Where on a surface it is run.
 #[derive(Clone, Copy, Debug)]
-pub struct Point { /** In the object's own space, before its scale. */ pub own: Vec3, /** From 0 to 1 in the box around it. */ pub whole: Vec3, pub map: [f32; 2], pub normal: Vec3 }
+pub struct Point {
+    /** In the object's own space, before its scale. */ pub own: Vec3, /** From 0 to 1 in the box around it. */ pub whole: Vec3, pub map: [f32; 2], /** In its own space, one long. */ pub normal: Vec3,
+    /// How many metres a step along each of its axes is, what part of the box around it, and how long that is, or 0 where it is flat.
+    pub size: Vec3, pub part: Vec3, pub long: Vec3,
+    /// How the map goes on from there: how much of it a metre in each direction is, across and up.
+    pub lean: [Vec3; 2],
+}
+impl Point {
+    pub fn none() -> Point { let one = Vec3::new(1.0, 1.0, 1.0); Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::new(0.0, 0.0, 1.0), size: one, part: one, long: one, lean: [Vec3::zero(); 2] } }
+    /// Where it looks, measured in metres along its own axes.
+    fn looks(&self) -> Vec3 { let v = |a: f32, b: f32| if b > 1.0e-12 { a / b } else { a * 1.0e12 }; let n = Vec3::new(v(self.normal.x, self.size.x), v(self.normal.y, self.size.y), v(self.normal.z, self.size.z)); if n.length() > 0.0 { n.unit() } else { Vec3::new(0.0, 0.0, 1.0) } }
+    /// How far on a bump looks: about two millimetres, but not less than can be told apart in something large, and not too
+    /// much of something small.
+    fn step(&self) -> f32 {
+        let most = |a: Vec3| (a.x * self.size.x).abs().max((a.y * self.size.y).abs()).max((a.z * self.size.z).abs());
+        let all = most(self.long);
+        // Far from its own middle numbers are coarser.
+        0.002f32.max(all / 32768.0).min(all / 8192.0).max(most(self.own) / 262144.0).max(1.0e-12)
+    }
+    /// The same, `d` metres further on along its axes.
+    fn beside(&self, d: Vec3) -> Point {
+        let v = |a: f32, b: f32| if b > 1.0e-12 { a / b } else { 0.0 };
+        let o = Vec3::new(v(d.x, self.size.x), v(d.y, self.size.y), v(d.z, self.size.z));
+        Point { own: self.own.plus(o), whole: self.whole.plus(Vec3::new(o.x * self.part.x, o.y * self.part.y, o.z * self.part.z)), map: [self.map[0] + self.lean[0].dot(d), self.map[1] + self.lean[1].dot(d)], ..*self }
+    }
+    /// How a map goes on over a triangle: `e` and `g` are two of its edges in metres, and `a` and `b` how far those go in the map.
+    pub fn lean_of(e: Vec3, g: Vec3, a: [f32; 2], b: [f32; 2]) -> [Vec3; 2] {
+        let n = e.cross(g);
+        let far = n.dot(n);
+        if !(far > 0.0) { return [Vec3::zero(); 2]; }
+        let (p, q) = (g.cross(n), n.cross(e));
+        let one = |i: usize| { let v = p.times(a[i] / far).plus(q.times(b[i] / far)); if v.length().is_finite() { v } else { Vec3::zero() } };
+        [one(0), one(1)]
+    }
+}
+/// Two directions along a surface that looks to `n`.
+fn along(n: Vec3) -> (Vec3, Vec3) { let a = if n.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) }; let t = a.cross(n).unit(); (t, n.cross(t)) }
 /// What the surface is there.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Feel { pub color: [f32; 3], pub metallic: f32, pub roughness: f32 }
+pub struct Feel { pub color: [f32; 3], pub metallic: f32, pub roughness: f32, /** Where it seems to look, in metres along the object's axes; `None` if that is as its shape says. */ pub normal: Option<Vec3> }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Tape { pub code: Vec<u32>, pub numbers: Vec<[f32; 3]>, pub outs: [u32; 3] }
+pub struct Tape { pub code: Vec<u32>, pub numbers: Vec<[f32; 3]>, pub outs: [u32; 4], /** Which, and where in the code its number is: that counts from 1 here, and the GPU has its own. */ pub pictures: Vec<(usize, Arc<Picture>)> }
 impl Tape {
     fn number(&mut self, v: [f32; 3]) -> u32 { let i = match self.numbers.iter().position(|n| n.iter().zip(v.iter()).all(|(a, b)| a.to_bits() == b.to_bits())) { Some(i) => i, None => { self.numbers.push(v); self.numbers.len() - 1 } }; NUMBER | i as u32 }
     fn read(&self, a: u32, held: &[[f32; 3]; PLACES], at: &Point) -> [f32; 3] {
         let i = (a & 0xffff) as usize;
-        let v = if a & PLACE != 0 { three(at.whole) } else if a & NUMBER != 0 { self.numbers.get(i).map(|n| *n).unwrap_or([0.0; 3]) } else { held[i.min(PLACES - 1)] };
+        let v = if a & PLACE != 0 { three(at.whole) } else if a & LOOKS != 0 { three(at.looks()) } else if a & MAPPED != 0 { [at.map[0], at.map[1], 0.0] } else if a & NUMBER != 0 { self.numbers.get(i).map(|n| *n).unwrap_or([0.0; 3]) } else { held[i.min(PLACES - 1)] };
         if a & GREY != 0 { [grey(v); 3] } else if a & MEAN != 0 { [(v[0] + v[1] + v[2]) / 3.0; 3] } else { v }
     }
     pub fn run(&self, at: &Point) -> Feel {
         let mut held = [[0.0f32; 3]; PLACES];
+        // Only what has a bump looks further on.
+        let near = if self.outs[3] & LOOKS != 0 { [*at; 4] } else { let (t, b) = along(at.looks()); let e = at.step(); [*at, at.beside(t.times(e)), at.beside(b.times(e)), *at] };
         let mut i = 0;
         while i + 1 < self.code.len() {
             let (head, to) = (self.code[i], self.code[i + 1] as usize);
             let n = (head >> 24) as usize;
             let args = &self.code[i + 2..(i + 2 + n).min(self.code.len())];
+            let at = &near[(head >> 6 & 3) as usize];
             let mut a = [[0.0f32; 3]; 14];
             for (v, k) in a.iter_mut().zip(args.iter()) { *v = self.read(*k, &held, at); }
-            let kind = KINDS[((head & 255) as usize).min(KINDS.len() - 1)];
+            let kind = KINDS[((head & 63) as usize).min(KINDS.len() - 1)];
             let ramp = if kind == Kind::Ramp && n == 3 { let (f, m) = (args[1] as usize, args[2] as usize); self.numbers.get(f..f + 2 * m).unwrap_or(&[]) } else { &[] };
-            held[to.min(PLACES - 1)] = one(kind, (head >> 8 & 255) as usize, (head >> 16 & 255) as usize, &a, ramp, at);
+            let picture = if kind == Kind::Picture && n == 2 && args[1] > 0 { self.pictures.get(args[1] as usize - 1).map(|p| &*p.1) } else { None };
+            held[to.min(PLACES - 1)] = one(kind, (head >> 8 & 255) as usize, (head >> 16 & 255) as usize, &a, ramp, at, picture);
             i += 2 + n;
         }
         let out = |k: usize| self.read(self.outs[k], &held, at);
         let c = out(0);
         let safe = |v: f32, most: f32| if v > 0.0 { v.min(most) } else { 0.0 };
-        Feel { color: [safe(c[0], 1.0), safe(c[1], 1.0), safe(c[2], 1.0)], metallic: safe(out(1)[0], 1.0), roughness: safe(out(2)[0], 1.0) }
+        let normal = if self.outs[3] & LOOKS != 0 { None } else { let v = out(3); let v = Vec3::new(v[0], v[1], v[2]); let l = v.length(); if l > 1.0e-12 && l.is_finite() { Some(v.times(1.0 / l)) } else { None } };
+        Feel { color: [safe(c[0], 1.0), safe(c[1], 1.0), safe(c[2], 1.0)], metallic: safe(out(1)[0], 1.0), roughness: safe(out(2)[0], 1.0), normal }
+    }
+}
+/// Where in a picture a place is, across and up. From the sides of a box, or around a ball, as Blender has it.
+fn lies(wrap: usize, p: Vec3, n: Vec3) -> (f32, f32) {
+    match wrap {
+        0 => (p.x, p.y),
+        1 => { let (x, y, z) = (n.x.abs(), n.y.abs(), n.z.abs()); if x >= y && x >= z { (if n.x < 0.0 { 1.0 - p.y } else { p.y }, p.z) } else if y >= z { (if n.y > 0.0 { 1.0 - p.x } else { p.x }, p.z) } else { (if n.z > 0.0 { 1.0 - p.y } else { p.y }, p.x) } }
+        _ => { let q = p.times(2.0).minus(Vec3::new(1.0, 1.0, 1.0)); let l = q.length(); if !(l > 0.0) { return (0.0, 0.0); } (if q.x == 0.0 && q.y == 0.0 { 0.0 } else { (1.0 - q.x.atan2(q.y) / 3.1415927) * 0.5 }, 1.0 - (q.z / l).max(-1.0).min(1.0).acos() / 3.1415927) }
     }
 }
 fn three(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
@@ -280,7 +397,7 @@ fn unit(v: f32) -> f32 { v.max(0.0).min(1.0) }
 fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
 
 /// What one node gives.
-fn one(kind: Kind, way: usize, out: usize, a: &[[f32; 3]; 14], ramp: &[[f32; 3]], at: &Point) -> [f32; 3] {
+fn one(kind: Kind, way: usize, out: usize, a: &[[f32; 3]; 14], ramp: &[[f32; 3]], at: &Point, picture: Option<&Picture>) -> [f32; 3] {
     let p = Vec3::new(a[0][0], a[0][1], a[0][2]);
     let n = |i: usize| a[i][0];
     match kind {
@@ -395,6 +512,43 @@ fn one(kind: Kind, way: usize, out: usize, a: &[[f32; 3]; 14], ramp: &[[f32; 3]]
         Kind::Gamma => each(a[0], a[0], |x, _| if x > 0.0 { x.powf(n(1)) } else { x }),
         Kind::Split => [a[0][out.min(2)]; 3],
         Kind::Join => [n(0), n(1), n(2)],
+        Kind::Picture => {
+            let k = match picture { Some(k) => k, None => return [0.0; 3] };
+            let (u, v) = lies(way / 2, p, at.normal);
+            if !(u.abs() < 1.0e9 && v.abs() < 1.0e9) { return [0.0; 3]; }
+            let (c, a) = k.between(u, v);
+            if out == 1 { [a; 3] } else if way % 2 == 1 { c.map(|c| dark(c)) } else { c }
+        }
+        Kind::Bump => {
+            let (n0, e) = (Vec3::new(a[3][0], a[3][1], a[3][2]), at.step());
+            let (t, b) = along(at.looks());
+            let far = n(1) * if way == 1 { -1.0 } else { 1.0 };
+            let up = t.times((n(4) - n(2)) / e).plus(b.times((n(5) - n(2)) / e));
+            let bent = n0.minus(up.times(far));
+            let k = n(0).max(0.0);
+            let r = if bent.length() > 0.0 { bent.unit().times(k).plus(n0.times(1.0 - k)) } else { n0 };
+            let l = r.length();
+            if l > 0.0 && l.is_finite() { three(r.times(1.0 / l)) } else { three(n0) }
+        }
+        Kind::Relief => {
+            // Across and up in the map, as they lie on the surface.
+            let n0 = at.looks();
+            let (u, v) = (at.lean[0], at.lean[1]);
+            let flat = u.cross(v);
+            let side = if flat.dot(n0) < 0.0 { -1.0 } else { 1.0 };
+            let t = v.cross(n0).times(side);
+            let l = t.length();
+            if !(l > 0.0 && l.is_finite()) { return three(n0); }
+            let t = t.times(1.0 / l);
+            let b = n0.cross(t).times(side);
+            let k = n(0).max(0.0);
+            // Black is no direction: there is no picture there.
+            if a[1] == [0.0; 3] { return three(n0); }
+            let c = [(a[1][0] * 2.0 - 1.0) * k, (a[1][1] * 2.0 - 1.0) * k, mix(1.0, a[1][2] * 2.0 - 1.0, k.min(1.0))];
+            let r = t.times(c[0]).plus(b.times(c[1])).plus(n0.times(c[2]));
+            let l = r.length();
+            if l > 0.0 && l.is_finite() { three(r.times(1.0 / l)) } else { three(n0) }
+        }
     }
 }
 fn sum(way: usize, a: f32, b: f32, c: f32) -> f32 {
@@ -556,8 +710,8 @@ mod tests {
             for (p, want) in AT_.iter().zip(all.iter()) {
                 let mut a = [[0.0f32; 3]; 14];
                 for (a, i) in a.iter_mut().zip(ins.iter()) { *a = i.unwrap_or(*p); }
-                let at = Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero() };
-                let got = one(*kind, *way as usize, *out as usize, &a, &[], &at);
+                let at = Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero(), ..Point::none() };
+                let got = one(*kind, *way as usize, *out as usize, &a, &[], &at, None);
                 if got.iter().zip(want.iter()).any(|(g, w)| !((g - w).abs() < 0.002)) { wrong.push_str(&format!("{:?} {} at {:?}: {:?}, not {:?}\n", kind, way, p, got, want)); break; }
             }
         }
@@ -630,8 +784,8 @@ mod tests {
             for (p, want) in places.iter().zip(all.iter()) {
                 let mut a = [[0.0f32; 3]; 14];
                 for (a, i) in a.iter_mut().zip(ins.iter()) { *a = i.unwrap_or(*p); }
-                let at = Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero() };
-                let got = one(*kind, *way as usize, 0, &a, if *kind == Kind::Ramp { &stops } else { &[] }, &at);
+                let at = Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero(), ..Point::none() };
+                let got = one(*kind, *way as usize, 0, &a, if *kind == Kind::Ramp { &stops } else { &[] }, &at, None);
                 if got.iter().zip(want.iter()).any(|(g, w)| !((g - w).abs() < 0.002 + w.abs() * 1.0e-4)) { wrong.push_str(&format!("{:?} {} at {:?}: {:?}, not {:?}\n", kind, way, p, got, want)); }
             }
         }
@@ -647,17 +801,17 @@ mod tests {
         n.link(ramp, 0, 0, 0).unwrap();
         n.link(ramp, 0, turned, 0).unwrap();
         n.link(turned, 0, 0, 2).unwrap();
-        assert!(n.is_sound() && Net::of_words(&n.words()) == Some(n.clone()));
-        { let mut w = n.words(); w.pop(); assert!(Net::of_words(&w).is_none()); let mut round = n.clone(); round.nodes[1].ins[1].from = Some((turned, 0)); assert!(!round.is_sound() && Net::of_words(&round.words()).is_none()); }
+        assert!(n.is_sound() && Net::of_words(&n.words(&mut |_| 0), &[]) == Some(n.clone()));
+        { let mut w = n.words(&mut |_| 0); w.pop(); assert!(Net::of_words(&w, &[]).is_none()); let mut round = n.clone(); round.nodes[1].ins[1].from = Some((turned, 0)); assert!(!round.is_sound() && Net::of_words(&round.words(&mut |_| 0), &[]).is_none()); }
         assert!(n.link(turned, 0, noise, 1).is_err());
         let t = n.tape().unwrap();
         let p = Vec3::new(0.31, 0.42, 0.53);
-        let f = t.run(&Point { own: Vec3::zero(), whole: p, map: [0.0; 2], normal: Vec3::zero() });
+        let f = t.run(&Point { own: Vec3::zero(), whole: p, map: [0.0; 2], normal: Vec3::zero(), ..Point::none() });
         let want = cloud(p.times(5.0), 2.0, 0.5, 2.0);
         assert!((f.color[0] - want).abs() < 1.0e-6 && (f.roughness - (1.0 - want)).abs() < 1.0e-5 && f.metallic == 0.0, "{:?} {}", f, want);
         n.remove(ramp).unwrap();
         assert!(n.is_sound() && n.remove(0).is_err());
-        assert_eq!(n.tape().unwrap().run(&Point { own: p, whole: p, map: [0.0; 2], normal: p }).color, [0.8; 3]);
+        assert_eq!(n.tape().unwrap().run(&Point { own: p, whole: p, map: [0.0; 2], normal: p, ..Point::none() }).color, [0.8; 3]);
     }
     #[test]
     fn many_values_at_once_fit_or_are_refused() {
@@ -666,7 +820,68 @@ mod tests {
         let mut last = n.add(Kind::Value).unwrap();
         for _ in 0..200 { let k = n.add(Kind::Math).unwrap(); n.nodes.last_mut().unwrap().ins[1].value = [0.001; 3]; n.link(last, 0, k, 0).unwrap(); last = k; }
         n.link(last, 0, 0, 1).unwrap();
-        let p = Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero() };
+        let p = Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero(), ..Point::none() };
         assert!((n.tape().unwrap().run(&p).metallic - 0.7).abs() < 1.0e-3);
+    }
+    /// As Blender 5.3 lays a picture and bends a surface.
+    #[test]
+    fn pictures_and_bumps_are_blenders() {
+        let v = |a: &[f32; 3]| Vec3::new(a[0], a[1], a[2]);
+        let near = |a: [f32; 3], b: &[f32; 3], e: f32| a.iter().zip(b.iter()).all(|(a, b)| (a - b).abs() < e);
+        let p = Vec3::new(0.2, 0.35, 0.6);
+        let box_: &[([f32; 3], [f32; 3])] = &[([1.0000, 0.0000, 0.0000], [0.3500, 0.6000, 0.0000]), ([-1.0000, 0.0000, 0.0000], [0.6500, 0.6000, 0.0000]), ([0.0000, 1.0000, 0.0000], [0.8000, 0.6000, 0.0000]), ([0.0000, -1.0000, 0.0000], [0.2000, 0.6000, 0.0000]), ([0.0000, 0.0000, 1.0000], [0.6500, 0.2000, 0.0000]), ([0.0000, 0.0000, -1.0000], [0.3500, 0.2000, 0.0000]), ([0.5014, 0.6017, 0.6217], [0.6500, 0.2000, 0.0000]), ([0.7548, -0.6470, 0.1078], [0.3500, 0.6000, 0.0000])];
+        for (n, want) in box_.iter() { let (x, y) = lies(1, p, v(n)); assert!(near([x, y, 0.0], want, 0.003), "{:?} {} {}", n, x, y); }
+        let ball: &[([f32; 3], [f32; 3])] = &[([0.2000, 0.3500, 0.6000], [0.8238, 0.5922, 0.0000]), ([0.9000, 0.4000, 0.1000], [0.2110, 0.2548, 0.0000]), ([0.6000, 0.9000, 0.5500], [0.4610, 0.5384, 0.0000]), ([0.1000, 0.1000, 0.9000], [0.8750, 0.6959, 0.0000])];
+        for (p, want) in ball.iter() { let (x, y) = lies(2, v(p), p_up()); assert!(near([x, y, 0.0], want, 0.003), "{:?} {} {}", p, x, y); }
+        // How strong, how far, inwards or not, how the height goes; where it looks, and where it seems to.
+        let bumps: &[(f32, f32, bool, [f32; 3], [f32; 3], [f32; 3])] = &[(1.0, 1.0, false, [0.5000, 0.2000, 0.0000], [0.0000, 0.0000, 1.0000], [-0.4402, -0.1761, 0.8805]), (1.0, 1.0, false, [0.5000, 0.2000, 0.0000], [1.0000, 0.0000, 0.0000], [0.9806, -0.1961, 0.0000]), (1.0, 1.0, false, [0.5000, 0.2000, 0.0000], [0.5014, 0.6017, 0.6217], [0.1746, 0.5822, 0.7941]), (0.6, 0.5, false, [0.5000, 0.2000, 0.3000], [0.0000, 0.0000, 1.0000], [-0.1461, -0.0584, 0.9876]), (0.6, 0.5, false, [0.5000, 0.2000, 0.3000], [1.0000, 0.0000, 0.0000], [0.9943, -0.0593, -0.0889]), (0.6, 0.5, false, [0.5000, 0.2000, 0.3000], [0.5014, 0.6017, 0.6217], [0.4342, 0.6402, 0.6337]), (1.0, 0.8, true, [0.5000, 0.2000, 0.0000], [0.0000, 0.0000, 1.0000], [0.3674, 0.1469, 0.9184]), (1.0, 0.8, true, [0.5000, 0.2000, 0.0000], [1.0000, 0.0000, 0.0000], [0.9874, 0.1580, 0.0000]), (1.0, 0.8, true, [0.5000, 0.2000, 0.0000], [0.5014, 0.6017, 0.6217], [0.7184, 0.5566, 0.4173]), (1.6, 1.0, false, [0.5000, 0.0000, 0.0000], [0.0000, 0.0000, 1.0000], [-0.6525, 0.0000, 0.7578]), (1.6, 1.0, false, [0.5000, 0.0000, 0.0000], [1.0000, 0.0000, 0.0000], [1.0000, 0.0000, 0.0000]), (1.6, 1.0, false, [0.5000, 0.0000, 0.0000], [0.5014, 0.6017, 0.6217], [-0.1061, 0.6915, 0.7145])];
+        for (strong, far, inward, k, n, want) in bumps.iter() {
+            let mut net = Net::new();
+            let (at, m, b) = (net.add(Kind::Place).unwrap(), net.add(Kind::Mapping).unwrap(), net.add(Kind::Bump).unwrap());
+            // A vector as a number is the mean of its three.
+            net.nodes[2].ins[3].value = k.map(|k| k * 3.0);
+            net.nodes[3].ins[0].value = [*strong; 3]; net.nodes[3].ins[1].value = [*far; 3]; net.nodes[3].way = *inward as u8;
+            net.link(at, 1, m, 0).unwrap(); net.link(m, 0, b, 2).unwrap(); net.link(b, 0, 0, 3).unwrap();
+            let t = net.tape().unwrap();
+            let got = t.run(&Point { own: Vec3::new(0.3, 0.2, -0.1), normal: v(n), ..Point::none() }).normal.unwrap();
+            assert!(near(three(got), want, 0.003), "{:?} {:?} {:?}", n, got, want);
+            // Twice as large, with the same height at each place of the object, it is half as steep: heights are in metres.
+            if *k == [0.5, 0.2, 0.0] && n[2] == 1.0 && !*inward { let two = Vec3::new(2.0, 2.0, 2.0); let g = t.run(&Point { own: Vec3::new(0.3, 0.2, -0.1), normal: v(n), size: two, ..Point::none() }).normal.unwrap(); assert!((g.x / g.z + 0.25).abs() < 0.003, "{:?}", g); }
+        }
+        // How strong, which colour, where it looks, across and up in the map, and where it seems to look.
+        let maps: &[(f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3])] = &[(1.0, [0.8000, 0.5000, 0.9000], [0.0000, 0.0000, 1.0000], [-1.0000, 0.0000, 0.0000], [0.0000, -1.0000, 0.0000], [-0.6000, 0.0000, 0.8000]), (1.0, [0.8000, 0.5000, 0.9000], [1.0000, 0.0000, 0.0000], [0.0000, 1.0000, 0.0000], [0.0000, 0.0000, 1.0000], [0.8000, 0.6000, 0.0000]), (1.0, [0.8000, 0.5000, 0.9000], [0.5014, 0.6017, 0.6217], [-0.7682, 0.6403, 0.0000], [-0.3979, -0.4775, 0.7833], [-0.0598, 0.8655, 0.4974]), (1.0, [0.5000, 0.7000, 0.9000], [0.0000, 0.0000, 1.0000], [-1.0000, 0.0000, 0.0000], [0.0000, -1.0000, 0.0000], [0.0000, -0.4472, 0.8944]), (1.0, [0.5000, 0.7000, 0.9000], [1.0000, 0.0000, 0.0000], [0.0000, 1.0000, 0.0000], [0.0000, 0.0000, 1.0000], [0.8944, 0.0000, 0.4472]), (1.0, [0.5000, 0.7000, 0.9000], [0.5014, 0.6017, 0.6217], [-0.7682, 0.6403, 0.0000], [-0.3979, -0.4775, 0.7833], [0.2705, 0.3246, 0.9064]), (0.5, [0.8000, 0.6000, 0.9000], [0.0000, 0.0000, 1.0000], [-1.0000, 0.0000, 0.0000], [0.0000, -1.0000, 0.0000], [-0.3145, -0.1048, 0.9435]), (0.5, [0.8000, 0.6000, 0.9000], [1.0000, 0.0000, 0.0000], [0.0000, 1.0000, 0.0000], [0.0000, 0.0000, 1.0000], [0.9435, 0.3145, 0.1048]), (0.5, [0.8000, 0.6000, 0.9000], [0.5014, 0.6017, 0.6217], [-0.7682, 0.6403, 0.0000], [-0.3979, -0.4775, 0.7833], [0.1897, 0.7189, 0.6687]), (1.5, [0.8000, 0.6000, 0.9000], [0.0000, 0.0000, 1.0000], [-1.0000, 0.0000, 0.0000], [0.0000, -1.0000, 0.0000], [-0.7252, -0.2417, 0.6447]), (1.5, [0.8000, 0.6000, 0.9000], [1.0000, 0.0000, 0.0000], [0.0000, 1.0000, 0.0000], [0.0000, 0.0000, 1.0000], [0.6447, 0.7252, 0.2417]), (1.5, [0.8000, 0.6000, 0.9000], [0.5014, 0.6017, 0.6217], [-0.7682, 0.6403, 0.0000], [-0.3979, -0.4775, 0.7833], [-0.3301, 0.7367, 0.5902])];
+        for (strong, c, n, across, up, want) in maps.iter() {
+            let mut net = Net::new();
+            let r = net.add(Kind::Relief).unwrap();
+            net.nodes[1].ins[0].value = [*strong; 3]; net.nodes[1].ins[1].value = *c;
+            net.link(r, 0, 0, 3).unwrap();
+            let lean = Point::lean_of(v(across).times(10.0), v(across).plus(v(up)).times(10.0), [1.0, 0.0], [1.0, 1.0]);
+            let got = net.tape().unwrap().run(&Point { normal: v(n), lean, ..Point::none() }).normal.unwrap();
+            assert!(near(three(got), want, 0.004), "{:?} {:?} {:?}", n, got, want);
+        }
+    }
+    fn p_up() -> Vec3 { Vec3::new(0.0, 0.0, 1.0) }
+    #[test]
+    fn a_picture_is_kept_and_a_bump_looks_beside() {
+        let p = Arc::new(Picture::new("p", (2, 1), false, vec![[0, 0, 0, 255], [255, 255, 255, 128]], vec![1]).unwrap());
+        let mut n = Net::new();
+        let (at, k, b) = (n.add(Kind::Place).unwrap(), n.add(Kind::Picture).unwrap(), n.add(Kind::Bump).unwrap());
+        n.nodes[2].picture = Some(p.clone());
+        n.link(at, 1, k, 0).unwrap(); n.link(k, 0, 0, 0).unwrap(); n.link(k, 1, 0, 2).unwrap(); n.link(k, 0, b, 2).unwrap(); n.link(b, 0, 0, 3).unwrap();
+        let t = n.tape().unwrap();
+        // The picture is asked three times for the bump, and by itself for its colour and for how opaque it is.
+        assert!(t.pictures.len() == 5 && t.pictures.iter().enumerate().all(|(i, p)| t.code[p.0] == i as u32 + 1), "{:?}", t);
+        let f = t.run(&Point { own: Vec3::new(0.5, 0.5, 0.0), ..Point::none() });
+        assert!((f.color[0] - 0.5).abs() < 1.0e-3 && (f.roughness - 0.75).abs() < 0.01 && f.normal.unwrap().x < -0.01 && f.normal.unwrap().y.abs() < 1.0e-4, "{:?}", f);
+        let w = n.words(&mut |_| 1);
+        assert_eq!(Net::of_words(&w, &[Some(p)]), Some(n.clone()));
+        assert!(Net::of_words(&w, &[None]).unwrap().nodes[2].picture.is_none());
+        n.nodes[1].picture = n.nodes[2].picture.clone(); assert!(!n.is_sound());
+        // A long row of bumps costs what it is, and not each what all before it cost.
+        let mut n = Net::new();
+        let mut last = n.add(Kind::Noise).unwrap();
+        for _ in 0..60 { let b = n.add(Kind::Bump).unwrap(); n.link(last, 0, b, 2).unwrap(); last = b; }
+        n.link(last, 0, 0, 3).unwrap();
+        assert!(n.tape().unwrap().code.len() < 1000);
     }
 }
