@@ -1,0 +1,248 @@
+//! The nodes of a material: what works out its colour, metallic and roughness for each place. Colours are here as a screen
+//! shows them, and turns in degrees; the net itself has light, and radians.
+use crate::material::slot;
+use crate::model::{Doc, Eye};
+use bee_commands::{Arg, Given, Kind as Sort};
+use bee_scene::{dark, light, ready, Flows, Kind, Net, Object, ObjectId, READY, STOPS};
+use std::sync::Arc;
+
+const fn arg(name: &'static str, kind: Sort, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+const fn need(name: &'static str, kind: Sort, about: &'static str) -> Arg { Arg { name, kind, needed: true, about } }
+const SLOT: Arg = arg("slot", Sort::Whole, "which of the object's slots for materials, counted from 1; the first if not given");
+const ID: Arg = need("id", Sort::Whole, "the node's number, as node.list tells it");
+const IDS: Arg = need("ids", Sort::Text, "their numbers, as in \"3,4\"");
+pub const NAMES: &[&str] = &["Value", "Color", "Place", "Mapping", "Noise", "Voronoi", "Wave", "Checker", "Gradient", "Brick", "Magic", "Ramp", "Mix", "Math", "Range", "Hue", "Bright", "Invert", "Gamma", "Split", "Join"];
+pub const USE_ARGS: &[Arg] = &[arg("like", Sort::OneOf(READY), "one that is ready; without it, only the surface"), SLOT];
+pub const SLOT_ARGS: &[Arg] = &[SLOT];
+pub const ADD_ARGS: &[Arg] = &[need("kind", Sort::OneOf(NAMES), "patterns: Noise, Voronoi, Wave, Checker, Gradient, Brick, Magic; where on the object: Place, Mapping; colours: Ramp, Mix, Hue, Bright, Invert, Gamma; numbers: Value, Math, Range, Split, Join"),
+    arg("way", Sort::Text, "which of its ways, as in Multiply for Mix or \"Rings Z\" for Wave"), arg("x", Sort::Number, "where it is drawn"), arg("y", Sort::Number, "where it is drawn"),
+    arg("to", Sort::Whole, "links its first output to this node; 0 is the surface"), arg("input", Sort::Text, "to this input of it; the first that fits if not given"), SLOT];
+pub const IDS_ARGS: &[Arg] = &[IDS, SLOT];
+pub const COPY_ARGS: &[Arg] = &[IDS, arg("lines", Sort::Flag, "also with the lines that come from other nodes"), SLOT];
+pub const LINK_ARGS: &[Arg] = &[need("from", Sort::Whole, "the node that gives"), arg("output", Sort::Text, "which output; the first if not given"), need("to", Sort::Whole, "the node that takes; 0 is the surface"), need("input", Sort::Text, "which input, as in Color or Roughness"), SLOT];
+pub const UNLINK_ARGS: &[Arg] = &[ID, need("input", Sort::Text, "which input"), SLOT];
+pub const SET_ARGS: &[Arg] = &[ID, arg("input", Sort::Text, "which input"), arg("value", Sort::Number, "for a number"), arg("vector", Sort::Vector, "for a colour (red, green and blue from 0 to 1) or a vector (turns in degrees)"), arg("way", Sort::Text, "which of its ways it works in"),
+    arg("stops", Sort::Text, "of a Ramp: where and which colour, as in \"0:0,0,0 0.5:1,0.4,0 1:1,1,1\""), SLOT];
+pub const MOVE_ARGS: &[Arg] = &[IDS, need("x", Sort::Number, "to the right"), need("y", Sort::Number, "down"), SLOT];
+
+/// A value as it is told and typed.
+pub fn told(kind: Kind, input: usize, v: [f32; 3]) -> [f32; 3] {
+    let about = &kind.about().ins[input];
+    if about.sort == Flows::Color { v.map(|c| dark(c)) } else if about.name == "Rotation" { v.map(|c| c * 57.29578) } else { v }
+}
+pub fn kept(kind: Kind, input: usize, v: [f32; 3]) -> [f32; 3] {
+    let about = &kind.about().ins[input];
+    if about.sort == Flows::Color { v.map(|c| light(c)) } else if about.name == "Rotation" { v.map(|c| c * 0.017453292) } else { v }
+}
+/// The net on a slot of an object is changed; without one it gets one if `makes`. `Err` leaves all as it was.
+pub fn change<T>(o: &mut Object, slot: usize, makes: bool, f: impl FnOnce(&mut Net) -> Result<T, String>) -> Result<T, String> {
+    let mut s = o.look(slot).kept();
+    let mut n = match &s.net { Some(n) => (**n).clone(), None if makes => Net::new(), None => return Err("it has no nodes: node.use gives it some".to_string()) };
+    let r = f(&mut n)?;
+    if !n.is_sound() { return Err("a value is out of reach".to_string()); }
+    n.tape()?;
+    s.net = Some(Arc::new(n));
+    o.put_look(slot, s);
+    Ok(r)
+}
+fn active(d: &Doc) -> Result<ObjectId, String> {
+    match d.scene.active() { Some(id) => match d.scene.get(id) { Some(o) if o.is_mesh() => Ok(id), _ => Err("lights and cameras have no material".to_string()) }, None => Err("nothing is active".to_string()) }
+}
+/// The same for the active object of the scene, and for all that is made of that material.
+fn on(d: &mut Doc, g: &Given, makes: bool, f: impl FnOnce(&mut Net) -> Result<String, String>) -> Result<String, String> {
+    let id = active(d)?;
+    let mut o = match d.scene.get(id) { Some(o) => o.clone(), None => return Err("it is gone".to_string()) };
+    let k = slot(g, &o)?;
+    let says = change(&mut o, k, makes, f)?;
+    let new = o.look(k).kept();
+    if let Some(o) = d.scene.edit(id) { o.put_look(k, new); }
+    d.scene.spread(id, k);
+    Ok(says)
+}
+fn number(g: &Given, name: &str) -> Result<u32, String> { match g.whole(name) { Some(v) if v >= 0 => Ok(v as u32), _ => Err("nodes are counted from 0".to_string()) } }
+fn kind(n: &Net, id: u32) -> Result<Kind, String> { match n.get(id) { Some(k) => Ok(k.kind), None => Err(format!("there is no node {}", id)) } }
+/// By its name, whatever the case.
+fn place<'a>(names: impl Iterator<Item = &'a str>, name: &str, what: &str) -> Result<usize, String> {
+    let all: Vec<&str> = names.collect();
+    match all.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) { Some(i) => Ok(i), None => Err(if all.is_empty() { format!("it has no {}s", what) } else { format!("there is no {} {:?}: it has {}", what, name, all.join(", ")) }) }
+}
+fn input(k: Kind, name: &str) -> Result<usize, String> { place(k.about().ins.iter().map(|i| i.name), name, "input") }
+fn output(k: Kind, name: Option<&str>) -> Result<usize, String> { match name { Some(n) => place(k.about().outs.iter().map(|o| o.0), n, "output"), None => Ok(0) } }
+fn way(k: Kind, name: &str) -> Result<u8, String> { place(k.about().ways.iter().map(|w| *w), name, "way").map(|w| w as u8) }
+fn ids(g: &Given) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for w in g.text("ids").unwrap_or("").split(',') { match w.trim().parse::<u32>() { Ok(v) => if !out.contains(&v) { out.push(v); }, Err(_) => return Err("numbers with commas between them, as in \"3,4\"".to_string()) } }
+    Ok(out)
+}
+/// Where a line from this output goes best: to the first input of its sort that has none yet, or else to the first without one.
+pub fn fits(n: &Net, to: u32, flows: Flows) -> Option<usize> {
+    let k = n.get(to)?;
+    let a = k.kind.about();
+    let bare = |i: usize| k.ins[i].from.is_none() && k.uses(i);
+    (0..a.ins.len()).find(|i| bare(*i) && a.ins[*i].sort == flows).or_else(|| (0..a.ins.len()).find(|i| bare(*i)))
+}
+
+/// What gets nodes or loses them, and on which slot: the active object, which is the one whose nodes are shown, and with
+/// it the others that are selected, as far as they have that slot.
+fn whose(d: &Doc, g: &Given) -> Result<Vec<(ObjectId, usize)>, String> {
+    let mut ids = d.scene.selected();
+    if let Ok(a) = active(d) { if !ids.contains(&a) { ids.clear(); } else { ids.retain(|i| *i != a); } ids.insert(0, a); }
+    let mut out = Vec::new();
+    for id in ids.iter() {
+        let o = match d.scene.get(*id) { Some(o) if o.is_mesh() => o, _ => continue };
+        match slot(g, o) { Ok(k) => out.push((*id, k)), Err(e) => if out.is_empty() { return Err(e); } }
+    }
+    if out.is_empty() { Err("select what it is for first".to_string()) } else { Ok(out) }
+}
+pub(crate) fn begin(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = whose(d, g)?;
+    let had = d.scene.get(ids[0].0).and_then(|o| o.look(ids[0].1).net.map(|n| n.nodes.len() - 1)).unwrap_or(0);
+    let net = Arc::new(match g.text("like") { Some(n) => match ready(n) { Some(n) => n, None => return Err("there is no such net".to_string()) }, None => Net::new() });
+    for (id, k) in ids.iter() {
+        let k = *k;
+        if let Some(o) = d.scene.edit(*id) { let mut s = o.look(k).kept(); s.net = Some(net.clone()); o.put_look(k, s); }
+        d.scene.spread(*id, k);
+    }
+    Ok(match g.text("like") { Some(n) => format!("{} of nodes", n), None if had > 0 => format!("Only the Surface is left: {} node{} gone", had, if had == 1 { " is" } else { "s are" }), None => "It has nodes now".to_string() })
+}
+pub(crate) fn clear(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = whose(d, g)?;
+    let mut any = false;
+    for (id, k) in ids.iter() {
+        let k = *k;
+        if d.scene.get(*id).map(|o| o.look(k).net.is_some()) != Some(true) { continue; }
+        any = true;
+        if let Some(o) = d.scene.edit(*id) { let mut s = o.look(k).kept(); s.net = None; o.put_look(k, s); }
+        d.scene.spread(*id, k);
+    }
+    if any { Ok("Its own colour shows again".to_string()) } else { Err("it has no nodes".to_string()) }
+}
+pub(crate) fn add(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let k = match g.text("kind").and_then(|k| Kind::of(k)) { Some(k) => k, None => return Err("there is no such node".to_string()) };
+    on(d, g, true, |n| {
+        let at = n.free(k);
+        let id = n.add(k)?;
+        let w = match g.text("way") { Some(w) => way(k, w)?, None => 0 };
+        if let Some(m) = n.nodes.last_mut() { m.way = w; m.at = (g.number("x").unwrap_or(at.0), g.number("y").unwrap_or(at.1)); }
+        if g.whole("to").is_some() {
+            let to = number(g, "to")?;
+            let t = kind(n, to)?;
+            let i = match g.text("input") { Some(i) => input(t, i)?, None => match fits(n, to, k.about().outs[0].1) { Some(i) => i, None => return Err(format!("node {} has no free input", to)) } };
+            n.link(id, 0, to, i)?;
+        }
+        Ok(format!("{} is node {}", k.about().id, id))
+    })
+}
+pub(crate) fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = ids(g)?;
+    on(d, g, false, |n| { for i in ids.iter() { n.remove(*i)?; } Ok(format!("{} node{} gone", ids.len(), if ids.len() == 1 { " is" } else { "s are" })) })
+}
+/// More of these nodes, a little further on, with the lines between them; with `lines` also those from other nodes. Gives
+/// their numbers.
+pub fn copied(n: &mut Net, ids: &[u32], lines: bool) -> Result<Vec<u32>, String> {
+    let mut new: Vec<(u32, u32)> = Vec::new();
+    for i in ids.iter() {
+        let old = match n.get(*i) { Some(k) => k.clone(), None => return Err(format!("there is no node {}", i)) };
+        let id = n.add(old.kind)?;
+        if let Some(k) = n.nodes.last_mut() { *k = old; k.id = id; k.at = (k.at.0 + 30.0, k.at.1 + 30.0); }
+        new.push((*i, id));
+    }
+    for k in n.nodes.iter_mut() {
+        if !new.iter().any(|p| p.1 == k.id) { continue; }
+        for i in k.ins.iter_mut() { if let Some((f, o)) = i.from { i.from = match new.iter().find(|p| p.0 == f) { Some(p) => Some((p.1, o)), None if lines => Some((f, o)), None => None }; } }
+    }
+    Ok(new.iter().map(|p| p.1).collect())
+}
+pub(crate) fn copy(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = ids(g)?;
+    on(d, g, false, |n| { let l: Vec<String> = copied(n, &ids, g.flag("lines") == Some(true))?.iter().map(|i| i.to_string()).collect(); Ok(format!("New: {}", l.join(","))) })
+}
+pub(crate) fn link(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (from, to) = (number(g, "from")?, number(g, "to")?);
+    on(d, g, false, |n| { let (a, b) = (kind(n, from)?, kind(n, to)?); let (o, i) = (output(a, g.text("output"))?, input(b, g.text("input").unwrap_or(""))?); n.link(from, o as u8, to, i)?; Ok(String::new()) })
+}
+pub(crate) fn unlink(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = number(g, "id")?;
+    on(d, g, false, |n| {
+        let i = input(kind(n, id)?, g.text("input").unwrap_or(""))?;
+        match n.nodes.iter_mut().find(|k| k.id == id) { Some(k) if k.ins[i].from.is_some() => { k.ins[i].from = None; Ok(String::new()) } _ => Err("no line goes there".to_string()) }
+    })
+}
+fn stops(text: &str) -> Result<Vec<(f32, [f32; 3])>, String> {
+    let wrong = || "as in \"0:0,0,0 0.5:1,0.4,0 1:1,1,1\": from 0 to 1, each with a colour".to_string();
+    let mut out = Vec::new();
+    for w in text.split_whitespace() {
+        let (at, c) = match w.split_once(':') { Some(p) => p, None => return Err(wrong()) };
+        let c: Vec<f32> = c.split(',').filter_map(|v| v.parse().ok()).collect();
+        let at: f32 = at.parse().map_err(|_| wrong())?;
+        if c.len() != 3 || !(at >= 0.0 && at <= 1.0) || !c.iter().all(|v| *v >= 0.0 && *v <= 1.0) { return Err(wrong()); }
+        out.push((at, [light(c[0]), light(c[1]), light(c[2])]));
+    }
+    if out.is_empty() { return Err(wrong()); }
+    if out.len() > STOPS { return Err(format!("{} colours at most", STOPS)); }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(out)
+}
+pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = number(g, "id")?;
+    let value = match (g.number("value"), g.vector("vector")) { (Some(v), _) => Some([v; 3]), (None, v) => v };
+    if value.is_some() != g.text("input").is_some() { return Err("which input, and its value".to_string()); }
+    // Where the surface has no line it is as the material's own colour, metallic and roughness say.
+    if id == 0 {
+        if g.text("way").is_some() || g.text("stops").is_some() { return Err("the surface has only inputs to set".to_string()); }
+        let (i, v) = match (g.text("input"), value) { (Some(i), Some(v)) => (input(Kind::Surface, i)?, v), _ => return Err("the surface has only inputs to set".to_string()) };
+        if !v.iter().all(|c| *c >= 0.0 && *c <= 1.0) { return Err("from 0 to 1".to_string()); }
+        if i > 0 && g.number("value").is_none() { return Err("that is one number: value=…".to_string()); }
+        let at = active(d)?;
+        let k = match d.scene.get(at) { Some(o) => slot(g, o)?, None => return Err("it is gone".to_string()) };
+        if let Some(o) = d.scene.edit(at) { let mut s = o.look(k).kept(); match i { 0 => s.color = v, 1 => s.metallic = v[0], _ => s.roughness = v[0] } o.put_look(k, s); }
+        d.scene.spread(at, k);
+        return Ok(String::new());
+    }
+    on(d, g, false, |n| {
+        let k = kind(n, id)?;
+        let i = match g.text("input") { Some(i) => Some(input(k, i)?), None => None };
+        let w = match g.text("way") { Some(w) => Some(way(k, w)?), None => None };
+        let s = match g.text("stops") { Some(_) if k != Kind::Ramp => return Err("only a Ramp has those".to_string()), Some(t) => Some(stops(t)?), None => None };
+        if i.is_none() && w.is_none() && s.is_none() { return Err("say what to set: input, way or stops".to_string()); }
+        if let Some(m) = n.nodes.iter_mut().find(|m| m.id == id) {
+            if let (Some(i), Some(v)) = (i, value) {
+                if k.about().ins[i].sort == Flows::Number && g.number("value").is_none() { return Err(format!("{} is one number: value=…", k.about().ins[i].name)); }
+                if k.about().ins[i].sort == Flows::Color && !v.iter().all(|c| *c >= 0.0 && *c <= 1.0) { return Err("colours go from 0 to 1".to_string()); }
+                m.ins[i].value = kept(k, i, v);
+            }
+            if let Some(w) = w { m.way = w; }
+            if let Some(s) = s { m.stops = s; }
+        }
+        Ok(String::new())
+    })
+}
+pub(crate) fn shift(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = ids(g)?;
+    let by = (g.number("x").unwrap_or(0.0), g.number("y").unwrap_or(0.0));
+    on(d, g, false, |n| { for i in ids.iter() { match n.nodes.iter_mut().find(|k| k.id == *i) { Some(k) => k.at = ((k.at.0 + by.0).max(-1.0e5).min(1.0e5), (k.at.1 + by.1).max(-1.0e5).min(1.0e5)), None => return Err(format!("there is no node {}", i)) } } Ok(String::new()) })
+}
+pub(crate) fn tidy(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { on(d, g, false, |n| { n.tidy(); Ok(String::new()) }) }
+/// A line for each node.
+pub(crate) fn list(m: &crate::model::Model, g: &Given) -> Result<String, String> {
+    let id = active(&m.doc)?;
+    let o = match m.scene().get(id) { Some(o) => o, None => return Err("it is gone".to_string()) };
+    let k = slot(g, o)?;
+    let l = o.look(k);
+    let n = match l.net { Some(n) => n, None => return Err("it has no nodes: node.use gives it some".to_string()) };
+    let v3 = |v: [f32; 3]| format!("{:.3},{:.3},{:.3}", v[0], v[1], v[2]);
+    let mut out = Vec::new();
+    for k in n.nodes.iter() {
+        let a = k.kind.about();
+        let mut s = format!("{} {}", k.id, a.id);
+        if !a.ways.is_empty() { s.push_str(&format!(" way={:?}", a.ways[k.way as usize])); }
+        for (j, (i, ia)) in k.ins.iter().zip(a.ins.iter()).enumerate() {
+            let own = if k.kind == Kind::Surface { match j { 0 => l.color, 1 => [l.metallic; 3], _ => [l.roughness; 3] } } else { told(k.kind, j, i.value) };
+            let v = match i.from { Some((f, o)) => format!("<{}.{}", f, n.get(f).map(|m| m.kind.about().outs[o as usize].0).unwrap_or("")), None if ia.place => "<place".to_string(), None if ia.sort == Flows::Number => format!("{}", own[0]), None => v3(own) };
+            s.push_str(&format!(" {:?}={}", ia.name, v));
+        }
+        if !k.stops.is_empty() { let t: Vec<String> = k.stops.iter().map(|s| format!("{}:{}", s.0, v3(s.1.map(|c| dark(c))))).collect(); s.push_str(&format!(" stops={:?}", t.join(" "))); }
+        out.push(s);
+    }
+    Ok(out.join("\n"))
+}

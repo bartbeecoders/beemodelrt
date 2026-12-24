@@ -11,12 +11,12 @@ unsafe extern "C" {
     safe fn bee_view_drop(slot: u32);
     safe fn bee_view_grid(on: u32);
     safe fn bee_view_patch(slot: u32, parts: &[u32], words: &[u32]) -> i32;
-    safe fn bee_view_scene(objects: &[f32], runs: &[u32], balls: &[f32]) -> i32;
+    safe fn bee_view_scene(objects: &[f32], runs: &[u32], balls: &[f32], nets: &[u32]) -> i32;
     safe fn bee_view_camera(camera: &[f32], line: f32) -> i32;
     safe fn bee_view_edit(how: &[f32], points: &[u32], lines: &[u32], tints: &[u32], dots: &[u32]) -> i32;
     safe fn bee_view_edit_points(points: &[u32], places: &[u32]) -> i32;
     safe fn bee_trace_can() -> i32;
-    safe fn bee_trace_scene(which: u32, things: &[u32], matters: &[f32], lamps: &[f32], numbers: &[f32], how: &[f32]) -> i32;
+    safe fn bee_trace_scene(which: u32, things: &[u32], matters: &[f32], lamps: &[f32], numbers: &[f32], nets: &[u32], how: &[f32]) -> i32;
     safe fn bee_trace_sky(which: u32, dots: &[u8], w: u32, h: u32, light: i32, parts: &[f32], rows: &[f32]) -> i32;
     safe fn bee_trace_views(views: &[f32], exposure: f32, film: u32, denoise: u32) -> i32;
     safe fn bee_trace_picture(camera: &[f32], w: u32, h: u32) -> i32;
@@ -53,6 +53,8 @@ struct Traced { can: i32, /** What a picture needs, which stays as it is: meshes
 
 pub struct View {
     pictures: Vec<Option<Pictured>>,
+    /// The nets of nodes that are shown.
+    worn: bee_scene::Worn,
     slots: Vec<Option<Loaded>>,
     free: Vec<u32>,
     /// By stamp, whether it is smooth, and which slot's faces it has: `WHOLE` for all.
@@ -118,7 +120,7 @@ impl View {
     /// `None` if the GPU can't. A window must be open.
     pub fn open() -> Option<View> {
         if bee_view_open() == 0 { return None; }
-        Some(View { pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
+        Some(View { worn: bee_scene::Worn::new(), pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
     }
     fn slot(&mut self, mesh: &Mesh, smooth: bool, part: Option<u16>, edges: bool) -> u32 {
         let edges = edges || self.wired;
@@ -242,8 +244,9 @@ impl View {
             if !whole { self.left_out += 1; }
         }
         list.sort();
-        let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 24), Vec::new());
+        let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 28), Vec::new());
         let mut balls: Vec<f32> = Vec::new();
+        self.worn.clear();
         for i in 0..list.len() {
             let (s, selected, k, look) = list[i];
             let id = scene.ids()[k as usize];
@@ -253,7 +256,8 @@ impl View {
             // With which object it is, for the line around all of its parts.
             let state = ((k & 0x3f_ffff) << 2 | if selected & 1 == 0 { 0 } else if scene.active() == Some(id) { 2 } else { 1 }) as f32;
             let cover = match l.cover { Some(c) => { let i = self.pictured(&c.picture); let c = c.on(scene.shown(id)); let k = c.steps(); [f32::from_bits(i | (c.wrap as u32) << 16), k[2], k[3], c.turn * 0.017453292] } None => [0.0; 4] };
-            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], l.color[0], l.color[1], l.color[2], state, l.metallic, l.roughness, f32::from_bits(glow(l.paint)), l.paint.glass + (1.0 - l.paint.glass) * (1.0 - l.paint.alpha), cover[0], cover[1], cover[2], cover[3]]);
+            let wear = if l.net.is_some() { self.worn.wear(&l, scene.mesh(o), scene.shown(id).map().is_some()) } else { 0 };
+            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], l.color[0], l.color[1], l.color[2], state, l.metallic, l.roughness, f32::from_bits(glow(l.paint)), l.paint.glass + (1.0 - l.paint.glass) * (1.0 - l.paint.alpha), cover[0], cover[1], cover[2], cover[3], f32::from_bits(wear), 0.0, 0.0, 0.0]);
             let n = runs.len();
             if i > 0 && list[i - 1].0 == s && list[i - 1].1 == selected { runs[n - 2] += 1; } else { runs.extend_from_slice(&[s, i as u32, 1, selected]); let (c, r) = scene.shown_ball(id); balls.extend_from_slice(&[c.x, c.y, c.z, r]); }
         }
@@ -276,7 +280,7 @@ impl View {
                 }
             }
         }
-        if bee_view_scene(&objects, &runs, &balls) == 0 { self.version = u64::MAX; }
+        if bee_view_scene(&objects, &runs, &balls, &self.worn.words) == 0 { self.version = u64::MAX; }
     }
     /// Views in which light is followed.
     fn trace(&mut self, scene: &Scene, views: &[Shown]) {
@@ -319,7 +323,7 @@ impl View {
         }
         let (turn, strength, mean) = match &p.sky { Some(s) => (s.turn, s.strength, s.mean), None => ((0.0, 1.0), 1.0, 0.0) };
         let how = [p.plain[0], p.plain[1], p.plain[2], turn.0, turn.1, strength, mean, if p.thin { 1.0 } else { 0.0 }, p.bounces as f32, p.samples as f32];
-        bee_trace_scene(which, &things, &p.matters, &p.lamps, &p.numbers, &how) != 0
+        bee_trace_scene(which, &things, &p.matters, &p.lamps, &p.numbers, &p.nets, &how) != 0
     }
     /// A picture of the scene, made between the frames from now on. Whether the scene had to be lit, and its triangles; `None` if
     /// this GPU can't do it.
@@ -490,7 +494,7 @@ impl View {
     pub fn picture(&mut self, scene: &Scene, camera: &Camera, w: u32, h: u32, clear: [f32; 3]) -> Option<Vec<u8>> {
         self.edit(None);
         // Materials only if there are any to tell apart.
-        let plain = scene.ids().iter().all(|i| match scene.get(*i) { Some(o) => !o.visible || (0..o.slots()).all(|k| { let l = o.look(k); l.metallic == 0.0 && l.roughness == 0.5 && *l.paint == bee_scene::Paint::new() && l.cover.is_none() }), None => true });
+        let plain = scene.ids().iter().all(|i| match scene.get(*i) { Some(o) => !o.visible || (0..o.slots()).all(|k| { let l = o.look(k); l.metallic == 0.0 && l.roughness == 0.5 && *l.paint == bee_scene::Paint::new() && l.cover.is_none() && l.net.is_none() }), None => true });
         self.show(scene, &[(*camera, [0.0, 0.0, w as f32, h as f32], if plain { 1 } else { 2 }, None)], 1.0);
         bee_window::picture([clear[0], clear[1], clear[2], 1.0], w, h)
     }

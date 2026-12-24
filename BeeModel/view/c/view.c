@@ -2,6 +2,7 @@
 // Meshes share large buffers ("pages"), so a scene of thousands needs few allocations and few draws.
 // It keeps no pointer that it is given, and checks every length and index.
 #include "pictures.h"
+#include "nets.h"
 #include "trace.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,12 +16,12 @@
 #define SAMPLES VK_SAMPLE_COUNT_4_BIT
 #define DEPTH VK_FORMAT_D32_SFLOAT
 #define VERTEX 16u
-#define OBJECT 24u // floats
+#define OBJECT 28u // floats
 #define CAMERA 44u // floats
 #define VIEWS 32u
 #define STEP 256u // from one camera to the next: no GPU asks for more
 #define CHUNK 64u // objects that are looked at together, as in cull.comp
-#define BINDINGS 9u
+#define BINDINGS 10u
 
 typedef struct { uint32_t at, size; } Range;
 typedef struct { BeeBuf b, map; Range *free; uint32_t n, room; } Page; // `map`: half as large, made if a mesh needs it; `free` in order, never two that touch
@@ -37,12 +38,13 @@ static Page page[PAGES]; static uint32_t pages;
 static Mesh *mesh; static uint32_t meshes;
 static Old *old; static uint32_t old_n, old_room;
 static Patch *patch; static uint32_t patch_n, patch_room; static VkBufferCopy *copy; static uint32_t copy_n, copy_room; static uint8_t *patch_data; static size_t patch_size, patch_data_room;
-static float *object; static uint32_t object_n; static Run *run; static float *ball; static uint32_t run_n; static uint32_t version = 1;
+static float *object; static uint32_t object_n; static uint32_t *net; static uint32_t net_n; // as net.glsl reads them
+static Run *run; static float *ball; static uint32_t run_n; static uint32_t version = 1;
 static float camera[VIEWS][CAMERA]; static uint32_t views;
 // What edit mode shows: `words` as edit.glsl reads them, and where in them each kind begins and how many there are.
 static struct { uint32_t *words; uint32_t n, room, line, lines, tint, tints, dot, dots, version; float row[12], level, scale; bool through; } edit;
 static uint32_t *dirty, dirty_n, dirty_room; // points of `edit` that were moved, which not every frame has yet
-static struct { BeeBuf objects, chunks, cmds, seen, camera, patches, edit; uint32_t version, edited, dirt; } frame[FRAMES];
+static struct { BeeBuf objects, chunks, cmds, seen, camera, patches, edit, nets; uint32_t version, edited, dirt; } frame[FRAMES];
 static uint32_t group[KINDS][PAGES + 1]; // where each page's chunks begin, for each kind of drawing
 static uint32_t chunk_n, place_n; // in one view
 static bool wide; // lines may be wider than a pixel
@@ -169,18 +171,20 @@ int32_t bee_view_patch(uint32_t slot, const uint32_t *where, size_t wn, const ui
     for (size_t i = 0; i < wn; i += 2) { copy[copy_n++] = (VkBufferCopy){patch_size, m.at + (VkDeviceSize)where[i] * 4, (VkDeviceSize)where[i + 1] * 4}; patch_size += (size_t)where[i + 1] * 4; }
     return 1;
 }
-// Twenty-four floats an object; runs of objects with one mesh: mesh, first, count, selected; and a ball around each run's mesh.
-int32_t bee_view_scene(const float *o, size_t on, const uint32_t *r, size_t rn, const float *s, size_t sn) {
+// Twenty-eight floats an object, of which the 25th says what net it wears; runs of objects with one mesh: mesh, first, count, selected; and a ball around each run's mesh.
+int32_t bee_view_scene(const float *o, size_t on, const uint32_t *r, size_t rn, const float *s, size_t sn, const uint32_t *w, size_t wn) {
     if (!open_ || on % OBJECT || rn % 4 || sn != rn || on / OBJECT > 1u << 22 || rn / 4 > 1u << 22) return 0;
     uint32_t n = (uint32_t)(on / OBJECT);
     if ((uint64_t)on * 4 + 64 > limits.maxStorageBufferRange) return 0;
+    if ((uint64_t)wn * 4 + 64 > limits.maxStorageBufferRange || !net_sound(w, wn, (const uint32_t *)o + 24, n, OBJECT)) return 0;
     uint32_t sum = 0; // each object is in one run at most
     for (size_t i = 0; i < rn; i += 4) { if (r[i] >= meshes || r[i + 1] > n || r[i + 2] > n - r[i + 1] || r[i + 2] > n - sum) return 0; sum += r[i + 2]; }
-    float *a = malloc(on * 4 + 4); Run *b = malloc(rn * 4 + 4); float *e = malloc(sn * 4 + 4);
-    if (!a || !b || !e) { free(a); free(b); free(e); return 0; }
+    float *a = malloc(on * 4 + 4); Run *b = malloc(rn * 4 + 4); float *e = malloc(sn * 4 + 4); uint32_t *d = malloc(wn * 4);
+    if (!a || !b || !e || !d) { free(a); free(b); free(e); free(d); return 0; }
+    memcpy(d, w, wn * 4);
     if (on) memcpy(a, o, on * 4);
     if (rn) { memcpy(b, r, rn * 4); memcpy(e, s, sn * 4); }
-    free(object); free(run); free(ball); object = a; run = b; ball = e; object_n = n; run_n = (uint32_t)(rn / 4); version++;
+    free(object); free(run); free(ball); free(net); object = a; run = b; ball = e; net = d; net_n = (uint32_t)wn; object_n = n; run_n = (uint32_t)(rn / 4); version++;
     return 1;
 }
 // One camera for each view, and none for no view.
@@ -277,7 +281,7 @@ static bool prepare(int w, int h, unsigned f) {
     while (views > 1 && (each * views > limits.maxStorageBufferRange / 2 || one * views > limits.maxStorageBufferRange / 2)) views--;
     if (!room(&frame[f].camera, VIEWS * STEP, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !room(&frame[f].patches, patch_size + 64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !room(&frame[f].seen, each * views + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !room(&frame[f].cmds, one * views + 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return false;
-    if (!room(&frame[f].objects, (size_t)object_n * OBJECT * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !room(&frame[f].chunks, (size_t)chunk_n * sizeof(Chunk) + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !room(&frame[f].edit, (size_t)edit.n * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) { frame[f].version = frame[f].edited = 0; return false; }
+    if (!room(&frame[f].objects, (size_t)object_n * OBJECT * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !room(&frame[f].chunks, (size_t)chunk_n * sizeof(Chunk) + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !room(&frame[f].edit, (size_t)edit.n * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !room(&frame[f].nets, (size_t)net_n * 4 + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) { frame[f].version = frame[f].edited = 0; return false; }
     if (edit.n) {
         if (frame[f].edited != edit.version) { memcpy(frame[f].edit.p, edit.words, (size_t)edit.n * 4); frame[f].edited = edit.version; }
         else for (uint32_t i = frame[f].dirt; i < dirty_n; i++) memcpy((uint32_t *)frame[f].edit.p + (size_t)dirty[i] * 4, edit.words + (size_t)dirty[i] * 4, 12);
@@ -289,6 +293,7 @@ static bool prepare(int w, int h, unsigned f) {
     if (patch_size) memcpy(frame[f].patches.p, patch_data, patch_size);
     if (frame[f].version != version) {
         if (object_n) memcpy(frame[f].objects.p, object, (size_t)object_n * OBJECT * 4);
+        if (net_n) memcpy(frame[f].nets.p, net, (size_t)net_n * 4);
         Chunk *out = frame[f].chunks.p;
         uint32_t place = 0;
         for (int k = 0; k < KINDS; k++) {
@@ -308,7 +313,7 @@ static bool prepare(int w, int h, unsigned f) {
         }
         frame[f].version = version;
     }
-    VkDescriptorBufferInfo b[BINDINGS] = {{frame[f].objects.b, 0, VK_WHOLE_SIZE}, {frame[f].camera.b, 0, sizeof camera[0]}, {}, {}, {}, {frame[f].edit.b, 0, (VkDeviceSize)edit.n * 4 + 16 < limits.maxStorageBufferRange ? (VkDeviceSize)edit.n * 4 + 16 : (VkDeviceSize)edit.n * 4}, {frame[f].chunks.b, 0, VK_WHOLE_SIZE}, {frame[f].cmds.b, 0, VK_WHOLE_SIZE}, {frame[f].seen.b, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo b[BINDINGS] = {{frame[f].objects.b, 0, VK_WHOLE_SIZE}, {frame[f].camera.b, 0, sizeof camera[0]}, {}, {}, {}, {frame[f].edit.b, 0, (VkDeviceSize)edit.n * 4 + 16 < limits.maxStorageBufferRange ? (VkDeviceSize)edit.n * 4 + 16 : (VkDeviceSize)edit.n * 4}, {frame[f].chunks.b, 0, VK_WHOLE_SIZE}, {frame[f].cmds.b, 0, VK_WHOLE_SIZE}, {frame[f].seen.b, 0, VK_WHOLE_SIZE}, {frame[f].nets.b, 0, VK_WHOLE_SIZE}};
     VkDescriptorImageInfo im[3] = {{0, mask.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, mask_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, flat_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet ws[BINDINGS];
     for (uint32_t i = 0; i < BINDINGS; i++) ws[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset[f], .dstBinding = i, .descriptorCount = 1,
@@ -438,7 +443,7 @@ static void close_(void) {
     BeeImg *all[] = {&color, &depth, &flat_depth, &mask, &mask_depth};
     for (int i = 0; i < 5; i++) bee_img_free(all[i]);
     for (uint32_t i = 0; i < pages; i++) { bee_buf_free(&page[i].b); bee_buf_free(&page[i].map); free(page[i].free); }
-    for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].chunks); bee_buf_free(&frame[i].seen); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); bee_buf_free(&frame[i].edit); }
+    for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].nets); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].chunks); bee_buf_free(&frame[i].seen); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); bee_buf_free(&frame[i].edit); }
     VkPipeline p[] = {mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe};
     for (int i = 0; i < 7; i++) vkDestroyPipeline(dev, p[i], 0);
     for (int i = 0; i < 6; i++) vkDestroyPipeline(dev, edit_pipe[i / 3][i % 3], 0);
@@ -537,7 +542,7 @@ int32_t bee_view_open(void) {
     if (!g->features.multiDrawIndirect || !g->features.drawIndirectFirstInstance) return 0;
     VkDescriptorSetLayoutBinding b[BINDINGS];
     for (uint32_t i = 0; i < BINDINGS; i++) b[i] = (VkDescriptorSetLayoutBinding){i, kind_of(i), 1, i == 7 ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0};
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES * 5}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, FRAMES}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, FRAMES * 3}};
+    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES * 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, FRAMES}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, FRAMES * 3}};
     bool ok = bee_pictures_open(g) && bee_ok(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = BINDINGS, .pBindings = b}, 0, &dsl), "the view's layout") &&
         bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = (VkDescriptorSetLayout[]){dsl, bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)}}, 0, &layout), "the view's layout") &&
         bee_ok(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = FRAMES, .poolSizeCount = 3, .pPoolSizes = sizes}, 0, &pool), "the view's descriptors");

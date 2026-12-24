@@ -22,6 +22,8 @@
 //!     SEAM  behind the MESH that it is of, if it has any: for each edge where it is cut open for a picture, its two points u32 each
 //!     SCEN  only if it isn't the usual: the camera + 1 or 0, how many values, and those f32 each: how a picture is made
 //!     PICT  for each picture that is used: its name's length u32, that in UTF-8, and its file as it was. SCEN counts them from 1
+//!     NETS  only if a material is a net of nodes: how many, for each how many words and those u32 each; then how many slots are of them, and for each: its
+//!           object, its slot from 0 and its net from 0
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
@@ -45,6 +47,7 @@ const MATS: u32 = 0x5354_414d;
 const SEAM: u32 = 0x4d41_4553;
 const SLOT: u32 = 0x544f_4c53;
 const PICT: u32 = 0x5443_4950;
+const NETS: u32 = 0x5354_454e;
 const END: u32 = 0x2044_4e45;
 const RECORD: u32 = 60;
 const LONG: u32 = 68;
@@ -180,6 +183,16 @@ impl Writer {
         for v in values.iter() { put(&mut self.out, v.to_bits()); }
         self.round();
     }
+    pub fn nets(&mut self, nets: &[Vec<u32>], wears: &[[u32; 3]]) {
+        let mut b: Vec<u8> = Vec::new();
+        put(&mut b, nets.len() as u32);
+        for n in nets.iter() { put(&mut b, n.len() as u32); for w in n.iter() { put(&mut b, *w); } }
+        put(&mut b, wears.len() as u32);
+        for w in wears.iter() { for v in w.iter() { put(&mut b, *v); } }
+        self.head(NETS, b.len() as u64);
+        self.out.extend_from_slice(&b);
+        self.round();
+    }
     pub fn picture(&mut self, name: &str, file: &[u8]) {
         self.head(PICT, 4u64.saturating_add(name.len() as u64).saturating_add(file.len() as u64));
         put(&mut self.out, name.len() as u32);
@@ -211,6 +224,7 @@ pub fn write(f: &File) -> Vec<u8> {
     for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } }
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
+    if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
     for (n, d) in f.pictures.iter() { w.picture(n, d); }
     w.done()
 }
@@ -223,7 +237,7 @@ pub(crate) fn of(d: &[u8]) -> Option<String> {
 }
 
 pub fn read(d: &[u8]) -> Option<File> {
-    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
     let mut at = 8usize;
     let (mut objects, mut active): (Option<&[u8]>, u32) = (None, 0);
     let mut grouped: Option<&[u8]> = None;
@@ -233,6 +247,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut hangs: Option<&[u8]> = None;
     let mut paints: Option<&[u8]> = None;
     let mut slots: Option<&[u8]> = None;
+    let mut nets: Option<&[u8]> = None;
     loop {
         let (kind, size) = (word(d, at)?, long(d, at.checked_add(8)?)?);
         // Not used yet: what a later version says there isn't lost without a word.
@@ -275,6 +290,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             }
             PICT => { let n = word(c, 0)? as usize; let named = name(part(c, 4, n)?); f.pictures.push((named, c.get(n.checked_add(4)?..)?.to_vec())); }
             SCEN => setup = Some(c),
+            NETS => nets = Some(c),
             _ => lose(&mut f.lost, "parts that this version doesn't know"),
         }
         at = from.checked_add((size as usize).checked_add(7)? / 8 * 8)?;
@@ -377,6 +393,25 @@ pub fn read(d: &[u8]) -> Option<File> {
             at = next;
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "materials of what isn't there"); continue; } };
             if let Some(t) = f.things.get_mut(place as usize) { if *first { t.paint = Some((name, v)); } else { t.more.push((name, v)); } }
+        }
+    }
+    if let Some(m) = nets {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let long = (word(m, at)? as usize).checked_mul(4)?;
+            let from = at.checked_add(4)?;
+            // First whether it is there: its length can be anything.
+            let d = part(m, from, long)?;
+            let mut net: Vec<u32> = Vec::with_capacity(d.len() / 4);
+            for w in d.chunks_exact(4) { net.push(word(w, 0)?); }
+            f.nets.push(net);
+            at = from.checked_add(long)?;
+        }
+        let many = word(m, at)?;
+        for _ in 0..many {
+            let (thing, slot, net) = (word(m, at.checked_add(4)?)?, word(m, at.checked_add(8)?)?, word(m, at.checked_add(12)?)?);
+            at = at.checked_add(12)?;
+            match places.get(thing as usize) { Some(p) if *p > 0 && (net as usize) < f.nets.len() => f.wears.push([*p - 1, slot, net]), _ => lose(&mut f.lost, "materials of what isn't there") }
         }
     }
     if let Some(m) = setup {

@@ -2,8 +2,10 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "pictures.glsl"
+#define NET(i) nets[i]
+#include "net.glsl"
 layout(location=0) in vec3 n; layout(location=1) flat in vec3 color; layout(location=2) flat in uint mirror; layout(location=3) in vec3 at; layout(location=4) flat in vec4 surface; layout(location=5) in vec3 own; layout(location=6) flat in vec4 cover;
-layout(location=7) in vec2 mapped;
+layout(location=7) in vec2 mapped; layout(location=8) flat in uint which;
 layout(location=0) out vec4 o;
 // A studio: a bright ceiling, a dark floor, and three lamps, which are softer in what is rough.
 float lamp(vec3 d, vec3 to, float size, float rough) { float w = mix(0.03, 0.75, rough); return smoothstep(size - w, size + w * 0.3, dot(d, normalize(to))) / (1.0 + 1.5 * rough * rough); }
@@ -31,8 +33,17 @@ vec3 covered(vec3 base) {
     return base * t.rgb;
 }
 vec3 material(vec3 m, vec3 view) {
-    vec3 base = covered(pow(color, vec3(2.2)));
-    float metal = surface.x, rough = clamp(surface.y, 0.02, 1.0), facing = max(dot(m, view), 1e-3);
+    vec3 base = pow(color, vec3(2.2));
+    float metal = surface.x, rough = surface.y;
+    uint wear = floatBitsToUint(objects[which].wear.x);
+    if (wear != 0u) {
+        mat3 to = transpose(mat3(objects[which].row0.xyz, objects[which].row1.xyz, objects[which].row2.xyz)); // its columns: the object's axes
+        Feel f = net_run(wear, own / max(vec3(length(to[0]), length(to[1]), length(to[2])), 1e-30), mapped, normalize(n * to));
+        base = f.color; metal = f.metallic; rough = f.roughness;
+    }
+    base = covered(base);
+    rough = clamp(rough, 0.02, 1.0);
+    float facing = max(dot(m, view), 1e-3);
     vec3 light = mix(vec3(0.17, 0.165, 0.16), vec3(0.46, 0.48, 0.52), 0.5 + 0.5 * m.z)
         + vec3(1.0, 0.96, 0.9) * 0.62 * max(dot(m, normalize(vec3(-0.55, -0.6, 0.75))), 0.0) + vec3(0.8, 0.9, 1.0) * 0.18 * max(dot(m, normalize(vec3(0.85, -0.15, 0.35))), 0.0) + 0.14 * max(dot(m, normalize(vec3(0.1, 0.9, 0.5))), 0.0);
     // How much of what is around it a surface mirrors: Karis' fit for GGX.

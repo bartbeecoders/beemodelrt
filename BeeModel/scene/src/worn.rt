@@ -1,0 +1,106 @@
+//! The nets of all that is shown, as rows of words: for the GPU, whose shaders read them by net.glsl, and for the processor.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::net::Tape;
+use crate::parts::Look;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// What a place is times and plus to go from 0 to 1 in the box around a mesh, as Blender's "Generated".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Box01 { pub times: Vec3, pub plus: Vec3 }
+impl Box01 {
+    pub fn of(m: &Mesh) -> Box01 {
+        let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in m.points().iter() { for (k, v) in [p.x, p.y, p.z].iter().enumerate() { low[k] = low[k].min(*v); high[k] = high[k].max(*v); } }
+        let one = |k: usize| -> (f32, f32) {
+            if !(low[k] <= high[k]) { return (1.0, 0.0); }
+            let half = (high[k] - low[k]) * 0.5;
+            // What is flat is in the middle of it.
+            let times = 0.5 / if half == 0.0 { 1.0 } else { half.max(1.0e-5) };
+            (times, 0.5 - (low[k] + high[k]) * 0.5 * times)
+        };
+        let (x, y, z) = (one(0), one(1), one(2));
+        Box01 { times: Vec3::new(x.0, y.0, z.0), plus: Vec3::new(x.1, y.1, z.1) }
+    }
+    pub fn at(&self, p: Vec3) -> Vec3 { Vec3::new(p.x * self.times.x + self.plus.x, p.y * self.times.y + self.plus.y, p.z * self.times.z + self.plus.z) }
+}
+/// Words of what one object wears: its box (6), whether its mesh has a map, and where its tape is.
+pub const WEAR: usize = 8;
+/// And before the orders of a tape: how many words they are, where its numbers are, and where the surface gets its three.
+pub const HEAD: usize = 5;
+pub struct Worn {
+    /// The first is no net's: 0 is for what wears none.
+    pub words: Vec<u32>,
+    /// By the net and what the surface is without lines.
+    tapes: HashMap<(usize, [u32; 5]), Option<(u32, Arc<Tape>)>>,
+    wears: HashMap<(u32, u64, bool), u32>,
+    boxes: HashMap<u64, Box01>,
+}
+impl Worn {
+    pub fn new() -> Worn { Worn { words: vec![0], tapes: HashMap::new(), wears: HashMap::new(), boxes: HashMap::new() } }
+    /// For another state of the scene. Boxes stay: the same stamp is the same mesh.
+    pub fn clear(&mut self) { self.words.truncate(1); self.tapes.clear(); self.wears.clear(); if self.boxes.len() > 4096 { self.boxes.clear(); } }
+    pub fn around(&mut self, m: &Mesh) -> Box01 { *self.boxes.entry(m.stamp()).or_insert_with(|| Box01::of(m)) }
+    /// Its net as orders, and where they are in the words; `None` if it is as plain as without. All nets have to stay
+    /// until `clear`: they are told apart by where they are.
+    pub fn tape(&mut self, look: &Look) -> Option<(u32, Arc<Tape>)> {
+        let net = look.net?;
+        let [r, g, b] = look.color;
+        // What comes by a line is the same whatever its own value is.
+        let free = |i: usize, v: f32| match net.nodes.first().and_then(|n| n.ins.get(i)) { Some(i) if i.from.is_some() => 0, _ => v.to_bits() };
+        let key = (Arc::as_ptr(net) as usize, [free(0, r), free(0, g), free(0, b), free(1, look.metallic), free(2, look.roughness)]);
+        if let Some(t) = self.tapes.get(&key) { return t.clone(); }
+        let made = look.tape().map(|t| {
+            let at = self.words.len() as u32;
+            self.words.push(t.code.len() as u32);
+            self.words.push(at + (HEAD + t.code.len()) as u32);
+            self.words.extend_from_slice(&t.outs);
+            self.words.extend_from_slice(&t.code);
+            for n in t.numbers.iter() { for v in n.iter() { self.words.push(v.to_bits()); } }
+            (at, Arc::new(t))
+        });
+        self.tapes.insert(key, made.clone());
+        made
+    }
+    /// Where the words are of what this wears, or 0. `own`: its mesh before its modifiers, by which the box is; `map`: what is
+    /// shown has one.
+    pub fn wear(&mut self, look: &Look, own: &Mesh, map: bool) -> u32 {
+        let (tape, _) = match self.tape(look) { Some(t) => t, None => return 0 };
+        if let Some(w) = self.wears.get(&(tape, own.stamp(), map)) { return *w; }
+        let b = self.around(own);
+        let at = self.words.len() as u32;
+        for v in [b.times.x, b.times.y, b.times.z, b.plus.x, b.plus.y, b.plus.z].iter() { self.words.push(v.to_bits()); }
+        self.words.push(map as u32);
+        self.words.push(tape);
+        self.wears.insert((tape, own.stamp(), map), at);
+        at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{Kind, Net};
+    use crate::parts::Stuff;
+    #[test]
+    fn what_is_the_same_is_there_once() {
+        let mut n = Net::new();
+        let c = n.add(Kind::Checker).unwrap();
+        let mut s = Stuff::new();
+        let mut w = Worn::new();
+        let cube = Mesh::cube(1.0);
+        s.net = Some(Arc::new(n.clone()));
+        assert!(w.wear(&s.look(), &cube, false) == 0 && w.words.len() == 1, "without a line it is plain");
+        n.link(c, 0, 0, 0).unwrap();
+        s.net = Some(Arc::new(n));
+        let a = w.wear(&s.look(), &cube, false);
+        let long = w.words.len();
+        assert!(a > 0 && w.wear(&s.look(), &cube, false) == a && w.words.len() == long);
+        // The sliders count for what has no line.
+        s.roughness = 0.1;
+        assert!(w.wear(&s.look(), &cube, false) != a && (w.tape(&s.look()).unwrap().1.run(&crate::net::Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::zero() }).roughness - 0.1).abs() < 1.0e-6);
+        let b = Box01::of(&cube);
+        assert!(b.at(cube.points()[0]).x.abs() < 1.0e-5 || (b.at(cube.points()[0]).x - 1.0).abs() < 1.0e-5);
+    }
+}
