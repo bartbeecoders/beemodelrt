@@ -350,8 +350,9 @@ impl Model {
     pub fn tweak(&mut self, id: ObjectId, new: &Object, name: &str) {
         if self.transform.is_some() || !new.is_sound() { return; }
         if self.doc.scene.get(id).map(|o| o.mesh() == new.mesh()) != Some(true) { return; }
+        let slots: Vec<usize> = match self.doc.scene.get(id) { Some(o) => (0..new.slots()).filter(|k| *k >= o.slots() || !o.look(*k).is_as(&new.look(*k))).collect(), None => return };
         if let Some(o) = self.doc.scene.edit(id) { *o = new.clone(); }
-        self.doc.scene.spread(id);
+        for k in slots.iter() { self.doc.scene.spread(id, *k); }
         self.tweaking = Some(name.to_string());
     }
     /// The same for how a picture is made.
@@ -374,22 +375,25 @@ impl Model {
         let says = match &p { Some(p) => format!("{} is the sky now", p.name), None => "The sky is one colour".to_string() };
         self.edit("Sky", |d, _| { d.scene.edit_setup(|s| s.around = p); Ok(says) })
     }
-    /// Puts a picture on what is selected, or takes it off. White under it, its colours are as they are.
-    pub fn cover(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>) -> Result<String, String> {
+    /// Puts a picture on what is selected, or takes it off. White under it, its colours are as they are. `slot`: from 0; those
+    /// that haven't so many stay as they are.
+    pub fn cover(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>, slot: usize) -> Result<String, String> {
         let p = p.map(|p| self.known(p));
         self.edit("Picture", |d, _| {
-            let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
-            if ids.is_empty() { return Err("select what it is for first".to_string()); }
+            let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh() && slot < o.slots()) == Some(true)).collect();
+            if ids.is_empty() { return Err(if slot == 0 { "select what it is for first".to_string() } else { format!("nothing that is selected has a slot {}", slot + 1) }); }
             for id in ids.iter() {
                 let map = d.scene.get(*id).and_then(|o| d.scene.shared(o.mesh())).map(|m| m.map().is_some()) == Some(true);
                 if let Some(o) = d.scene.edit(*id) {
+                    o.swap_look(slot);
                     match (&p, &mut o.cover) {
                         (Some(p), Some(c)) => c.picture = p.clone(),
                         (Some(p), None) => { o.cover = Some(bee_scene::Cover { under: Some(o.color), wrap: if map { bee_scene::Wrap::Map } else { bee_scene::Wrap::Box }, ..bee_scene::Cover::new(p.clone()) }); o.color = [1.0, 1.0, 1.0]; }
                         (None, _) => if let Some(c) = o.cover.take() { if let Some(u) = c.under { if o.color == [1.0, 1.0, 1.0] { o.color = u; } } }
                     }
+                    o.swap_look(slot);
                 }
-                d.scene.spread(*id);
+                d.scene.spread(*id, slot);
             }
             let n = ids.len();
             Ok(match &p { Some(p) => format!("{} is on {} object{} now", p.name, n, if n == 1 { "" } else { "s" }), None => "The picture is gone".to_string() })
@@ -561,6 +565,22 @@ impl Model {
     }
 }
 
+/// A ball around what it shows. That of its mesh gets far too large if it is stretched, as a table top with legs is.
+fn tight(scene: &Scene, id: ObjectId, o: &Object) -> (Vec3, f32) {
+    let loose = scene.ball(id);
+    let s = [o.scale.x.abs(), o.scale.y.abs(), o.scale.z.abs()];
+    let (most, least) = (s[0].max(s[1]).max(s[2]), s[0].min(s[1]).min(s[2]));
+    let mesh = scene.shown(id);
+    if !o.is_mesh() || most <= least * 1.5 || mesh.points().is_empty() { return loose; }
+    let m = o.matrix();
+    let first = m.point(mesh.points()[0]);
+    let (mut low, mut high) = (first, first);
+    for p in mesh.points().iter() { let p = m.point(*p); low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
+    let middle = low.plus(high).times(0.5);
+    let mut far = 0.0f32;
+    for p in mesh.points().iter() { far = far.max(m.point(*p).minus(middle).length()); }
+    if far < loose.1 { (middle, far) } else { loose }
+}
 impl Eye {
     pub fn shade(&mut self, s: Shading) { self.shading = s; if s != Shading::Wireframe { self.filled = s; } }
     /// Part of the view's height that the picture takes when it looks through a camera.
@@ -605,7 +625,7 @@ impl Eye {
     pub fn frame_these(&mut self, scene: &Scene, ids: &[ObjectId]) -> Result<String, String> {
         self.leave();
         let mut balls: Vec<(Vec3, f32)> = Vec::new();
-        for id in ids.iter() { if let Some(o) = scene.get(*id) { if o.visible { balls.push(scene.ball(*id)); } } }
+        for id in ids.iter() { if let Some(o) = scene.get(*id) { if o.visible { balls.push(tight(scene, *id, o)); } } }
         if balls.is_empty() { return Err("there is nothing to show".to_string()); }
         let mut middle = Vec3::zero();
         for b in balls.iter() { middle = middle.plus(b.0.times(1.0 / balls.len() as f32)); }

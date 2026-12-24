@@ -1275,7 +1275,7 @@ fn a_picture_stays_with_what_it_is_on() {
     let p = crate::read_picture("White.png", png).unwrap();
     let mut m = Model::new();
     let _ = m.order("select.all");
-    m.cover(Some(p.clone())).unwrap();
+    m.cover(Some(p.clone()), 0).unwrap();
     m.surround(Some(p)).unwrap();
     m.run_text("object.set wrap=Flat picture_size=0.5 picture_turn=90").unwrap();
     let file = m.snapshot().write("");
@@ -1290,7 +1290,7 @@ fn a_picture_stays_with_what_it_is_on() {
     let text = String::from_utf8_lossy(&e.data).into_owned();
     assert!(text.contains("TEXCOORD_0") && text.contains("\"images\":[{\"name\":\"White.png\"") && text.contains("baseColorTexture"));
     let _ = n.order("select.all");
-    n.cover(None).unwrap();
+    n.cover(None, 0).unwrap();
     assert!(!n.run_text("scene.list").unwrap().contains("wrap="));
     assert!(n.run_text("object.set wrap=Ball").is_err());
 }
@@ -1300,16 +1300,16 @@ fn the_history_counts_pictures_once() {
     let mut m = Model::new();
     m.order("select.all");
     m.run_text("object.set color=1,0.3,0").unwrap();
-    m.cover(Some(p())).unwrap();
+    m.cover(Some(p()), 0).unwrap();
     assert!(m.history().bytes() < 10000);
-    m.cover(None).unwrap();
+    m.cover(None, 0).unwrap();
     // It is the colour that it was, and only the history has the picture now.
     let id = m.scene().ids()[0];
     assert!(m.scene().get(id).unwrap().color == [1.0, 0.3, 0.0]);
     let one = m.history().bytes();
     assert!(one > 45000 && one < 60000);
     // The same file again takes nothing more.
-    for _ in 0..5 { m.cover(Some(p())).unwrap(); m.cover(None).unwrap(); }
+    for _ in 0..5 { m.cover(Some(p()), 0).unwrap(); m.cover(None, 0).unwrap(); }
     assert!(m.history().bytes() < 60000);
 }
 
@@ -1359,11 +1359,93 @@ fn a_guest_takes_the_place_of_the_first_scene_only() {
     let (_, lost) = come(&mut m, &w2, false);
     assert_eq!(m.scene().ids().len(), 5);
     assert_eq!(m.scene().setup().exposure, 1.5);
-    assert_eq!(lost.len(), 2);
-    assert_eq!(lost[0], "second materials (an object has one here): Box");
+    assert_eq!(lost.len(), 1);
+    // It stays one, with a slot for each material as it was in the file; faces of one that isn't there have the last.
+    let id = m.scene().ids()[3];
+    let o = m.scene().get(id).unwrap();
+    assert_eq!((0..3).map(|k| o.look(k).material).collect::<Vec<&str>>(), ["Red.001", "Blue.001", "Red.001"]);
+    assert_eq!(slot_faces(m.scene(), id), [2, 2, 2]);
     m.run_text("edit.undo").unwrap();
     m.run_text("edit.undo").unwrap();
     assert_eq!(m.scene().ids().len(), 1);
+}
+
+/// A cube whose top is of another material.
+#[cfg(test)]
+fn two_kinds() -> Model {
+    let mut m = model();
+    for o in ["object.set color=0.8,0.5,0.2", "material.assign name=Oak", "material.slot_add name=Cloth color=1,0,0 roughness=0.9", "mesh.edit", "mesh.level kind=Faces", "mesh.select_facing way=0,0,1", "material.put slot=2", "mesh.edit"].iter() { m.run_text(o).unwrap(); }
+    m
+}
+#[test]
+fn an_object_has_several_materials() {
+    let mut m = two_kinds();
+    let id = m.scene().active().unwrap();
+    assert!(slot_faces(m.scene(), id) == [5, 1]);
+    let said = m.run_text("scene.list").unwrap();
+    assert!(said.contains("material=\"Oak\"") && said.contains("slot 1: faces=5\n") && said.contains("slot 2: faces=1 color=1.000,0.000,0.000 roughness=0.9 material=\"Cloth\""), "{}", said);
+    // The slot that is named is changed, and all that is made of the same with it.
+    m.run_text("object.duplicate_linked by=4,0,0").unwrap();
+    let copy = m.scene().active().unwrap();
+    m.run_text("object.set slot=2 roughness=0.25").unwrap();
+    let rough = |m: &Model, i, k| m.scene().get(i).unwrap().look(k).roughness;
+    assert!(rough(&m, id, 1) == 0.25 && rough(&m, copy, 1) == 0.25 && rough(&m, id, 0) == 0.5);
+    m.run_text("material.clear slot=2").unwrap();
+    m.run_text("object.set slot=2 color=0,0,1").unwrap();
+    assert!(m.scene().get(id).unwrap().look(1).color == [1.0, 0.0, 0.0] && m.scene().get(copy).unwrap().look(1).color == [0.0, 0.0, 1.0]);
+    for bad in ["object.set slot=3 color=0,0,1", "object.set slot=0 color=0,0,1", "material.put slot=1", "material.clear slot=9", "material.slot_remove slot=3"].iter() { assert!(m.run_text(bad).is_err(), "{}", bad); }
+    // Written and read again it is the same.
+    let file = m.snapshot().write("");
+    let mut n = Model::new();
+    let opened = Opened::read(&file).unwrap();
+    assert!(opened.lost.is_empty());
+    n.open(opened);
+    assert!(n.snapshot().write("") == file && n.run_text("scene.list").unwrap() == m.run_text("scene.list").unwrap());
+    // What a slot had goes to the one before it, for all that share the mesh; and undo brings it back.
+    let before = m.doc.scene.clone();
+    m.run_text("material.slot_remove slot=1").unwrap();
+    assert!(m.scene().get(id).unwrap().slots() == 1 && m.scene().get(id).unwrap().look(0).material == "Cloth" && slot_faces(m.scene(), copy) == [6]);
+    assert!(m.run_text("material.slot_remove").is_err());
+    m.run_text("edit.undo").unwrap();
+    assert!(m.doc.scene == before);
+    // The faces of a slot can be chosen again.
+    m.run_text("mesh.edit").unwrap();
+    m.run_text("material.faces slot=2").unwrap();
+    m.run_text("mesh.extrude along=1").unwrap();
+    m.run_text("mesh.edit").unwrap();
+    assert!(slot_faces(m.scene(), copy) == [5, 5]);
+    m.run_text("material.rename name=Cloth to=Silk").unwrap();
+    m.run_text("material.select name=Silk").unwrap();
+    assert!(m.scene().selected() == vec![id]);
+}
+#[test]
+fn other_programs_get_all_materials() {
+    let mut m = two_kinds();
+    let id = m.scene().active().unwrap();
+    let want: Vec<[f32; 3]> = (0..2).map(|k| m.scene().get(id).unwrap().look(k).color).collect();
+    for smooth in ["false", "true"].iter() {
+        m.run_text(&format!("object.shade smooth={}", smooth)).unwrap();
+        for form in [Form::Glb, Form::Obj].iter() {
+            let how = How { selected: false, y_up: true, scale: 1.0 };
+            let e = m.snapshot().export(*form, &how, "a").unwrap();
+            let colors = e.colors.clone();
+            let c = Incoming::read(*form, &e.data, &how, "a", |n| if n == "a.mtl" { colors.clone() } else { None }).unwrap();
+            let mut n = Model::new();
+            let (_, lost) = n.bring(c, false, "a").unwrap();
+            assert!(lost.is_empty(), "{:?}", lost);
+            let id = n.scene().active().unwrap();
+            let o = n.scene().get(id).unwrap();
+            // A face with four corners is two triangles in a GLB.
+            let k = if *form == Form::Glb { 2 } else { 1 };
+            assert!(slot_faces(n.scene(), id) == [5 * k, k] && n.scene().mesh(o).points().len() == 8, "{:?} {:?}", form, slot_faces(n.scene(), id));
+            for k in 0..2 { let c = o.look(k).color; assert!((0..3).all(|i| (c[i] - want[k][i]).abs() < 0.01)); }
+            assert!(o.smooth == (*smooth == "true"));
+            let mesh = n.scene().mesh(o);
+            assert!((0..mesh.count()).all(|f| (mesh.part(f) == 1) == (mesh.normal(f).z > 0.9)));
+        }
+    }
+    let b = m.snapshot().for_blender(false).unwrap();
+    assert!(b.table.contains("\"stuffs\":[0,1]") && b.table.contains("\"slots\":true"), "{}", b.table);
 }
 
 #[test]
@@ -1493,4 +1575,49 @@ fn an_ai_asks_before_it_sorts_what_others_made() {
     m.reject().unwrap();
     assert!(!m.agent("y", &[order(&[], "object.add name=A at=9,9,9 folder=Own"), order(&[], "folder.set name=Own color=Red")]).unwrap().proposed);
     assert!(m.agent("z", &[order(&["Mine"], "object.set color=1,0,0")]).unwrap().proposed);
+}
+
+#[test]
+fn what_cuts_keeps_its_slot_in_an_import() {
+    use bee_exchange::{By, Change, Kind, Lie, Photo};
+    let png = bee_wire::png_clear(2, 2, &[[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [9, 8, 7, 255]]).unwrap();
+    for split in [false, true].iter() {
+        let mut w = guest_world();
+        w.photos.push(Photo { name: "a.png".to_string(), data: Some(png.clone()), path: String::new() });
+        // Its two materials lie in different ways, and it doesn't say which face has which.
+        w.stuffs[0].picture = Some(0);
+        w.stuffs[0].lie = Lie { from: By::Whole, ..Lie::plain() };
+        w.shapes[0].slots = Vec::new();
+        let mut knife = w.shapes[0].clone();
+        knife.slots = vec![1; 6];
+        for p in knife.points.iter_mut() { p[0] += 1.0; p[1] += 1.0; p[2] += 1.0; }
+        w.shapes.push(knife);
+        let mut t = guest_thing("Box", Kind::Shape(0), PLACED);
+        t.changes.push(Change { name: "Boolean", on: true, values: vec![("how", [0.0; 3])], thing: Some(1) });
+        w.things.push(t);
+        w.things.push(guest_thing("Knife", Kind::Shape(1), PLACED));
+        let mut m = model();
+        m.welcome(Guest::new(w, |_| None), 1.0, *split, "x").unwrap();
+        m.work_out();
+        let id = m.scene().ids()[0];
+        assert_eq!(m.scene().ids().len(), 2);
+        assert_eq!(slot_faces(m.scene(), id), [6, 3, 0]);
+        // Named otherwise, the material is found where it is now.
+        let red = m.scene().ids()[1];
+        if let Some(o) = m.doc.scene.edit(red) { let mut s = o.look(1).kept(); s.material = "Red".to_string(); o.put_look(1, s); }
+        m.work_out();
+        assert_eq!(slot_faces(m.scene(), id), [9, 0, 0]);
+    }
+}
+#[test]
+fn a_slot_goes_from_copies_with_more_of_them() {
+    let mut m = two_kinds();
+    let a = m.scene().active().unwrap();
+    for o in ["object.duplicate_linked by=3,0,0", "material.slot_add", "material.slot_add name=Gold color=1,1,0", "mesh.edit", "mesh.select_facing way=0,-1,0", "material.put slot=4", "mesh.edit"].iter() { m.run_text(o).unwrap(); }
+    let b = m.scene().active().unwrap();
+    assert!(slot_faces(m.scene(), b) == [4, 1, 0, 1] && slot_faces(m.scene(), a) == [4, 2]);
+    m.scene();
+    m.run_text("select.object name=Cube").unwrap();
+    m.run_text("material.slot_remove slot=2").unwrap();
+    assert!(slot_faces(m.scene(), b) == [5, 0, 1] && m.scene().get(b).unwrap().look(2).material == "Gold" && slot_faces(m.scene(), a) == [6], "{:?}", slot_faces(m.scene(), b));
 }

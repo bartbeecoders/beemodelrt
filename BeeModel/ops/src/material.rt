@@ -1,0 +1,158 @@
+//! Materials: shared by their name, and several on one object, each in a slot. Slots are counted from 1 here.
+use crate::model::{Doc, Eye};
+use crate::table::{coloured, good_name, made_of, some};
+use bee_commands::Given;
+use bee_scene::{Chosen, Level, MeshId, Object, ObjectId, Scene, Stuff, SLOTS};
+
+/// Which one it says, from 0; the first if it doesn't.
+pub(crate) fn slot(g: &Given, o: &Object) -> Result<usize, String> {
+    match g.whole("slot") {
+        None => Ok(0),
+        Some(n) if n >= 1 && n as usize <= o.slots() => Ok(n as usize - 1),
+        Some(_) => Err(if o.slots() == 1 { format!("{} has one slot: material.slot_add gives it another", o.name) } else { format!("{} has {} slots", o.name, o.slots()) }),
+    }
+}
+/// What is selected and has a surface.
+fn shapes(d: &Doc) -> Result<Vec<ObjectId>, String> {
+    let ids: Vec<ObjectId> = some(&d.scene)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
+    if ids.is_empty() { Err("lights and cameras have no material".to_string()) } else { Ok(ids) }
+}
+/// Of all these, or why one of them has no such slot.
+fn slots(d: &Doc, ids: &[ObjectId], g: &Given) -> Result<Vec<usize>, String> { ids.iter().map(|i| match d.scene.get(*i) { Some(o) => slot(g, o), None => Err("it is gone".to_string()) }).collect() }
+/// What a material is, from any slot that has it.
+fn found(s: &Scene, name: &str) -> Option<Stuff> { s.made_of(name).first().and_then(|i| s.get(*i)).and_then(|o| o.slots_of(name).first().map(|k| o.look(*k).kept())) }
+
+pub(crate) fn assign(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let name = g.text("name").unwrap_or("").trim();
+    good_name(name)?;
+    let ids = shapes(d)?;
+    let at = slots(d, &ids, g)?;
+    let mut like = match found(&d.scene, name) {
+        Some(s) => s,
+        None => { let k = match d.scene.active() { Some(a) => ids.iter().position(|i| *i == a).unwrap_or(0), None => 0 }; match d.scene.get(ids[k]) { Some(o) => o.look(at[k]).kept(), None => return Err("it is gone".to_string()) } }
+    };
+    like.material = name.to_string();
+    for (id, k) in ids.iter().zip(at.iter()) { if let Some(o) = d.scene.edit(*id) { o.put_look(*k, like.clone()); } }
+    Ok(String::new())
+}
+pub(crate) fn own(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = shapes(d)?;
+    let at = slots(d, &ids, g)?;
+    let mut any = false;
+    for (id, k) in ids.iter().zip(at.iter()) {
+        let mut s = match d.scene.get(*id) { Some(o) if !o.look(*k).material.is_empty() => o.look(*k).kept(), _ => continue };
+        s.material = String::new();
+        any = true;
+        if let Some(o) = d.scene.edit(*id) { o.put_look(*k, s); }
+    }
+    if any { Ok(String::new()) } else { Err("what is selected shares no material".to_string()) }
+}
+pub(crate) fn rename(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (name, to) = (g.text("name").unwrap_or(""), g.text("to").unwrap_or("").trim());
+    good_name(to)?;
+    let ids = d.scene.made_of(name);
+    if ids.is_empty() { return Err(format!("no material \"{}\"", name)); }
+    if name != to && !d.scene.made_of(to).is_empty() { return Err(format!("there is a material \"{}\" already", to)); }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { for k in o.slots_of(name).iter() { let mut s = o.look(*k).kept(); s.material = to.to_string(); o.put_look(*k, s); } } }
+    Ok(String::new())
+}
+pub(crate) fn select(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let name = g.text("name").unwrap_or("");
+    let all = d.scene.made_of(name);
+    if all.is_empty() { return Err(format!("no material \"{}\"", name)); }
+    let ids: Vec<ObjectId> = all.into_iter().filter(|i| d.scene.get(*i).map(|o| o.visible) == Some(true)).collect();
+    if ids.is_empty() { return Err("it is hidden".to_string()); }
+    if g.flag("extend") == Some(true) { for i in ids.iter() { d.scene.select(*i, true); } d.scene.set_active(ids.last().map(|i| *i)); } else { d.scene.select_only(&ids); }
+    Ok(String::new())
+}
+
+/// One more, of a material that is there, or of a new one.
+pub(crate) fn slot_add(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = shapes(d)?;
+    let mut new = Stuff::new();
+    if let Some(n) = g.text("name") {
+        let n = n.trim();
+        good_name(n)?;
+        if let Some(s) = found(&d.scene, n) { new = s; }
+        new.material = n.to_string();
+    }
+    // What else is said of it changes the material, if it was there already.
+    let mut o = Object::new("", MeshId::none());
+    o.put_look(0, new);
+    if let Some(c) = coloured(g)? { o.color = c; }
+    made_of(g, &mut o)?;
+    let new = o.look(0).kept();
+    let mut says = String::new();
+    let mut last = None;
+    for id in ids.iter() {
+        let n = match d.scene.get(*id) { Some(o) => o.slots(), None => continue };
+        if n >= SLOTS { return Err(format!("{} slots at most", SLOTS)); }
+        if let Some(o) = d.scene.edit(*id) { std::sync::Arc::make_mut(&mut o.more).push(new.clone()); }
+        last = Some((*id, n));
+        if says.is_empty() || d.scene.active() == Some(*id) { says = format!("Slot {} is new{}", n + 1, if n == 1 { ": in edit mode, faces can be put on it" } else { "" }); }
+    }
+    // They all got the same one.
+    if let Some((id, n)) = last { d.scene.spread(id, n); }
+    Ok(says)
+}
+/// Its faces go to the slot before it, and those behind it move up. So it is for all that share the mesh.
+pub(crate) fn slot_remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = shapes(d)?;
+    let at = slots(d, &ids, g)?;
+    let mut done: Vec<ObjectId> = Vec::new();
+    for (id, k) in ids.iter().zip(at.iter()) {
+        if done.contains(id) { continue; }
+        let (mesh, n, name) = match d.scene.get(*id) { Some(o) => (o.mesh(), o.slots(), o.name.clone()), None => continue };
+        if n < 2 { return Err(format!("{} has one slot, and needs that", name)); }
+        let old: Option<Vec<u16>> = d.scene.shared(mesh).and_then(|m| m.parts()).map(|p| p.of().to_vec());
+        let mut with = vec![*id];
+        if let Some(of) = old {
+            let k = *k as u16;
+            let new: Vec<u16> = of.iter().map(|v| if *v > k || *v == k && k > 0 { *v - 1 } else { *v }).collect();
+            let all = d.scene.ids().to_vec();
+            for i in all.into_iter() { if i != *id && d.scene.get(i).map(|o| o.mesh() == mesh && o.slots() > 1 && o.slots() > k as usize) == Some(true) { with.push(i); } }
+            d.scene.edit_mesh(mesh, |m| *m = m.clone().with_parts(if new.iter().all(|v| *v == 0) { None } else { Some(new) }));
+        }
+        for i in with.iter() {
+            if let Some(o) = d.scene.edit(*i) {
+                let next = if *k == 0 { let s = o.look(1).kept(); o.put_look(0, s); 1 } else { *k };
+                std::sync::Arc::make_mut(&mut o.more).remove(next - 1);
+            }
+            done.push(*i);
+        }
+    }
+    Ok(String::new())
+}
+/// Puts the faces that are chosen in edit mode on a slot.
+pub(crate) fn put(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let k = match d.scene.get(e.id) { Some(o) => slot(g, o)?, None => return Err("it is gone".to_string()) };
+    let last = d.scene.get(e.id).map(|o| o.slots()).unwrap_or(1) - 1;
+    let (faces, mut of): (Vec<bool>, Vec<u16>) = match d.scene.shared(e.mesh) { Some(m) => (e.chosen.faces(m, &e.topo), (0..m.count()).map(|f| m.part(f)).collect()), None => return Err("it is gone".to_string()) };
+    let n = faces.iter().filter(|f| **f).count();
+    if n == 0 { return Err("select faces first: a face is selected if all of its corners are".to_string()); }
+    if faces.iter().zip(of.iter()).all(|(on, v)| !*on || (*v as usize).min(last) == k) { return Ok(String::new()); }
+    for (on, v) in faces.iter().zip(of.iter_mut()) { if *on { *v = k as u16; } }
+    d.scene.edit_mesh(e.mesh, |m| *m = m.clone().with_parts(if of.iter().all(|v| *v == 0) { None } else { Some(of) }));
+    Ok(format!("{} face{} on slot {}", n, if n == 1 { "" } else { "s" }, k + 1))
+}
+/// Chooses the faces of a slot in edit mode.
+pub(crate) fn faces(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let (k, last) = match d.scene.get(e.id) { Some(o) => (slot(g, o)?, o.slots() - 1), None => return Err("it is gone".to_string()) };
+    let m = match d.scene.shared(e.mesh) { Some(m) => m, None => return Err("it is gone".to_string()) };
+    let had = if g.flag("extend") == Some(true) { e.chosen.faces(m, &e.topo) } else { vec![false; m.count()] };
+    let on: Vec<u32> = (0..m.count()).filter(|f| had[*f] || (m.part(*f) as usize).min(last) == k).map(|f| f as u32).collect();
+    if !on.iter().any(|f| !had[*f as usize]) && on.is_empty() { return Err(format!("nothing is on slot {}", k + 1)); }
+    let c = Chosen { level: Level::Face, on }.to(e.chosen.level, m, &e.topo);
+    d.scene.choose(e.mesh, c);
+    Ok(String::new())
+}
+/// How many of the faces that it shows each slot has.
+pub fn slot_faces(s: &Scene, id: ObjectId) -> Vec<usize> {
+    let o = match s.get(id) { Some(o) => o, None => return Vec::new() };
+    let m = s.shown(id);
+    let mut out = vec![0; o.slots()];
+    match m.parts() { Some(p) => for v in p.of().iter() { out[(*v as usize).min(o.slots() - 1)] += 1; }, None => out[0] = m.count() }
+    out
+}

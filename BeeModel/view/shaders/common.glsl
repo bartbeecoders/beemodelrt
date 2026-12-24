@@ -1,4 +1,4 @@
-struct Object { vec4 row0, row1, row2; vec3 color; float state; vec4 surface, cover; }; // state: 0, 1 selected, 2 active too; surface: metallic, roughness, what it glows in (packed), how much is seen through it; cover: its picture + 1 and how it lies (packed), how often that fits into a metre across and up, its turn
+struct Object { vec4 row0, row1, row2; vec3 color; float state; vec4 surface, cover; }; // state: 0, 1 selected, 2 active too, + 4 times which object it is; surface: metallic, roughness, what it glows in (packed), how much is seen through it; cover: its picture + 1 and how it lies (packed), how often that fits into a metre across and up, its turn
 layout(set=0, binding=0, std430) readonly buffer Objects { Object objects[]; };
 layout(set=0, binding=1, std140) uniform Camera {
     mat4 vp, inv;

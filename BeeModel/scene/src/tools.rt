@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A mesh that is being put together, with the points of another one in it.
-pub(crate) struct Made { pub points: Vec<Vec3>, starts: Vec<u32>, corners: Vec<u32> }
+pub(crate) struct Made { pub points: Vec<Vec3>, starts: Vec<u32>, corners: Vec<u32>, /** The slot of each face, as far as that is known; and what the next ones are made of. */ parts: Vec<u16>, now: Option<u16> }
 impl Made {
-    pub fn of(m: &Mesh) -> Made { Made { points: m.points.to_vec(), starts: vec![0], corners: Vec::with_capacity(m.faces.corners.len()) } }
+    pub fn of(m: &Mesh) -> Made { Made { points: m.points.to_vec(), starts: vec![0], corners: Vec::with_capacity(m.faces.corners.len()), parts: Vec::new(), now: None } }
+    /// The faces that come next are made of what this one is.
+    pub fn like(&mut self, m: &Mesh, f: usize) { self.now = m.parts.as_ref().map(|p| p.of()[f]); }
     pub fn point(&mut self, p: Vec3) -> u32 { self.points.push(p); self.points.len() as u32 - 1 }
     pub fn count(&self) -> usize { self.starts.len() - 1 }
     /// Without corners that are the same as the one before. Nothing, if it is no face then.
@@ -18,10 +20,11 @@ impl Made {
         while self.corners.len() > from + 1 && self.corners[self.corners.len() - 1] == self.corners[from] { self.corners.pop(); }
         if self.corners.len() < from + 3 { self.corners.truncate(from); return None; }
         self.starts.push(self.corners.len() as u32);
+        if let Some(k) = self.now { self.parts.push(k); }
         Some(self.starts.len() as u32 - 2)
     }
     /// As it is, every point with its number.
-    pub fn whole(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, stamp: 0, chosen: None } }
+    pub fn whole(self) -> Mesh { let known = self.parts.len() == self.count() && self.count() > 0; let m = Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, parts: None, stamp: 0, chosen: None }; if known { m.with_parts(Some(self.parts)) } else { m } }
     /// Without the points that no face has; and the new number of each.
     pub fn done(mut self) -> (Mesh, Vec<u32>) {
         let mut to = vec![u32::MAX; self.points.len()];
@@ -83,7 +86,10 @@ pub fn bevel(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool], segments: usize) -> Opt
     let mut instead: HashMap<u32, Vec<u32>> = HashMap::new();
     // Across the bevel where an edge starts, from its left to its right.
     let mut across: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut caps: Vec<Vec<u32>> = Vec::new();
+    // At the corners, and beside which face.
+    let mut caps: Vec<(Vec<u32>, u32)> = Vec::new();
+    // Between two materials, what is new is of the lower slot, as in Blender.
+    let lower = |of: &[u32]| of.iter().map(|c| t.face[*c as usize]).min_by_key(|f| m.part(*f as usize)).unwrap_or(0);
     let mut seen = vec![false; n];
     for start in 0..n as u32 {
         if seen[start as usize] || !moves[t.ends(start).0 as usize] { continue; }
@@ -146,7 +152,7 @@ pub fn bevel(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool], segments: usize) -> Opt
                 instead.insert(ring[1], vec![v, p]);
                 instead.insert(ring[ring.len() - 2], vec![q, v]);
                 back.push(v);
-                caps.push(back);
+                caps.push((back, lower(&ring)));
             }
         } else {
             // The corners between one of these edges and the next stay together.
@@ -209,13 +215,13 @@ pub fn bevel(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool], segments: usize) -> Opt
                 } }
                 for j in 0..segs { for l in 0..segs - j {
                     let g = |j: usize, l: usize| grid[&(j, l)];
-                    if j + l + 2 <= segs { caps.push(vec![g(j, l), g(j + 1, l), g(j + 1, l + 1), g(j, l + 1)]); } else { caps.push(vec![g(j, l), g(j + 1, l), g(j, l + 1)]); }
+                    if j + l + 2 <= segs { caps.push((vec![g(j, l), g(j + 1, l), g(j + 1, l + 1), g(j, l + 1)], lower(&ring))); } else { caps.push((vec![g(j, l), g(j + 1, l), g(j, l + 1)], lower(&ring))); }
                 } }
             } else if count >= 3 {
                 let mut cap = Vec::new();
                 for l in lines.iter() { cap.extend_from_slice(&l[..segs]); }
                 if open { cap.push(spots[count - 1].0); }
-                caps.push(cap);
+                caps.push((cap, lower(&ring)));
             }
         }
         // Not so far that two of them meet on an edge.
@@ -237,14 +243,18 @@ pub fn bevel(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool], segments: usize) -> Opt
     for f in 0..m.count() {
         let mut face = Vec::new();
         for c in t.corners(f) { match instead.get(&c) { Some(l) => face.extend_from_slice(l), None => face.push(place[c as usize]) } }
+        made.like(m, f);
         made.face(&face);
     }
     let first = made.count() as u32;
     for c in 0..n as u32 {
         let d = match twin(c) { Some(d) if sharp[c as usize] && c < d => d, _ => continue };
-        if let (Some(a), Some(b)) = (across.get(&c), across.get(&d)) { for s in 0..segs { made.face(&[b[segs - s], a[s], a[s + 1], b[segs - s - 1]]); } }
+        if let (Some(a), Some(b)) = (across.get(&c), across.get(&d)) { for s in 0..segs {
+            // Each half is of what is on that side.
+            made.like(m, if 2 * s + 1 < segs { t.face[c as usize] } else if 2 * s + 1 > segs { t.face[d as usize] } else { lower(&[c, d]) } as usize);
+            made.face(&[b[segs - s], a[s], a[s + 1], b[segs - s - 1]]); } }
     }
-    for c in caps.iter() { made.face(c); }
+    for (c, beside) in caps.iter() { made.like(m, *beside as usize); made.face(c); }
     let last = made.count() as u32;
     let (mut mesh, to) = made.done();
     slid.retain(|s| to[s.point as usize] != u32::MAX);

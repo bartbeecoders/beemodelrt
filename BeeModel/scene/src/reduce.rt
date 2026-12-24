@@ -38,6 +38,8 @@ fn triangles(m: &Mesh) -> Vec<[u32; 3]> {
     }
     out
 }
+/// The slot of each of those, or nothing if there is only one.
+fn parts_of(m: &Mesh) -> Vec<u16> { let mut out = Vec::new(); if m.parts().is_some() { for f in 0..m.count() { for _ in 2..m.face(f).len() { out.push(m.part(f)); } } } out }
 fn plain(m: &Mesh) -> Vec<[u32; 3]> {
     let mut out = Vec::with_capacity(m.faces().corners.len());
     let mut cut = Vec::new();
@@ -153,6 +155,26 @@ pub fn decimate(m: &Mesh, ratio: f32) -> Mesh {
             }
         }
     }
+    // Which slot each triangle is of. Where two of those meet stays a line too, as if a wall stood on it.
+    let part = parts_of(m);
+    if !part.is_empty() {
+        let mut met = Table::new(l.tri.len() * 3 / 2 + 8);
+        for t in 0..l.tri.len() {
+            let c = l.tri[t];
+            for k in 0..3 {
+                let (u, v) = (c[k], c[(k + 1) % 3]);
+                let (at, there) = met.slot((u.min(v) as u64) << 32 | u.max(v) as u64);
+                if !there { met.values[at] = part[t] as u32; continue; }
+                if met.values[at] == part[t] as u32 { continue; }
+                let (a, b) = (l.at[u as usize], l.at[v as usize]);
+                let d = sub(b, a);
+                for w in [cross(d, cross(d, sub(l.at[c[(k + 2) % 3] as usize], a)))].iter() {
+                    let s = dot(*w, *w).sqrt();
+                    if s > 0.0 { for i in [u, v].iter() { let q = Off::plane([w[0] / s, w[1] / s, w[2] / s], a, dot(d, d) * 10.0); let o = &mut l.off[*i as usize]; *o = o.and(&q); } }
+                }
+            }
+        }
+    }
     for t in 0..l.tri.len() { let c = l.tri[t]; for k in 0..3 { let (u, v) = (c[k], c[(k + 1) % 3]); if u < v || uses.counted(u, v) == 1 { l.offer(u, v); } } }
     let mut left = l.tri.len();
     let (mut ru, mut rv) = (Vec::new(), Vec::new());
@@ -183,8 +205,10 @@ pub fn decimate(m: &Mesh, ratio: f32) -> Mesh {
     }
     let mut new = vec![u32::MAX; n];
     let (mut points, mut starts, mut corners) = (Vec::new(), vec![0u32], Vec::new());
+    let mut of: Vec<u16> = Vec::new();
     for t in 0..l.tri.len() {
         if l.gone[t] { continue; }
+        if let Some(k) = part.get(t) { of.push(*k); }
         for i in l.tri[t].iter() {
             let k = *i as usize;
             if new[k] == u32::MAX { new[k] = points.len() as u32; points.push(if l.times[k] == 0 { m.points()[k] } else { Vec3::new(l.at[k][0] as f32, l.at[k][1] as f32, l.at[k][2] as f32) }); }
@@ -192,7 +216,8 @@ pub fn decimate(m: &Mesh, ratio: f32) -> Mesh {
         }
         starts.push(corners.len() as u32);
     }
-    Mesh::from_parts(points, starts, corners).unwrap_or(Mesh::empty())
+    let made = Mesh::from_parts(points, starts, corners).unwrap_or(Mesh::empty());
+    if of.is_empty() { made } else { made.with_parts(Some(of)) }
 }
 
 // ---- new faces: squares around everything that is inside
@@ -332,6 +357,8 @@ pub fn remesh(m: &Mesh, size: f32, sharp: bool) -> Result<Mesh, String> {
     } } }
     // A square around every edge between inside and outside, with the four cells around that.
     let mut corners: Vec<u32> = Vec::new();
+    let part = parts_of(m);
+    let mut of: Vec<u16> = Vec::new();
     for z in 1..n[2] - 1 { for y in 1..n[1] - 1 { for x in 1..n[0] - 1 {
         let a = inside(x, y, z);
         for axis in 0..3 {
@@ -351,12 +378,19 @@ pub fn remesh(m: &Mesh, size: f32, sharp: bool) -> Result<Mesh, String> {
             }
             if !a { c.reverse(); }
             corners.extend_from_slice(&c);
+            if !part.is_empty() {
+                // It is made of what the edge that it stands around goes through.
+                let (starts, all) = &lines[axis];
+                let (from, line) = ([x, y, z][axis] as f32, [x, y, z][v] * n[u] + [x, y, z][u]);
+                let l = &all[starts[line] as usize..starts[line + 1] as usize];
+                of.push(match l.iter().find(|h| h.at >= from && h.at <= from + 1.0) { Some(h) => part[h.of as usize], None => match l.first() { Some(h) => part[h.of as usize], None => 0 } });
+            }
         }
     } } }
     if corners.is_empty() { return Err("nothing is that large: choose a smaller size".to_string()); }
     let starts: Vec<u32> = (0..corners.len() as u32 / 4 + 1).map(|i| i * 4).collect();
     let (points, starts, corners) = apart(points, starts, corners);
-    Mesh::from_parts(points, starts, corners).ok_or("it can't be made".to_string())
+    Mesh::from_parts(points, starts, corners).map(|m| if of.is_empty() { m } else { m.with_parts(Some(of)) }).ok_or("it can't be made".to_string())
 }
 /// In the middle of where the surface goes through; or where the planes there meet, if that is in the cell.
 fn middle(l: &[(Real, Option<Real>)], cell: Real, sharp: bool) -> Real {

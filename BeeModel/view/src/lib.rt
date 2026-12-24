@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 //! Keeps the GPU's copy of a scene up to date, over the C in `c/`.
-use bee_scene::{Camera, Chosen, Faces, Level, Mat4, Mesh, Scene, Topo, Vec3};
+use bee_scene::{Layout, Camera, Chosen, Faces, Level, Mat4, Mesh, Scene, Topo, Vec3};
 use bee_render::{focus, lookout, Desk, Plan, Reach};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,10 +30,12 @@ unsafe extern "C" {
 }
 
 /// A mesh that the GPU has, or had no room for: by its stamp, which copies share until they are changed.
-struct Loaded { stamp: u64, smooth: bool, fits: bool, /** With its edges, for wireframe. */ lines: bool, seen: u64, bytes: usize }
+struct Loaded { stamp: u64, smooth: bool, part: u32, fits: bool, /** With its edges, for wireframe. */ lines: bool, seen: u64, bytes: usize }
 /// The mesh in edit mode as the GPU has it: with it, what was moved is found, whoever did it, and only that is sent.
-struct Kept { stamp: u64, faces: Arc<Faces>, points: Vec<Vec3> }
+struct Kept { stamp: u64, faces: Arc<Faces>, points: Vec<Vec3>, /** Of one with several slots. */ layout: Option<Layout> }
 
+/// All of a mesh, and not only what is of one slot.
+const WHOLE: u32 = u32::MAX;
 /// What the scene doesn't show stays on the GPU up to this, so that undo and redo needn't send it again.
 const SPARE: usize = 512 << 20;
 /// Meshes with fewer points are sent whole: that takes no time.
@@ -52,7 +54,8 @@ pub struct View {
     pictures: Vec<Option<Pictured>>,
     slots: Vec<Option<Loaded>>,
     free: Vec<u32>,
-    find: HashMap<(u64, bool), u32>,
+    /// By stamp, whether it is smooth, and which slot's faces it has: `WHOLE` for all.
+    find: HashMap<(u64, bool, u32), u32>,
     version: u64,
     round: u64,
     /// Frames in which to try again what didn't fit: room comes free only once the GPU is done with it.
@@ -89,23 +92,37 @@ impl View {
         if bee_view_open() == 0 { return None; }
         Some(View { pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
     }
-    fn slot(&mut self, mesh: &Mesh, smooth: bool, edges: bool) -> u32 {
+    fn slot(&mut self, mesh: &Mesh, smooth: bool, part: Option<u16>, edges: bool) -> u32 {
         let edges = edges || self.wired;
-        let have = match self.find.get(&(mesh.stamp(), smooth)) { Some(s) => Some(*s), None => None };
+        let part = match part { Some(k) => k as u32, None => WHOLE };
+        let have = match self.find.get(&(mesh.stamp(), smooth, part)) { Some(s) => Some(*s), None => None };
         if let Some(s) = have {
             // One that didn't fit is tried once in each round.
             let again = match &self.slots[s as usize] { Some(l) => if l.fits { edges && !l.lines } else { l.seen != self.round }, None => false };
             if !again { return s; }
         }
-        let s = match have { Some(s) => s, None => match self.free.pop() { Some(s) => s, None => { self.slots.push(None); self.slots.len() as u32 - 1 } } };
-        let (v, t) = mesh.triangles(smooth);
-        let mut l = if edges { mesh.lines(smooth) } else { Vec::new() };
-        let map: Vec<f32> = match mesh.map() { Some(m) => { let mut out = Vec::with_capacity(m.len() * 2); for u in m.iter() { out.extend_from_slice(u); } out } None => Vec::new() };
-        let mut fits = bee_view_mesh(s, &v, &t, &l, &map) != 0;
+        if part == WHOLE {
+            let (v, t) = mesh.triangles(smooth);
+            let l = if edges { mesh.lines(smooth) } else { Vec::new() };
+            let map: Vec<f32> = match mesh.map() { Some(m) => { let mut out = Vec::with_capacity(m.len() * 2); for u in m.iter() { out.extend_from_slice(u); } out } None => Vec::new() };
+            return self.load((mesh.stamp(), smooth, part), &v, &t, l, &map, edges);
+        }
+        // All its parts at once: they are cut from the same.
+        let mut mine = 0;
+        for p in mesh.divided(smooth, edges).into_iter() {
+            let s = self.load((mesh.stamp(), smooth, p.part as u32), &p.vertices, &p.triangles, p.lines, &p.map, edges);
+            if p.part as u32 == part { mine = s; }
+        }
+        mine
+    }
+    fn load(&mut self, key: (u64, bool, u32), v: &[u32], t: &[u32], mut l: Vec<u32>, map: &[f32], edges: bool) -> u32 {
+        let s = match self.find.get(&key) { Some(s) => Some(*s), None => None };
+        let s = match s { Some(s) => s, None => match self.free.pop() { Some(s) => s, None => { self.slots.push(None); self.slots.len() as u32 - 1 } } };
+        let mut fits = bee_view_mesh(s, v, t, &l, map) != 0;
         // Without its edges rather than not at all.
-        if !fits && !l.is_empty() { l.clear(); fits = bee_view_mesh(s, &v, &t, &l, &map) != 0; }
-        self.slots[s as usize] = Some(Loaded { stamp: mesh.stamp(), smooth, fits, lines: edges, seen: 0, bytes: (v.len() + t.len() + l.len() + map.len()) * 4 });
-        self.find.insert((mesh.stamp(), smooth), s);
+        if !fits && !l.is_empty() { l.clear(); fits = bee_view_mesh(s, v, t, &l, map) != 0; }
+        self.slots[s as usize] = Some(Loaded { stamp: key.0, smooth: key.1, part: key.2, fits, lines: edges, seen: self.round, bytes: (v.len() + t.len() + l.len() + map.len()) * 4 });
+        self.find.insert(key, s);
         s
     }
     /// Which picture it is for the shader, + 1; or 0.
@@ -170,27 +187,33 @@ impl View {
         let cutters = scene.cutters();
         let edged = |id: bee_scene::ObjectId| cutters.contains(&id.number()) && scene.editing() != Some(id);
         // Those with one mesh follow each other, and are drawn as one.
-        let mut list: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.ids().len());
+        let mut list: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(scene.ids().len());
         for i in 0..scene.ids().len() {
             let id = scene.ids()[i];
             let o = match scene.get(id) { Some(o) if o.visible && o.is_mesh() => o, _ => continue };
             let edges = edged(id);
-            let s = self.slot(scene.shown(id), o.smooth, edges);
-            if let Some(l) = &mut self.slots[s as usize] { l.seen = self.round; if !l.fits { self.left_out += 1; continue; } }
-            // In edit mode its edges say enough.
-            list.push((s, (scene.is_selected(id) && scene.editing() != Some(id)) as u32 | if edges { 2 } else { 0 }, i as u32));
+            let mut whole = true;
+            for (part, k) in scene.parts(id).into_iter() {
+                let s = self.slot(scene.shown(id), o.smooth, part, edges);
+                if let Some(l) = &mut self.slots[s as usize] { l.seen = self.round; if !l.fits { whole = false; continue; } }
+                // In edit mode its edges say enough.
+                list.push((s, (scene.is_selected(id) && scene.editing() != Some(id)) as u32 | if edges { 2 } else { 0 }, i as u32, k as u32));
+            }
+            if !whole { self.left_out += 1; }
         }
         list.sort();
         let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 24), Vec::new());
         let mut balls: Vec<f32> = Vec::new();
         for i in 0..list.len() {
-            let (s, selected, k) = list[i];
+            let (s, selected, k, look) = list[i];
             let id = scene.ids()[k as usize];
             let o = match scene.get(id) { Some(o) => o, None => continue };
             let m = o.matrix().m;
-            let state = if selected & 1 == 0 { 0.0 } else if scene.active() == Some(id) { 2.0 } else { 1.0 };
-            let cover = match &o.cover { Some(c) => { let i = self.pictured(&c.picture); let c = c.on(scene.shown(id)); let k = c.steps(); [f32::from_bits(i | (c.wrap as u32) << 16), k[2], k[3], c.turn * 0.017453292] } None => [0.0; 4] };
-            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], o.color[0], o.color[1], o.color[2], state, o.metallic, o.roughness, f32::from_bits(glow(o)), o.paint.glass + (1.0 - o.paint.glass) * (1.0 - o.paint.alpha), cover[0], cover[1], cover[2], cover[3]]);
+            let l = o.look(look as usize);
+            // With which object it is, for the line around all of its parts.
+            let state = ((k & 0x3f_ffff) << 2 | if selected & 1 == 0 { 0 } else if scene.active() == Some(id) { 2 } else { 1 }) as f32;
+            let cover = match l.cover { Some(c) => { let i = self.pictured(&c.picture); let c = c.on(scene.shown(id)); let k = c.steps(); [f32::from_bits(i | (c.wrap as u32) << 16), k[2], k[3], c.turn * 0.017453292] } None => [0.0; 4] };
+            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], l.color[0], l.color[1], l.color[2], state, l.metallic, l.roughness, f32::from_bits(glow(l.paint)), l.paint.glass + (1.0 - l.paint.glass) * (1.0 - l.paint.alpha), cover[0], cover[1], cover[2], cover[3]]);
             let n = runs.len();
             if i > 0 && list[i - 1].0 == s && list[i - 1].1 == selected { runs[n - 2] += 1; } else { runs.extend_from_slice(&[s, i as u32, 1, selected]); let (c, r) = scene.shown_ball(id); balls.extend_from_slice(&[c.x, c.y, c.z, r]); }
         }
@@ -206,7 +229,7 @@ impl View {
                 if spare <= most { break; }
                 if let Some(l) = self.slots[*s as usize].take() {
                     spare = spare.saturating_sub(l.bytes);
-                    self.forget(l.stamp, l.smooth, *s);
+                    self.forget(l.stamp, l.smooth, l.part, *s);
                     bee_view_drop(*s);
                     self.free.push(*s);
                     if self.left_out > 0 { self.retries = 4; }
@@ -247,7 +270,7 @@ impl View {
         let mut things: Vec<u32> = Vec::with_capacity(p.things.len() * bee_render::THING);
         for t in p.things.iter() {
             let mut n = t.numbers;
-            let slot = self.slot(scene.shown(t.id), t.smooth, false);
+            let slot = self.slot(scene.shown(t.id), t.smooth, t.part, false);
             if let Some(l) = &mut self.slots[slot as usize] { l.seen = self.round; if !l.fits { if which == 1 { return false; } continue; } }
             n[24] = slot;
             if which == 1 && self.traced.held.last() != Some(&slot) { self.traced.held.push(slot); }
@@ -310,34 +333,57 @@ impl View {
         let mut k = match self.kept.take() {
             Some(k) if k.stamp == m.stamp() => { self.kept = Some(k); return; }
             Some(k) if Arc::ptr_eq(&k.faces, m.faces_kept()) && k.points.len() == m.points().len() => k,
-            _ => { self.kept = Some(Kept { stamp: m.stamp(), faces: m.faces_kept().clone(), points: m.points().to_vec() }); return; }
+            _ => { self.kept = Some(Kept { stamp: m.stamp(), faces: m.faces_kept().clone(), points: m.points().to_vec(), layout: None }); return; }
         };
         let mut points: Vec<u32> = Vec::new();
         let new = m.points();
         for i in 0..new.len() { if k.points[i] != new[i] { points.push(i as u32); k.points[i] = new[i]; } }
         let old = k.stamp;
         k.stamp = m.stamp();
-        self.kept = Some(k);
+        // The faces may have gone to other slots.
+        let same = match (&k.layout, m.parts()) { (None, None) => true, (Some(l), Some(_)) => l.fits(m), _ => false };
+        if !same { k.layout = m.layout(); }
+        let layout = k.layout.take();
         // Most of it: then all of it takes no longer.
-        if points.len() * 2 < new.len() { self.patch(scene, old, m, &points); }
+        if points.len() * 2 < new.len() { match &layout { None => self.patch(scene, old, m, &points), Some(l) => if same { self.patch_parts(scene, old, m, &points, l); } } }
+        k.layout = layout;
+        self.kept = Some(k);
         self.moved = Some((old, m.stamp(), points));
     }
     /// The slots that have the old mesh get what is new of it, unless they are needed as they are. What
     /// isn't done here `slot` does.
     fn patch(&mut self, scene: &Scene, old: u64, new: &Mesh, points: &[u32]) {
         for smooth in [false, true].iter() {
-            let s = match self.find.get(&(old, *smooth)) { Some(s) => *s, None => continue };
-            if self.find.get(&(new.stamp(), *smooth)).is_some() { continue; }
+            let s = match self.find.get(&(old, *smooth, WHOLE)) { Some(s) => *s, None => continue };
+            if self.find.get(&(new.stamp(), *smooth, WHOLE)).is_some() { continue; }
             match &self.slots[s as usize] { Some(l) if l.fits => {} _ => continue }
             if self.traced.held.contains(&s) { continue; }
             // A copy that was never changed has the same stamp.
             if scene.ids().iter().any(|i| match scene.get(*i) { Some(o) => o.visible && o.smooth == *smooth && scene.shown(*i).stamp() == old, None => false }) { continue; }
             // From here the slot isn't the old one any more, even if nothing gets there.
-            self.forget(old, *smooth, s);
+            self.forget(old, *smooth, WHOLE, s);
             let (parts, words) = new.moved(points, *smooth);
             let done = parts.is_empty() || bee_view_patch(s, &parts, &words) != 0;
             if let Some(l) = &mut self.slots[s as usize] { l.stamp = if done { new.stamp() } else { 0 }; }
-            if done { self.find.insert((new.stamp(), *smooth), s); }
+            if done { self.find.insert((new.stamp(), *smooth, WHOLE), s); }
+        }
+    }
+    /// The same for one with several slots: all of its pieces, or none.
+    fn patch_parts(&mut self, scene: &Scene, old: u64, new: &Mesh, points: &[u32], l: &Layout) {
+        for smooth in [false, true].iter() {
+            let mut slots: Vec<u32> = Vec::new();
+            for p in l.used().iter() {
+                if self.find.get(&(new.stamp(), *smooth, *p as u32)).is_some() { break; }
+                if let Some(s) = self.find.get(&(old, *smooth, *p as u32)) { if !self.traced.held.contains(s) { if let Some(l) = &self.slots[*s as usize] { if l.fits { slots.push(*s); } } } }
+            }
+            if slots.len() < l.used().len() { continue; }
+            if scene.ids().iter().any(|i| match scene.get(*i) { Some(o) => o.visible && o.smooth == *smooth && scene.shown(*i).stamp() == old, None => false }) { continue; }
+            for ((s, p), (parts, words)) in slots.iter().zip(l.used().iter()).zip(new.moved_in(l, points, *smooth).into_iter()) {
+                self.forget(old, *smooth, *p as u32, *s);
+                let done = parts.is_empty() || bee_view_patch(*s, &parts, &words) != 0;
+                if let Some(l) = &mut self.slots[*s as usize] { l.stamp = if done { new.stamp() } else { 0 }; }
+                if done { self.find.insert((new.stamp(), *smooth, *p as u32), *s); }
+            }
         }
     }
     /// Draws the edges, vertices and what is chosen over the mesh in edit mode, from the next frame on.
@@ -401,15 +447,15 @@ impl View {
     pub fn picture(&mut self, scene: &Scene, camera: &Camera, w: u32, h: u32, clear: [f32; 3]) -> Option<Vec<u8>> {
         self.edit(None);
         // Materials only if there are any to tell apart.
-        let plain = scene.ids().iter().all(|i| match scene.get(*i) { Some(o) => !o.visible || o.metallic == 0.0 && o.roughness == 0.5 && o.paint == bee_scene::Paint::new() && o.cover.is_none(), None => true });
+        let plain = scene.ids().iter().all(|i| match scene.get(*i) { Some(o) => !o.visible || (0..o.slots()).all(|k| { let l = o.look(k); l.metallic == 0.0 && l.roughness == 0.5 && *l.paint == bee_scene::Paint::new() && l.cover.is_none() }), None => true });
         self.show(scene, &[(*camera, [0.0, 0.0, w as f32, h as f32], if plain { 1 } else { 2 }, None)], 1.0);
         bee_window::picture([clear[0], clear[1], clear[2], 1.0], w, h)
     }
     /// There is more to show than the last frame did, so another should follow.
     pub fn unfinished(&self) -> bool { self.retries > 0 || self.tracing() }
-    fn forget(&mut self, stamp: u64, smooth: bool, slot: u32) {
-        let is = match self.find.get(&(stamp, smooth)) { Some(s) => *s == slot, None => false };
-        if is { self.find.remove(&(stamp, smooth)); }
+    fn forget(&mut self, stamp: u64, smooth: bool, part: u32, slot: u32) {
+        let is = match self.find.get(&(stamp, smooth, part)) { Some(s) => *s == slot, None => false };
+        if is { self.find.remove(&(stamp, smooth, part)); }
     }
     /// Bytes on the GPU for meshes, and how many of them are free.
     pub fn memory(&self) -> (u64, u64) { let mut m = [0u64; 2]; bee_view_memory(&mut m); (m[0], m[1]) }
@@ -423,10 +469,10 @@ fn middle(m: &Mesh, f: usize) -> [u32; 3] {
     [s.x.to_bits(), s.y.to_bits(), s.z.to_bits()]
 }
 /// What it glows in, in the light that a screen can show, as three times ten bits; a third is as bright as white.
-fn glow(o: &bee_scene::Object) -> u32 {
-    if o.paint.strength <= 0.0 { return 0; }
-    let k = o.paint.strength.min(3.0) / 3.0;
+fn glow(p: &bee_scene::Paint) -> u32 {
+    if p.strength <= 0.0 { return 0; }
+    let k = p.strength.min(3.0) / 3.0;
     let one = |c: f32| (c.max(0.0).powf(2.2) * k * 1000.0) as u32;
-    let [r, g, b] = o.paint.glow;
+    let [r, g, b] = p.glow;
     one(r) | one(g) << 10 | one(b) << 20
 }
