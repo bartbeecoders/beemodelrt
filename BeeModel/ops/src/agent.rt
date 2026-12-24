@@ -78,10 +78,10 @@ impl Agent {
 pub fn for_agents() -> Vec<About> { COMMANDS.iter().filter(|c| match c.run { crate::command::Run::Mesh(_) => false, _ => true }).map(|c| c.declared()).filter(|a| a.touches == Touches::View || a.touches == Touches::Document).collect() }
 
 /// The corners of the box around it, along the scene's axes.
-pub fn reach(s: &Scene, o: &Object) -> (Vec3, Vec3) {
+pub fn reach(s: &Scene, id: ObjectId, o: &Object) -> (Vec3, Vec3) {
     let m = o.matrix();
     let (mut a, mut b): (Option<Vec3>, Vec3) = (None, Vec3::zero());
-    for p in s.mesh(o).points().iter() {
+    for p in s.shown(id).points().iter() {
         let p = m.point(*p);
         match &mut a { None => { a = Some(p); b = p; } Some(a) => { *a = Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)); b = Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)); } }
     }
@@ -100,7 +100,20 @@ fn compare(before: &Scene, after: &Scene, said: Vec<String>) -> (Done, Vec<Objec
     (done, touched)
 }
 
+/// Not what turns the text around it, or can't be seen.
+pub fn can_show(c: char) -> bool { !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') }
+
 impl Model {
+    /// The assistant of this window (`true`) and programs from outside each have their own things, steps and answers. Of
+    /// both together one proposal waits at most.
+    pub fn as_agent(&mut self, own: bool) {
+        if self.own == own { return; }
+        self.own = own;
+        let n = self.agent.numbers.max(self.other.numbers);
+        std::mem::swap(&mut self.agent, &mut self.other);
+        self.agent.numbers = n;
+    }
+    fn face(&mut self) { if self.agent.proposal.is_none() && self.other.proposal.is_some() { let o = !self.own; self.as_agent(o); } }
     /// The user changed something since the AI was here last. Selecting doesn't count.
     pub fn changed_since(&self) -> bool { match self.agent.seen { Some(s) => s != self.history().settled().0, None => false } }
     /// The AI knows how it is now.
@@ -112,7 +125,7 @@ impl Model {
     /// under the same name while that waits.
     pub fn agent(&mut self, step: &str, orders: &[Order]) -> Result<Done, String> {
         if self.transform.is_some() { return Err("the user is moving something".to_string()); }
-        let step: String = step.split_whitespace().collect::<Vec<&str>>().join(" ").chars().filter(|c| !c.is_control()).take(80).collect();
+        let step: String = step.split_whitespace().collect::<Vec<&str>>().join(" ").chars().filter(|c| can_show(*c)).take(80).collect();
         let step = if step.trim().is_empty() { "AI".to_string() } else { format!("AI: {}", step.trim()) };
         self.end_tweak();
         self.refresh_proposal();
@@ -130,9 +143,11 @@ impl Model {
         let others = self.agent.others(&before);
         let joins = |i: &ObjectId| match self.doc.scene.get(*i) { Some(o) => others.contains(&o.group) && before.get(*i).map(|p| p.group == o.group) != Some(true), None => false };
         if waits || touched.iter().any(|i| !self.agent.owns(&before, *i)) || done.added.iter().chain(done.changed.iter()).any(joins) {
+            if self.other.proposal.is_some() { self.doc.scene.roll_back(); return Err("This would change what isn't yours, so the user has to agree; but the user is asked about another program's proposal now. Nothing was changed. Try again later.".to_string()); }
             done.proposed = true;
             self.propose(step, all, selected, active, from, done.clone())?;
         } else { done.joined = self.keep_step(&step, &done, false)?; self.eye = eye; }
+        self.work_out();
         self.agent_saw();
         Ok(done)
     }
@@ -210,9 +225,15 @@ impl Model {
     // ---- proposals
     /// The AI isn't let in any more: the next one owns nothing, and what this one proposed is gone.
     pub fn agent_leaves(&mut self) { let n = self.agent.numbers; self.agent = Agent::new(); self.agent.numbers = n; }
+    /// The proposal that waits is the assistant's (`true`), or that of a program from outside.
+    pub fn proposes(&self, own: bool) -> bool { if self.own == own { self.agent.proposal.is_some() } else { self.other.proposal.is_some() } }
     /// It may only look now.
     pub fn agent_looks(&mut self) { if let Some(p) = self.agent.proposal.take() { self.agent.verdict = Some((p.step, Verdict::Fell("the user lets you only look now".to_string()))); } }
-    pub fn proposal(&self) -> Option<&Proposal> { self.agent.proposal.as_ref() }
+    /// The user stopped it: what it asks goes with that.
+    pub fn agent_stops(&mut self) { if self.agent.proposal.take().is_some() { self.agent.verdict = None; } }
+    pub fn proposal(&self) -> Option<&Proposal> { match &self.agent.proposal { Some(p) => Some(p), None => self.other.proposal.as_ref() } }
+    /// This one's, and not another program's.
+    pub fn has_proposal(&self) -> bool { self.agent.proposal.is_some() }
     /// From the open transaction, which ends with it: the document stays as it was.
     fn propose(&mut self, step: String, orders: Vec<Order>, selected: Vec<ObjectId>, active: Option<ObjectId>, eye: Eye, done: Done) -> Result<(), String> {
         let mut scene = self.doc.scene.clone();
@@ -222,6 +243,7 @@ impl Model {
         marked.retain(|i| scene.get(*i).map(|o| o.visible) == Some(true));
         scene.select_only(&marked);
         scene.commit("");
+        scene.finish();
         self.doc.scene.pass(&scene);
         self.agent.numbers += 1;
         self.agent.verdict = None;
@@ -231,6 +253,12 @@ impl Model {
     /// If the user changed the document since, what the proposal would do is worked out anew: what is accepted is
     /// what was shown. Call it before it is.
     pub fn refresh_proposal(&mut self) {
+        let was = self.own;
+        self.face();
+        self.propose_anew();
+        self.as_agent(was);
+    }
+    fn propose_anew(&mut self) {
         if self.transform.is_some() || self.tweaks() || self.agent.proposal.as_ref().map(|p| p.on == self.history().settled().0) != Some(false) { return; }
         let p = match self.agent.proposal.take() { Some(p) => p, None => return };
         let before = self.doc.scene.clone();
@@ -243,6 +271,7 @@ impl Model {
     }
     /// Moves the view to what it is about; to what would be gone, if that is all.
     pub fn show_proposal(&mut self) -> Result<String, String> {
+        self.face();
         let p = match &self.agent.proposal { Some(p) => p, None => return Err("there is no proposal".to_string()) };
         let ids: Vec<ObjectId> = p.done.added.iter().chain(p.done.changed.iter()).map(|i| *i).collect();
         if !ids.is_empty() { if let Ok(s) = self.eye.frame_these(&p.scene, &ids) { return Ok(s); } }
@@ -257,6 +286,7 @@ impl Model {
     pub fn accept(&mut self) -> Result<String, String> {
         if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
         self.end_tweak();
+        self.face();
         self.refresh_proposal();
         let p = match self.agent.proposal.take() { Some(p) => p, None => return Err("there is no proposal".to_string()) };
         let before = self.doc.scene.clone();
@@ -269,6 +299,7 @@ impl Model {
         Ok(said)
     }
     pub fn reject(&mut self) -> Result<String, String> {
+        self.face();
         let p = match self.agent.proposal.take() { Some(p) => p, None => return Err("there is no proposal".to_string()) };
         let said = format!("Rejected: {}", p.step);
         self.agent.verdict = Some((p.step, Verdict::Rejected));

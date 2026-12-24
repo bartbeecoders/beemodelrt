@@ -1,5 +1,5 @@
 //! Import and export: other programs' files, read and written on another thread.
-use crate::BeeModel;
+use crate::{blender, BeeModel};
 use bee_ops::{Exported, Form, How, Incoming};
 use bee_scene::{ObjectId, Vec3};
 use bee_shell::{full, look, short, Asks, Choice, Given, Look, Ready, Rect, Ui};
@@ -7,17 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What that work gave.
-pub enum Traded { Exported(PathBuf, Result<Wrote, String>), Imported(PathBuf, Result<Incoming, String>) }
+pub enum Traded { Exported(PathBuf, Result<Wrote, String>), Imported(PathBuf, Result<Incoming, String>), /** A picture. */ Drawn(PathBuf, Result<(), String>), /** For all around, or to lie on something. */ Photo(PathBuf, usize, Result<std::sync::Arc<bee_scene::Picture>, String>) }
 /// How many objects went into the file, how many of them have holes, and how many faces cross themselves.
-pub struct Wrote { objects: usize, open: usize, inside_out: usize, crossed: usize }
+impl Wrote { pub fn new(objects: usize, notes: String) -> Wrote { Wrote { notes, objects, open: 0, inside_out: 0, crossed: 0, bare: 0, cutters: 0 } } }
+pub struct Wrote { /** What to know about it. */ notes: String, objects: usize, open: usize, inside_out: usize, crossed: usize, bare: usize, cutters: usize }
 
 pub struct Exchange {
     /// Where the last export or import was, and how: the next one begins there.
     folder: Option<PathBuf>,
     last_export: (usize, [usize; 3]),
     last_import: [usize; 2],
+    /// Things of several materials become several things.
+    split: bool,
     /// How large all is, and what is selected.
     reach: [Option<Vec3>; 2],
+    /// What the last import couldn't take over, and from which file.
+    missing: (String, Vec<String>),
+    /// Which scene that was, and as it was then.
+    since: (u64, u64),
+    /// And as it was when the list was asked for.
+    asked: u64,
 }
 
 // What the browser is asked for.
@@ -39,9 +48,13 @@ fn import(path: &Path, form: Form, how: &How) -> Result<Incoming, String> {
     // Only from the same folder, or one in it: a file has no business elsewhere.
     Incoming::read(form, &data, how, &called, |n| {
         let n = n.replace("\\", "/");
-        if n.starts_with("/") || n.split('/').any(|p| p == "..") { return None; }
-        let p = path.with_file_name(&n);
-        match std::fs::metadata(&p) { Ok(m) if m.is_file() && m.len() < 100_000_000 => std::fs::read(p).ok(), _ => None }
+        // The pictures of a scene are often in a folder next to it.
+        let picture = [".png", ".jpg", ".jpeg", ".hdr"].iter().any(|e| n.to_lowercase().ends_with(e)) && (form == Form::Blend || form == Form::Gltf || form == Form::Glb || form == Form::Obj);
+        // A project of Blender has its things in more files, with one name below each other or beside.
+        let more = form == Form::Blend && n.to_lowercase().ends_with(".blend");
+        if !picture && !more && (n.starts_with("/") || n.split('/').any(|p| p == "..")) { return None; }
+        let p = if n.starts_with("/") { PathBuf::from(&n) } else { path.with_file_name(&n) };
+        match std::fs::metadata(&p) { Ok(m) if m.is_file() && m.len() < if more { 2_000_000_000 } else { 600_000_000 } => std::fs::read(p).ok(), _ => None }
     })
 }
 /// Whole or not at all. The colours of an OBJ go first: without them it would be wrong.
@@ -54,7 +67,16 @@ fn export(path: &Path, e: &Exported, stop: &AtomicBool) -> Result<(), String> {
             if !path.exists() { return Err(format!("its colours go in {}, which is there already: choose another name", name(&p))); }
             match std::fs::read(&p) { Ok(d) if d.starts_with(b"# BeeModel") => {} _ => return Err(format!("{} beside it is another program's: choose another name", name(&p))) }
         }
-        match Ready::new(&p, c, true, false) { Ok(n) => new.push(n), Err(e) => return Err(e.to_string()) }
+        for (n, d) in e.pictures.iter() {
+            let q = path.with_file_name(n);
+            if q.exists() {
+                if std::fs::read(&q).map(|o| o == d.file).ok() == Some(true) { continue; }
+                // Those of the one that is replaced are ours, as they have its name.
+                if !p.exists() { for n in new.into_iter() { let n: Ready = n; n.leave(); } return Err(format!("its picture goes in {}, which is there already: choose another name", name(&q))); }
+            }
+            match Ready::new(&q, &d.file, true, false) { Ok(n) => new.push(n), Err(e) => { for n in new.into_iter() { n.leave(); } return Err(e.to_string()); } }
+        }
+        match Ready::new(&p, c, true, false) { Ok(n) => new.push(n), Err(e) => { for n in new.into_iter() { n.leave(); } return Err(e.to_string()); } }
     }
     match Ready::new(path, &e.data, true, false) { Ok(n) => new.push(n), Err(e) => { for n in new.into_iter() { n.leave(); } return Err(e.to_string()); } }
     if stop.load(Ordering::SeqCst) { for n in new.into_iter() { n.leave(); } return Err("it was stopped".to_string()); }
@@ -64,28 +86,55 @@ fn export(path: &Path, e: &Exported, stop: &AtomicBool) -> Result<(), String> {
 fn name(path: &Path) -> String { match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() } }
 
 impl Exchange {
-    pub fn new() -> Exchange { Exchange { folder: None, last_export: (0, [0; 3]), last_import: [0; 2], reach: [None, None] } }
+    pub fn has_missing(&self) -> bool { !self.missing.1.is_empty() }
+    pub fn new() -> Exchange { Exchange { folder: None, last_export: (0, [0; 3]), last_import: [0; 2], split: true, reach: [None, None], missing: (String::new(), Vec::new()), since: (0, 0), asked: 0 } }
     /// How the last export and import were, for the next time that BeeModel runs.
     pub fn write(&self) -> String { let ((f, [a, b, c]), [d, e]) = (self.last_export, self.last_import); if f + a + b + c + d + e == 0 { String::new() } else { format!("exchange {} {} {} {} {} {}\n", f, a, b, c, d, e) } }
     pub fn read(&mut self, line: &str) -> bool {
         let n: Vec<usize> = match line.strip_prefix("exchange ") { Some(l) => l.split(' ').filter_map(|w| w.parse().ok()).collect(), None => return false };
-        if n.len() == 6 && n.iter().all(|n| *n < 3) && n[1] < 2 { self.last_export = (n[0], [n[1], n[2], n[3]]); self.last_import = [n[4], n[5]]; }
+        if n.len() == 6 && n[0] < 4 && n[1..].iter().all(|n| *n < 3) && n[1] < 2 { self.last_export = (n[0], [n[1], n[2], n[3]]); self.last_import = [n[4], n[5]]; }
         true
     }
 }
 
 impl BeeModel {
     fn trade_folder(&self) -> PathBuf { match &self.exchange.folder { Some(d) if look(d) == Look::Folder => d.clone(), _ => self.files.folder_of() } }
+    /// The list of what the last import left out, again.
+    pub fn file_missing(&mut self, ui: &mut Ui) -> Result<String, String> {
+        let (from, all) = &self.exchange.missing;
+        if from.is_empty() || self.exchange.since.0 != self.model.opened() { return Err("nothing was imported yet".to_string()); }
+        if all.is_empty() { return Ok(format!("Everything in {} came along", from)); }
+        self.exchange.asked = self.model.history().state();
+        ui.open_dialog("missing", 620.0);
+        Ok(format!("Not taken over from {}: {}", from, all.join("; ")))
+    }
+    pub fn missing_list(&mut self, ui: &mut Ui) {
+        // Undone, or in another scene: then it is about nothing any more.
+        if ui.has_popup("missing") && self.exchange.since != (self.model.opened(), self.model.history().state()) && self.exchange.asked != self.model.history().state() { ui.close_popup("missing"); return; }
+        if !ui.popup("missing") { return; }
+        let (from, all) = &self.exchange.missing;
+        ui.group(&format!("{} is imported. These can't be taken over:", from));
+        ui.item("Close", "Esc");
+        ui.enter_first();
+        ui.group("");
+        let wide = (ui.window_width() - 60.0).min(560.0).max(120.0);
+        for l in all.iter() { for (i, w) in ui.wrap(l, wide).iter().enumerate() { ui.group(&if i == 0 { format!("•  {}", w) } else { format!("    {}", w) }); } }
+        ui.group("");
+        for w in ui.wrap("File, What wasn't imported shows this list again.", wide).iter() { ui.group(w); }
+        ui.end_menu();
+    }
     pub fn file_import(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
         self.files.free(ui)?;
         if let Some(p) = g.text("path") {
             let p = full(p);
+            self.exchange.split = g.flag("split") != Some(false);
             return self.start_import(p, g.text("up").unwrap_or("Usual"), g.number("scale").unwrap_or(1.0)).map(|_| String::new());
         }
         let [up, scale] = self.exchange.last_import;
-        let asks = Asks { verb: "Import", saving: false, forms: vec![("OBJ", ".obj"), ("STL", ".stl")], form: 0, backups: false, choices: vec![
-            Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up in the file", forms: &[] },
+        let asks = Asks { verb: "Import", saving: false, forms: vec![("Blender", ".blend"), ("GLB", ".glb"), ("glTF", ".gltf"), ("OBJ", ".obj"), ("STL", ".stl")], form: 0, backups: false, choices: vec![
+            Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up, in OBJ and STL. The others know it themselves.", forms: &[] },
             Choice { label: "Scale", values: SCALES, at: scale, about: "One unit here is a metre", forms: &[] },
+            Choice { label: "Several materials", values: &["Split", "One"], at: if self.exchange.split { 0 } else { 1 }, about: "An object has one material here. Split: one that has more becomes several, in a group. Those with modifiers stay whole.", forms: &[] },
         ] };
         let d = self.trade_folder();
         self.files.ask(ui, IMPORT, asks, &d, "");
@@ -99,7 +148,7 @@ impl BeeModel {
             return self.start_export(p, g.text("objects") == Some("Selected"), None, g.text("up").unwrap_or("Usual"), g.number("scale").unwrap_or(1.0)).map(|_| String::new());
         }
         let (form, [what, up, scale]) = self.exchange.last_export;
-        let asks = Asks { verb: "Export", saving: true, forms: vec![("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl")], form, backups: false, choices: vec![
+        let asks = Asks { verb: "Export", saving: true, forms: vec![("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl"), ("Blender", ".blend")], form, backups: false, choices: vec![
             Choice { label: "Objects", values: &["All shown", "Selected"], at: what, about: "What goes into the file", forms: &[] },
             Choice { label: "Up", values: UPS_SHOWN, at: up, about: "Which axis is up in the file", forms: &[1, 2] },
             Choice { label: "Scale", values: SCALES, at: scale, about: "One unit here is a metre", forms: &[1, 2] },
@@ -112,21 +161,22 @@ impl BeeModel {
         Ok(String::new())
     }
     pub fn start_import(&mut self, path: PathBuf, up: &str, scale: f32) -> Result<(), String> {
-        let form = match Form::of(&name(&path)) { Some(f) if f != Form::Glb => f, _ => return Err("only OBJ and STL files can be imported yet".to_string()) };
+        let form = match Form::of(&name(&path)) { Some(f) => f, _ => return Err("only Blender, GLB, glTF, OBJ and STL files can be imported".to_string()) };
         let how = how(form, false, up, scale)?;
         let doing = format!("Importing {}", name(&path));
         self.files.begin_other(doing, false, move |_| { let r = import(&path, form, &how); Traded::Imported(path, r) })
     }
     /// `these`: only those.
     pub fn start_export(&mut self, path: PathBuf, selected: bool, these: Option<Vec<ObjectId>>, up: &str, scale: f32) -> Result<(), String> {
-        let form = match Form::of(&name(&path)) { Some(f) => f, None => return Err("its name has to end with .glb, .obj or .stl".to_string()) };
+        let form = match Form::of(&name(&path)) { Some(f) if f != Form::Gltf => f, _ => return Err("its name has to end with .glb, .obj, .stl or .blend".to_string()) };
         let how = how(form, selected || these.is_some(), up, scale)?;
         let mut snap = self.model.snapshot();
         if let Some(t) = &these { snap.select(t); }
         let doing = format!("Exporting {}", name(&path));
         self.files.begin_other(doing, true, move |stop| {
+            if form == Form::Blend { let r = blender::export(&path, &snap, how.selected, stop); return Traded::Exported(path, r); }
             let stem = match path.file_stem() { Some(s) => s.to_string_lossy().into_owned(), None => String::new() };
-            let r = match snap.export(form, &how, &stem) { Ok(e) => export(&path, &e, stop).map(|_| Wrote { objects: e.objects, open: e.open, inside_out: e.inside_out, crossed: e.crossed }), Err(e) => Err(e) };
+            let r = match snap.export(form, &how, &stem) { Ok(e) => export(&path, &e, stop).map(|_| Wrote { objects: e.objects, open: e.open, inside_out: e.inside_out, crossed: e.crossed, bare: e.bare, cutters: e.cutters, notes: String::new() }), Err(e) => Err(e) };
             Traded::Exported(path, r)
         })
     }
@@ -146,11 +196,11 @@ impl BeeModel {
         let (form, at): (usize, Vec<usize>) = (self.files.browser.asks().form, self.files.browser.asks().choices.iter().map(|c| c.at).collect());
         let scale = |i: Option<&usize>| match i { Some(1) => 1000.0, Some(2) => 0.001, _ => 1.0 };
         let up = |i: Option<&usize>| match i { Some(i) => UPS.get(*i).map(|u| *u).unwrap_or("Usual"), None => "Usual" };
-        let r = if what == EXPORT {
+        let r = if what == crate::render::SAVE { self.start_picture(p) } else if [crate::render::SKY, crate::render::TEXTURE, crate::render::SHOWN].contains(&what) { self.start_photo(p, what) } else if what == EXPORT {
             if at.len() == 3 { self.exchange.last_export = (form, [at[0], at[1], at[2]]); }
             self.start_export(p, at.first() == Some(&1), None, up(at.get(1)), scale(at.get(2)))
         } else {
-            if at.len() == 2 { self.exchange.last_import = [at[0], at[1]]; }
+            if at.len() == 3 { self.exchange.last_import = [at[0], at[1]]; self.exchange.split = at[2] == 0; }
             self.start_import(p, up(at.first()), scale(at.get(1)))
         };
         if let Err(e) = r { self.files.refuse(ui, &e); }
@@ -163,14 +213,28 @@ impl BeeModel {
                 let turned = if w.inside_out == 0 { String::new() } else { format!(". {} of them {} inside out: in edit mode, Mesh, Flip faces puts that right", w.inside_out, if w.inside_out == 1 { "is" } else { "are" }) };
                 let holes = if w.open == 0 { String::new() } else if w.open == 1 { ". 1 of them has holes, so it can't be 3D printed as it is".to_string() } else { format!(". {} of them have holes, so they can't be 3D printed as they are", w.open) };
                 let crossed = if w.crossed == 0 { String::new() } else { format!(". {}, and may look wrong", if w.crossed == 1 { "1 face crosses itself".to_string() } else { format!("{} faces cross themselves", w.crossed) }) };
-                (path, Ok(format!("{}{}{}{}", what, holes, turned, crossed)))
+                let bare = if w.bare == 0 { String::new() } else { format!(". The picture{} on {} of them {} in it: this kind of file has no place for that", if w.bare == 1 { "" } else { "s" }, w.bare, if w.bare == 1 { "isn't" } else { "aren't" }) };
+                let cutters = if w.cutters == 0 { String::new() } else { format!(". Without {} that others are cut with", if w.cutters == 1 { "1 object".to_string() } else { format!("{} objects", w.cutters) }) };
+                (path, Ok(format!("{}{}{}{}{}{}{}", what, cutters, holes, turned, crossed, bare, w.notes)))
             }
             Traded::Exported(path, Err(e)) => { let n = name(&path); (path, Err(format!("{} wasn't exported: {}", n, e))) }
             Traded::Imported(path, Ok(c)) => {
-                let lost = c.lost.join(", ");
-                let r = self.model.bring(c, &name(&path));
-                (path, match r { Ok(s) if !lost.is_empty() => Ok(format!("{}, without its {}", s, lost)), r => r })
+                let split = self.exchange.split;
+                let r = self.model.bring(c, split, &name(&path));
+                if let Ok((_, lost)) = &r {
+                    self.exchange.missing = (name(&path), lost.clone());
+                    // It may lie far from where was looked.
+                    let m = &mut self.model;
+                    let scene = m.scene().clone();
+                    let _ = m.eye.frame(&scene, false);
+                    if !lost.is_empty() { ui.open_dialog("missing", 620.0); } else { ui.close_popup("missing"); }
+                    self.exchange.since = (self.model.opened(), self.model.history().state());
+                    self.exchange.asked = self.exchange.since.1;
+                }
+                (path, r.map(|(s, lost)| if lost.is_empty() { s } else { format!("{}. Not taken over: {}", s, lost.join("; ")) }))
             }
+            Traded::Drawn(path, r) => { let n = name(&path); let r = match r { Ok(()) => Ok(format!("Saved {}", n)), Err(e) => Err(format!("{} wasn't saved: {}", n, e)) }; self.files.over(ui, &mut self.model, r); return; }
+            Traded::Photo(path, sky, r) => { let n = name(&path); let r = match r { Ok(p) => if sky == crate::render::SHOWN { self.assistant_sees(&n, Ok(p)) } else if sky == crate::render::SKY { self.model.surround(Some(p)) } else { self.model.cover(Some(p)) }, Err(e) => Err(format!("{} can't be used: {}", n, e)) }; self.files.over(ui, &mut self.model, r); return; }
             Traded::Imported(path, Err(e)) => { let n = name(&path); (path, Err(format!("{} can't be imported: {}", n, e))) }
         };
         if let (Ok(_), Some(d)) = (&r, path.parent()) { self.exchange.folder = Some(d.to_path_buf()); }

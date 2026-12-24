@@ -1,0 +1,290 @@
+//! JPEG: all at once, or finer and finer (progressive); grey or in colour.
+use crate::picture::{fits, Image};
+
+const CUT: &str = "it was cut off, or changed";
+const ZIG: [u8; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
+
+/// Bits from the highest down. At a mark, or the end, only zeros come.
+struct Bits<'a> { d: &'a [u8], at: usize, have: u32, n: u32 }
+impl<'a> Bits<'a> {
+    fn fill(&mut self) {
+        while self.n <= 24 {
+            let b = match self.d.get(self.at) {
+                Some(0xff) => if self.d.get(self.at.saturating_add(1)) == Some(&0) { self.at = self.at.saturating_add(2); 0xff } else { 0 },
+                Some(b) => { self.at = self.at.saturating_add(1); *b }
+                None => 0,
+            };
+            self.have = self.have | (b as u32).wrapping_shl(24u32.saturating_sub(self.n));
+            self.n = self.n.saturating_add(8);
+        }
+    }
+    fn drop(&mut self, k: u32) { self.have = self.have.wrapping_shl(k); self.n = self.n.saturating_sub(k); }
+    /// Up to 16 of them.
+    fn take(&mut self, k: u32) -> u32 { if k == 0 { return 0; } self.fill(); let v = self.have.wrapping_shr(32u32.saturating_sub(k)); self.drop(k); v }
+    /// A number of so many bits, of which the first says whether it is below 0.
+    fn signed(&mut self, k: u32) -> i32 { if k == 0 || k > 16 { return 0; } let v = self.take(k) as i32; if v < 1i32.wrapping_shl(k.saturating_sub(1)) { v.wrapping_sub(1i32.wrapping_shl(k)).wrapping_add(1) } else { v } }
+    /// To the next restart mark, if one is there.
+    fn restart(&mut self) { self.have = 0; self.n = 0; if let (Some(0xff), Some(m)) = (self.d.get(self.at), self.d.get(self.at.saturating_add(1))) { if *m >= 0xd0 && *m <= 0xd7 { self.at = self.at.saturating_add(2); } } }
+}
+/// `fast`: by the next 9 bits, how long the code is (from bit 8) and its symbol.
+#[derive(Clone)]
+struct Codes { fast: Vec<u16>, counts: [u8; 16], symbols: Vec<u8> }
+impl Codes {
+    fn of(counts: [u8; 16], symbols: &[u8]) -> Codes {
+        let mut fast = vec![0u16; 512];
+        let (mut code, mut at) = (0u32, 0usize);
+        for (l, c) in counts.iter().enumerate() {
+            let l = (l as u32).saturating_add(1);
+            for _ in 0..*c {
+                if l <= 9 {
+                    let room = 9u32.saturating_sub(l);
+                    let from = code.wrapping_shl(room) as usize;
+                    let s = match symbols.get(at) { Some(s) => *s, None => 0 };
+                    for k in 0..1usize.wrapping_shl(room) { if let Some(f) = fast.get_mut(from.saturating_add(k)) { *f = (l as u16).wrapping_shl(8) | s as u16; } }
+                }
+                code = code.wrapping_add(1);
+                at = at.saturating_add(1);
+            }
+            code = code.wrapping_mul(2);
+        }
+        Codes { fast, counts, symbols: symbols.to_vec() }
+    }
+    fn next(&self, b: &mut Bits) -> Option<u8> {
+        b.fill();
+        let f = match self.fast.get(b.have.wrapping_shr(23) as usize) { Some(f) => *f, None => 0 };
+        if f != 0 { b.drop(f.wrapping_shr(8) as u32); return Some(f as u8); }
+        let (mut code, mut first, mut place) = (0u32, 0u32, 0u32);
+        let mut have = b.have;
+        for (i, c) in self.counts.iter().enumerate() {
+            code = code.wrapping_mul(2) | have.wrapping_shr(31);
+            have = have.wrapping_mul(2);
+            let (c, k) = (*c as u32, code.wrapping_sub(first));
+            if k < c { b.drop((i as u32).saturating_add(1)); return self.symbols.get(place.saturating_add(k) as usize).map(|s| *s); }
+            place = place.saturating_add(c);
+            first = first.wrapping_add(c).wrapping_mul(2);
+        }
+        None
+    }
+}
+/// One of its colours. `wide`, `high`: in blocks, with those that only fill up; `own`: those that a scan of it alone has.
+struct Layer { id: u8, h: u32, v: u32, table: usize, wide: usize, high: usize, own: (usize, usize), /** In pixels, without what only fills up. */ real: (usize, usize), blocks: Vec<i16>, last: i32, dc: usize, ac: usize }
+
+/// After its first two bytes.
+pub fn read_jpeg(d: &[u8]) -> Result<Image, &'static str> { match jpeg(d) { Some(r) => r, None => Err(CUT) } }
+fn jpeg(d: &[u8]) -> Option<Result<Image, &'static str>> {
+    let size = d.len();
+    let mut at = 0usize;
+    let mut tables = [[1u16; 64]; 4];
+    let mut codes: Vec<Option<Codes>> = vec![None; 8];
+    let mut layers: Vec<Layer> = Vec::new();
+    let (mut w, mut h, mut fine, mut every) = (0u32, 0u32, false, 0u32);
+    let (mut most_h, mut most_v) = (1u32, 1u32);
+    let mut adobe: Option<u8> = None;
+    let mut seen = false;
+    loop {
+        // The next mark.
+        let m = loop { match (d.get(at), d.get(at.saturating_add(1))) { (Some(0xff), Some(m)) if *m != 0 && *m != 0xff => { at = at.saturating_add(2); break *m; } (Some(_), _) => at = at.saturating_add(1), (None, _) => if seen { break 0xd9; } else { return None; } } };
+        if m == 0xd9 { break; }
+        if m == 1 || m >= 0xd0 && m <= 0xd8 { continue; }
+        let n = u16::from_be_bytes([*d.get(at)?, *d.get(at.saturating_add(1))?]) as usize;
+        let end = at.checked_add(n)?;
+        let mut b = d.get(at.checked_add(2)?..end)?;
+        at = end;
+        match m {
+            0xdb => while let [k, rest @ ..] = b {
+                let t = tables.get_mut((*k & 15) as usize)?;
+                b = rest;
+                for z in ZIG.iter() {
+                    let v = if *k >= 16 { match b { [x, y, rest @ ..] => { b = rest; u16::from_be_bytes([*x, *y]) } _ => return None } } else { match b { [x, rest @ ..] => { b = rest; *x as u16 } _ => return None } };
+                    if let Some(t) = t.get_mut(*z as usize) { *t = v; }
+                }
+            },
+            0xc4 => while let [k, rest @ ..] = b {
+                let mut counts = [0u8; 16];
+                let mut n = 0usize;
+                for (c, v) in counts.iter_mut().zip(rest.get(..16)?.iter()) { *c = *v; n = n.saturating_add(*v as usize); }
+                let rest = rest.get(16..)?;
+                *codes.get_mut(((*k & 3) | (*k & 16) / 4) as usize)? = Some(Codes::of(counts, rest.get(..n)?));
+                b = rest.get(n..)?;
+            },
+            0xc0 | 0xc1 | 0xc2 => {
+                if !layers.is_empty() { return None; }
+                fine = m == 0xc2;
+                let (n, mut rest) = match b { [8, a, b, c, d, n, rest @ ..] => { h = u16::from_be_bytes([*a, *b]) as u32; w = u16::from_be_bytes([*c, *d]) as u32; (*n, rest) } [_, ..] => return Some(Err("it has more than 8 bits for a colour")), _ => return None };
+                if n == 4 { return Some(Err("its colours are for a printer (CMYK)")); }
+                if n != 1 && n != 3 { return None; }
+                if w == 0 || h == 0 { return None; }
+                if !fits(w, h) { return Some(Err("it is too large")); }
+                // So little can't be so many pixels: who says so wants all the memory.
+                if (w as usize).saturating_mul(h as usize) / 4096 > size { return None; }
+                for _ in 0..n {
+                    let (id, hv, t) = match rest { [i, hv, t, more @ ..] => { rest = more; (*i, *hv as u32, *t) } _ => return None };
+                    let (x, y) = if n == 1 { (1, 1) } else { (hv / 16, hv & 15) };
+                    if x < 1 || x > 4 || y < 1 || y > 4 || t > 3 { return None; }
+                    most_h = most_h.max(x); most_v = most_v.max(y);
+                    layers.push(Layer { id, h: x, v: y, table: t as usize, wide: 0, high: 0, own: (0, 0), real: (0, 0), blocks: Vec::new(), last: 0, dc: 0, ac: 4 });
+                }
+                let up = |a: u32, b: u32| a.saturating_add(b.saturating_sub(1)).checked_div(b).unwrap_or(0);
+                let (mw, mh) = (up(w, most_h.saturating_mul(8)), up(h, most_v.saturating_mul(8)));
+                for l in layers.iter_mut() {
+                    l.wide = mw.saturating_mul(l.h) as usize; l.high = mh.saturating_mul(l.v) as usize;
+                    l.real = (up(w.saturating_mul(l.h), most_h) as usize, up(h.saturating_mul(l.v), most_v) as usize);
+                    l.own = (up(up(w.saturating_mul(l.h), most_h), 8) as usize, up(up(h.saturating_mul(l.v), most_v), 8) as usize);
+                    l.blocks = vec![0i16; l.wide.saturating_mul(l.high).saturating_mul(64)];
+                }
+            }
+            0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return Some(Err("it is of a rare kind that isn't read")),
+            0xdd => if let [a, b, ..] = b { every = u16::from_be_bytes([*a, *b]) as u32; },
+            0xee => if let [b'A', b'd', b'o', b'b', b'e', _, _, _, _, _, _, t, ..] = b { adobe = Some(*t); },
+            0xda => {
+                if layers.is_empty() { return None; }
+                let (n, mut rest) = match b { [n, rest @ ..] => (*n, rest), _ => return None };
+                let mut these: Vec<usize> = Vec::new();
+                for _ in 0..n {
+                    let (id, t) = match rest { [i, t, more @ ..] => { rest = more; (*i, *t) } _ => return None };
+                    let i = layers.iter().position(|l| l.id == id)?;
+                    if these.contains(&i) { return None; }
+                    let l = layers.get_mut(i)?;
+                    l.dc = (t / 16 & 3) as usize; l.ac = ((t & 3) | 4) as usize; l.last = 0;
+                    these.push(i);
+                }
+                let (from, to, bits) = match rest { [a, b, c, ..] => if fine { (*a as usize, *b as usize, *c) } else { (0, 63, 0) }, _ => return None };
+                if to > 63 || from > to || these.is_empty() || (fine && from == 0 && to != 0) || (fine && from > 0 && these.len() != 1) { return None; }
+                let mut r = Bits { d, at, have: 0, n: 0 };
+                scan(&mut r, &mut layers, &these, &codes, Pass { fine, from, to, again: bits / 16 > 0, low: (bits & 15) as u32 }, every)?;
+                at = r.at;
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    if !seen { return None; }
+    let flat: Vec<Vec<u8>> = layers.iter().map(|l| plane(l, match tables.get(l.table) { Some(t) => t, None => &[1u16; 64] })).collect();
+    let bent = layers.len() == 3 && match adobe { Some(t) => t != 0, None => !matches!((layers.get(0).map(|l| l.id), layers.get(1).map(|l| l.id)), (Some(b'R'), Some(b'G'))) };
+    let mut dots: Vec<[u8; 4]> = Vec::new();
+    for y in 0..h { for x in 0..w {
+        let mut v = [0.0f32; 3];
+        for ((v, l), p) in v.iter_mut().zip(layers.iter()).zip(flat.iter()) { *v = at_dot(l, p, x, y, most_h, most_v); }
+        let [a, b, c] = v;
+        let (b, c) = (b - 128.0, c - 128.0);
+        let one = |v: f32| (v + 0.5) as u8;
+        dots.push(if layers.len() == 1 { [one(a), one(a), one(a), 255] } else if bent { [one(a + 1.402 * c), one(a - 0.344136 * b - 0.714136 * c), one(a + 1.772 * b), 255] } else { [one(a), one(b + 128.0), one(c + 128.0), 255] });
+    } }
+    Some(Ok(Image { w, h, light: false, dots }))
+}
+/// One that has fewer pixels is drawn out between them.
+fn at_dot(l: &Layer, p: &[u8], x: u32, y: u32, most_h: u32, most_v: u32) -> f32 {
+    let wide = l.wide.saturating_mul(8);
+    let get = |x: usize, y: usize| match p.get(y.saturating_mul(wide).saturating_add(x)) { Some(v) => *v as f32, None => 0.0 };
+    if l.h == most_h && l.v == most_v { return get(x as usize, y as usize); }
+    let (u, v) = ((x as f32 + 0.5) * l.h as f32 / most_h as f32 - 0.5, (y as f32 + 0.5) * l.v as f32 / most_v as f32 - 0.5);
+    let (u, v) = (u.max(0.0), v.max(0.0));
+    let (i, j) = (u as usize, v as usize);
+    let (a, b) = (u - i as f32, v - j as f32);
+    let (i2, j2) = (i.saturating_add(1).min(l.real.0.saturating_sub(1)), j.saturating_add(1).min(l.real.1.saturating_sub(1)));
+    (get(i, j) * (1.0 - a) + get(i2, j) * a) * (1.0 - b) + (get(i, j2) * (1.0 - a) + get(i2, j2) * a) * b
+}
+
+#[derive(Clone, Copy)]
+struct Pass { fine: bool, from: usize, to: usize, again: bool, low: u32 }
+fn scan(r: &mut Bits, layers: &mut Vec<Layer>, these: &[usize], codes: &[Option<Codes>], p: Pass, every: u32) -> Option<()> {
+    let one = these.len() == 1;
+    // Which blocks belong together, and how many such there are.
+    let first = layers.get(*these.first()?)?;
+    let (across, down) = if one { first.own } else { (first.wide.checked_div(first.h as usize)?, first.high.checked_div(first.v as usize)?) };
+    let (mut skip, mut until) = (0u32, every);
+    for y in 0..down { for x in 0..across {
+        if every > 0 {
+            if until == 0 { r.restart(); skip = 0; until = every; for i in these.iter() { layers.get_mut(*i)?.last = 0; } }
+            until = until.saturating_sub(1);
+        }
+        // Whatever comes after the end is grey.
+        if r.at > r.d.len() { return Some(()); }
+        for i in these.iter() {
+            let l = layers.get_mut(*i)?;
+            let (dc, ac) = (codes.get(l.dc)?.as_ref(), codes.get(l.ac)?.as_ref());
+            let (nh, nv) = if one { (1, 1) } else { (l.h as usize, l.v as usize) };
+            for v in 0..nv { for u in 0..nh {
+                let at = y.saturating_mul(nv).saturating_add(v).saturating_mul(l.wide).saturating_add(x.saturating_mul(nh)).saturating_add(u).saturating_mul(64);
+                let b = l.blocks.get_mut(at..at.saturating_add(64))?;
+                block(r, b, &mut l.last, dc, ac, &mut skip, p)?;
+            } }
+        }
+    } }
+    Some(())
+}
+fn block(r: &mut Bits, b: &mut [i16], last: &mut i32, dc: Option<&Codes>, ac: Option<&Codes>, skip: &mut u32, p: Pass) -> Option<()> {
+    let one = 1i32.wrapping_shl(p.low);
+    if p.from == 0 {
+        let d = b.get_mut(0)?;
+        if p.again { if r.take(1) == 1 { *d = *d | one as i16; } }
+        else { let k = dc?.next(r)?; *last = last.wrapping_add(r.signed(k as u32)); *d = last.wrapping_mul(one) as i16; }
+        if p.fine { return Some(()); }
+    }
+    let ac = ac?;
+    let mut k = p.from.max(1);
+    if !p.again {
+        if *skip > 0 { *skip = skip.saturating_sub(1); return Some(()); }
+        while k <= p.to {
+            let s = ac.next(r)?;
+            let (run, size) = (s / 16, (s & 15) as u32);
+            if size == 0 {
+                if run == 15 { k = k.saturating_add(16); continue; }
+                if p.fine { *skip = 1u32.wrapping_shl(run as u32).saturating_add(r.take(run as u32)).saturating_sub(1); }
+                break;
+            }
+            k = k.saturating_add(run as usize);
+            let v = r.signed(size).wrapping_mul(one);
+            if let Some(z) = ZIG.get(k) { if let Some(c) = b.get_mut(*z as usize) { *c = v as i16; } }
+            k = k.saturating_add(1);
+        }
+        return Some(());
+    }
+    // One bit more for what is there already, and new ones between them.
+    let more = |r: &mut Bits, c: &mut i16| { if r.take(1) == 1 && (*c as i32) & one == 0 { *c = if *c > 0 { c.saturating_add(one as i16) } else { c.saturating_sub(one as i16) }; } };
+    if *skip == 0 {
+        while k <= p.to {
+            let s = ac.next(r)?;
+            let (mut run, size) = (s / 16, s & 15);
+            let mut new = 0i32;
+            if size == 0 { if run < 15 { *skip = 1u32.wrapping_shl(run as u32).saturating_add(r.take(run as u32)); break; } }
+            else { new = if r.take(1) == 1 { one } else { one.wrapping_neg() }; }
+            while k <= p.to {
+                let c = b.get_mut(*ZIG.get(k)? as usize)?;
+                k = k.saturating_add(1);
+                if *c != 0 { more(r, c); } else if run == 0 { if new != 0 { *c = new as i16; } break; } else { run = run.saturating_sub(1); }
+            }
+        }
+    }
+    if *skip > 0 {
+        while k <= p.to { let c = b.get_mut(*ZIG.get(k)? as usize)?; if *c != 0 { more(r, c); } k = k.saturating_add(1); }
+        *skip = skip.saturating_sub(1);
+    }
+    Some(())
+}
+/// Back from waves to pixels.
+fn plane(l: &Layer, table: &[u16; 64]) -> Vec<u8> {
+    let wide = l.wide.saturating_mul(8);
+    let mut out = vec![128u8; wide.saturating_mul(l.high).saturating_mul(8)];
+    // How much wave `u` is at place `x`.
+    let mut wave = [[0.0f32; 8]; 8];
+    for (x, row) in wave.iter_mut().enumerate() { for (u, w) in row.iter_mut().enumerate() { *w = ((2.0 * x as f32 + 1.0) * u as f32 * 0.19634954).cos() * if u == 0 { 0.35355339 } else { 0.5 }; } }
+    for (i, b) in l.blocks.chunks_exact(64).enumerate() {
+        let (bx, by) = (i.checked_rem(l.wide).unwrap_or(0).saturating_mul(8), i.checked_div(l.wide).unwrap_or(0).saturating_mul(8));
+        let mut half = [[0.0f32; 8]; 8];
+        for ((row, t), to) in b.chunks_exact(8).zip(table.chunks_exact(8)).zip(half.iter_mut()) {
+            for (u, (c, t)) in row.iter().zip(t.iter()).enumerate() {
+                if *c == 0 { continue; }
+                let c = *c as f32 * *t as f32;
+                for (to, w) in to.iter_mut().zip(wave.iter()) { if let Some(w) = w.get(u) { *to += c * *w; } }
+            }
+        }
+        for (y, w) in wave.iter().enumerate() {
+            let mut line = [128.5f32; 8];
+            for (h, w) in half.iter().zip(w.iter()) { for (l, h) in line.iter_mut().zip(h.iter()) { *l += *h * *w; } }
+            let at = by.saturating_add(y).saturating_mul(wide).saturating_add(bx);
+            if let Some(to) = out.get_mut(at..at.saturating_add(8)) { for (t, v) in to.iter_mut().zip(line.iter()) { *t = *v as u8; } }
+        }
+    }
+    out
+}

@@ -6,7 +6,7 @@ use bee_commands::{parted, Given};
 use crate::table::{good_name, COMMANDS};
 use crate::transform::{Transform, Way};
 use crate::mesh::{Last, AGAIN};
-use bee_scene::{pick, within, Camera, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3};
+use bee_scene::{pick, pick_lamp, pick_cutter, Setup, pick_line, within, Camera, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +21,8 @@ pub struct Doc {
     /// The edges that were asked for last; and what edit mode chooses: vertices, edges or faces.
     pub(crate) topo: Option<Arc<Topo>>,
     pub(crate) level: Level,
+    /// The mesh before its last new faces, which are still to go where they belong.
+    pub(crate) was: Option<(bee_scene::MeshId, Mesh)>,
     /// What a command filled in by itself, for doing it again.
     pub(crate) filled: String,
     /// The names in use, while many commands follow each other: finding them out for each takes long.
@@ -28,7 +30,7 @@ pub struct Doc {
     pub(crate) in_a_row: bool,
 }
 impl Doc {
-    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, level: Level::Vertex, filled: String::new(), names: None, in_a_row: false } }
+    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, level: Level::Vertex, was: None, filled: String::new(), names: None, in_a_row: false } }
     /// `sides`: how round it is, or 0 for the usual.
     pub fn primitive(&mut self, kind: &str, sides: u32) -> MeshId {
         for p in self.primitives.iter() { if p.0.0.as_str() == kind && p.0.1 == sides { return self.scene.add_mesh(p.1.clone()); } }
@@ -44,6 +46,7 @@ impl Doc {
         let mut names = Names::of(&self.scene);
         let mut meshes: HashMap<MeshId, MeshId> = HashMap::new();
         let (mut new, mut active) = (Vec::new(), None);
+        let mut copies: HashMap<u64, ObjectId> = HashMap::new();
         let mut groups: HashMap<String, String> = HashMap::new();
         let mut count: HashMap<&str, usize> = HashMap::new();
         for id in ids.iter() { if let Some(o) = self.scene.get(*id) { if !o.group.is_empty() { *count.entry(o.group.as_str()).or_insert(0) += 1; } } }
@@ -62,6 +65,12 @@ impl Doc {
             let n = self.scene.add(o.with_mesh(mesh));
             if self.scene.active() == Some(*id) { active = Some(n); }
             new.push(n);
+            copies.insert(id.number(), n);
+        }
+        // A modifier that needs an object which was copied too means the copy.
+        for n in new.iter() {
+            let mods = match self.scene.get(*n) { Some(o) if o.modifiers.iter().any(|m| match m.object { Some(i) => copies.contains_key(&i.number()), None => false }) => o.modifiers.iter().map(|m| { let mut m = *m; if let Some(i) = m.object { if let Some(c) = copies.get(&i.number()) { m.object = Some(*c); } } m }).collect::<Vec<bee_scene::Modifier>>(), _ => continue };
+            if let Some(o) = self.scene.edit(*n) { *o.modify() = mods; }
         }
         self.scene.select_only(&new);
         if active.is_some() { self.scene.set_active(active); }
@@ -86,6 +95,14 @@ impl Doc {
     }
 }
 
+/// Edges alone, shapes that are easy to tell apart, or what they are made of in the light of a studio; or what the scene's own light makes of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shading { Wireframe, Solid, Material, Rendered }
+pub const SHADINGS: &[&str] = &["Wireframe", "Solid", "Material", "Rendered"];
+impl Shading {
+    pub fn name(self) -> &'static str { SHADINGS[self as usize] }
+    pub fn of(name: &str) -> Option<Shading> { match name { "Wireframe" => Some(Shading::Wireframe), "Solid" => Some(Shading::Solid), "Material" => Some(Shading::Material), "Rendered" => Some(Shading::Rendered), _ => None } }
+}
 /// How the scene is seen in one view. It isn't part of the document, and isn't undone.
 #[derive(Clone, Debug)]
 pub struct Eye {
@@ -95,11 +112,19 @@ pub struct Eye {
     pub spin: bool,
     /// The view was turned to an axis, which made it flat: turning it away brings perspective back.
     pub by_axis: bool,
+    /// What it draws.
+    pub shading: Shading,
+    /// What it goes back to from wireframe.
+    pub filled: Shading,
     /// The view's width, for a height of 1.
     pub aspect: f32,
+    /// The camera that it looks through.
+    pub through: Option<ObjectId>,
 }
 
 pub struct Model {
+    /// Those that were put somewhere, as long as anything has them.
+    pictures: Vec<std::sync::Weak<bee_scene::Picture>>,
     pub(crate) doc: Doc,
     history: History,
     /// Of the view that the pointer is in, or was in last: commands work on that one.
@@ -111,10 +136,17 @@ pub struct Model {
     /// The pointer, in pixels of the view, and the view's size.
     pub pointer: (f32, f32),
     pub size: (f32, f32),
+    opened: u64,
+    /// The last that was begun with the cube.
+    pub(crate) starts: u64,
+    /// Pixels in a point of the screen.
+    pub point: f32,
     /// What the last command had to say, and whether it is a complaint.
     pub said: (String, bool),
     /// The value that is being dragged in a panel.
     tweaking: Option<String>,
+    /** The scene's version when everything last showed what it should. */
+    pub(crate) worked: u64,
     totals: (u64, Totals),
     pub(crate) last: Option<Last>,
     /// In edit mode: what is behind something is shown and selected too.
@@ -124,14 +156,17 @@ pub struct Model {
     pub reach: f32,
     pub(crate) tool: Tool,
     pub(crate) agent: Agent,
+    /// Of the assistant and the programs from outside, the one that isn't asking now; and which that `agent` is.
+    pub(crate) other: Agent,
+    pub(crate) own: bool,
 }
 
 impl Model {
     /// With a cube in it, as Blender starts.
     pub fn new() -> Model {
         let mut m = Model {
-            doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, aspect: 1.5 }, transform: None, behind: false,
-            pointer: (400.0, 300.0), size: (800.0, 600.0), said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), last: None, through: false, wide: false, reach: 1.0, tool: Tool::None,
+            worked: u64::MAX, doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, shading: Shading::Solid, filled: Shading::Solid, aspect: 1.5, through: None }, transform: None, behind: false,
+            pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None,
         };
         m.start_anew();
         m
@@ -144,10 +179,15 @@ impl Model {
         let id = self.doc.scene.add(o);
         self.doc.scene.select_only(&[id]);
         self.doc.scene.commit("");
+        self.starts = self.opened;
     }
     pub fn scene(&self) -> &Scene { &self.doc.scene }
     pub fn history(&self) -> &History { &self.history }
-    pub(crate) fn replace(&mut self, scene: Scene) {
+    pub(crate) fn replace(&mut self, mut scene: Scene) {
+        // Who holds on to something of the last one, as the GPU does, knows it by its number.
+        scene.after(&self.doc.scene);
+        self.worked = u64::MAX;
+        self.opened += 1;
         self.tool = Tool::None;
         self.transform = None;
         self.behind = false;
@@ -157,6 +197,7 @@ impl Model {
         self.doc.level = level;
         self.last = None;
         self.agent.elsewhere();
+        self.other.elsewhere();
         // Numbers go on, so that no state of the last document is taken for one of this.
         self.history = self.history.fresh();
         self.totals.0 = u64::MAX;
@@ -263,8 +304,52 @@ impl Model {
         if self.transform.is_some() || !new.is_sound() { return; }
         if self.doc.scene.get(id).map(|o| o.mesh() == new.mesh()) != Some(true) { return; }
         if let Some(o) = self.doc.scene.edit(id) { *o = new.clone(); }
+        self.doc.scene.spread(id);
         self.tweaking = Some(name.to_string());
     }
+    /// The same for how a picture is made.
+    pub fn tweak_setup(&mut self, new: Setup, name: &str) {
+        if self.transform.is_some() || !new.is_sound() { return; }
+        self.doc.scene.edit_setup(|s| *s = new);
+        self.tweaking = Some(name.to_string());
+    }
+    /// The same picture again is the one that is here already, also if only the history has it.
+    pub(crate) fn known(&mut self, p: std::sync::Arc<bee_scene::Picture>) -> std::sync::Arc<bee_scene::Picture> {
+        self.pictures.retain(|w| w.strong_count() > 0);
+        for q in self.doc.scene.pictures().iter() { if **q == *p { return q.clone(); } }
+        for q in self.pictures.iter() { if let Some(q) = q.upgrade() { if *q == *p { return q; } } }
+        self.pictures.push(std::sync::Arc::downgrade(&p));
+        p
+    }
+    /// The photograph all around, or none.
+    pub fn surround(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>) -> Result<String, String> {
+        let p = p.map(|p| self.known(p));
+        let says = match &p { Some(p) => format!("{} is the sky now", p.name), None => "The sky is one colour".to_string() };
+        self.edit("Sky", |d, _| { d.scene.edit_setup(|s| s.around = p); Ok(says) })
+    }
+    /// Puts a picture on what is selected, or takes it off. White under it, its colours are as they are.
+    pub fn cover(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>) -> Result<String, String> {
+        let p = p.map(|p| self.known(p));
+        self.edit("Picture", |d, _| {
+            let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
+            if ids.is_empty() { return Err("select what it is for first".to_string()); }
+            for id in ids.iter() {
+                let map = d.scene.get(*id).and_then(|o| d.scene.shared(o.mesh())).map(|m| m.map().is_some()) == Some(true);
+                if let Some(o) = d.scene.edit(*id) {
+                    match (&p, &mut o.cover) {
+                        (Some(p), Some(c)) => c.picture = p.clone(),
+                        (Some(p), None) => { o.cover = Some(bee_scene::Cover { under: Some(o.color), wrap: if map { bee_scene::Wrap::Map } else { bee_scene::Wrap::Box }, ..bee_scene::Cover::new(p.clone()) }); o.color = [1.0, 1.0, 1.0]; }
+                        (None, _) => if let Some(c) = o.cover.take() { if let Some(u) = c.under { if o.color == [1.0, 1.0, 1.0] { o.color = u; } } }
+                    }
+                }
+                d.scene.spread(*id);
+            }
+            let n = ids.len();
+            Ok(match &p { Some(p) => format!("{} is on {} object{} now", p.name, n, if n == 1 { "" } else { "s" }), None => "The picture is gone".to_string() })
+        })
+    }
+    /// Another number for each document that is opened or begun.
+    pub fn opened(&self) -> u64 { self.opened }
     pub fn tweaks(&self) -> bool { self.tweaking.is_some() }
     /// As if the drag hadn't been.
     pub fn drop_tweak(&mut self) { if self.tweaking.take().is_some() { self.doc.scene.roll_back(); } }
@@ -277,8 +362,9 @@ impl Model {
     /// active already. `part`: without its group.
     pub fn click(&mut self, extend: bool, part: bool) {
         if self.editing() { return self.click_mesh(extend, part); }
-        let ray = self.eye.camera.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
-        match pick(&self.doc.scene, ray) { Some((id, _)) => { let ids = if part { vec![id] } else { self.doc.scene.whole(&[id]) }; self.choose_all(id, &ids, extend) } None => if !extend { self.order("select.none"); } }
+        let c = self.eye.camera;
+        let hit = if let Some(i) = pick_lamp(&self.doc.scene, &c, self.pointer, self.size, 5.0 * self.point, self.point) { Some(i) } else if self.eye.shading == Shading::Wireframe { pick_line(&self.doc.scene, &c, self.pointer, self.size, 10.0) } else if let Some(i) = pick_cutter(&self.doc.scene, &c, self.pointer, self.size, 6.0) { Some(i) } else { pick(&self.doc.scene, c.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1)).map(|h| h.0) };
+        match hit { Some(id) => { let ids = if part { vec![id] } else { self.doc.scene.whole(&[id]) }; self.choose_all(id, &ids, extend) } None => if !extend { self.order("select.none"); } }
     }
     /// Selects an object that was clicked, here or in a list.
     pub fn choose(&mut self, id: ObjectId, extend: bool) { self.choose_all(id, &[id], extend) }
@@ -392,6 +478,7 @@ impl Model {
         let t = match self.transform.take() { Some(t) => t, None => return };
         self.said = (String::new(), false);
         if !keep || t.is_nothing() { self.doc.scene.roll_back(); return; }
+        if matches!(t.way, Way::Inset | Way::Bevel | Way::Slide) { self.doc.lay(); }
         let order = t.order(&self.eye.camera);
         match self.keep(t.name) { Ok(any) => { if any && t.joins { self.history.join(); } if any || t.joins { self.did(order, true); } } Err(e) => self.said = (e, true) }
     }
@@ -399,7 +486,7 @@ impl Model {
         if self.totals.0 != self.doc.scene.version() {
             let mut t = Totals { objects: 0, selected: 0, points: 0, faces: 0 };
             for id in self.doc.scene.ids().iter() {
-                if let Some(o) = self.doc.scene.get(*id) { t.objects += 1; let m = self.doc.scene.mesh(o); t.points += m.points().len(); t.faces += m.count(); }
+                if self.doc.scene.get(*id).is_some() { t.objects += 1; let m = self.doc.scene.shown(*id); t.points += m.points().len(); t.faces += m.count(); }
                 if self.doc.scene.is_selected(*id) { t.selected += 1; }
             }
             self.totals = (self.doc.scene.version(), t);
@@ -409,7 +496,24 @@ impl Model {
 }
 
 impl Eye {
+    pub fn shade(&mut self, s: Shading) { self.shading = s; if s != Shading::Wireframe { self.filled = s; } }
+    /// Part of the view's height that the picture takes when it looks through a camera.
+    pub fn room(&self, scene: &Scene) -> f32 { 0.9 * (self.aspect / scene.setup().aspect()).min(1.0) }
+    /// Keeps to the camera that it looks through, wherever that goes.
+    pub fn follow(&mut self, scene: &Scene) {
+        if self.through.is_none() { return; }
+        let id = match scene.camera() { Some(c) => c, None => { self.leave(); return; } };
+        let near = self.camera.distance.min(50.0);
+        if let Some(c) = scene.through(id, near, self.room(scene)) { self.through = Some(id); self.camera = c; }
+    }
+    /// From here on it goes its own way.
+    pub fn leave(&mut self) {
+        if self.through.take().is_none() { return; }
+        self.camera.roll = 0.0;
+        self.camera.fov = self.camera.fov.max(10.0).min(100.0);
+    }
     pub fn look(&mut self, yaw: f32, pitch: f32) -> Result<String, String> {
+        self.leave();
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
         if !self.camera.flat { self.camera.flat = true; self.by_axis = true; }
@@ -417,11 +521,13 @@ impl Eye {
     }
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 { return; }
+        self.leave();
         self.camera.orbit(dx, dy);
         if self.by_axis { self.camera.flat = false; self.by_axis = false; }
     }
     /// Everything that is shown, or what is selected.
     pub fn frame(&mut self, scene: &Scene, all: bool) -> Result<String, String> {
+        self.leave();
         if let (false, Some(o)) = (all, scene.editing().and_then(|i| scene.get(i))) {
             let m = scene.mesh(o);
             return match m.chosen().and_then(|c| c.ball(m, &o.matrix())) { Some((c, r)) => { self.camera.frame(c, r.max(0.05), self.aspect); Ok(String::new()) } None => Err("nothing is selected".to_string()) };
@@ -431,8 +537,9 @@ impl Eye {
     }
     /// These, as far as they are shown.
     pub fn frame_these(&mut self, scene: &Scene, ids: &[ObjectId]) -> Result<String, String> {
+        self.leave();
         let mut balls: Vec<(Vec3, f32)> = Vec::new();
-        for id in ids.iter() { if let Some(o) = scene.get(*id) { if o.visible { balls.push(scene.ball(o)); } } }
+        for id in ids.iter() { if let Some(o) = scene.get(*id) { if o.visible { balls.push(scene.ball(*id)); } } }
         if balls.is_empty() { return Err("there is nothing to show".to_string()); }
         let mut middle = Vec3::zero();
         for b in balls.iter() { middle = middle.plus(b.0.times(1.0 / balls.len() as f32)); }

@@ -1,23 +1,82 @@
 //! Which objects the pointer means.
-use crate::camera::Ray;
+use std::collections::HashSet;
+use crate::camera::{Camera, Ray};
 use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::scene::{Object, ObjectId, Scene};
+use crate::seen::Sight;
 use std::sync::Arc;
 
 /// The nearest object that a ray meets, and how far away.
 pub fn pick(scene: &Scene, ray: Ray) -> Option<(ObjectId, f32)> {
     let mut best: Option<(ObjectId, f32)> = None;
+    let edges = scene.cutters();
     for id in scene.ids().iter() {
-        let o = match scene.get(*id) { Some(o) if o.visible => o, _ => continue };
-        let (c, r) = scene.ball(o);
+        let o = match scene.get(*id) { Some(o) if o.visible && !edges.contains(&id.number()) => o, _ => continue };
+        let (c, r) = scene.ball(*id);
         let along = c.minus(ray.from).dot(ray.dir);
         let off = ray.at(along).minus(c).length();
         let most = match best { Some(b) => b.1, None => f32::INFINITY };
         if !(off <= r * 1.001 + 1.0e-4) || along + r < 0.0 || along - r > most { continue; }
-        if let Some(t) = meets(o, scene.mesh(o), ray) { if t < most { best = Some((*id, t)); } }
+        if let Some(t) = meets(o, scene.shown(*id), ray) { if t < most { best = Some((*id, t)); } }
     }
     best
+}
+
+/// The object with an edge nearest to a point of the view, and not farther than `far` pixels: for wireframe.
+pub fn pick_line(scene: &Scene, camera: &Camera, at: (f32, f32), size: (f32, f32), far: f32) -> Option<ObjectId> { line(scene, camera, at, size, far, None, None) }
+/// The same among those that are drawn as edges while the others aren't.
+pub fn pick_cutter(scene: &Scene, camera: &Camera, at: (f32, f32), size: (f32, f32), far: f32) -> Option<ObjectId> {
+    let c = scene.cutters();
+    if c.is_empty() { return None; }
+    let mut found = Vec::new();
+    line(scene, camera, at, size, far, Some(&c), Some(&mut found));
+    found.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // What is solid hides them. One of a few edges near the pointer is seen, or none is.
+    found.iter().take(64).find(|f| {
+        let p = match camera.pixel(f.2, size.0, size.1) { Some(p) => p, None => return false };
+        let ray = camera.ray(p.0, p.1, size.0, size.1);
+        let deep = f.2.minus(ray.from).dot(ray.dir);
+        match pick(scene, ray) { Some(h) => h.1 >= deep * 0.999 - 1.0e-4, None => true }
+    }).map(|f| f.0)
+}
+/// `all`: every edge that is near enough, how near, and where it is nearest.
+fn line(scene: &Scene, camera: &Camera, at: (f32, f32), size: (f32, f32), far: f32, only: Option<&HashSet<u64>>, mut all: Option<&mut Vec<(ObjectId, f32, Vec3)>>) -> Option<ObjectId> {
+    let (ray, side) = (camera.ray(at.0, at.1, size.0, size.1), camera.ray(at.0 + far, at.1, size.0, size.1));
+    let mut best: Option<(ObjectId, f32)> = None;
+    for id in scene.ids().iter() {
+        let o = match scene.get(*id) { Some(o) if o.visible && only.map(|c| c.contains(&id.number())) != Some(false) => o, _ => continue };
+        let (c, r) = scene.ball(*id);
+        let along = c.minus(ray.from).dot(ray.dir);
+        if along + r < 0.0 { continue; }
+        // How long `far` is behind it, where it is longest.
+        let more = ray.at(along + r).minus(side.at(along + r)).length() * 1.5;
+        if !(ray.at(along).minus(c).length() <= r * 1.001 + more) { continue; }
+        let (sight, m) = (Sight::new(camera, &o.matrix(), size), scene.shown(*id));
+        for f in 0..m.count() {
+            let c = m.face(f);
+            for i in 0..c.len() {
+                let (a, b) = (m.points[c[i] as usize], m.points[c[if i + 1 < c.len() { i + 1 } else { 0 }] as usize]);
+                let (p, q) = match sight.segment(a, b) { Some(s) => s, None => continue };
+                let (dx, dy, ex, ey) = (q.0 - p.0, q.1 - p.1, at.0 - p.0, at.1 - p.1);
+                let long = dx * dx + dy * dy;
+                let t = if long > 0.0 { ((dx * ex + dy * ey) / long).max(0.0).min(1.0) } else { 0.0 };
+                let d = ((ex - t * dx) * (ex - t * dx) + (ey - t * dy) * (ey - t * dy)).sqrt();
+                if d <= far { if let Some(all) = all.as_mut() {
+                    // Where the edge is nearest to the ray.
+                    let to = o.matrix();
+                    let (a, b) = (to.point(a), to.point(b));
+                    let (u, w) = (b.minus(a), a.minus(ray.from));
+                    let (uu, ud) = (u.dot(u), u.dot(ray.dir));
+                    let k = uu - ud * ud;
+                    let s = if k > uu * 1.0e-9 { ((ud * w.dot(ray.dir) - u.dot(w)) / k).max(0.0).min(1.0) } else { 0.0 };
+                    all.push((*id, d, a.plus(u.times(s))));
+                } }
+                if d <= far && match best { Some(b) => d < b.1, None => true } { best = Some((*id, d)); }
+            }
+        }
+    }
+    best.map(|b| b.0)
 }
 
 fn meets(o: &Object, m: &Mesh, ray: Ray) -> Option<f32> {
@@ -39,9 +98,21 @@ pub(crate) fn first_face(m: &Mesh, from: Vec3, dir: Vec3) -> Option<usize> { fir
 fn first(m: &Mesh, from: Vec3, dir: Vec3) -> Option<(f32, usize)> {
     let (mut best, mut which) = (f32::INFINITY, 0);
     let mut cut = Vec::new();
+    // On which sides of the ray each point is: a face with all of them on one side isn't hit.
+    let x = if dir.x.abs() <= dir.y.abs() && dir.x.abs() <= dir.z.abs() { Vec3::axis(0) } else if dir.y.abs() <= dir.z.abs() { Vec3::axis(1) } else { Vec3::axis(2) };
+    let u = dir.cross(x).unit();
+    let v = dir.cross(u).unit();
+    let side: Vec<u8> = m.points.iter().map(|p| {
+        let d = p.minus(from);
+        let (a, b, near) = (d.dot(u), d.dot(v), 1.0e-4 * (d.x.abs() + d.y.abs() + d.z.abs()));
+        (a > near) as u8 | ((a < -near) as u8) << 1 | ((b > near) as u8) << 2 | ((b < -near) as u8) << 3
+    }).collect();
     for f in 0..m.count() {
         let c = m.face(f);
         if c.len() < 3 { continue; }
+        let mut out = 15u8;
+        for p in c.iter() { out &= side[*p as usize]; }
+        if out != 0 { continue; }
         if c.len() == 3 { cut.clear(); cut.push([0, 1, 2]); } else { m.cut(f, &mut cut); }
         for t in cut.iter() {
             let a = m.points[c[t[0] as usize] as usize];
@@ -77,8 +148,8 @@ pub fn within(scene: &Scene, vp: &Mat4, low: (f32, f32), high: (f32, f32)) -> Ve
     let mut out = Vec::new();
     for id in scene.ids().iter() {
         let o = match scene.get(*id) { Some(o) if o.visible => o, _ => continue };
-        let (c, r) = scene.ball(o);
-        let mesh = scene.mesh(o);
+        let (c, r) = scene.ball(*id);
+        let mesh = scene.shown(*id);
         let (mut all, mut none) = (true, false);
         for s in sides.iter() {
             let p = through(s, vp);
@@ -87,7 +158,9 @@ pub fn within(scene: &Scene, vp: &Mat4, low: (f32, f32), high: (f32, f32)) -> Ve
             if d < -r * n { none = true; }
             if !(d > r * n) { all = false; }
         }
-        if none || mesh.count() == 0 { continue; }
+        if none { continue; }
+        if !o.is_mesh() { out.push(*id); continue; }
+        if mesh.count() == 0 { continue; }
         if all || touches(mesh, &vp.times(&o.matrix()), &sides) { out.push(*id); }
     }
     out

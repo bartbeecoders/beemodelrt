@@ -5,11 +5,12 @@ use crate::model::Model;
 use bee_exchange::{read_obj, read_stl, Found};
 use bee_scene::{Mat4, Mesh, MeshId, Names, Object, ObjectId, Vec3, LIMIT};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Form { Glb, Obj, Stl }
+pub enum Form { Glb, Obj, Stl, /** Only to read. */ Gltf, Blend }
 impl Form {
-    pub fn of(name: &str) -> Option<Form> { let n = name.to_lowercase(); if n.ends_with(".glb") { Some(Form::Glb) } else if n.ends_with(".obj") { Some(Form::Obj) } else if n.ends_with(".stl") { Some(Form::Stl) } else { None } }
+    pub fn of(name: &str) -> Option<Form> { let n = name.to_lowercase(); if n.ends_with(".glb") { Some(Form::Glb) } else if n.ends_with(".obj") { Some(Form::Obj) } else if n.ends_with(".stl") { Some(Form::Stl) } else if n.ends_with(".gltf") { Some(Form::Gltf) } else if n.ends_with(".blend") { Some(Form::Blend) } else { None } }
 }
 
 /// `y_up`: which axis is up in the file. A GLB's is always Y, and its unit a metre.
@@ -20,6 +21,8 @@ pub struct Exported {
     pub data: Vec<u8>,
     /// The colours for an OBJ, in a file beside it.
     pub colors: Option<Vec<u8>>,
+    /// And its pictures: what they are called there.
+    pub pictures: Vec<(String, Arc<bee_scene::Picture>)>,
     pub objects: usize,
     /// Meshes with holes, which a 3D printer can't make sense of. Only for STL.
     pub open: usize,
@@ -27,44 +30,56 @@ pub struct Exported {
     pub inside_out: usize,
     /// Faces that cross themselves, which can't be cut in triangles rightly.
     pub crossed: usize,
+    /// Things whose picture isn't in it, as that form of file has no place for it.
+    pub bare: usize,
+    /// What others are cut with isn't a thing of its own. Unless it was asked for.
+    pub cutters: usize,
 }
 
 fn to_y(v: Vec3) -> Vec3 { Vec3::new(v.x, v.z, -v.y) }
 fn from_y(v: Vec3) -> Vec3 { Vec3::new(v.x, -v.z, v.y) }
 /// Colours are kept as the screen shows them; other programs calculate with light.
-fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
-fn shown(c: f32) -> f32 { (if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }).max(0.0).min(1.0) }
+pub(crate) fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
+pub(crate) fn shown(c: f32) -> f32 { (if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }).max(0.0).min(1.0) }
 /// It turns the inside out.
 fn mirrors(m: &Mat4) -> bool { let c = |i: usize| Vec3::new(m.m[i], m.m[i + 1], m.m[i + 2]); c(0).cross(c(4)).dot(c(8)) < 0.0 }
 
 impl Snapshot {
     /// `name`: of the file, without its ending; an OBJ says there where its colours are.
     pub fn export(&self, form: Form, how: &How, name: &str) -> Result<Exported, String> {
+        // Modifiers may still have to be worked out.
+        self.finished().written(form, how, name)
+    }
+    fn written(&self, form: Form, how: &How, name: &str) -> Result<Exported, String> {
         let s = &self.scene;
-        let ids: Vec<ObjectId> = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.visible && s.mesh(o).count() > 0 && (!how.selected || s.is_selected(**i)), None => false }).map(|i| *i).collect();
+        let cut = if how.selected { std::collections::HashSet::new() } else { s.cutters() };
+        let mut cutters = 0;
+        let ids: Vec<ObjectId> = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.visible && s.shown(**i).count() > 0 && (!how.selected || s.is_selected(**i)), None => false }).filter(|i| { let c = cut.contains(&i.number()); if c { cutters += 1; } !c }).map(|i| *i).collect();
         if ids.is_empty() { return Err(if how.selected { "nothing with a shape is selected".to_string() } else { "there is nothing to export".to_string() }); }
         let (mut open, mut inside_out) = (0, 0);
         let mut crossed = 0;
         if form != Form::Obj {
-            let mut seen: HashMap<MeshId, usize> = HashMap::new();
+            let mut seen: HashMap<u64, usize> = HashMap::new();
             let mut cut = Vec::new();
-            for id in ids.iter() { if let Some(o) = s.get(*id) { crossed += *seen.entry(o.mesh()).or_insert_with(|| { let m = s.mesh(o); (0..m.count()).filter(|f| m.face(*f).len() > 4 && !m.cut(*f, &mut cut)).count() }); } }
+            for id in ids.iter() { if s.get(*id).is_some() { crossed += *seen.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); (0..m.count()).filter(|f| m.face(*f).len() > 4 && !m.cut(*f, &mut cut)).count() }); } }
         }
+        let mut pictures = Vec::new();
         let (data, colors) = match form {
             Form::Glb => (self.glb(&ids)?, None),
-            Form::Obj => { let (d, c) = self.obj(&ids, how, name); (d, Some(c)) }
+            Form::Obj => { let (d, c) = self.obj(&ids, how, name, &mut pictures); (d, Some(c)) }
             Form::Stl => {
-                let mut known: HashMap<MeshId, (bool, bool)> = HashMap::new();
-                for id in ids.iter() { if let Some(o) = s.get(*id) { let (closed, turned) = *known.entry(o.mesh()).or_insert_with(|| { let m = s.mesh(o); let c = m.is_closed(); (c, c && m.volume() < 0.0) }); if !closed { open += 1; } if turned { inside_out += 1; } } }
+                let mut known: HashMap<u64, (bool, bool)> = HashMap::new();
+                for id in ids.iter() { if s.get(*id).is_some() { let (closed, turned) = *known.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); let c = m.is_closed(); (c, c && m.volume() < 0.0) }); if !closed { open += 1; } if turned { inside_out += 1; } } }
                 (self.stl(&ids, how)?, None)
             }
+            Form::Gltf | Form::Blend => return Err("this kind of file can only be read".to_string()),
         };
-        Ok(Exported { data, colors, objects: ids.len(), open, inside_out, crossed })
+        Ok(Exported { data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, bare: ids.iter().filter(|i| match s.get(**i).and_then(|o| o.cover.as_ref()) { Some(c) => form != Form::Stl && kind(&c.picture.file).is_none(), None => false }).count() })
     }
     /// Where its points are in the file, and whether its faces run the other way there.
-    fn placed(&self, o: &Object, how: &How) -> (Vec<Vec3>, bool) {
+    fn placed(&self, id: ObjectId, o: &Object, how: &How) -> (Vec<Vec3>, bool) {
         let m = o.matrix();
-        let points = self.scene.mesh(o).points().iter().map(|p| { let v = m.point(*p).times(how.scale); if how.y_up { to_y(v) } else { v } }).collect();
+        let points = self.scene.shown(id).points().iter().map(|p| { let v = m.point(*p).times(how.scale); if how.y_up { to_y(v) } else { v } }).collect();
         (points, mirrors(&m))
     }
     fn stl(&self, ids: &[ObjectId], how: &How) -> Result<Vec<u8>, String> {
@@ -74,8 +89,8 @@ impl Snapshot {
         let (mut n, mut cut) = (0u64, Vec::new());
         for id in ids.iter() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
-            let (points, turned) = self.placed(o, how);
-            let mesh = self.scene.mesh(o);
+            let (points, turned) = self.placed(*id, o, how);
+            let mesh = self.scene.shown(*id);
             for f in 0..mesh.count() {
                 let c = mesh.face(f);
                 mesh.cut(f, &mut cut);
@@ -92,28 +107,51 @@ impl Snapshot {
         out[80..84].copy_from_slice(&(n as u32).to_le_bytes());
         Ok(out)
     }
-    fn obj(&self, ids: &[ObjectId], how: &How, name: &str) -> (Vec<u8>, Vec<u8>) {
+    fn obj(&self, ids: &[ObjectId], how: &How, name: &str, pictures: &mut Vec<(String, Arc<bee_scene::Picture>)>) -> (Vec<u8>, Vec<u8>) {
         let mut out = format!("# BeeModel\nmtllib {}.mtl\n", name);
         let mut paints = String::from("# BeeModel\n");
-        let mut known: HashMap<[u32; 3], usize> = HashMap::new();
-        let mut first = 1u64;
+        let mut known: HashMap<Vec<u32>, usize> = HashMap::new();
+        let (mut first, mut placed) = (1u64, 1u64);
         for id in ids.iter() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
-            let (points, turned) = self.placed(o, how);
+            let (points, turned) = self.placed(*id, o, how);
             out.push_str(&format!("o {}\n", one_line(&o.name)));
             for p in points.iter() { out.push_str(&format!("v {} {} {}\n", p.x + 0.0, p.y + 0.0, p.z + 0.0)); }
             let n = known.len() + 1;
             let [r, g, b] = o.color;
-            let m = *known.entry([r.to_bits(), g.to_bits(), b.to_bits()]).or_insert_with(|| { paints.push_str(&format!("newmtl Color {}\nKd {} {} {}\n", n, light(r), light(g), light(b))); n });
+            let cover = o.cover.as_ref().and_then(|c| kind(&c.picture.file).map(|k| (c, k)));
+            let mut key = painted(o);
+            let image = match &cover { None => String::new(), Some((c, kind)) => {
+                let k = c.picture.key();
+                key.extend_from_slice(&[k as u32, (k >> 32) as u32]);
+                let i = match pictures.iter().position(|p| p.1.key() == k) { Some(i) => i, None => {
+                    // Beside the file, with its name, so that it is plain what belongs to it.
+                    let base: String = c.picture.name.rsplit_once('.').map(|n| n.0).unwrap_or(&c.picture.name).chars().take(60).map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+                    let end = if *kind == "png" { "png" } else { "jpg" };
+                    let mut n = format!("{}_{}.{}", name, base, end);
+                    let mut i = 1;
+                    while pictures.iter().any(|p| p.0 == n) { i += 1; n = format!("{}_{}_{}.{}", name, base, i, end); }
+                    pictures.push((n, c.picture.clone()));
+                    pictures.len() - 1
+                } };
+                format!("map_Kd {}\n", pictures[i].0)
+            } };
+            let m = *known.entry(key).or_insert_with(|| { paints.push_str(&format!("newmtl Color {}\nKd {} {} {}\nPm {}\nPr {}\n{}{}", n, light(r), light(g), light(b), o.metallic, o.roughness, more_obj(&o.paint), image)); n });
             out.push_str(&format!("usemtl Color {}\ns {}\n", m, if o.smooth { "1" } else { "off" }));
-            let mesh = self.scene.mesh(o);
+            let mesh = self.scene.shown(*id);
+            // As its picture lies; or its own map, for a picture that it may get later.
+            let laid: Vec<[f32; 2]>;
+            let map = match &cover { Some((c, _)) => { laid = lying(mesh, o, c); Some(laid.as_slice()) } None => mesh.map() };
+            if let Some(u) = map { for u in u.iter() { out.push_str(&format!("vt {} {}\n", u[0] + 0.0, u[1] + 0.0)); } }
             for f in 0..mesh.count() {
                 out.push('f');
                 let c = mesh.face(f);
-                for i in 0..c.len() { let v = if turned { c[c.len() - 1 - i] } else { c[i] }; out.push(' '); out.push_str(&(first + v as u64).to_string()); }
+                let from = placed + mesh.faces().starts[f] as u64;
+                for i in 0..c.len() { let k = if turned { c.len() - 1 - i } else { i }; out.push(' '); out.push_str(&(first + c[k] as u64).to_string()); if map.is_some() { out.push('/'); out.push_str(&(from + k as u64).to_string()); } }
                 out.push('\n');
             }
             first += points.len() as u64;
+            if map.is_some() { placed += mesh.corners() as u64; }
         }
         (out.into_bytes(), paints.into_bytes())
     }
@@ -121,23 +159,40 @@ impl Snapshot {
         let mut g = Glb { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
         let (mut meshes, mut nodes, mut paints) = (Vec::new(), Vec::new(), Vec::new());
         // Objects that share a mesh share it in the file, also if their colours differ.
-        let mut shapes: HashMap<(MeshId, bool), (usize, usize, usize)> = HashMap::new();
-        let mut colors: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut shapes: HashMap<(u64, u64, bool), (usize, usize, usize)> = HashMap::new();
+        let mut used: Vec<&'static str> = Vec::new();
+        let mut colors: HashMap<(Vec<u32>, String), usize> = HashMap::new();
         let (mut top, mut order, mut parts): (Vec<usize>, Vec<String>, HashMap<String, Vec<usize>>) = (Vec::new(), Vec::new(), HashMap::new());
-        let mut made: HashMap<(MeshId, bool, usize), usize> = HashMap::new();
+        // Those with a picture on them have their places in it too, which hang on how large they are.
+        let mut covered: HashMap<(u64, u64, bool, Vec<u32>), (usize, usize, usize, usize)> = HashMap::new();
+        let mut pictures: Vec<(u64, usize, &'static str, String)> = Vec::new();
+        let mut made: HashMap<(usize, usize), usize> = HashMap::new();
         for id in ids.iter() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
             let [r, gr, b] = o.color;
+            let cover = o.cover.as_ref().and_then(|c| kind(&c.picture.file).map(|k| (c, k)));
+            let mut holes = false;
+            let picture = match &cover { Some((c, kind)) => {
+                let i = match pictures.iter().position(|p| p.0 == c.picture.key()) { Some(i) => i, None => { pictures.push((c.picture.key(), g.file(&c.picture.file), *kind, c.picture.name.clone())); pictures.len() - 1 } };
+                { holes = c.picture.has_holes(); format!("\"baseColorTexture\":{{\"index\":{}}},", i) }
+            } None => String::new() };
             let next = colors.len();
-            let paint = *colors.entry([r.to_bits(), gr.to_bits(), b.to_bits()]).or_insert_with(|| {
-                paints.push(format!("{{\"name\":\"Color {}\",\"doubleSided\":true,\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},1],\"metallicFactor\":0,\"roughnessFactor\":0.5}}}}", next + 1, light(r), light(gr), light(b)));
+            let paint = *colors.entry((painted(o), format!("{}{}", picture, o.material))).or_insert_with(|| {
+                paints.push(format!("{{\"name\":{},\"doubleSided\":true,\"pbrMetallicRoughness\":{{{}\"baseColorFactor\":[{},{},{},{}],\"metallicFactor\":{},\"roughnessFactor\":{}}}{}}}", if o.material.is_empty() { format!("\"Color {}\"", next + 1) } else { quoted(&o.material) }, picture, light(r), light(gr), light(b), o.paint.alpha, o.metallic, o.roughness, more_glb(&o.paint, holes, &mut used)));
                 next
             });
-            let shape = *shapes.entry((o.mesh(), o.smooth)).or_insert_with(|| g.shape(self.scene.mesh(o), o.smooth));
+            let (shape, places) = match &cover {
+                Some((c, _)) => {
+                    let how: Vec<u32> = [o.scale.x, o.scale.y, o.scale.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits()).collect();
+                    let s = *covered.entry((o.mesh().number(), self.scene.shown(*id).stamp(), o.smooth, how)).or_insert_with(|| g.covered(self.scene.shown(*id), o, c));
+                    ((s.0, s.1, s.2), format!(",\"TEXCOORD_0\":{}", s.3))
+                }
+                None => (*shapes.entry((o.mesh().number(), self.scene.shown(*id).stamp(), o.smooth)).or_insert_with(|| g.shape(self.scene.shown(*id), o.smooth)), String::new()),
+            };
             if !o.group.is_empty() { parts.entry(o.group.clone()).or_insert_with(|| { order.push(o.group.clone()); Vec::new() }).push(nodes.len()); } else { top.push(nodes.len()); }
             let next = meshes.len();
-            let mesh = *made.entry((o.mesh(), o.smooth, paint)).or_insert_with(|| {
-                meshes.push(format!("{{\"name\":{},\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":{}}}]}}", quoted(&o.name), shape.0, shape.1, shape.2, paint));
+            let mesh = *made.entry((shape.0, paint)).or_insert_with(|| {
+                meshes.push(format!("{{\"name\":{},\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}{}}},\"indices\":{},\"material\":{}}}]}}", quoted(&o.name), shape.0, shape.1, places, shape.2, paint));
                 next
             });
             let (at, q) = (to_y(o.at), quaternion(o.turn));
@@ -146,8 +201,11 @@ impl Snapshot {
         // A group is a node with its parts under it.
         for g in order.iter() { if let Some(p) = parts.get(g) { top.push(nodes.len()); nodes.push(format!("{{\"name\":{},\"children\":[{}]}}", quoted(g), p.iter().map(|i| i.to_string()).collect::<Vec<String>>().join(","))); } }
         let all: Vec<String> = top.iter().map(|i| i.to_string()).collect();
-        let mut json = format!("{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"BeeModel\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]}}",
-            all.join(","), nodes.join(","), meshes.join(","), paints.join(","), g.accessors.join(","), g.views.join(","), g.bin.len()).into_bytes();
+        let images = if pictures.is_empty() { String::new() } else {
+            format!("\"images\":[{}],\"textures\":[{}],", pictures.iter().map(|(_, v, kind, name)| format!("{{\"name\":{},\"bufferView\":{},\"mimeType\":\"image/{}\"}}", quoted(name), v, kind)).collect::<Vec<String>>().join(","), (0..pictures.len()).map(|i| format!("{{\"source\":{}}}", i)).collect::<Vec<String>>().join(","))
+        };
+        let mut json = format!("{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"BeeModel\"}},{}{}\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]}}",
+            if used.is_empty() { String::new() } else { format!("\"extensionsUsed\":[{}],", used.iter().map(|u| format!("\"{}\"", u)).collect::<Vec<String>>().join(",")) }, images, all.join(","), nodes.join(","), meshes.join(","), paints.join(","), g.accessors.join(","), g.views.join(","), g.bin.len()).into_bytes();
         while json.len() % 4 != 0 { json.push(b' '); }
         let size = 12 + 8 + json.len() as u64 + 8 + g.bin.len() as u64;
         if size > u32::MAX as u64 { return Err("a GLB file can't be larger than 4 GB: export a part of the scene".to_string()); }
@@ -158,6 +216,55 @@ impl Snapshot {
         out.extend_from_slice(&g.bin);
         Ok(out)
     }
+}
+
+/// Where each corner is in the picture on it.
+pub(crate) fn lying(m: &Mesh, o: &Object, c: &bee_scene::Cover) -> Vec<[f32; 2]> {
+    let c = &c.on(m);
+    if let (bee_scene::Wrap::Map, Some(u)) = (c.wrap, m.map()) { return u.to_vec(); }
+    let k = c.steps();
+    let s = Vec3::new(o.scale.x.abs(), o.scale.y.abs(), o.scale.z.abs());
+    let mut places: Vec<[f32; 2]> = Vec::with_capacity(m.corners());
+    for f in 0..m.count() {
+        let n = m.normal(f);
+        let side = Vec3::new(n.x / s.x.max(1.0e-9), n.y / s.y.max(1.0e-9), n.z / s.z.max(1.0e-9));
+        let first = places.len();
+        for i in m.face(f).iter() {
+            let p = m.points()[*i as usize];
+            let (mut u, v) = c.place(Vec3::new(p.x * s.x, p.y * s.y, p.z * s.z), side, &k);
+            // A face over the seam of a map of the world goes on beyond it.
+            if c.wrap == bee_scene::Wrap::Ball { if let Some([a, _]) = places.get(first) { u -= ((u - a) / k[2]).round() * k[2]; } }
+            places.push([u, v]);
+        }
+    }
+    places
+}
+/// What a file of a picture is called; a GLB can only hold these.
+fn kind(d: &[u8]) -> Option<&'static str> { if d.starts_with(&[0x89, b'P', b'N', b'G']) { Some("png") } else if d.starts_with(&[0xff, 0xd8]) { Some("jpeg") } else { None } }
+/// All that tells two materials apart.
+fn painted(o: &Object) -> Vec<u32> { o.color.iter().chain([o.metallic, o.roughness].iter()).chain(o.paint.glow.iter()).chain(o.paint.values().iter()).map(|v| v.to_bits()).collect() }
+/// What the common part of a file of materials for OBJ has for it.
+fn more_obj(p: &bee_scene::Paint) -> String {
+    let mut out = String::new();
+    if p.strength > 0.0 { let [r, g, b] = p.glow; out.push_str(&format!("Ke {} {} {}\n", light(r) * p.strength, light(g) * p.strength, light(b) * p.strength)); }
+    if p.ior != 1.5 || p.glass > 0.0 { out.push_str(&format!("Ni {}\n", p.ior)); }
+    // Glass has no place of its own there.
+    let d = p.alpha * (1.0 - p.glass * 0.8);
+    if d < 1.0 { out.push_str(&format!("d {}\n", d)); }
+    if p.coat > 0.0 { out.push_str(&format!("Pc {}\nPcr {}\n", p.coat, p.coat_roughness)); }
+    out
+}
+fn more_glb(p: &bee_scene::Paint, holes: bool, used: &mut Vec<&'static str>) -> String {
+    let mut out = String::new();
+    let mut ext: Vec<String> = Vec::new();
+    let mut say = |name: &'static str, what: String| { if !used.contains(&name) { used.push(name); } ext.push(format!("\"{}\":{{{}}}", name, what)); };
+    if p.alpha < 1.0 || holes { out.push_str(",\"alphaMode\":\"BLEND\""); }
+    if p.strength > 0.0 { let [r, g, b] = p.glow; let k = p.strength.min(1.0); out.push_str(&format!(",\"emissiveFactor\":[{},{},{}]", light(r) * k, light(g) * k, light(b) * k)); if p.strength > 1.0 { say("KHR_materials_emissive_strength", format!("\"emissiveStrength\":{}", p.strength)); } }
+    if p.glass > 0.0 { say("KHR_materials_transmission", format!("\"transmissionFactor\":{}", p.glass)); say("KHR_materials_volume", "\"thicknessFactor\":1".to_string()); }
+    if p.ior != 1.5 { say("KHR_materials_ior", format!("\"ior\":{}", p.ior)); }
+    if p.coat > 0.0 { say("KHR_materials_clearcoat", format!("\"clearcoatFactor\":{},\"clearcoatRoughnessFactor\":{}", p.coat, p.coat_roughness)); }
+    if !ext.is_empty() { out.push_str(&format!(",\"extensions\":{{{}}}", ext.join(","))); }
+    out
 }
 
 /// The part of a GLB that isn't text, and what tells where everything is in it.
@@ -176,6 +283,40 @@ impl Glb {
         let more = if bounds { let e = |v: f32| v as f64; format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", e(low.x), e(low.y), e(low.z), e(high.x), e(high.y), e(high.z)) } else { String::new() };
         self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"{}}}", v, all.len(), more));
         self.accessors.len() - 1
+    }
+    /// Another file, as it is.
+    fn file(&mut self, d: &[u8]) -> usize {
+        self.views.push(format!("{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", self.bin.len(), d.len()));
+        self.bin.extend_from_slice(d);
+        while self.bin.len() % 4 != 0 { self.bin.push(0); }
+        self.views.len() - 1
+    }
+    /// As `shape`, with each corner on its own, and where it is in the picture.
+    fn covered(&mut self, m: &Mesh, o: &Object, c: &bee_scene::Cover) -> (usize, usize, usize, usize) {
+        let mut sums = vec![Vec3::zero(); if o.smooth { m.points().len() } else { 0 }];
+        if o.smooth { for f in 0..m.count() { let n = m.normal(f); for c in m.face(f).iter() { sums[*c as usize] = sums[*c as usize].plus(n); } } }
+        let places = lying(m, o, c);
+        let (mut points, mut normals): (Vec<Vec3>, Vec<Vec3>) = (Vec::new(), Vec::new());
+        for f in 0..m.count() {
+            let n = m.normal(f);
+            for i in m.face(f).iter() {
+                points.push(to_y(m.points()[*i as usize]));
+                let n = if o.smooth { sums[*i as usize].unit() } else { n };
+                normals.push(if n.length() < 0.5 { Vec3::new(0.0, 1.0, 0.0) } else { to_y(n) });
+            }
+        }
+        let (p, n) = (self.vectors(&points, true), self.vectors(&normals, false));
+        let from = self.bin.len();
+        for [u, v] in places.iter() { for x in [*u, 1.0 - *v].iter() { self.bin.extend_from_slice(&x.to_le_bytes()); } }
+        let v = self.view(from, 34962);
+        self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC2\"}}", v, places.len()));
+        let t = self.accessors.len() - 1;
+        let from = self.bin.len();
+        let (_, triangles) = m.triangles(false);
+        for i in triangles.iter() { self.bin.extend_from_slice(&i.to_le_bytes()); }
+        let v = self.view(from, 34963);
+        self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}", v, triangles.len()));
+        (p, n, self.accessors.len() - 1, t)
     }
     /// Its places, normals and triangles.
     fn shape(&mut self, m: &Mesh, smooth: bool) -> (usize, usize, usize) {
@@ -203,7 +344,7 @@ fn quaternion(turn: Vec3) -> [f64; 4] {
     let ((sx, cx), (sy, cy), (sz, cz)) = (half(turn.x), half(turn.y), half(turn.z));
     [sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz]
 }
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() { match c { '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), c if c < ' ' => out.push(' '), c => out.push(c) } }
     out.push('"');
@@ -213,20 +354,50 @@ fn quoted(s: &str) -> String {
 fn one_line(s: &str) -> String { let t: String = s.chars().map(|c| if c < ' ' { ' ' } else { c }).collect(); t.trim_end_matches('\\').to_string() }
 
 /// Objects from another program's file, ready to be added.
-struct Comes { name: String, at: Vec3, smooth: bool, color: Option<[f32; 3]>, mesh: Mesh }
-pub struct Incoming { parts: Vec<Comes>, pub lost: Vec<&'static str> }
+struct Comes { name: String, at: Vec3, smooth: bool, paint: Option<bee_exchange::Paint>, mesh: Mesh, picture: Option<Arc<bee_scene::Picture>> }
+pub struct Incoming { parts: Vec<Comes>, pub lost: Vec<&'static str>, /** Or a whole scene, and how large. */ world: Option<(crate::Guest, f32)> }
 impl Incoming {
     /// `called`: for objects without a name. `beside`: gives the file of that name in the same folder.
     pub fn read<F: Fn(&str) -> Option<Vec<u8>>>(form: Form, data: &[u8], how: &How, called: &str, beside: F) -> Result<Incoming, String> {
-        let found = match form { Form::Obj => read_obj(data, called), Form::Stl => read_stl(data, called), Form::Glb => Err("GLB files can't be read yet") };
+        if form == Form::Blend || form == Form::Glb || form == Form::Gltf {
+            let w = if form == Form::Blend { 
+                // Those have things from others again.
+                let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut asked: Vec<String> = bee_exchange::blend_needs(data, "");
+                let mut at = 0;
+                while at < asked.len() && at < 200 {
+                    let n = asked[at].clone();
+                    at += 1;
+                    if let Some(d) = beside(&n) { for m in bee_exchange::blend_needs(&d, &n) { if !m.is_empty() && !asked.contains(&m) { asked.push(m); } } files.push((n, d)); }
+                }
+                bee_exchange::read_blend(data, &files)
+            } else {
+                let files: Vec<(String, Vec<u8>)> = bee_exchange::gltf_needs(data).into_iter().filter_map(|n| beside(&n).map(|d| (n, d))).collect();
+                bee_exchange::read_gltf(data, called, &files)
+            };
+            return Ok(Incoming { parts: Vec::new(), lost: Vec::new(), world: Some((crate::Guest::new(w.map_err(|e| e.to_string())?, beside), how.scale)) });
+        }
+        let found = match form { Form::Obj => read_obj(data, called), Form::Stl => read_stl(data, called), _ => Err("it is of another kind") };
         let Found { parts, libraries, mut lost } = match found { Ok(f) => f, Err(e) => return Err(e.to_string()) };
-        let mut colors: HashMap<String, [f32; 3]> = HashMap::new();
+        let mut colors: HashMap<String, bee_exchange::Paint> = HashMap::new();
         // Several may be on one line, and some programs leave the line out if it has the file's own name.
         let mut files = Vec::new();
+        let mut images: Vec<(String, String)> = Vec::new();
         for l in libraries.iter() { match beside(l) { Some(d) => files.push(d), None => for w in l.split_whitespace() { if let Some(d) = beside(w) { files.push(d); } } } }
         if files.is_empty() && form == Form::Obj { if let Some(d) = beside(&format!("{}.mtl", called)) { files.push(d); } }
-        for d in files.iter() { let (all, pictures) = bee_exchange::colors(d); if pictures && !lost.contains(&"textures") { lost.push("textures"); } for (n, c) in all.into_iter() { colors.insert(n, c); } }
+        for d in files.iter() { let (all, pictures) = bee_exchange::colors(d); for (n, p) in pictures.into_iter() { images.push((n, p)); } for (n, c) in all.into_iter() { colors.insert(n, c); } }
         if parts.iter().any(|p| !p.material.is_empty() && !colors.contains_key(&p.material)) { lost.push(if files.is_empty() { "colours (their file isn't there)" } else { "colours that their file doesn't have" }); }
+        let mut ready: HashMap<String, Option<Arc<bee_scene::Picture>>> = HashMap::new();
+        let mut covers: HashMap<String, Arc<bee_scene::Picture>> = HashMap::new();
+        for (n, path) in images.into_iter() {
+            if !parts.iter().any(|p| p.material == n) { continue; }
+            let p = ready.entry(path.clone()).or_insert_with(|| {
+                let short = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("").to_string();
+                let d = match beside(&path) { Some(d) => Some(d), None => beside(&short) };
+                d.and_then(|d| crate::read_picture(&short, d).ok()).filter(|p| !p.light)
+            });
+            match p { Some(p) => { covers.insert(n, p.clone()); } None => if !lost.contains(&"pictures that aren't beside it") { lost.push("pictures that aren't beside it"); } }
+        }
         let mut out = Vec::new();
         for p in parts.into_iter() {
             let mut points: Vec<Vec3> = p.points.iter().map(|v| { let v = Vec3::new(v[0], v[1], v[2]).times(how.scale); if how.y_up { from_y(v) } else { v } }).collect();
@@ -236,11 +407,12 @@ impl Incoming {
             for v in points.iter() { low = Vec3::new(low.x.min(v.x), low.y.min(v.y), low.z.min(v.z)); high = Vec3::new(high.x.max(v.x), high.y.max(v.y), high.z.max(v.z)); }
             let middle = low.plus(high).times(0.5);
             for v in points.iter_mut() { *v = v.minus(middle); }
-            let mesh = match Mesh::from_parts(points, p.starts, p.corners) { Some(m) => m, None => return Err("it is damaged".to_string()) };
-            let color = match colors.get(&p.material) { Some(c) => Some([shown(c[0]), shown(c[1]), shown(c[2])]), None => None };
-            out.push(Comes { name: if p.name.is_empty() { called.to_string() } else { p.name }, at: middle, smooth: p.smooth, color, mesh });
+            let mesh = match Mesh::from_parts(points, p.starts, p.corners) { Some(m) => if p.uv.is_empty() { m } else { m.with_map(Some(p.uv)) }, None => return Err("it is damaged".to_string()) };
+            let paint = match colors.get(&p.material) { Some(c) => { let mut c = *c; c.color = [shown(c.color[0]), shown(c.color[1]), shown(c.color[2])]; Some(c) } None => None };
+            let picture = covers.get(&p.material).cloned();
+            out.push(Comes { picture, name: if p.name.is_empty() { called.to_string() } else { p.name }, at: middle, smooth: p.smooth, paint, mesh });
         }
-        Ok(Incoming { parts: out, lost })
+        Ok(Incoming { parts: out, lost, world: None })
     }
 }
 impl Model {
@@ -251,7 +423,7 @@ impl Model {
         for id in s.ids().iter() {
             let o = match s.get(*id) { Some(o) if o.visible && (!selected || s.is_selected(*id)) => o, _ => continue };
             let m = o.matrix();
-            for p in s.mesh(o).points().iter() {
+            for p in s.shown(*id).points().iter() {
                 let v = m.point(*p);
                 box_ = Some(match box_ { None => (v, v), Some((a, b)) => (Vec3::new(a.x.min(v.x), a.y.min(v.y), a.z.min(v.z)), Vec3::new(b.x.max(v.x), b.y.max(v.y), b.z.max(v.z))) });
             }
@@ -259,21 +431,32 @@ impl Model {
         box_.map(|(a, b)| b.minus(a))
     }
     /// Adds them, selected, as one step to undo.
-    pub fn bring(&mut self, from: Incoming, what: &str) -> Result<String, String> {
+    pub fn bring(&mut self, from: Incoming, split: bool, what: &str) -> Result<(String, Vec<String>), String> {
+        if let Some((g, scale)) = from.world { return self.welcome(g, scale, split, what); }
+        let lost: Vec<String> = from.lost.iter().map(|l| l.to_string()).collect();
+        let parts = from.parts;
         self.edit(&format!("Import {}", what), |d, _| {
             let mut names = Names::of(&d.scene);
             let mut new = Vec::new();
-            for c in from.parts.into_iter() {
+            let mut have: Vec<Arc<bee_scene::Picture>> = Vec::new();
+            for c in parts.into_iter() {
                 let mut o = Object::new(&names.take(&c.name), d.scene.add_mesh(c.mesh));
                 o.at = c.at;
                 o.smooth = c.smooth;
-                if let Some(c) = c.color { o.color = c; }
+                if let Some(p) = c.picture { let p = match have.iter().find(|h| h.key() == p.key()) { Some(h) => h.clone(), None => { have.push(p.clone()); p } }; let mut k = bee_scene::Cover::new(p); if d.scene.shared(o.mesh()).map(|m| m.map().is_some()) == Some(true) { k.wrap = bee_scene::Wrap::Map; } o.cover = Some(k); }
+                if let Some(p) = c.paint { o.color = p.color; if let Some(v) = p.metallic { o.metallic = v; } if let Some(v) = p.roughness { o.roughness = v; }
+                    let [r, g, b] = p.glow;
+                    let k = r.max(g).max(b);
+                    if k > 0.0 { o.paint.strength = k.min(1.0e6); o.paint.glow = [shown(r / k), shown(g / k), shown(b / k)]; }
+                    o.paint.alpha = p.alpha;
+                    if let Some(v) = p.ior { if v >= 1.0 && v <= 4.0 { o.paint.ior = v; } }
+                }
                 new.push(d.scene.add(o));
             }
             d.scene.set_editing(None);
             d.scene.select_only(&new);
             d.scene.set_active(new.last().map(|i| *i));
             Ok(format!("Imported {} object{} from {}", new.len(), if new.len() == 1 { "" } else { "s" }, what))
-        })
+        }).map(|s| (s, lost))
     }
 }

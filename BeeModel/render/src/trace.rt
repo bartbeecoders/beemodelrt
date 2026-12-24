@@ -1,0 +1,150 @@
+//! The way of light, followed back from the eye: at each surface one light is asked straight away, and one way is taken
+//! further. Where both could have found the same light, each counts for its part.
+use crate::dice::Dice;
+use crate::lamps::frame;
+use crate::matter::{bright, Matter, Skin};
+use crate::stage::{Room, Stage};
+use bee_scene::Vec3;
+
+/// Light that comes by way of other surfaces is no brighter than this in one ray, as in Blender: single dots would be left.
+const MOST: f32 = 10.0;
+/// With more lights than this, one is chosen without looking at where the surface is.
+const MANY: usize = 64;
+
+fn mul(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z) }
+fn part(a: f32, b: f32) -> f32 { let (a, b) = (a * a, b * b); if a + b > 0.0 { a / (a + b) } else { 0.0 } }
+
+/// How likely each light is asked, from a place.
+struct Odds { each: [f32; MANY], sum: f32, all: usize }
+impl Odds {
+    fn at(s: &Stage, p: Vec3) -> Odds {
+        let mut o = Odds { each: [0.0; MANY], sum: 0.0, all: s.lamps.len() };
+        if o.all <= MANY {
+            for (i, l) in s.lamps.iter().enumerate() { o.each[i] = l.guess(p); o.sum += o.each[i]; }
+            // None is left out: a guess can be wrong.
+            let least = o.sum * 0.02 / o.all.max(1) as f32;
+            o.sum = 0.0;
+            for i in 0..o.all { o.each[i] = o.each[i].max(least); o.sum += o.each[i]; }
+        }
+        o
+    }
+    fn of(&self, i: usize) -> f32 { if self.all > MANY { 1.0 / self.all as f32 } else if self.sum > 0.0 { self.each[i] / self.sum } else { 0.0 } }
+    fn pick(&self, u: f32) -> usize {
+        if self.all > MANY { return ((u * self.all as f32) as usize).min(self.all - 1); }
+        let mut k = u * self.sum;
+        for i in 0..self.all { k -= self.each[i]; if k < 0.0 { return i; } }
+        self.all - 1
+    }
+}
+
+/// How far from the middle of a pixel a ray goes, so that edges are neither jagged nor blurred: Blender's filter, 1.5 wide.
+pub struct Soft { pub turn: Vec<f32> }
+impl Soft {
+    pub fn new() -> Soft {
+        let n = 256;
+        let f = |x: f32| { let k = (x / 1.5 + 0.5) * 6.2831853; 0.35875 - 0.48829 * k.cos() + 0.14128 * (2.0 * k).cos() - 0.01168 * (3.0 * k).cos() };
+        let mut sum = vec![0.0f32];
+        for i in 0..1024 { let x = (i as f32 + 0.5) / 1024.0 * 1.5 - 0.75; let s = sum[i]; sum.push(s + f(x)); }
+        let all = sum[1024];
+        let mut turn = Vec::with_capacity(n + 1);
+        let mut k = 0;
+        for i in 0..n + 1 { let want = i as f32 / n as f32 * all; while k < 1023 && sum[k + 1] < want { k += 1; } let d = sum[k + 1] - sum[k]; turn.push((k as f32 + if d > 0.0 { ((want - sum[k]) / d).max(0.0).min(1.0) } else { 0.0 }) / 1024.0 * 1.5 - 0.75); }
+        Soft { turn }
+    }
+    fn at(&self, u: f32) -> f32 { let k = u * (self.turn.len() - 1) as f32; let i = (k as usize).min(self.turn.len() - 2); self.turn[i] + (self.turn[i + 1] - self.turn[i]) * (k - i as f32) }
+}
+
+/// What is there, for telling grain from pattern: the colour and direction of the first thing that isn't just a mirror or glass.
+pub struct Hint { pub base: Vec3, pub looks: Vec3 }
+/// What one ray through a pixel sees. `x`, `y`: the pixel, of a picture of this size.
+pub fn ray(s: &Stage, soft: &Soft, x: u32, y: u32, size: (u32, u32), bounces: u32, dice: &mut Dice, room: &mut Room) -> (Vec3, Hint) {
+    let (a, b) = dice.two();
+    let u = (x as f32 + 0.5 + soft.at(a)) / size.0 as f32 * 2.0 - 1.0;
+    let v = 1.0 - (y as f32 + 0.5 + soft.at(b)) / size.1 as f32 * 2.0;
+    let l = &s.look;
+    let on = l.right.times(u * l.half.0).plus(l.up.times(v * l.half.1));
+    let (mut from, mut dir) = if l.flat { (l.eye.plus(on), l.back.times(-1.0)) } else { (l.eye, on.minus(l.back)) };
+    if l.lens > 0.0 && !l.flat {
+        let (a, b) = dice.two();
+        let (r, (q, p)) = (a.sqrt() * l.lens, (b * 6.2831853).sin_cos());
+        let move_ = l.right.times(r * p).plus(l.up.times(r * q));
+        let to = dir.times(l.focus);
+        from = from.plus(move_);
+        dir = to.minus(move_);
+    }
+    let mut dir = dir.unit();
+    let mut sum = Vec3::zero();
+    let mut left = Vec3::new(1.0, 1.0, 1.0);
+    // How often the last surface went this way; the more spread that was, the less sharp is what follows.
+    let mut often = 0.0f32;
+    let mut least = f32::INFINITY;
+    let mut last: Option<Odds> = None;
+    let (mut hint, mut open) = (Hint { base: Vec3::new(1.0, 1.0, 1.0), looks: Vec3::zero() }, true);
+    for bounce in 0..bounces + 2 {
+        let add = |sum: &mut Vec3, l: Vec3, deep: bool| { let most = l.x.max(l.y).max(l.z); if most.is_finite() { *sum = sum.plus(if deep && most > MOST { l.times(MOST / most) } else { l }); } };
+        let spot = s.look(from, dir, if bounce == 0 { crate::stage::CAMERA } else { crate::stage::ONWARD }, dice, room);
+        let far = match &spot { Some(h) => h.far, None => f32::INFINITY };
+        // The camera doesn't see the lights themselves, as in Blender.
+        if let Some(o) = &last { for (i, l) in s.lamps.iter().enumerate() { if let Some((_, c, p)) = l.hit(from, dir, far) { add(&mut sum, mul(left, c).times(part(often, p * o.of(i))), bounce > 1); } } }
+        let h = match spot { Some(h) => h, None => {
+            // The lights have counted the picture all around already, but not for the camera's own rays.
+            let sky = match &s.around { Some(a) => if last.is_none() || open { a.light(dir) } else { Vec3::zero() }, None => s.sky };
+            if open { hint.base = mul(hint.base, Vec3::new(sky.x.min(1.0), sky.y.min(1.0), sky.z.min(1.0))); }
+            if s.around.is_none() || last.is_none() { add(&mut sum, mul(left, sky), bounce > 1); }
+            break;
+        } };
+        let covered;
+        let m = match h.tint { Some(t) => { let m = &s.matters[h.matter as usize]; covered = Matter { base: mul(m.base, t), metallic: m.metallic, roughness: m.roughness, ior: m.ior, glass: m.glass, coat: m.coat, coat_roughness: m.coat_roughness, alpha: m.alpha, glow: m.glow }; &covered } None => &s.matters[h.matter as usize] };
+        if open {
+            hint.base = mul(hint.base, if m.glow.x + m.glow.y + m.glow.z > 0.0 { Vec3::new(1.0, 1.0, 1.0) } else { m.base });
+            hint.looks = h.looks;
+            open = bounce < 4 && m.roughness < 0.2 && m.metallic.max(m.glass) > 0.5;
+        }
+        // What glows is seen, though.
+        if m.glow.x + m.glow.y + m.glow.z > 0.0 {
+            let k = match (&last, s.lamps.get(h.lamp as usize)) { (Some(o), Some(l)) => part(often, l.often(h.far, h.flat.dot(dir)) * o.of(h.lamp as usize)), _ => 1.0 };
+            add(&mut sum, mul(left, m.glow).times(k), bounce > 1);
+        }
+        if bounce > bounces { break; }
+        let (x, y) = frame(h.looks);
+        let to_own = |v: Vec3| Vec3::new(v.dot(x), v.dot(y), v.dot(h.looks));
+        // As Blender's "Filter glossy" of 1.
+        let blur = if least < 1.0 { (1.0 - least).sqrt() * 0.5 } else { 0.0 };
+        let skin = Skin::new(m, to_own(dir.times(-1.0)), blur, h.out, &s.tables);
+        let (start, behind) = (h.at.plus(h.flat.times(h.slack * 4.0)), h.at.minus(h.flat.times(h.slack * 4.0)));
+        let odds = Odds::at(s, h.at);
+        let (light, (pick, more)) = (dice.two(), dice.two());
+        if odds.all > 0 && (odds.sum > 0.0 || odds.all > MANY) {
+            let i = odds.pick(pick);
+            let chance = odds.of(i);
+            if let Some(w) = s.lamps[i].sample(start, light) {
+                let to = to_own(w.dir);
+                let above = w.dir.dot(h.flat) > 0.0;
+                // Both the triangle and what it is a part of have to agree on which side that is.
+                if above == (to.z > 0.0) && (above || skin.is_clear()) && chance > 0.0 {
+                    let (f, p) = skin.eval(to);
+                    let k = if w.often > 0.0 { part(w.often * chance, p) / (w.often * chance) } else { 1.0 / chance };
+                    let c = mul(mul(left, f), w.light).times(k);
+                    if c.x + c.y + c.z > 0.0 {
+                        let (from, less) = if above { (h.round.plus(h.flat.times(h.slack * 4.0)), h.round.minus(h.at).length()) } else { (behind, 0.0) };
+                        let mut k = s.passes(from, w.dir, w.far * 0.9999 - h.slack * 8.0 - less, room);
+                        if k > 0.0 && s.lamps[i].holes { k -= s.passes(from, w.dir, w.far * 1.0001 + h.slack * 8.0 + less, room); }
+                        if k > 0.0 { add(&mut sum, c.times(k), bounce > 0); } }
+                }
+            }
+        }
+        let (way, w, p) = match skin.sample(dice.two(), more) { Some(n) => n, None => break };
+        let to = x.times(way.x).plus(y.times(way.y)).plus(h.looks.times(way.z)).unit();
+        let above = to.dot(h.flat) > 0.0;
+        if above != (way.z > 0.0) { break; }
+        left = mul(left, w);
+        // What hardly matters any more is dropped now and then, and what is left counts for it.
+        if bounce >= 3 { let k = bright(left).max(0.05).min(0.95); if dice.one() >= k { break; } left = left.times(1.0 / k); }
+        from = if above { start } else { behind };
+        dir = to;
+        often = p;
+        least = least.min(p);
+        last = Some(odds);
+    }
+    (sum, hint)
+}

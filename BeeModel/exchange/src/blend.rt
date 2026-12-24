@@ -1,0 +1,617 @@
+//! Blender's own files: what is in them, for BeeModel. Known: 4.1 to 5.3.
+use crate::dna::{At, Blend};
+use crate::nodes::{first, hot, input, Nodes};
+use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
+use crate::zstd::{unzstd, MARK};
+
+/// More than any file has that BeeModel could show.
+const MOST: usize = 100_000;
+const DEEP: usize = 64;
+
+fn f32s(d: &[u8]) -> Vec<f32> { d.chunks_exact(4).map(|c| match c { [a, b, c, d] => f32::from_le_bytes([*a, *b, *c, *d]), _ => 0.0 }).collect() }
+fn u32s(d: &[u8]) -> Vec<u32> { d.chunks_exact(4).map(|c| match c { [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]), _ => 0 }).collect() }
+
+/// What a mesh has for each of its points, corners or faces.
+struct Marks<'a> { data: &'a [u8], single: bool }
+#[derive(Clone, Copy, PartialEq)]
+enum Of { Flag, Whole, Real, Two, Three }
+/// `name`: "" for the first that fits. `place`: where 4.2 has it.
+fn marks<'a>(m: &At<'a>, name: &str, of: Of, place: &str, domain: i64) -> Option<Marks<'a>> {
+    if let Some(s) = m.sub("attribute_storage") {
+        let kind = match of { Of::Flag => 0, Of::Whole => 3, Of::Real => 5, Of::Two => 6, Of::Three => 7 };
+        for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() {
+            if a.int("data_type") != kind || a.int("domain") != domain { continue; }
+            let n = a.letters("name");
+            if n.as_str() != name && !(name.is_empty() && !n.starts_with(".")) { continue; }
+            let d = a.go("data")?;
+            return Some(Marks { data: d.bytes("data")?, single: a.int("storage_type") == 1 });
+        }
+    }
+    let l = m.sub(place)?;
+    let kind = match of { Of::Flag => 50, Of::Whole => 11, Of::Real => 10, Of::Two => 49, Of::Three => 48 };
+    let all = l.row("layers", l.int("totlayer").max(0) as usize);
+    // Of several maps, the one that pictures are made with.
+    let mut skip = if name.is_empty() { match all.iter().find(|a| a.int("type") == kind) { Some(a) => a.int("active_rnd").max(0), None => 0 } } else { 0 };
+    for a in all.iter() {
+        if a.int("type") != kind || !name.is_empty() && a.text("name").as_str() != name { continue; }
+        if skip > 0 { skip = skip.saturating_sub(1); continue; }
+        return Some(Marks { data: a.bytes("data")?, single: false });
+    }
+    None
+}
+/// What its maps for pictures are called.
+fn map_names(m: &At) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = m.sub("attribute_storage") { for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() { if a.int("data_type") == 6 && a.int("domain") == 3 { let n = a.letters("name"); if !n.starts_with(".") { out.push(n); } } } }
+    if let Some(l) = m.sub("ldata") { for a in l.row("layers", l.int("totlayer").max(0) as usize).iter() { if a.int("type") == 49 { let n = a.text("name"); if !n.starts_with(".") && !out.contains(&n) { out.push(n); } } } }
+    out
+}
+/// A setting that Cycles keeps with a scene, as far as it isn't the usual one.
+fn setting(o: &At, name: &str) -> Option<f32> {
+    let id = o.sub("id")?;
+    for top in ["system_properties", "properties"].iter() {
+        let p = match id.go(top) { Some(p) => p, None => continue };
+        for g in inside(&p).iter() { if g.text("name").as_str() == "cycles" { for v in inside(g).iter() { if v.text("name").as_str() == name {
+            let d = v.sub("data")?;
+            let (a, b) = (d.int("val") as i32, d.int("val2") as i32);
+            return match v.int("type") { 2 => Some(f32::from_bits(a as u32)), 8 => Some(f64::from_bits((b as u32 as u64).wrapping_shl(32) | a as u32 as u64) as f32), 1 => Some(a as f32), _ => None };
+        } } } }
+    }
+    None
+}
+fn inside<'a>(p: &At<'a>) -> Vec<At<'a>> { match p.sub("data") { Some(d) => d.chain("group"), None => Vec::new() } }
+/// Whether it has normals that were set by hand.
+fn is_bent(m: &At) -> bool {
+    if let Some(s) = m.sub("attribute_storage") { for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() { if a.letters("name").as_str() == "custom_normal" { return true; } } }
+    match m.sub("ldata") { Some(l) => l.row("layers", l.int("totlayer").max(0) as usize).iter().any(|a| a.int("type") == 41 || a.text("name").as_str() == "custom_normal"), None => false }
+}
+fn shape(m: &At, lost: &mut Losses) -> Shape {
+    let points: Vec<[f32; 3]> = match marks(m, "position", Of::Three, "vdata", 0) { Some(p) => f32s(p.data).chunks_exact(3).map(|c| match c { [x, y, z] => [*x, *y, *z], _ => [0.0; 3] }).collect(), None => Vec::new() };
+    let corners = match marks(m, ".corner_vert", Of::Whole, "ldata", 3) { Some(c) => u32s(c.data), None => Vec::new() };
+    let mut starts = match m.bytes("poly_offset_indices") { Some(d) => u32s(d), None => Vec::new() };
+    if starts.is_empty() { starts.push(0); }
+    let count = starts.len().saturating_sub(1);
+    let map = { let n = m.letters("default_uv_map_attribute"); match if n.is_empty() { None } else { marks(m, &n, Of::Two, "ldata", 3) } { Some(u) => Some(u), None => marks(m, "", Of::Two, "ldata", 3) } };
+    let uv: Vec<[f32; 2]> = match map { Some(u) if !u.single => f32s(u.data).chunks_exact(2).map(|c| match c { [u, v] if u.is_finite() && v.is_finite() => [*u, *v], _ => [0.0; 2] }).collect(), _ => Vec::new() };
+    let slots: Vec<u16> = match marks(m, "material_index", Of::Whole, "pdata", 2) {
+        Some(s) if s.single => vec![match u32s(s.data).first() { Some(v) => (*v).min(65535) as u16, None => 0 }; count],
+        Some(s) => u32s(s.data).iter().map(|v| (*v).min(65535) as u16).collect(),
+        None => Vec::new(),
+    };
+    // Without it, all are smooth.
+    let flat = match marks(m, "sharp_face", Of::Flag, "pdata", 2) { Some(s) if s.single => if s.data.first().map(|b| *b != 0) == Some(true) { count } else { 0 }, Some(s) => s.data.iter().filter(|b| **b != 0).count(), None => 0 };
+    if marks(m, "custom_normal", Of::Two, "ldata", 3).is_some() || is_bent(m) { lose(lost, "normals of its own"); }
+    let edges = m.int("totedge").max(0) as usize;
+    let mut others: Vec<(String, Vec<[f32; 2]>)> = Vec::new();
+    let names = map_names(m);
+    if names.len() > 1 { for n in names.into_iter().take(16) { if let Some(u) = marks(m, &n, Of::Two, "ldata", 3) { if !u.single { let v = f32s(u.data).chunks_exact(2).map(|c| match c { [u, v] if u.is_finite() && v.is_finite() => [*u, *v], _ => [0.0; 2] }).collect(); others.push((n, v)); } } } }
+    let mut s = Shape { points, starts, corners, uv, others, slots, smooth: flat.saturating_mul(2) < count };
+    if flat > 0 && flat < count { lose(lost, "mix of smooth and flat faces in one object"); }
+    if s.points.iter().any(|p| { let [x, y, z] = p; !(x.is_finite() && y.is_finite() && z.is_finite()) }) { s.points.clear(); }
+    if sort_out(&mut s) { lose(lost, "damaged faces"); }
+    if !s.corners.is_empty() {
+        let mut all: Vec<u64> = Vec::with_capacity(s.corners.len());
+        let mut from = 0usize;
+        for to in s.starts.iter().skip(1) {
+            if let Some(f) = s.corners.get(from..*to as usize) { let mut a = match f.last() { Some(l) => *l, None => 0 }; for b in f.iter() { all.push((a.min(*b) as u64).wrapping_shl(32) | a.max(*b) as u64); a = *b; } }
+            from = *to as usize;
+        }
+        all.sort_unstable();
+        all.dedup();
+        if all.len() < edges { lose(lost, "edges without faces"); }
+    }
+    s
+}
+
+/// Where an object is, without its parent.
+fn local(o: &At) -> [f64; 16] {
+    let add = |a: [f64; 3], b: [f64; 3]| { let ([x, y, z], [i, j, k]) = (a, b); [x + i, y + j, z + k] };
+    let mode = o.int("rotmode");
+    let round = |v: [f64; 4], a: f64| { let [_, x, y, z] = v; let n = (x * x + y * y + z * z).sqrt(); if n > 0.0 { let s = (a * 0.5).sin() / n; spun([(a * 0.5).cos(), x * s, y * s, z * s]) } else { ONE } };
+    let turn = if mode == 0 { times(&spun(o.four("dquat")), &spun(o.four("quat"))) } else if mode < 0 {
+        let ([x, y, z], [i, j, k]) = (o.three("rotAxis"), o.three("drotAxis"));
+        times(&round([0.0, i, j, k], o.float("drotAngle") as f64), &round([0.0, x, y, z], o.float("rotAngle") as f64))
+    } else {
+        // The one that is first turned about, to the last.
+        let order: [usize; 3] = match mode { 2 => [0, 2, 1], 3 => [1, 0, 2], 4 => [1, 2, 0], 5 => [2, 0, 1], 6 => [2, 1, 0], _ => [0, 1, 2] };
+        let of = |v: [f64; 3]| { let mut m = ONE; for a in order.iter() { let [x, y, z] = v; m = times(&turned(*a, match *a { 0 => x, 1 => y, _ => z }), &m); } m };
+        times(&of(o.three("drot")), &of(o.three("rot")))
+    };
+    let ([x, y, z], [i, j, k]) = (o.three("size"), if o.has("dscale") { o.three("dscale") } else { [1.0; 3] });
+    times(&moved(add(o.three("loc"), o.three("dloc"))), &times(&turn, &scaled([x * i, y * j, z * k])))
+}
+const BENT: &str = "what bones and some constraints do to places";
+/// Where an object is, with its parents and what its constraints do. `left`: how many more may be looked at.
+fn place(o: &At, known: &mut Places, lost: &mut Losses) -> [f64; 16] { let mut left = 20_000usize; world(o, DEEP, &mut left, known, lost) }
+/// Those that were worked out before.
+struct Places { which: Vec<(Which, usize)>, all: Vec<[f64; 16]> }
+fn world(o: &At, deep: usize, left: &mut usize, known: &mut Places, lost: &mut Losses) -> [f64; 16] {
+    // Itself, then its parents, up to one that is known.
+    let mut line: Vec<At> = Vec::new();
+    let mut now = Some(*o);
+    let mut whole = true;
+    let mut to: Option<[f64; 16]> = None;
+    while let Some(p) = now {
+        if let Some(i) = place_of(&known.which, p.me()) { to = known.all.get(i).copied(); break; }
+        if *left == 0 { whole = false; lose(lost, "places of what has very many parents"); break; }
+        *left = left.saturating_sub(1);
+        line.push(p);
+        now = match p.go("parent") { Some(q) if !q.is_elsewhere() => Some(q), _ => None };
+    }
+    let mut m = ONE;
+    while let Some(o) = line.pop() {
+        m = local(&o);
+        if let (Some(p), Some(t)) = (o.go("parent"), to) {
+            let how = o.int("partype") & 15;
+            let mut to = t;
+            // Of a bone it is the far end.
+            if how == 7 { match bone(&p, &o.text("parsubstr"), 1.0, true) { Some(b) => to = times(&to, &b), None => lose(lost, BENT) } } else if how != 0 { lose(lost, BENT); }
+            m = times(&times(&to, &o.matrix("parentinv")), &m);
+        }
+        m = held(&o, m, deep, left, known, lost, &mut whole);
+        to = Some(m);
+        // What was cut short may be another place when it is asked for by itself.
+        if whole && note(&mut known.which, o.me(), known.all.len()) { known.all.push(m); }
+    }
+    match to { Some(t) => t, None => m }
+}
+/// What its constraints make of that place.
+fn held(o: &At, m: [f64; 16], deep: usize, left: &mut usize, known: &mut Places, lost: &mut Losses, whole: &mut bool) -> [f64; 16] {
+    let mut m = m;
+    let parent = o.pointer("parent") != 0;
+    for c in o.chain("constraints").iter() {
+        // Off, or not possible.
+        if c.int("flag") & 0x204 != 0 || c.float("enforce") <= 0.0 { continue; }
+        let d = match c.go("data") { Some(d) => d, None => continue };
+        // In its own space is in the world's if it has no parent.
+        if c.int("ownspace") != 0 && (parent || c.int("ownspace") != 1) || c.int("tarspace") != 0 { lose(lost, BENT); continue; }
+        if deep == 0 || *left == 0 { *whole = false; lose(lost, BENT); break; }
+        let part = d.text("subtarget");
+        let to = match d.go("tar") {
+            Some(t) if !t.is_elsewhere() => { let w = world(&t, deep.saturating_sub(1), left, known, lost); if part.is_empty() { Some(w) } else { match bone(&t, &part, c.float("headtail") as f64, false) { Some(b) => Some(times(&w, &b)), None => None } } }
+            _ => None,
+        };
+        match bend(c, &d, &m, to.as_ref()) { Some(n) => m = n, None => lose(lost, BENT) }
+    }
+    m
+}
+/// Where a bone was when the file was saved, in its armature. `along`: how far from its head to its tail; `held`: for what has it as its parent.
+fn bone(o: &At, name: &str, along: f64, held: bool) -> Option<[f64; 16]> {
+    for b in o.go("pose")?.chain("chanbase").iter() {
+        if b.text("name").as_str() != name { continue; }
+        // As far as it was moved from where it rests.
+        if held { if let Some(d) = o.go("data") { if let Some(r) = rest(&d.chain("bonebase"), name) { if r.int("flag") & 0x80_0000 != 0 { return Some(b.matrix("chan_mat")); } } } }
+        let (x, y, z, at) = columns(&b.matrix("pose_mat"));
+        return Some(matrix(x, y, z, plus(at, by(plus(b.three("pose_tail"), by(at, -1.0)), along))));
+    }
+    None
+}
+fn rest<'a>(all: &[At<'a>], name: &str) -> Option<At<'a>> {
+    let mut todo: Vec<At<'a>> = all.to_vec();
+    for _ in 0..20_000 { let b = todo.pop()?; if b.text("name").as_str() == name { return Some(b); } todo.extend(b.chain("childbase")); }
+    None
+}
+type V = [f64; 3];
+fn dot(a: V, b: V) -> f64 { let ([x, y, z], [i, j, k]) = (a, b); x * i + y * j + z * k }
+fn cross(a: V, b: V) -> V { let ([x, y, z], [i, j, k]) = (a, b); [y * k - z * j, z * i - x * k, x * j - y * i] }
+fn by(a: V, k: f64) -> V { let [x, y, z] = a; [x * k, y * k, z * k] }
+fn plus(a: V, b: V) -> V { let ([x, y, z], [i, j, k]) = (a, b); [x + i, y + j, z + k] }
+fn unit(a: V) -> V { let l = dot(a, a).sqrt(); if l > 1.0e-12 { by(a, 1.0 / l) } else { [0.0; 3] } }
+fn columns(m: &[f64; 16]) -> (V, V, V, V) { let [a, b, c, _, d, e, f, _, g, h, i, _, x, y, z, _] = *m; ([a, b, c], [d, e, f], [g, h, i], [x, y, z]) }
+fn matrix(x: V, y: V, z: V, at: V) -> [f64; 16] { let ([a, b, c], [d, e, f], [g, h, i], [j, k, l]) = (x, y, z, at); [a, b, c, 0.0, d, e, f, 0.0, g, h, i, 0.0, j, k, l, 1.0] }
+/// What one constraint makes of a place. `None`: it isn't one of those that are known, or nothing is there to follow.
+fn bend(c: &At, d: &At, m: &[f64; 16], to: Option<&[f64; 16]>) -> Option<[f64; 16]> {
+    let (x, y, z, at) = columns(m);
+    let k = (c.float("enforce") as f64).min(1.0);
+    let size = |v: V| dot(v, v).sqrt();
+    if d.kind() == "bLocLimitConstraint" {
+        let f = d.int("flag");
+        let one = |v: f64, low: &str, high: &str, bit: i64| { let mut n = v; if f & bit != 0 { n = n.max(d.float(low) as f64); } if f & bit.saturating_mul(2) != 0 { n = n.min(d.float(high) as f64); } v + (n - v) * k };
+        let [i, j, l] = at;
+        return Some(matrix(x, y, z, [one(i, "xmin", "xmax", 1), one(j, "ymin", "ymax", 4), one(l, "zmin", "zmax", 16)]));
+    }
+    let to = to?;
+    let (tx, ty, tz, tat) = columns(to);
+    let f = d.int("flag");
+    match d.kind() {
+        // Not below another, or above it, or beside it.
+        "bMinMaxConstraint" => {
+            let (way, off) = (d.int("minmaxflag"), d.float("offset") as f64);
+            if f & 4 != 0 { return None; }
+            let one = |v: f64, t: f64, axis: i64| { let n = t + off; if way.rem_euclid(3) != axis || way > 5 { v } else if way < 3 && v < n || way > 2 && v - off > t { v + (n - v) * k } else { v } };
+            let ([i, j, l], [a, b, e]) = (at, tat);
+            Some(matrix(x, y, z, [one(i, a, 0), one(j, b, 1), one(l, e, 2)]))
+        }
+        "bLocateLikeConstraint" => {
+            let ([i, j, l], [a, b, e]) = (at, tat);
+            let one = |v: f64, t: f64, bit: i64| if f & bit == 0 { v } else { let t = if f & bit.saturating_mul(16) != 0 { -t } else { t }; let t = if f & 128 != 0 { t + v } else { t }; v + (t - v) * k };
+            Some(matrix(x, y, z, [one(i, a, 1), one(j, b, 2), one(l, e, 4)]))
+        }
+        // Only a whole turn, that takes the place of its own.
+        "bRotateLikeConstraint" => if dot(cross(tx, ty), tz) > 0.0 && dot(unit(tx), unit(ty)).abs() < 1.0e-4 && dot(unit(ty), unit(tz)).abs() < 1.0e-4 && dot(unit(tx), unit(tz)).abs() < 1.0e-4 && f & 0x77 == 7 && d.int("mix_mode") == 0 && k > 0.999 { Some(matrix(by(unit(tx), size(x)), by(unit(ty), size(y)), by(unit(tz), size(z)), at)) } else { None },
+        "bSizeLikeConstraint" => if f & 7 == 7 && f & 24 == 0 && k > 0.999 { Some(matrix(by(unit(x), size(tx)), by(unit(y), size(ty)), by(unit(z), size(tz)), at)) } else { None },
+        "bTransLikeConstraint" => if d.int("mix_mode") == 0 && k > 0.999 { Some(*to) } else { None },
+        "bChildOfConstraint" => if f & 511 == 511 && k > 0.999 { Some(times(&times(to, &d.matrix("invmat")), m)) } else { None },
+        "bTrackToConstraint" => {
+            let (track, up) = (d.int("reserved1"), d.int("reserved2"));
+            let way = unit(plus(tat, by(at, -1.0)));
+            if k < 0.999 || dot(way, way) < 0.5 || track.rem_euclid(3) == up || track < 0 || track > 5 || up < 0 || up > 2 { return None; }
+            // Its axis goes there, another as far up as that lets it, and the third is across both.
+            let a = if track > 2 { by(way, -1.0) } else { way };
+            let high = if d.int("flags") & 1 != 0 { unit(tz) } else { [0.0, 0.0, 1.0] };
+            let mut b = plus(high, by(way, -dot(way, high)));
+            if dot(b, b) < 1.0e-12 { b = [0.0, 1.0, 0.0]; }
+            let b = unit(b);
+            let (sx, sy, sz) = (size(x), size(y), size(z));
+            let (nx, ny, nz) = match (track.rem_euclid(3), up) { (0, 1) => (a, b, cross(a, b)), (0, _) => (a, cross(b, a), b), (1, 0) => (b, a, cross(b, a)), (1, _) => (cross(a, b), a, b), (_, 0) => (b, cross(a, b), a), _ => (cross(b, a), b, a) };
+            Some(matrix(by(nx, sx), by(ny, sy), by(nz, sz), at))
+        }
+        "bDampTrackConstraint" => {
+            let t = d.int("trackflag");
+            let way = unit(plus(tat, by(at, -1.0)));
+            let now = unit(match t.rem_euclid(3) { 0 => x, 1 => y, _ => z });
+            let now = if t > 2 { by(now, -1.0) } else { now };
+            if k < 0.999 || dot(way, way) < 0.5 || dot(now, now) < 0.5 { return None; }
+            // The shortest turn from one to the other.
+            let (n, c) = (cross(now, way), dot(now, way));
+            let q = if c < -0.999_999 { let [i, j, l] = unit(cross(now, if now.first().map(|v| v.abs() < 0.9) == Some(true) { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })); [0.0, i, j, l] } else { let [i, j, l] = n; [1.0 + c, i, j, l] };
+            let (a, b, e, _) = columns(&times(&spun(q), &matrix(x, y, z, [0.0; 3])));
+            Some(matrix(a, b, e, at))
+        }
+        _ => None,
+    }
+}
+
+// ---- materials
+const NOBODY: Which = (0, 0);
+/// A thing: its file, and where it was.
+type Which = (usize, u64);
+/// A copy of a collection, and the thing in it; copy 0 is the scene itself.
+type InCopy = (usize, Which);
+/// Something that another is cut with: whose change that is, and where that copy is.
+struct Waits<'a> { thing: usize, change: usize, other: At<'a>, copy: usize, by: [f64; 16] }
+struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places, waits: Vec<Waits<'a>>, nodes: bool, size: (f32, f32) }
+/// By where they were, sorted, their numbers here.
+fn place_of(list: &[(Which, usize)], old: Which) -> Option<usize> { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(i) => match list.get(i) { Some(o) => Some(o.1), None => None }, Err(_) => None } }
+/// `false` if it is there already.
+fn note(list: &mut Vec<(Which, usize)>, old: Which, new: usize) -> bool { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(_) => false, Err(i) => { if i <= list.len() { list.insert(i, (old, new)); } true } } }
+impl<'a> Reader<'a> {
+    fn photo(&mut self, i: &At) -> Option<usize> {
+        if let Some(n) = place_of(&self.photos, i.me()) { return Some(n); }
+        let mut data = None;
+        let mut packs: Vec<At> = i.chain("packedfiles").iter().filter_map(|p| p.go("packedfile")).collect();
+        if packs.is_empty() { if let Some(p) = i.go("packedfile") { packs.push(p); } }
+        if let Some(p) = packs.first() { if let Some(d) = p.bytes("data") { data = Some(d.get(..p.int("size").max(0) as usize).unwrap_or(d).to_vec()); } }
+        let path = i.text("name").replace("\\", "/");
+        if data.is_none() && (path.is_empty() || i.int("source") == 4) { lose(&mut self.world.lost, "pictures that Blender makes itself"); return None; }
+        if let Some(c) = i.sub("colorspace_settings") {
+            let (c, low) = (c.text("name"), path.to_lowercase());
+            // Those that hold light are linear, all others aren't.
+            let light = low.ends_with(".hdr") || low.ends_with(".exr");
+            if !c.is_empty() && !path.is_empty() && light == (c.as_str() == "sRGB") { lose(&mut self.world.lost, "how the colours of some pictures are meant (Color Space)"); }
+        }
+        let name = if path.is_empty() { i.name() } else { path.rsplit('/').next().unwrap_or("").to_string() };
+        note(&mut self.photos, i.me(), self.world.photos.len());
+        self.world.photos.push(Photo { name: if name.is_empty() { i.name() } else { name }, data, path: i.beside(&path) });
+        Some(self.world.photos.len().saturating_sub(1))
+    }
+    fn stuff(&mut self, m: &At) -> usize {
+        if let Some(n) = place_of(&self.stuffs, m.me()) { return n; }
+        let before = std::mem::replace(&mut self.world.lost.now, m.name());
+        let mut s = Stuff::new(m.name());
+        s.color = [m.float("r"), m.float("g"), m.float("b")];
+        s.metallic = m.float("metallic");
+        s.roughness = m.float("roughness");
+        if let Some(mut n) = Nodes::of(m) { if let Some(p) = n.surface(&mut s, &mut self.world.lost) { s.lie = n.lie(&p, &mut self.world.lost); if let Some(i) = p.image() { match i.int("alpha_mode") { 3 => s.solid = true, 2 => {} _ => s.dims = s.solid && !n.is_clear_used(&p) } s.picture = self.photo(&i); } } }
+        note(&mut self.stuffs, m.me(), self.world.stuffs.len());
+        self.world.lost.now = before;
+        self.world.stuffs.push(s);
+        self.world.stuffs.len().saturating_sub(1)
+    }
+    /// One object as a thing of its own; `None`: it can't be shown.
+    fn bring(&mut self, o: &At<'a>, group: &str, by: &[f64; 16], shown: bool, copy: usize) -> Option<usize> {
+        // 1 hidden in views, 4 in pictures; 8 the camera doesn't see it, 256 no shadow, 512 a hole in the picture, 1024 only shadows on it.
+        let hides = hidden(o);
+        if hides & 0x600 != 0 && o.int("type") == 1 { lose(&mut self.world.lost, "holdouts and shadow catchers"); }
+        if hides & 0x70 != 0 { lose(&mut self.world.lost, "what light or mirrors don't see of it (Ray Visibility)"); }
+        if let Some(l) = o.go("light_linking") { if l.pointer("receiver_collection") != 0 || l.pointer("blocker_collection") != 0 { lose(&mut self.world.lost, "which things a light reaches (Light Linking)"); } }
+        if o.go("adt").is_some() { lose(&mut self.world.lost, "movement"); }
+        let matrix = times(by, &place(o, &mut self.places, &mut self.world.lost));
+        let data = o.go("data");
+        let kind = match (o.int("type"), data) {
+            (1, Some(m)) if m.is_elsewhere() => { lose(&mut self.world.lost, "things from other files"); return None; }
+            (1, Some(m)) => {
+                let n = match place_of(&self.shapes, m.me()) { Some(n) => n, None => { let s = shape(&m, &mut self.world.lost); note(&mut self.shapes, m.me(), self.world.shapes.len()); self.world.shapes.push(s); self.world.shapes.len().saturating_sub(1) } };
+                if m.pointer("key") != 0 { lose(&mut self.world.lost, "shape keys"); }
+                if match self.world.shapes.get(n) { Some(s) => s.corners.is_empty(), None => true } { lose(&mut self.world.lost, "meshes without faces"); return None; }
+                Kind::Shape(n)
+            }
+            (10, Some(l)) => {
+                let lamp = match l.int("type") { 1 => 1usize, 2 => 2, 4 => 3, _ => 0 };
+                if lamp == 3 && l.int("area_shape") > 3 { lose(&mut self.world.lost, "round lights (they are square here)"); }
+                let (w, wide) = (l.float("area_size"), l.int("area_shape") == 1 || l.int("area_shape") == 5);
+                let power = if l.has("energy_new") { l.float("energy_new") } else { l.float("energy") } * 2.0f32.powf(l.float("exposure").max(-30.0).min(30.0));
+                let (mut color, mut power) = ([l.float("r"), l.float("g"), l.float("b")], power);
+                let mode = l.int("mode");
+                if mode & 0x100_0000 != 0 && l.has("temperature") { let ([r, g, b], [i, j, k]) = (color, hot(l.float("temperature"))); color = [r * i, g * j, b * k]; }
+                // As it is, rather than for all of it.
+                if mode & 0x200_0000 != 0 {
+                    let r = l.float("radius");
+                    power *= match lamp { 1 => { let a = l.float("sun_angle") * 0.5; if a > 0.0 { 3.141_592_7 * a * a } else { 1.0 } } 3 => {
+                        let [p, q, s, _, t, u, v, ..] = matrix;
+                        let own = ((p * p + q * q + s * s) * (t * t + u * u + v * v)).sqrt() as f32;
+                        w * if wide { l.float("area_sizey") } else { w } * own * if l.int("area_shape") > 3 { 0.785_398_2 } else { 1.0 }
+                    } _ => if r > 0.0 { 12.566_371 * r * r } else { 1.0 } };
+                }
+                if lamp == 3 && l.has("area_spread") && l.float("area_spread") < 3.1 { lose(&mut self.world.lost, "lights that shine less wide (Spread)"); }
+                // Its nodes make it stronger, or give it another colour.
+                if l.int("use_nodes") != 0 || self.nodes { if let Some(mut n) = Nodes::of(&l) { if let Some((e, at, more)) = n.last("ShaderNodeOutputLight") {
+                    if more { lose(&mut self.world.lost, "lights made of several parts (only the main one)"); } if e.text("idname").as_str() == "ShaderNodeEmission" {
+                    if let Some(s) = n.get(at, &e, &["Strength"]) { if s.rough || s.photo.is_some() { lose(&mut self.world.lost, "lights whose strength nodes work out"); } else { power *= first(s.v); } }
+                    if let Some(c) = n.get(at, &e, &["Color"]) { let ([r, g, b], [i, j, k]) = (color, c.v); if c.rough || c.photo.is_some() { lose(&mut self.world.lost, "lights whose colour nodes work out"); } else { color = [r * i, g * j, b * k]; } }
+                } } } }
+                Kind::Light { lamp, color, power, size: match lamp { 1 => l.float("sun_angle").to_degrees(), 3 => w, _ => l.float("radius") }, height: if wide { l.float("area_sizey") } else { w }, cone: l.float("spotsize").to_degrees(), soft: l.float("spotblend") }
+            }
+            (11, Some(c)) => {
+                if c.int("type") != 0 { lose(&mut self.world.lost, "cameras without perspective"); }
+                let (w, h) = self.size;
+                // Here a length is always for 36 mm along the longer side.
+                let wide = match c.int("sensor_fit") { 1 => c.float("sensor_x") * w.max(h) / w, 2 => c.float("sensor_y") * w.max(h) / h, _ => c.float("sensor_x") };
+                if c.float("shiftx") != 0.0 || c.float("shifty") != 0.0 { lose(&mut self.world.lost, "cameras that are shifted"); }
+                if c.float("clip_start") > 0.5 { lose(&mut self.world.lost, "cameras that don't see what is near"); }
+                let d = c.sub("dof");
+                let (stop, mut focus) = match &d { Some(d) if d.int("flag") & 1 != 0 => (d.float("aperture_fstop"), d.float("focus_distance")), _ => (0.0, 10.0) };
+                if let Some(f) = match &d { Some(d) if stop > 0.0 => d.go("focus_object"), _ => None } {
+                    let (a, b) = (place(&f, &mut self.places, &mut self.world.lost), matrix);
+                    let ([.., x, y, z, _], [.., i, j, k, _]) = (a, b);
+                    focus = ((x - i) * (x - i) + (y - j) * (y - j) + (z - k) * (z - k)).sqrt() as f32;
+                }
+                Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus }
+            }
+            _ => { lose(&mut self.world.lost, OTHER); return None; }
+        };
+        if o.int("transflag") & 0xf0 != 0 || !o.chain("particlesystem").is_empty() { lose(&mut self.world.lost, "particles, and copies on faces or vertices"); }
+        // A slot belongs to the object, or to its mesh.
+        let mut stuffs = Vec::new();
+        if let (Kind::Shape(_), Some(d)) = (kind, data) {
+            let n = o.int("totcol").max(0) as usize;
+            let (mine, its, bits) = (o.pointers("mat", n), d.pointers("mat", d.int("totcol").max(0) as usize), o.bytes("matbits"));
+            for i in 0..n.min(1000) {
+                let own = match bits { Some(b) => match b.get(i) { Some(v) => *v != 0, None => false }, None => false };
+                let p = match if own { mine.get(i) } else { its.get(i) } { Some(p) => *p, None => 0 };
+                stuffs.push(match if own { o.follow(p) } else { d.follow(p) } { Some(m) if !m.is_elsewhere() => Some(self.stuff(&m)), _ => None });
+            }
+        }
+        let me = self.world.things.len();
+        let mut changes = Vec::new();
+        if let (Kind::Shape(_), Some(d)) = (kind, data) {
+            let creased = creased(&d);
+            for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m, creased) { if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
+        }
+        if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes });
+        Some(me)
+    }
+    fn change(&mut self, m: &At<'a>, creased: bool) -> Option<(Change, Option<At<'a>>)> {
+        let base = m.sub("modifier")?;
+        let lost = &mut self.world.lost;
+        let flag = |b: bool| [if b { 1.0 } else { 0.0 }, 0.0, 0.0];
+        let v = |n: &str| [m.float(n), 0.0, 0.0];
+        let mut values: Vec<(&'static str, [f32; 3])> = Vec::new();
+        let mut other = None;
+        // 1 while working, 2 in pictures.
+        if matches!(base.int("mode") & 3, 1 | 2) { lose(lost, "modifiers that are on only in pictures, or only while working (as while working here)"); }
+        let name = match m.kind() {
+            "MirrorModifierData" => {
+                let f = m.int("flag");
+                if m.pointer("mirror_ob") != 0 || f & 0x700 != 0 { lose(lost, "mirrors about another object, or that cut"); if m.pointer("mirror_ob") != 0 { return None; } }
+                values.push(("x", flag(f & 8 != 0)));
+                values.push(("y", flag(f & 16 != 0)));
+                values.push(("z", flag(f & 32 != 0)));
+                values.push(("merge", if f & 128 != 0 { [0.0; 3] } else { v("tolerance") }));
+                "Mirror"
+            }
+            "ArrayModifierData" => {
+                let (f, how) = (m.int("offset_type"), m.int("fit_type"));
+                if how != 0 || f & 4 != 0 || m.pointer("start_cap") != 0 || m.pointer("end_cap") != 0 { lose(lost, "arrays by length, along a curve, by another object or with caps"); if how != 0 || f & 4 != 0 { return None; } }
+                let list = |n: &str, on: bool| { let [x, y, z] = m.three(n); if on { [x as f32, y as f32, z as f32] } else { [0.0; 3] } };
+                values.push(("count", [m.int("count") as f32, 0.0, 0.0]));
+                values.push(("relative", list("scale", f & 2 != 0)));
+                values.push(("offset", list("offset", f & 1 != 0)));
+                values.push(("merge", if m.int("flags") & 1 != 0 { v("merge_dist") } else { [0.0; 3] }));
+                "Array"
+            }
+            "SolidifyModifierData" => {
+                if m.int("mode") != 0 || m.int("flag") & 1 == 0 { lose(lost, "ways to solidify that aren't here"); }
+                if m.int("mat_ofs") != 0 || m.int("mat_ofs_rim") != 0 { lose(lost, "other materials on what Solidify adds"); }
+                values.push(("thickness", v("offset")));
+                values.push(("side", v("offset_fac")));
+                values.push(("even", flag(m.int("flag") & 2 != 0)));
+                "Solidify"
+            }
+            "SubsurfModifierData" => { if creased && m.int("flags") & 16 != 0 { lose(lost, "creases of edges"); } if m.int("levels") != m.int("renderLevels") { lose(lost, "another number of subdivisions in pictures (as while working here)"); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); "Subdivision" }
+            "BevelModifierData" => {
+                let how = m.int("lim_flags");
+                if m.int("affect_type") == 0 || how & 6 != 0 { lose(lost, "bevels of vertices, or by weight or group"); return None; }
+                // Along the faces; the other ways are the same as that at a right angle.
+                let k = match m.int("val_flags") { 1 => 0.707_106_8, 2 => 1.414_213_6, 3 => { lose(lost, "bevels by percent"); return None; } _ => 1.0 };
+                if k != 1.0 { lose(lost, "the exact width of bevels at edges that aren't square"); }
+                if (m.float("profile") - 0.5).abs() > 0.01 || m.int("profile_type") != 0 { lose(lost, "the profile of bevels (they are round here)"); }
+                values.push(("width", [m.float("value") * k, 0.0, 0.0]));
+                values.push(("segments", [m.int("res") as f32, 0.0, 0.0]));
+                values.push(("angle", [if how & 8 != 0 { m.float("bevel_angle").to_degrees() } else { 0.0 }, 0.0, 0.0]));
+                "Bevel"
+            }
+            "BooleanModifierData" => {
+                other = m.go("object");
+                if other.is_none() { lose(lost, if m.pointer("collection") != 0 { "booleans with a collection" } else { "booleans without an object" }); return None; }
+                values.push(("how", [match m.int("operation") { 0 => 2.0, 1 => 1.0, _ => 0.0 }, 0.0, 0.0]));
+                "Boolean"
+            }
+            "DecimateModifierData" => { if m.int("mode") != 0 { lose(lost, "modifiers that aren't here"); return None; } values.push(("ratio", v("percent"))); "Decimate" }
+            "RemeshModifierData" => { if m.int("mode") != 3 { lose(lost, "modifiers that aren't here"); return None; } values.push(("size", v("voxel_size"))); values.push(("sharp", flag(false))); "Remesh" }
+            // Edges that are sharp by their angle: the 3D view does that by itself.
+            "NodesModifierData" => { let n = match m.go("node_group") { Some(g) => g.name(), None => String::new() }; if !n.starts_with("Smooth by Angle") && !n.starts_with("Auto Smooth") { lose(lost, "geometry nodes"); } return None; }
+            "WeightedNormalModifierData" | "TriangulateModifierData" | "EdgeSplitModifierData" => return None,
+            _ => { lose(lost, "modifiers that aren't here"); return None; }
+        };
+        if !m.text("defgrp_name").is_empty() { lose(lost, "groups of vertices that modifiers go by"); }
+        Some((Change { name, on: base.int("mode") & 1 != 0, values, thing: None }, other))
+    }
+}
+
+fn hidden(o: &At) -> i64 { o.int(if o.has("visibility_flag") { "visibility_flag" } else { "restrictflag" }) }
+fn among(list: &[(InCopy, usize)], what: InCopy) -> Option<usize> { match list.binary_search_by(|t| t.0.cmp(&what)) { Ok(i) => match list.get(i) { Some(t) => Some(t.1), None => None }, Err(_) => None } }
+/// Whether some of its edges stay sharp when it is subdivided.
+fn creased(m: &At) -> bool { marks(m, "crease_edge", Of::Real, "edata", 1).is_some() }
+/// Why nothing of a file is left.
+fn nothing(l: &Losses) -> &'static str {
+    let is = |w: &str| l.list.iter().any(|o| o.what == w);
+    if is(OTHER) { "all that is in it are curves, texts, particles or other things that aren't meshes" } else if is("meshes without faces") { "its meshes have no faces" } else if is("things from other files") { "what is in it comes from other files, that aren't there" } else { "there is nothing in it that BeeModel can show" }
+}
+const OTHER: &str = "curves, texts and other things that aren't meshes";
+/// Packed files are opened.
+fn opened(data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    let open = if data.starts_with(&MARK) { Some(unzstd(data, 8_000_000_000)?) } else if data.starts_with(&[0x1f, 0x8b]) { return Err("it is from Blender 2.9 or older: save it again with a newer one") } else { None };
+    if !(match &open { Some(o) => o.as_slice(), None => data }).starts_with(b"BLENDER") { return Err("it isn't a Blender file"); }
+    Ok(open)
+}
+/// The other files that one has things from. `path`: where it is itself, as the first file sees it, which is "".
+pub fn blend_needs(data: &[u8], path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let open = match opened(data) { Ok(o) => o, Err(_) => return out };
+    let all = match Blend::read(match &open { Some(o) => o, None => data }, path.to_string()) { Ok(b) => [b], Err(_) => return out };
+    for l in At::all(&all, 0, b"LI\0\0").iter() { let n = l.beside(&l.text("name")); if !n.is_empty() && !out.contains(&n) { out.push(n); } }
+    out
+}
+/// `files`: what `blend_needs` asked for, of this file and of those, as far as it is there.
+pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'static str> {
+    let main = opened(data)?;
+    let mut lost = Losses::new();
+    let mut opens: Vec<(&str, &[u8], Option<Vec<u8>>)> = Vec::new();
+    for (n, d) in files.iter() { match opened(d) { Ok(o) => opens.push((n, d, o)), Err(_) => lose(&mut lost, "other files that can't be read") } }
+    let mut all: Vec<Blend> = Vec::new();
+    all.push(Blend::read(match &main { Some(o) => o, None => data }, String::new())?);
+    for (n, d, o) in opens.iter() { match Blend::read(match o { Some(o) => o, None => d }, n.to_string()) { Ok(b) if b.version >= 401 => all.push(b), _ => lose(&mut lost, "other files that can't be read") } }
+    let f = match all.first() { Some(f) => f, None => return Err("it isn't a Blender file") };
+    if f.version < 401 { return Err("it is from Blender 4.0 or older: save it again with a newer one"); }
+    let scenes = At::all(&all, 0, b"SC\0\0");
+    let now = match At::all(&all, 0, b"GLOB").first() { Some(g) => g.pointer("curscene"), None => 0 };
+    let mut scene = match scenes.first() { Some(s) => *s, None => return Err("there is no scene in it") };
+    for s in scenes.iter() { if s.old == now { scene = *s; } }
+    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new() }, waits: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
+    r.world.lost = lost;
+    if scenes.len() > 1 { lose(&mut r.world.lost, "other scenes"); }
+    if f.version > 503 { lose(&mut r.world.lost, "things that only newer versions of Blender know"); }
+
+    // Which of them are in its pictures: what is only hidden while working isn't hidden there.
+    let mut seen: Vec<Which> = Vec::new();
+    if let Some(v) = scene.chain("view_layers").first() { for b in v.chain("object_bases").iter() { if b.int("flag") & 128 != 0 { if let Some(o) = b.go("object") { seen.push(o.me()); } } } }
+    seen.sort_unstable();
+    // Objects, the collection that each is in, and what moves it if it comes with an instance.
+    struct Todo<'a> { from: At<'a>, group: String, by: [f64; 16], /** `None`: not in a copy. */ shown: Option<bool>, copy: usize, deep: usize }
+    let mut todo: Vec<Todo> = Vec::new();
+    if let Some(m) = scene.go("master_collection") { todo.push(Todo { from: m, group: String::new(), by: ONE, shown: None, copy: 0, deep: 0 }); }
+    let mut copies = 0usize;
+    if let Some(s) = scene.sub("r") {
+        let (w, h) = (s.int("xsch").max(1) as f32, s.int("ysch").max(1) as f32);
+        r.size = (w, h);
+        if (s.float("xasp") - s.float("yasp")).abs() > 0.001 { lose(&mut r.world.lost, "pixels that aren't square"); }
+    }
+    let camera = match scene.go("camera") { Some(c) => c.me(), None => NOBODY };
+    let mut done: Vec<InCopy> = Vec::new();
+    let mut seen: Vec<(Which, usize)> = seen.into_iter().map(|o| (o, 0)).collect();
+    seen.dedup();
+    let mut visited = 0usize;
+    while let Some(t) = todo.pop() {
+        visited = visited.saturating_add(1);
+        if t.deep > DEEP || visited > MOST { lose(&mut r.world.lost, "collections in collections, too many of them"); continue; }
+        let mut inner: Vec<Todo> = Vec::new();
+        for c in t.from.chain("children").iter() { if let Some(c) = c.go("collection") { if c.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); } else { inner.push(Todo { from: c, group: if t.shown.is_some() { t.group.clone() } else { c.name() }, by: t.by, shown: match t.shown { Some(s) => Some(s && c.int("flag") & 8 == 0), None => None }, copy: t.copy, deep: t.deep.saturating_add(1) }); } } }
+        for c in t.from.chain("gobject").iter() {
+            let o = match c.go("ob") { Some(o) => o, None => continue };
+            if o.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); continue; }
+            // One may be in several collections.
+            let me = (t.copy, o.me());
+            match done.binary_search_by(|d| d.cmp(&me)) {
+                Ok(_) => { if let (Some(true), Some(i), true) = (t.shown, among(&r.things, me), hidden(&o) & 4 == 0) { if let Some(k) = r.world.things.get_mut(i) { k.shown = true; } } continue; }
+                Err(i) => if i <= done.len() { done.insert(i, me); }
+            }
+            if r.world.things.len() >= MOST { return Err("it has more than 100000 objects"); }
+            let hides = hidden(&o);
+            let shown = hides & 4 == 0 && match t.shown { Some(s) => s, None => place_of(&seen, o.me()).is_some() };
+            r.world.lost.now = o.name();
+            if o.int("type") == 0 {
+                if o.int("transflag") & 256 != 0 { if let Some(c) = o.go("dup_group") {
+                    if c.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); continue; }
+                    let matrix = times(&t.by, &place(&o, &mut r.places, &mut r.world.lost));
+                    let [x, y, z] = c.three("dupli_ofs");
+                    copies = copies.saturating_add(1);
+                    inner.push(Todo { from: c, group: o.name(), by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
+                } }
+                continue;
+            }
+            if let Some(me) = r.bring(&o, &t.group, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
+        }
+        r.world.lost.now = String::new();
+        while let Some(i) = inner.pop() { todo.push(i); }
+    }
+    // What others are cut with: in the same copy, or else as it lies to them in the scene, and not seen.
+    let mut twins: Vec<(InCopy, usize)> = Vec::new();
+    let mut next = 0usize;
+    while next < r.waits.len() {
+        let (thing, change, other, copy, by) = match r.waits.get(next) { Some(w) => (w.thing, w.change, w.other, w.copy, w.by), None => break };
+        next = next.saturating_add(1);
+        let there = among(&r.things, (copy, other.me()));
+        let seen = match there { Some(i) => match r.world.things.get(i) { Some(t) => t.shown, None => false }, None => false };
+        // One that is only drawn as lines while working is meant to cut.
+        let lines = matches!(other.int("dt"), 1 | 2);
+        if seen && lines { r.world.lost.now = other.name(); lose(&mut r.world.lost, "that Blender's pictures show what others are cut with, too"); r.world.lost.now = String::new(); }
+        // One that is seen itself stays that: a hidden twin cuts.
+        let to = match if seen && !lines { among(&twins, (copy, other.me())) } else { there } {
+            Some(i) => Some(i),
+            None if seen && !lines => { let i = r.bring(&other, "", &by, false, copy); if let Some(i) = i { if let Some(t) = r.world.things.get_mut(i) { t.name = format!("{} cutter", t.name); } if let Err(k) = twins.binary_search_by(|t| t.0.cmp(&(copy, other.me()))) { if k <= twins.len() { twins.insert(k, ((copy, other.me()), i)); } } } i }
+            None => if r.world.things.len() >= MOST || other.is_elsewhere() || other.int("type") != 1 { None } else { r.world.lost.now = other.name(); r.bring(&other, "", &by, false, copy) },
+        };
+        let mut name = String::new();
+        if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; } } }
+        if to.is_none() { r.world.lost.now = name; lose(&mut r.world.lost, "booleans with something that can't be brought in"); }
+        r.world.lost.now = String::new();
+    }
+    if let Some(s) = scene.sub("r") { let k = s.int("size").max(1).min(100); r.world.size = Some(((s.int("xsch").max(1).saturating_mul(k) / 100).max(1) as u32, (s.int("ysch").max(1).saturating_mul(k) / 100).max(1) as u32)); }
+    if let Some(s) = scene.sub("view_settings") {
+        let kind = s.text("view_transform");
+        if kind.as_str() != "AgX" && kind.as_str() != "Standard" { lose(&mut r.world.lost, "its way to show light (it is AgX here)"); }
+        let look = s.text("look");
+        if s.pointer("curve_mapping") != 0 && s.int("flag") & 1 != 0 || (s.float("gamma") - 1.0).abs() > 0.001 || !look.is_empty() && look.as_str() != "None" { lose(&mut r.world.lost, "looks, curves and gamma of pictures"); }
+        let film = match setting(&scene, "film_exposure") { Some(e) if e > 0.0 && e.is_finite() => e.log2(), _ => 0.0 };
+        r.world.look = Some((s.float("exposure") + film, kind.as_str() == "Standard"));
+    }
+    if let Some(u) = scene.sub("unit") { let k = u.float("scale_length"); if k > 0.0 && (k - 1.0).abs() > 1.0e-4 { lose(&mut r.world.lost, "the scale of its units (1 in Blender is 1 m here: set the scale when importing)"); } }
+    if let Some(w) = scene.go("world") {
+        r.world.sky = Some([w.float("horr"), w.float("horg"), w.float("horb")]);
+        if let Some(mut n) = Nodes::of(&w) { match n.last("ShaderNodeOutputWorld") {
+            // Without a shader it is black.
+            None => { r.world.sky = Some([0.0; 3]); if n.has_volume("ShaderNodeOutputWorld") { lose(&mut r.world.lost, "fog and other volumes"); } }
+            Some((b, at, more)) => {
+                if n.has_volume("ShaderNodeOutputWorld") { lose(&mut r.world.lost, "fog and other volumes"); }
+                if more { lose(&mut r.world.lost, "skies made of several parts, or that the camera sees in another way (only the one that gives light)"); }
+                if let Some(s) = n.get(at, &b, &["Strength"]) { r.world.strength = first(s.v); if s.rough || s.photo.is_some() { r.world.strength = 1.0; lose(&mut r.world.lost, "how strong nodes make the sky"); } }
+                if let Some(i) = input(&b, &["Color"]) { if let Some(c) = n.get(at, &b, &["Color"]) {
+                    r.world.sky = Some(c.v);
+                    if c.rough || c.photo.is_some() { match n.picture(at, i.old, "ShaderNodeTexEnvironment") {
+                        Some(i) => {
+                            r.world.around = r.photo(&i); r.world.turn = n.about(&i, &mut r.world.lost);
+                            // Only stronger or weaker is as good as that.
+                            let [x, y, z] = c.v;
+                            if c.rough || (x - y).abs() > 0.001 || (y - z).abs() > 0.001 { lose(&mut r.world.lost, "what nodes do to the picture of the sky"); } else { r.world.strength *= y * 2.0; }
+                        }
+                        None => lose(&mut r.world.lost, "sky that nodes work out")
+                    } }
+                } }
+            }
+        } }
+    } else { r.world.sky = Some([0.0; 3]); }
+    if r.world.things.is_empty() { return Err(nothing(&r.world.lost)); }
+    Ok(r.world)
+}

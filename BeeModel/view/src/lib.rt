@@ -1,27 +1,54 @@
 #![dialect(Rust)]
 //! Keeps the GPU's copy of a scene up to date, over the C in `c/`.
-use bee_scene::{Camera, Chosen, Level, Mat4, Mesh, Scene, Topo};
+use bee_scene::{Camera, Chosen, Faces, Level, Mat4, Mesh, Scene, Topo, Vec3};
+use bee_render::{focus, lookout, Desk, Plan, Reach};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 unsafe extern "C" {
     safe fn bee_view_open() -> i32;
-    safe fn bee_view_mesh(slot: u32, vertices: &[u32], triangles: &[u32]) -> i32;
+    safe fn bee_view_mesh(slot: u32, vertices: &[u32], triangles: &[u32], lines: &[u32], map: &[f32]) -> i32;
     safe fn bee_view_drop(slot: u32);
-    safe fn bee_view_patch(slot: u32, first: u32, vertices: &[u32]) -> i32;
-    safe fn bee_view_scene(objects: &[f32], runs: &[u32]) -> i32;
-    safe fn bee_view_camera(camera: &[f32]) -> i32;
+    safe fn bee_view_patch(slot: u32, parts: &[u32], words: &[u32]) -> i32;
+    safe fn bee_view_scene(objects: &[f32], runs: &[u32], balls: &[f32]) -> i32;
+    safe fn bee_view_camera(camera: &[f32], line: f32) -> i32;
     safe fn bee_view_edit(how: &[f32], points: &[u32], lines: &[u32], tints: &[u32], dots: &[u32]) -> i32;
+    safe fn bee_view_edit_points(points: &[u32], places: &[u32]) -> i32;
+    safe fn bee_trace_can() -> i32;
+    safe fn bee_trace_scene(which: u32, things: &[u32], matters: &[f32], lamps: &[f32], numbers: &[f32], how: &[f32]) -> i32;
+    safe fn bee_trace_sky(which: u32, dots: &[u8], w: u32, h: u32, light: i32, parts: &[f32], rows: &[f32]) -> i32;
+    safe fn bee_trace_views(views: &[f32], exposure: f32, film: u32, denoise: u32) -> i32;
+    safe fn bee_trace_picture(camera: &[f32], w: u32, h: u32) -> i32;
+    safe fn bee_trace_goes(out: &mut [u32]);
+    safe fn bee_trace_ask();
+    safe fn bee_trace_read(out: &mut [f32], from: u64, samples: &mut [u32]) -> i32;
+    safe fn bee_trace_state(out: &mut [u32]);
+    safe fn bee_view_picture(slot: u32, w: u32, h: u32, rgba: &[u8]) -> i32;
+    safe fn bee_view_picture_drop(slot: u32);
     safe fn bee_view_memory(out: &mut [u64]);
 }
 
 /// A mesh that the GPU has, or had no room for: by its stamp, which copies share until they are changed.
-struct Loaded { stamp: u64, smooth: bool, fits: bool, seen: u64, bytes: usize }
+struct Loaded { stamp: u64, smooth: bool, fits: bool, /** With its edges, for wireframe. */ lines: bool, seen: u64, bytes: usize }
+/// The mesh in edit mode as the GPU has it: with it, what was moved is found, whoever did it, and only that is sent.
+struct Kept { stamp: u64, faces: Arc<Faces>, points: Vec<Vec3> }
 
 /// What the scene doesn't show stays on the GPU up to this, so that undo and redo needn't send it again.
 const SPARE: usize = 512 << 20;
+/// Meshes with fewer points are sent whole: that takes no time.
+const FEW: usize = 500;
+
+/// A picture that the GPU has, or had no room for.
+struct Pictured { key: u64, fits: bool, seen: u64 }
+/// As many as the shader can choose from, and pixels on a side: larger ones are sent smaller.
+const PICTURES: usize = 256;
+const SIDE: usize = 4096;
+
+/// What the GPU's tracer has.
+struct Traced { can: i32, /** What a picture needs, which stays as it is: meshes, and pictures on them. */ held: Vec<u32>, held_pictures: Vec<u32>, /** Of the scene that it follows light through; 0 for none. */ version: u64, sky: u64, desk: Desk, all: Option<Reach>, /** A view shows it. */ some: bool, samples: u32 }
 
 pub struct View {
+    pictures: Vec<Option<Pictured>>,
     slots: Vec<Option<Loaded>>,
     free: Vec<u32>,
     find: HashMap<(u64, bool), u32>,
@@ -31,86 +58,144 @@ pub struct View {
     retries: u32,
     /// Objects that aren't shown, for want of room.
     pub left_out: usize,
+    /// Pictures that aren't shown: there are too many, or there was no room.
+    pub bare: usize,
     /// What of edit mode the GPU has.
-    edit: Option<(u64, Arc<Chosen>, Mat4, bool, f32)>,
+    edit: Option<(u64, Arc<Chosen>, Mat4, /** See-through is on; and any view is wireframe. */ (bool, bool), f32)>,
+    /// The triangles of the tint over what is chosen, and where those of each face begin.
+    tints: (Vec<u32>, Vec<u32>),
+    kept: Option<Kept>,
+    /// Which points the last change moved: from one stamp to another.
+    moved: Option<(u64, u64, Vec<u32>)>,
+    /// A view shows edges only.
+    wired: bool,
+    traced: Traced,
 }
 /// A mesh in edit mode: what is chosen of it, where it is, whether its hidden parts show, and pixels in a point.
 pub struct Editing<'a> { pub mesh: &'a Mesh, pub topo: &'a Topo, pub chosen: &'a Arc<Chosen>, pub to: Mat4, pub through: bool, pub scale: f32 }
 
-/// Of each view: where it is in the window, and its camera.
-pub type Shown = (Camera, [f32; 4]);
+/// Of each view: its camera, where it is in the window, and what is drawn: edges (0), solid shapes (1), their materials (2) or what light makes
+/// of them (3); and the camera of the scene that it looks through.
+pub type Shown = (Camera, [f32; 4], u8, Option<bee_scene::ObjectId>);
 /// More views than this aren't shown.
 const VIEWS: usize = 32;
+/// And of those, how many light can be followed in: JOBS in trace.c.
+const TRACED: usize = 8;
 
 impl View {
     /// `None` if the GPU can't. A window must be open.
     pub fn open() -> Option<View> {
         if bee_view_open() == 0 { return None; }
-        Some(View { slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, edit: None })
+        Some(View { pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
     }
-    fn slot(&mut self, mesh: &Mesh, smooth: bool) -> u32 {
+    fn slot(&mut self, mesh: &Mesh, smooth: bool, edges: bool) -> u32 {
+        let edges = edges || self.wired;
         let have = match self.find.get(&(mesh.stamp(), smooth)) { Some(s) => Some(*s), None => None };
         if let Some(s) = have {
             // One that didn't fit is tried once in each round.
-            let again = match &self.slots[s as usize] { Some(l) => !l.fits && l.seen != self.round, None => false };
+            let again = match &self.slots[s as usize] { Some(l) => if l.fits { edges && !l.lines } else { l.seen != self.round }, None => false };
             if !again { return s; }
         }
         let s = match have { Some(s) => s, None => match self.free.pop() { Some(s) => s, None => { self.slots.push(None); self.slots.len() as u32 - 1 } } };
         let (v, t) = mesh.triangles(smooth);
-        let fits = bee_view_mesh(s, &v, &t) != 0;
-        self.slots[s as usize] = Some(Loaded { stamp: mesh.stamp(), smooth, fits, seen: 0, bytes: (v.len() + t.len()) * 4 });
+        let mut l = if edges { mesh.lines(smooth) } else { Vec::new() };
+        let map: Vec<f32> = match mesh.map() { Some(m) => { let mut out = Vec::with_capacity(m.len() * 2); for u in m.iter() { out.extend_from_slice(u); } out } None => Vec::new() };
+        let mut fits = bee_view_mesh(s, &v, &t, &l, &map) != 0;
+        // Without its edges rather than not at all.
+        if !fits && !l.is_empty() { l.clear(); fits = bee_view_mesh(s, &v, &t, &l, &map) != 0; }
+        self.slots[s as usize] = Some(Loaded { stamp: mesh.stamp(), smooth, fits, lines: edges, seen: 0, bytes: (v.len() + t.len() + l.len() + map.len()) * 4 });
         self.find.insert((mesh.stamp(), smooth), s);
         s
     }
-    fn look(camera: &Camera, r: &[f32; 4], out: &mut Vec<f32>) {
-        let [x, y, w, h] = *r;
+    /// Which picture it is for the shader, + 1; or 0.
+    fn pictured(&mut self, p: &bee_scene::Picture) -> u32 {
+        for (i, h) in self.pictures.iter_mut().enumerate() { if let Some(h) = h { if h.key == p.key() { h.seen = self.round; if !h.fits { self.bare += 1; } return if h.fits { i as u32 + 1 } else { 0 }; } } }
+        let i = match self.pictures.iter().position(|h| h.is_none()) { Some(i) => i, None => { if self.pictures.len() >= PICTURES { self.bare += 1; return 0; } self.pictures.push(None); self.pictures.len() - 1 } };
+        let (w, h) = (p.w as usize, p.h as usize);
+        let n = (w.max(h) + SIDE - 1) / SIDE;
+        let (a, b) = ((w / n).max(1), (h / n).max(1));
+        let mut out: Vec<u8> = Vec::with_capacity(a * b * 4);
+        for y in 0..b { for x in 0..a {
+            // Smaller: the mean of all that becomes one, so that nothing in it flickers.
+            if p.light || n > 1 {
+                let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
+                for j in y * n..((y + 1) * n).min(h) { for i in x * n..((x + 1) * n).min(w) { let q = if p.light { 1.0 } else { p.dots[j * w + i][3] as f32 / 255.0 }; let v = p.at(i, j); for (c, v) in c.iter_mut().zip(v.iter()) { *c += *v * q; } a += q; } }
+                let k = if a > 0.0 { 1.0 / a } else { 0.0 };
+                for c in c.iter_mut() { *c *= k; }
+                for k in c.iter() { let k = k.max(0.0).min(1.0); out.push((if k <= 0.0031308 { k * 12.92 } else { 1.055 * k.powf(1.0 / 2.4) - 0.055 } * 255.0 + 0.5) as u8); } out.push((a / (n * n) as f32 * 255.0 + 0.5).min(255.0) as u8); } else { out.extend_from_slice(&p.dots[y * n * w + x * n]); }
+        } }
+        let fits = bee_view_picture(i as u32, a as u32, b as u32, &out) != 0;
+        self.pictures[i] = Some(Pictured { key: p.key(), fits, seen: self.round });
+        if !fits { self.bare += 1; }
+        if fits { i as u32 + 1 } else { 0 }
+    }
+    fn look(v: &Shown, scale: f32, out: &mut Vec<f32>) {
+        let (camera, [x, y, w, h], what) = (&v.0, v.1, v.2);
         let vp = camera.view_projection(w / h);
-        let mut c = [0.0f32; 40];
+        let mut c = [0.0f32; 44];
         c[..16].copy_from_slice(&vp.m);
         if let Some(i) = vp.inverse() { c[16..32].copy_from_slice(&i.m); }
         let back = camera.axes().2;
         let plane = if camera.flat && back.x.abs() > 0.9999 { 0.0 } else if camera.flat && back.y.abs() > 0.9999 { 1.0 } else { 2.0 };
-        c[32..].copy_from_slice(&[x, y, w, h, if camera.flat { 1.0 } else { 0.0 }, camera.depth_scale(), camera.distance, plane]);
+        let eye = if camera.flat { back } else { camera.eye() };
+        c[32..].copy_from_slice(&[x, y, w, h, if camera.flat { 1.0 } else { 0.0 }, camera.depth_scale(), camera.distance, plane, eye.x, eye.y, eye.z, if what == 0 { -scale.max(1.0) } else { what as f32 }]);
         out.extend_from_slice(&c);
     }
-    /// What the next frame shows.
-    pub fn show(&mut self, scene: &Scene, views: &[Shown]) {
+    /// What the next frame shows. `scale`: how many pixels wide a thin line is.
+    pub fn show(&mut self, scene: &Scene, views: &[Shown], scale: f32) {
+        self.draw(scene, views, scale);
+        self.trace(scene, views);
+    }
+    fn draw(&mut self, scene: &Scene, views: &[Shown], scale: f32) {
         let mut cameras: Vec<f32> = Vec::new();
-        for v in views.iter().filter(|v| v.1[2] >= 1.0 && v.1[3] >= 1.0).take(VIEWS) { View::look(&v.0, &v.1, &mut cameras); }
-        bee_view_camera(&cameras);
-        if self.version == scene.version() {
+        for v in views.iter().filter(|v| v.1[2] >= 1.0 && v.1[3] >= 1.0).take(VIEWS) { View::look(v, scale, &mut cameras); }
+        bee_view_camera(&cameras, scale.max(1.0));
+        let wired = views.iter().any(|v| v.2 == 0);
+        // Those that have edges by now keep them.
+        let more = wired && !self.wired;
+        self.wired = wired;
+        if self.version == scene.version() && !more {
             if self.retries == 0 { return; }
             self.retries -= 1;
         }
         self.version = scene.version();
         self.round += 1;
         self.left_out = 0;
+        self.bare = 0;
+        self.follow(scene);
+        // Objects that others are cut with are drawn as edges, but for the one in edit mode.
+        let cutters = scene.cutters();
+        let edged = |id: bee_scene::ObjectId| cutters.contains(&id.number()) && scene.editing() != Some(id);
         // Those with one mesh follow each other, and are drawn as one.
-        let mut list: Vec<(u32, bool, u32)> = Vec::with_capacity(scene.ids().len());
+        let mut list: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.ids().len());
         for i in 0..scene.ids().len() {
             let id = scene.ids()[i];
-            let o = match scene.get(id) { Some(o) if o.visible => o, _ => continue };
-            let s = self.slot(scene.mesh(o), o.smooth);
+            let o = match scene.get(id) { Some(o) if o.visible && o.is_mesh() => o, _ => continue };
+            let edges = edged(id);
+            let s = self.slot(scene.shown(id), o.smooth, edges);
             if let Some(l) = &mut self.slots[s as usize] { l.seen = self.round; if !l.fits { self.left_out += 1; continue; } }
             // In edit mode its edges say enough.
-            list.push((s, scene.is_selected(id) && scene.editing() != Some(id), i as u32));
+            list.push((s, (scene.is_selected(id) && scene.editing() != Some(id)) as u32 | if edges { 2 } else { 0 }, i as u32));
         }
         list.sort();
-        let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 16), Vec::new());
+        let (mut objects, mut runs): (Vec<f32>, Vec<u32>) = (Vec::with_capacity(list.len() * 24), Vec::new());
+        let mut balls: Vec<f32> = Vec::new();
         for i in 0..list.len() {
             let (s, selected, k) = list[i];
             let id = scene.ids()[k as usize];
             let o = match scene.get(id) { Some(o) => o, None => continue };
             let m = o.matrix().m;
-            let state = if !selected { 0.0 } else if scene.active() == Some(id) { 2.0 } else { 1.0 };
-            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], o.color[0], o.color[1], o.color[2], state]);
+            let state = if selected & 1 == 0 { 0.0 } else if scene.active() == Some(id) { 2.0 } else { 1.0 };
+            let cover = match &o.cover { Some(c) => { let i = self.pictured(&c.picture); let c = c.on(scene.shown(id)); let k = c.steps(); [f32::from_bits(i | (c.wrap as u32) << 16), k[2], k[3], c.turn * 0.017453292] } None => [0.0; 4] };
+            objects.extend_from_slice(&[m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], o.color[0], o.color[1], o.color[2], state, o.metallic, o.roughness, f32::from_bits(glow(o)), o.paint.glass + (1.0 - o.paint.glass) * (1.0 - o.paint.alpha), cover[0], cover[1], cover[2], cover[3]]);
             let n = runs.len();
-            if i > 0 && list[i - 1].0 == s && list[i - 1].1 == selected { runs[n - 2] += 1; } else { runs.extend_from_slice(&[s, i as u32, 1, selected as u32]); }
+            if i > 0 && list[i - 1].0 == s && list[i - 1].1 == selected { runs[n - 2] += 1; } else { runs.extend_from_slice(&[s, i as u32, 1, selected]); let (c, r) = scene.shown_ball(id); balls.extend_from_slice(&[c.x, c.y, c.z, r]); }
         }
+        for (i, h) in self.pictures.iter_mut().enumerate() { if h.as_ref().map(|h| h.seen != self.round) == Some(true) && !self.traced.held_pictures.contains(&(i as u32)) { bee_view_picture_drop(i as u32); *h = None; } }
         // What isn't shown goes, the longest unseen first, beyond what is spared; all of it if room is short.
         let mut unseen: Vec<(u64, u32)> = Vec::new();
         let mut spare = 0;
-        for s in 0..self.slots.len() { if let Some(l) = &self.slots[s] { if l.seen != self.round { unseen.push((l.seen, s as u32)); spare += l.bytes; } } }
+        for s in 0..self.slots.len() { if let Some(l) = &self.slots[s] { if l.seen != self.round && !self.traced.held.contains(&(s as u32)) { unseen.push((l.seen, s as u32)); spare += l.bytes; } } }
         let most = if self.left_out > 0 { 0 } else { SPARE };
         if spare > most {
             unseen.sort();
@@ -125,13 +210,139 @@ impl View {
                 }
             }
         }
-        if bee_view_scene(&objects, &runs) == 0 { self.version = u64::MAX; }
+        if bee_view_scene(&objects, &runs, &balls) == 0 { self.version = u64::MAX; }
+    }
+    /// Views in which light is followed.
+    fn trace(&mut self, scene: &Scene, views: &[Shown]) {
+        let mine: Vec<&Shown> = views.iter().filter(|v| v.1[2] >= 1.0 && v.1[3] >= 1.0).take(VIEWS).filter(|v| v.2 == 3).collect();
+        self.traced.some = !mine.is_empty() && self.traced.can > 0;
+        if !self.traced.some { if self.traced.version != 0 { let _ = bee_trace_views(&[], 1.0, 0, 0); self.traced.version = 0; } return; }
+        if self.traced.version != scene.version() || self.traced.all.is_none() {
+            let p = Plan::of(scene, &Camera::new(), &mut self.traced.desk);
+            let _ = self.send(0, scene, &p);
+            self.traced.version = scene.version();
+            self.traced.all = Some(p.all);
+            self.traced.samples = p.samples;
+        }
+        let mut out: Vec<f32> = Vec::new();
+        if let Some(all) = &self.traced.all { for v in mine.iter() {
+            let (w, h) = (v.1[2].floor(), v.1[3].floor());
+            out.extend_from_slice(&lookout(scene, &v.0, v.3, w / h, all, true));
+            out.extend_from_slice(&[focus(scene, &v.0, v.3), 0.0, 0.0, 0.0, w, h]);
+        } }
+        let set = scene.setup();
+        let _ = bee_trace_views(&out, 2.0f32.powf(set.exposure), set.film as u32, set.denoise as u32);
+    }
+    /// To the tracer: for the views (0), or for a picture (1).
+    fn send(&mut self, which: u32, scene: &Scene, p: &Plan) -> bool {
+        let key = match &p.sky { Some(s) => s.key, None => 0 };
+        if which == 1 || key != self.traced.sky {
+            let ok = match &p.sky { Some(s) => { let (parts, rows) = s.tables(); bee_trace_sky(which, &s.picture.dots.concat(), s.picture.w, s.picture.h, s.picture.light as i32, parts, rows) != 0 } None => bee_trace_sky(which, &[], 0, 0, 0, &[], &[]) != 0 };
+            if which == 0 { self.traced.sky = if ok { key } else { 0 }; }
+            if !ok { return false; }
+        }
+        let mut things: Vec<u32> = Vec::with_capacity(p.things.len() * bee_render::THING);
+        for t in p.things.iter() {
+            let mut n = t.numbers;
+            let slot = self.slot(scene.shown(t.id), t.smooth, false);
+            if let Some(l) = &mut self.slots[slot as usize] { l.seen = self.round; if !l.fits { if which == 1 { return false; } continue; } }
+            n[24] = slot;
+            if which == 1 && self.traced.held.last() != Some(&slot) { self.traced.held.push(slot); }
+            if let Some(p) = &t.picture { let had = self.bare; let i = self.pictured(p); if which == 1 { self.bare = had; if i == 0 { return false; } } n[36] = if i > 0 { n[36] | i } else { 0 }; if which == 1 && i > 0 && !self.traced.held_pictures.contains(&(i - 1)) { self.traced.held_pictures.push(i - 1); } }
+            things.extend_from_slice(&n);
+        }
+        let (turn, strength, mean) = match &p.sky { Some(s) => (s.turn, s.strength, s.mean), None => ((0.0, 1.0), 1.0, 0.0) };
+        let how = [p.plain[0], p.plain[1], p.plain[2], turn.0, turn.1, strength, mean, if p.thin { 1.0 } else { 0.0 }, p.bounces as f32, p.samples as f32];
+        bee_trace_scene(which, &things, &p.matters, &p.lamps, &p.numbers, &how) != 0
+    }
+    /// A picture of the scene, made between the frames from now on. Whether the scene had to be lit, and its triangles; `None` if
+    /// this GPU can't do it.
+    pub fn picture_start(&mut self, scene: &Scene, view: &Camera) -> Option<(bool, usize)> {
+        self.picture_end();
+        if self.traced.can == 0 { return None; }
+        let set = scene.setup();
+        let p = Plan::of(scene, view, &mut self.traced.desk);
+        let through = scene.camera().filter(|c| scene.get(*c).map(|o| o.lens().is_some()) == Some(true));
+        let mut c = lookout(scene, view, through, set.aspect(), &p.all, false).to_vec();
+        c.extend_from_slice(&[focus(scene, view, through), 0.0, 0.0, 0.0]);
+        if !self.send(1, scene, &p) || bee_trace_picture(&c, set.width, set.height) == 0 { self.picture_end(); return None; }
+        self.traced.held.sort();
+        self.traced.held.dedup();
+        Some((p.lit, p.triangles))
+    }
+    /// How many samples it has; `None` if it can't go on.
+    pub fn picture_goes(&self) -> Option<u32> { let mut s = [0u32; 3]; bee_trace_goes(&mut s); if s[2] != 0 { None } else { Some(s[0]) } }
+    /// Asks for what there is of it, which is there a few frames later.
+    pub fn picture_ask(&self) { bee_trace_ask(); }
+    pub fn picture_is_read(&self) -> bool { let mut s = [0u32; 4]; bee_trace_goes(&mut s); s[3] != 0 }
+    /// The next piece of what was asked for, as much as a frame has time for: `out` is as long as all of it, `from` is how much is
+    /// there. Gives how much there is now, and how many samples each half has.
+    pub fn picture_take(&self, out: &mut [f32], from: usize) -> Option<(usize, (u32, u32))> {
+        let to = (from + (1 << 22)).min(out.len());
+        let mut s = [0u32; 2];
+        if bee_trace_read(&mut out[from..to], from as u64, &mut s) == 0 { return None; }
+        Some((to, (s[0], s[1])))
+    }
+    pub fn picture_end(&mut self) {
+        if self.traced.can == 0 { return; }
+        let _ = bee_trace_picture(&[], 0, 0);
+        let _ = bee_trace_sky(1, &[], 0, 0, 0, &[], &[]);
+        self.traced.held.clear();
+        self.traced.held_pictures.clear();
+    }
+    /// Light is followed in a view: how many rays each pixel has at least, and how many it will get.
+    pub fn traces(&self) -> Option<(u32, u32)> { if !self.traced.some { return None; } let mut s = [0u32; 3]; bee_trace_state(&mut s); Some((s[1].min(self.traced.samples), self.traced.samples)) }
+    /// Whether there was no room on the GPU to follow light for the view that is the `i`th of those.
+    pub fn traces_not(&self, i: usize) -> bool { if !self.traced.some { return false; } let mut s = [0u32; 4]; bee_trace_state(&mut s); i >= TRACED || s[3] >> i.min(31) & 1 != 0 }
+    /// This GPU has what is needed for that.
+    pub fn can_trace(&self) -> bool { self.traced.can > 0 }
+    /// And faster than the processor.
+    pub fn traces_fast(&self) -> bool { self.traced.can > 1 }
+    fn tracing(&self) -> bool { if !self.traced.some { return false; } let mut s = [0u32; 3]; bee_trace_state(&mut s); s[0] != 0 }
+    /// If points of the mesh in edit mode were moved since the last frame, sends only those.
+    fn follow(&mut self, scene: &Scene) {
+        self.moved = None;
+        let m = match scene.editing().and_then(|i| scene.get(i)) { Some(o) if o.is_plain() => scene.mesh(o), _ => { self.kept = None; return; } };
+        if m.points().len() < FEW { self.kept = None; return; }
+        let mut k = match self.kept.take() {
+            Some(k) if k.stamp == m.stamp() => { self.kept = Some(k); return; }
+            Some(k) if Arc::ptr_eq(&k.faces, m.faces_kept()) && k.points.len() == m.points().len() => k,
+            _ => { self.kept = Some(Kept { stamp: m.stamp(), faces: m.faces_kept().clone(), points: m.points().to_vec() }); return; }
+        };
+        let mut points: Vec<u32> = Vec::new();
+        let new = m.points();
+        for i in 0..new.len() { if k.points[i] != new[i] { points.push(i as u32); k.points[i] = new[i]; } }
+        let old = k.stamp;
+        k.stamp = m.stamp();
+        self.kept = Some(k);
+        // Most of it: then all of it takes no longer.
+        if points.len() * 2 < new.len() { self.patch(scene, old, m, &points); }
+        self.moved = Some((old, m.stamp(), points));
+    }
+    /// The slots that have the old mesh get what is new of it, unless they are needed as they are. What
+    /// isn't done here `slot` does.
+    fn patch(&mut self, scene: &Scene, old: u64, new: &Mesh, points: &[u32]) {
+        for smooth in [false, true].iter() {
+            let s = match self.find.get(&(old, *smooth)) { Some(s) => *s, None => continue };
+            if self.find.get(&(new.stamp(), *smooth)).is_some() { continue; }
+            match &self.slots[s as usize] { Some(l) if l.fits => {} _ => continue }
+            if self.traced.held.contains(&s) { continue; }
+            // A copy that was never changed has the same stamp.
+            if scene.ids().iter().any(|i| match scene.get(*i) { Some(o) => o.visible && o.smooth == *smooth && scene.shown(*i).stamp() == old, None => false }) { continue; }
+            // From here the slot isn't the old one any more, even if nothing gets there.
+            self.forget(old, *smooth, s);
+            let (parts, words) = new.moved(points, *smooth);
+            let done = parts.is_empty() || bee_view_patch(s, &parts, &words) != 0;
+            if let Some(l) = &mut self.slots[s as usize] { l.stamp = if done { new.stamp() } else { 0 }; }
+            if done { self.find.insert((new.stamp(), *smooth), s); }
+        }
     }
     /// Draws the edges, vertices and what is chosen over the mesh in edit mode, from the next frame on.
     pub fn edit(&mut self, e: Option<Editing>) {
         let e = match e { Some(e) => e, None => { if self.edit.take().is_some() { let _ = bee_view_edit(&[], &[], &[], &[], &[]); } return; } };
         let (m, level) = (e.mesh, e.chosen.level);
-        if let Some((stamp, chosen, to, through, scale)) = &self.edit { if *stamp == m.stamp() && Arc::ptr_eq(chosen, e.chosen) && to.m == e.to.m && *through == e.through && *scale == e.scale { return; } }
+        if let Some((stamp, chosen, to, through, scale)) = &self.edit { if *stamp == m.stamp() && Arc::ptr_eq(chosen, e.chosen) && to.m == e.to.m && *through == (e.through, self.wired) && *scale == e.scale { return; } }
+        if self.edit_moved(&e) { return; }
         let (on, lit) = (e.chosen.points(m, e.topo), e.chosen.edges(m, e.topo));
         let mut points: Vec<u32> = Vec::with_capacity(m.points().len() * 4);
         for (i, p) in m.points().iter().enumerate() { points.extend_from_slice(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), on[i] as u32]); }
@@ -140,52 +351,79 @@ impl View {
         for last in [false, true].iter() { for (i, l) in e.topo.edges.iter().enumerate() { if lit[i] == *last { lines.extend_from_slice(&[l[0], l[1] | if lit[i] { 0x80000000 } else { 0 }]); } } }
         let (mut tints, mut dots, mut cut) = (Vec::new(), Vec::new(), Vec::new());
         let faces = e.chosen.faces(m, e.topo);
+        let dotted = e.through || self.wired;
+        let mut begin: Vec<u32> = Vec::with_capacity(m.count() + 1);
         for f in 0..m.count() {
             let c = m.face(f);
+            begin.push(tints.len() as u32);
             if faces[f] { m.cut(f, &mut cut); for t in cut.iter() { for k in t.iter() { tints.push(c[*k as usize]); } } }
-            if level == Level::Face && e.through {
+            if level == Level::Face && dotted {
                 // A dot in its middle, to click on.
-                let mut s = [0.0f32; 3];
-                for p in c.iter() { let p = m.points()[*p as usize]; s = [s[0] + p.x, s[1] + p.y, s[2] + p.z]; }
-                let n = c.len() as f32;
                 dots.push(points.len() as u32 / 4);
-                points.extend_from_slice(&[(s[0] / n).to_bits(), (s[1] / n).to_bits(), (s[2] / n).to_bits(), faces[f] as u32]);
+                points.extend_from_slice(&middle(m, f));
+                points.push(faces[f] as u32);
             }
         }
         if level == Level::Vertex { for last in [0u32, 1].iter() { for i in 0..m.points().len() { if on[i] as u32 == *last { dots.push(i as u32); } } } }
         let t = &e.to.m;
         let how = [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14], match level { Level::Vertex => 0.0, Level::Edge => 1.0, Level::Face => 2.0 }, e.scale, if e.through { 1.0 } else { 0.0 }];
+        begin.push(tints.len() as u32);
         let _ = bee_view_edit(&how, &points, &lines, &tints, &dots);
-        self.edit = Some((m.stamp(), e.chosen.clone(), e.to, e.through, e.scale));
+        self.tints = (tints, begin);
+        self.edit = Some((m.stamp(), e.chosen.clone(), e.to, (e.through, self.wired), e.scale));
+    }
+    /// If only points were moved since it was shown, those alone are sent.
+    fn edit_moved(&mut self, e: &Editing) -> bool {
+        let (old, new, moved) = match &self.moved { Some(m) => (m.0, m.1, &m.2), None => return false };
+        let had = match &mut self.edit { Some(h) if h.0 == old && new == e.mesh.stamp() && Arc::ptr_eq(&h.1, e.chosen) && h.2.m == e.to.m && h.3 == (e.through, self.wired) && h.4 == e.scale => h, _ => return false };
+        // A chosen face that is cut into other triangles now needs another tint.
+        let (tints, begin) = &self.tints;
+        let mut cut = Vec::new();
+        for f in e.mesh.faces_at(moved).iter() {
+            let c = e.mesh.face(*f);
+            if c.len() < 4 || *f + 1 >= begin.len() || begin[*f] == begin[*f + 1] { continue; }
+            e.mesh.cut(*f, &mut cut);
+            let had = &tints[begin[*f] as usize..begin[*f + 1] as usize];
+            if had.len() != cut.len() * 3 || cut.iter().enumerate().any(|(i, t)| (0..3).any(|k| had[i * 3 + k] != c[t[k] as usize])) { return false; }
+        }
+        let mut points = moved.clone();
+        let mut places: Vec<u32> = Vec::with_capacity(points.len() * 3);
+        for i in moved.iter() { let p = e.mesh.points()[*i as usize]; places.extend_from_slice(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]); }
+        if e.chosen.level == Level::Face && (had.3.0 || had.3.1) { for f in e.mesh.faces_at(moved).iter() { points.push((e.mesh.points().len() + *f) as u32); places.extend_from_slice(&middle(e.mesh, *f)); } }
+        if bee_view_edit_points(&points, &places) == 0 { return false; }
+        had.0 = new;
+        true
     }
     /// One look at the scene, as RGB bytes; the views of the window need `show` again after it.
     pub fn picture(&mut self, scene: &Scene, camera: &Camera, w: u32, h: u32, clear: [f32; 3]) -> Option<Vec<u8>> {
         self.edit(None);
-        self.show(scene, &[(*camera, [0.0, 0.0, w as f32, h as f32])]);
+        // Materials only if there are any to tell apart.
+        let plain = scene.ids().iter().all(|i| match scene.get(*i) { Some(o) => !o.visible || o.metallic == 0.0 && o.roughness == 0.5 && o.paint == bee_scene::Paint::new() && o.cover.is_none(), None => true });
+        self.show(scene, &[(*camera, [0.0, 0.0, w as f32, h as f32], if plain { 1 } else { 2 }, None)], 1.0);
         bee_window::picture([clear[0], clear[1], clear[2], 1.0], w, h)
     }
     /// There is more to show than the last frame did, so another should follow.
-    pub fn unfinished(&self) -> bool { self.retries > 0 }
+    pub fn unfinished(&self) -> bool { self.retries > 0 || self.tracing() }
     fn forget(&mut self, stamp: u64, smooth: bool, slot: u32) {
         let is = match self.find.get(&(stamp, smooth)) { Some(s) => *s == slot, None => false };
         if is { self.find.remove(&(stamp, smooth)); }
     }
-    /// `new` is `old` with some points moved: sends only what differs. The scene must have `new` by
-    /// the next `show`. `false` if the GPU doesn't have `old`; then `show` sends all of it.
-    pub fn moved(&mut self, old: &Mesh, new: &Mesh, points: &[u32]) -> bool {
-        let mut any = false;
-        if self.find.get(&(new.stamp(), false)).is_some() || self.find.get(&(new.stamp(), true)).is_some() { return false; }
-        for smooth in [false, true].iter() {
-            let s = match self.find.get(&(old.stamp(), *smooth)) { Some(s) => *s, None => continue };
-            // From here the slot isn't `old` any more, even if only half of the change gets there.
-            self.forget(old.stamp(), *smooth, s);
-            for (first, v) in new.moved(points, *smooth).iter() { if bee_view_patch(s, *first, v) == 0 { return false; } }
-            self.find.insert((new.stamp(), *smooth), s);
-            if let Some(l) = &mut self.slots[s as usize] { l.stamp = new.stamp(); }
-            any = true;
-        }
-        any
-    }
     /// Bytes on the GPU for meshes, and how many of them are free.
     pub fn memory(&self) -> (u64, u64) { let mut m = [0u64; 2]; bee_view_memory(&mut m); (m[0], m[1]) }
+}
+/// Of a face's corners, as the GPU gets it.
+fn middle(m: &Mesh, f: usize) -> [u32; 3] {
+    let c = m.face(f);
+    let mut s = Vec3::zero();
+    for p in c.iter() { s = s.plus(m.points()[*p as usize]); }
+    let s = s.times(1.0 / c.len() as f32);
+    [s.x.to_bits(), s.y.to_bits(), s.z.to_bits()]
+}
+/// What it glows in, in the light that a screen can show, as three times ten bits; a third is as bright as white.
+fn glow(o: &bee_scene::Object) -> u32 {
+    if o.paint.strength <= 0.0 { return 0; }
+    let k = o.paint.strength.min(3.0) / 3.0;
+    let one = |c: f32| (c.max(0.0).powf(2.2) * k * 1000.0) as u32;
+    let [r, g, b] = o.paint.glow;
+    one(r) | one(g) << 10 | one(b) << 20
 }

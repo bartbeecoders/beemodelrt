@@ -1,0 +1,81 @@
+//! A picture on a surface, and how it lies there. The 3D view does the same in mesh.frag.
+use crate::math::Vec3;
+use crate::picture::Picture;
+use std::sync::Arc;
+
+/// Box: from each of the six sides, as fits each face best. Flat: from above. Ball: around it, as a map of the world. Map: by the mesh's own (UV).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wrap { Box, Flat, Ball, Map }
+pub const WRAPS: &[&str] = &["Box", "Flat", "Ball", "Map"];
+impl Wrap {
+    pub fn of(name: &str) -> Option<Wrap> { match name { "Box" => Some(Wrap::Box), "Flat" => Some(Wrap::Flat), "Ball" => Some(Wrap::Ball), "Map" => Some(Wrap::Map), _ => None } }
+    pub fn name(self) -> &'static str { WRAPS[self as usize] }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cover {
+    pub picture: Arc<Picture>,
+    pub wrap: Wrap,
+    /// How wide it is, in metres; after that it begins again. For a ball: what part of the way round.
+    pub size: f32,
+    /// In degrees.
+    pub turn: f32,
+    /// The colour that it took the place of, to give it back. Files don't have it.
+    pub under: Option<[f32; 3]>,
+}
+impl Cover {
+    pub fn new(picture: Arc<Picture>) -> Cover { Cover { picture, wrap: Wrap::Box, size: 1.0, turn: 0.0, under: None } }
+    /// As it can be on that mesh: without a map of its own it is a box.
+    pub fn on(&self, m: &crate::mesh::Mesh) -> Cover { let mut c = self.clone(); if c.wrap == Wrap::Map && m.map().is_none() { c.wrap = Wrap::Box; } c }
+    pub fn is_sound(&self) -> bool { self.size >= 1.0e-4 && self.size <= 1.0e6 && self.turn.abs() <= 1.0e6 }
+    /// What the turn and the size come down to: sine, cosine, and how often it fits into a metre across and up.
+    pub fn steps(&self) -> [f32; 4] {
+        let (s, c) = (self.turn * 0.017453292).sin_cos();
+        if self.wrap == Wrap::Ball { return [s, c, (1.0 / self.size).round().max(1.0), 1.0]; }
+        [s, c, 1.0 / self.size, self.picture.w as f32 / (self.size * self.picture.h as f32)]
+    }
+    /// Where in the picture a place is, from 0 to 1 and again: to the right, and up. `p`: in metres from the object's middle,
+    /// along its own axes; `n`: where the face looks, along those.
+    pub fn place(&self, p: Vec3, n: Vec3, k: &[f32; 4]) -> (f32, f32) {
+        let [s, c, across, up] = *k;
+        if self.wrap == Wrap::Ball { let d = p.unit(); return ((d.y.atan2(d.x) / 6.2831853 + 0.5) * across + self.turn / 360.0, d.z.max(-1.0).min(1.0).asin() / 3.1415927 + 0.5); }
+        let (x, y, z) = (n.x.abs(), n.y.abs(), n.z.abs());
+        let (a, b) = if self.wrap == Wrap::Flat { (p.x, p.y) } else if z >= x && z >= y { (p.x, if n.z < 0.0 { -p.y } else { p.y }) } else if x >= y { (if n.x < 0.0 { -p.y } else { p.y }, p.z) } else { (if n.y > 0.0 { -p.x } else { p.x }, p.z) };
+        ((a * c + b * s) * across + 0.5, (b * c - a * s) * up + 0.5)
+    }
+}
+impl Picture {
+    /// The light between its pixels, and how opaque it is there.
+    pub fn between(&self, u: f32, v: f32) -> ([f32; 3], f32) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let one = |x: f32, n: usize| { let x = (x - x.floor()) * n as f32 - 0.5; let x = if x < 0.0 { x + n as f32 } else { x }; let i = (x as usize).min(n - 1); (i, if i + 1 < n { i + 1 } else { 0 }, x - i as f32) };
+        let ((i, i2, a), (j, j2, b)) = (one(u, w), one(1.0 - v, h));
+        let mut out = [0.0f32; 4];
+        for (x, y, k) in [(i, j, (1.0 - a) * (1.0 - b)), (i2, j, a * (1.0 - b)), (i, j2, (1.0 - a) * b), (i2, j2, a * b)].iter() {
+            let c = self.at(*x, *y);
+            for n in 0..3 { out[n] += c[n] * k; }
+            out[3] += if self.light { 1.0 } else { self.dots[*y * w + *x][3] as f32 / 255.0 } * k;
+        }
+        ([out[0], out[1], out[2]], out[3])
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_picture_lies_on_a_box_upright_and_the_right_way_round() {
+        // Red to the left, green to the right, blue in the upper row.
+        let p = Picture::new("p", (2, 2), false, vec![[255, 0, 255, 255], [0, 255, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]], vec![1]).unwrap();
+        let mut c = Cover::new(Arc::new(p));
+        c.size = 2.0;
+        let at = |c: &Cover, p: Vec3, n: Vec3| { let (u, v) = c.place(p, n, &c.steps()); let (k, a) = c.picture.between(u, v); assert!(a == 1.0); (k[0] > 0.9, k[1] > 0.9, k[2] > 0.9) };
+        // From the front, right and up are x and z; from the right side y and z; from behind the other way.
+        assert!(at(&c, Vec3::new(-0.5, -1.0, 0.5), Vec3::new(0.0, -1.0, 0.0)) == (true, false, true));
+        assert!(at(&c, Vec3::new(1.0, 0.5, -0.5), Vec3::new(1.0, 0.0, 0.0)) == (false, true, false));
+        assert!(at(&c, Vec3::new(-0.5, 1.0, 0.5), Vec3::new(0.0, 1.0, 0.0)) == (false, true, true));
+        assert!(at(&c, Vec3::new(0.5, 0.5, 1.0), Vec3::new(0.0, 0.0, 1.0)) == (false, true, true));
+        // A quarter turn: what was to the right is up.
+        c.turn = 90.0;
+        assert!(at(&c, Vec3::new(-0.5, -1.0, 0.5), Vec3::new(0.0, -1.0, 0.0)) == (false, true, true));
+        assert!(Wrap::of("Ball").map(|w| w.name()) == Some("Ball"));
+    }
+}

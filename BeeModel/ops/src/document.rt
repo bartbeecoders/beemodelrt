@@ -2,7 +2,7 @@
 use crate::model::Model;
 use bee_commands::{Document, Lost};
 use bee_files::{File, Thing, View, Writer};
-use bee_scene::{Camera, Mesh, MeshId, Names, Object, ObjectId, Scene, Vec3};
+use bee_scene::{Cover, Wrap, Paint, Film, Lamp, Lens, Light, Setup, What, Camera, Mesh, MeshId, Modifier, Names, Object, ObjectId, Scene, Vec3, STACK};
 use std::collections::HashMap;
 
 fn three(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
@@ -13,6 +13,8 @@ pub struct Snapshot { pub(crate) scene: Scene, camera: Camera, /** See `History:
 impl Snapshot {
     /// With these selected alone, for an export of just those.
     pub fn select(&mut self, ids: &[ObjectId]) { self.scene.select_only(ids); self.scene.commit(""); }
+    /// With all that its modifiers do.
+    pub(crate) fn finished(&self) -> Snapshot { let mut scene = self.scene.clone(); scene.finish(); Snapshot { scene, camera: self.camera, state: self.state } }
     /// As a file. `of`: it is a copy of that one, for a crash; or "".
     pub fn write(&self, of: &str) -> Vec<u8> {
         let mut w = Writer::new();
@@ -23,6 +25,9 @@ impl Snapshot {
         let mut places: HashMap<MeshId, u32> = HashMap::new();
         let mut things = Vec::new();
         let (mut groups, mut group_at): (Vec<String>, HashMap<String, u32>) = (Vec::new(), HashMap::new());
+        let index: HashMap<u64, u32> = self.scene.ids().iter().enumerate().map(|(i, id)| (id.number(), i as u32)).collect();
+        let mut pictures: Vec<std::sync::Arc<bee_scene::Picture>> = Vec::new();
+        let mut kept = |p: &std::sync::Arc<bee_scene::Picture>| -> f32 { (match pictures.iter().position(|q| *q == *p) { Some(i) => i, None => { pictures.push(p.clone()); pictures.len() - 1 } } + 1) as f32 };
         for id in self.scene.ids().iter() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
             let next = places.len() as u32;
@@ -30,13 +35,31 @@ impl Snapshot {
                 let m = self.scene.mesh(o);
                 let points: Vec<[f32; 3]> = m.points().iter().map(|p| three(*p)).collect();
                 w.shape(&points, &m.faces().starts, &m.faces().corners);
+                if let Some(u) = m.map() { w.map(u); }
                 next
             });
             let group = if o.group.is_empty() { None } else { Some(*group_at.entry(o.group.clone()).or_insert_with(|| { groups.push(o.group.clone()); groups.len() as u32 - 1 })) };
-            things.push(Thing { name: o.name.clone(), shape, at: three(o.at), turn: three(o.turn), scale: three(o.scale), color: o.color, selected: self.scene.is_selected(*id), smooth: o.smooth, visible: o.visible, group });
+            things.push(Thing { name: o.name.clone(), shape, at: three(o.at), turn: three(o.turn), scale: three(o.scale), color: o.color, surface: [o.metallic, o.roughness], selected: self.scene.is_selected(*id), smooth: o.smooth, visible: o.visible, unseen: o.unseen, shadowless: o.shadowless, group,
+                paint: if o.material.is_empty() && o.paint == Paint::new() && o.cover.is_none() { None } else { let mut v = o.paint.glow.to_vec(); v.extend_from_slice(&o.paint.values()); if let Some(c) = &o.cover { v.extend_from_slice(&[kept(&c.picture), c.wrap as u32 as f32, c.size, c.turn]); } Some((o.material.clone(), v)) },
+                lamp: match &o.what { What::Mesh => None, What::Light(l) => Some((l.lamp as u32, vec![l.power, l.size, l.height, l.cone, l.soft])), What::Camera(l) => Some((16, vec![l.length, l.stop, l.focus])) },
+                modifiers: o.modifiers.iter().map(|m| bee_files::Modifier { kind: m.kind as u32, on: m.on, values: m.values[..m.params().iter().map(|p| p.long()).sum::<usize>()].to_vec(), object: m.object.and_then(|i| index.get(&i.number()).map(|i| *i)) }).collect() });
         }
         w.things(&things, &groups);
+        let s = self.scene.setup();
+        let around = match &s.around { Some(p) => kept(p), None => 0.0 };
+        if *s != Setup::new() { w.setup(s.camera.and_then(|c| index.get(&c.number()).map(|i| *i)), &[s.sky[0], s.sky[1], s.sky[2], s.strength, s.width as f32, s.height as f32, s.samples as f32, s.bounces as f32, s.exposure, s.film as u32 as f32, s.noise, if s.denoise { 1.0 } else { 0.0 }, around, s.turn]); }
+        for p in pictures.iter() { w.picture(&p.name, &p.file); }
         w.done()
+    }
+}
+
+/// `None` for what this version doesn't have, or can't be.
+fn lamp(kind: u32, v: &[f32]) -> Option<What> {
+    let kinds = [Lamp::Point, Lamp::Sun, Lamp::Spot, Lamp::Area];
+    match (kind, v) {
+        (16, [length, stop, focus, ..]) => { let l = Lens { length: *length, stop: *stop, focus: *focus }; if l.is_sound() { Some(What::Camera(l)) } else { None } }
+        (_, [power, size, height, cone, soft, ..]) => { let l = Light { lamp: *kinds.get(kind as usize)?, power: *power, size: *size, height: *height, cone: *cone, soft: *soft }; if l.is_sound() { Some(What::Light(l)) } else { None } }
+        _ => None,
     }
 }
 
@@ -61,26 +84,63 @@ impl Opened {
         for (i, sh) in f.shapes.into_iter().enumerate() {
             if !used[i] { meshes.push(None); continue; }
             let points = sh.points.iter().map(|p| vec(*p)).collect();
-            meshes.push(Mesh::from_parts(points, sh.starts, sh.corners).map(|m| s.add_mesh(m)));
+            meshes.push(Mesh::from_parts(points, sh.starts, sh.corners).map(|m| s.add_mesh(if sh.map.is_empty() { m } else { m.with_map(Some(sh.map)) })));
         }
+        // Large ones take long: all at once.
+        let work: Vec<_> = f.pictures.into_iter().map(|(n, d)| std::thread::spawn(move || crate::read_picture(&n, d).ok())).collect();
+        let pictures: Vec<_> = work.into_iter().map(|w| w.join().ok().and_then(|p| p)).collect();
         let mut names = Names::of(&s);
         // Two of one name would become one.
         let groups: Vec<String> = f.groups.iter().map(|g| names.take(g)).collect();
         let (mut selected, mut active) = (Vec::new(), None);
+        let mut ids: Vec<Option<ObjectId>> = Vec::new();
+        let mods: Vec<Vec<bee_files::Modifier>> = f.things.iter().map(|t| t.modifiers.clone()).collect();
         for (i, t) in f.things.into_iter().enumerate() {
-            let mesh = match meshes.get(t.shape as usize) { Some(Some(m)) => *m, _ => { lost.push("objects without a shape"); continue; } };
+            let mesh = match meshes.get(t.shape as usize) { Some(Some(m)) => *m, _ => { lost.push("objects without a shape"); ids.push(None); continue; } };
             let mut o = Object::new(&names.take(&t.name), mesh);
             o.at = vec(t.at); o.turn = vec(t.turn); o.scale = vec(t.scale);
-            o.color = t.color; o.smooth = t.smooth; o.visible = t.visible;
+            [o.metallic, o.roughness] = t.surface;
+            o.color = t.color; o.smooth = t.smooth; o.visible = t.visible; o.unseen = t.unseen; o.shadowless = t.shadowless;
+            if let Some((name, v)) = &t.paint {
+                o.material = name.clone();
+                match v[..] { [r, g, b, a1, a2, a3, a4, a5, a6, ..] => { let p = Paint::of([r, g, b], [a1, a2, a3, a4, a5, a6]); if p.is_sound() { o.paint = p; } else { lost.push("materials of some things"); } } _ => {} }
+                if let [which, wrap, size, turn, ..] = v.get(9..).unwrap_or(&[])[..] {
+                    let c = match (pictures.get((which as usize).max(1) - 1), [Wrap::Box, Wrap::Flat, Wrap::Ball, Wrap::Map].get(wrap as usize)) { (Some(Some(p)), Some(w)) if which >= 1.0 => Some(Cover { picture: p.clone(), wrap: *w, size, turn, under: None }), _ => None };
+                    match c { Some(c) if c.is_sound() => o.cover = Some(c), _ => lost.push("pictures on some things") }
+                }
+            }
+            if let Some((kind, v)) = &t.lamp { match lamp(*kind, v) { Some(w) => o.what = w, None => lost.push("lights that this version doesn't know") } }
             if let Some(g) = t.group { if let Some(g) = groups.get(g as usize) { o.group = g.clone(); } }
             let id = s.add(o);
+            ids.push(Some(id));
             if t.selected && t.visible { selected.push(id); }
             if f.active == Some(i as u32) { active = Some(id); }
         }
+        for (i, l) in mods.iter().enumerate() {
+            let id = match ids.get(i) { Some(Some(id)) if !l.is_empty() => *id, _ => continue };
+            let mut stack = Vec::new();
+            for m in l.iter() {
+                let object = match m.object { Some(o) => match ids.get(o as usize) { Some(Some(o)) => Some(*o), _ => None }, None => None };
+                // Two that need each other can't be.
+                let object = match object { Some(o) if s.needs(o, id) => { lost.push("modifiers that need each other"); None } o => o };
+                match Modifier::from_values(m.kind as usize, m.on, &m.values, object) { Some(m) if stack.len() < STACK => stack.push(m), _ => lost.push("modifiers that this version doesn't know") }
+            }
+            if let Some(o) = s.edit(id) { *o.modify() = stack; }
+        }
+        if let Some((c, v)) = &f.setup {
+            let mut t = Setup::new();
+            if let [r, g, b, strength, w, h, samples, bounces, exposure, film, ..] = v[..] { t = Setup { camera: None, sky: [r, g, b], strength, around: None, turn: v.get(13).map(|t| *t).unwrap_or(0.0), width: w as u32, height: h as u32, samples: samples as u32, bounces: bounces as u32, noise: match v.get(10) { Some(n) => *n, None => 0.0 }, denoise: v.get(11).map(|d| *d) == Some(1.0), exposure, film: if film == 1.0 { Film::Standard } else { Film::Agx } }; }
+            let which = v.get(12).map(|p| *p).unwrap_or(0.0);
+            if which >= 1.0 { match pictures.get(which as usize - 1) { Some(Some(p)) => t.around = Some(p.clone()), _ => lost.push("the picture of the sky") } }
+            if !t.is_sound() { t = Setup::new(); lost.push("settings for pictures"); }
+            t.camera = match c { Some(c) => match ids.get(*c as usize) { Some(Some(i)) => Some(*i), _ => None }, None => None };
+            s.edit_setup(|s| *s = t);
+        }
+        lost.dedup();
         s.select_only(&selected);
         s.set_active(active);
         s.commit("");
-        Opened { scene: s, camera: f.view.map(|v| Camera { target: vec(v.target), distance: v.distance, yaw: v.yaw, pitch: v.pitch, fov: v.fov, flat: v.flat }), of: f.of, old: f.old, lost }
+        Opened { scene: s, camera: f.view.map(|v| Camera { target: vec(v.target), distance: v.distance, yaw: v.yaw, pitch: v.pitch, roll: 0.0, fov: v.fov, flat: v.flat }), of: f.of, old: f.old, lost }
     }
 }
 

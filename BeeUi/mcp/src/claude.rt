@@ -1,0 +1,58 @@
+//! How to talk with Claude Code as a program: a line for each thing said, both ways (its "stream-json").
+use bee_wire::{base64, Json};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard {
+    /// It is there: the number of this talk, and the model.
+    Ready(String, String),
+    /// A new piece of text begins, and what comes of it.
+    Begins, Text(String),
+    Thinks,
+    /// It uses a tool: which use this is, the tool, and what it is given.
+    Uses(String, String, Json),
+    /// How that went; the text if it went wrong.
+    Used(String, Option<String>),
+    /// It is done with what it was asked; or why not.
+    Over(Option<String>),
+}
+fn text_of(j: &Json, name: &str) -> String { match j.get(name) { Some(Json::Text(t)) => t.clone(), _ => String::new() } }
+/// All the text in a list of parts, or a text itself.
+fn texts(j: Option<&Json>) -> String {
+    match j { Some(Json::Text(t)) => t.clone(), Some(Json::List(l)) => { let mut out = String::new(); for p in l.iter() { if let Some(Json::Text(t)) = p.get("text") { if !out.is_empty() { out.push('\n'); } out.push_str(t); } } out } _ => String::new() }
+}
+/// What a line says; what isn't known here is passed over.
+pub fn heard(line: &[u8]) -> Vec<Heard> {
+    let mut out = Vec::new();
+    let j = match Json::read(line) { Ok(j) => j, Err(_) => return out };
+    let kind = text_of(&j, "type");
+    let parts = |j: &Json| -> Vec<Json> { match j.get("message").and_then(|m| m.get("content")) { Some(Json::List(l)) => l.clone(), _ => Vec::new() } };
+    match kind.as_str() {
+        "system" => if text_of(&j, "subtype") == "init" { out.push(Heard::Ready(text_of(&j, "session_id"), text_of(&j, "model"))); },
+        "stream_event" => if let Some(e) = j.get("event") {
+            match text_of(e, "type").as_str() {
+                "content_block_start" => if let Some(b) = e.get("content_block") { match text_of(b, "type").as_str() { "text" => out.push(Heard::Begins), "thinking" => out.push(Heard::Thinks), _ => {} } },
+                "content_block_delta" => if let Some(d) = e.get("delta") { if text_of(d, "type") == "text_delta" { out.push(Heard::Text(text_of(d, "text"))); } },
+                _ => {}
+            }
+        },
+        "assistant" => for p in parts(&j).iter() { if text_of(p, "type") == "tool_use" { out.push(Heard::Uses(text_of(p, "id"), text_of(p, "name"), match p.get("input") { Some(i) => i.clone(), None => Json::Null })); } },
+        "user" => for p in parts(&j).iter() {
+            if text_of(p, "type") == "tool_result" { out.push(Heard::Used(text_of(p, "tool_use_id"), if p.get("is_error") == Some(&Json::Bool(true)) { Some(texts(p.get("content"))) } else { None })); }
+        },
+        "result" => {
+            let bad = j.get("is_error") == Some(&Json::Bool(true)) || text_of(&j, "subtype") != "success";
+            out.push(Heard::Over(if bad { let t = text_of(&j, "result"); Some(if t.is_empty() { texts(match j.get("errors") { Some(Json::List(l)) => l.first(), _ => None }) } else { t }) } else { None }));
+        }
+        _ => {}
+    }
+    out
+}
+/// What the user says to it, with a picture if there is one: its kind, as "image/png", and its file.
+pub fn asks(text: &str, picture: Option<(&str, &[u8])>) -> String {
+    let mut parts = Vec::new();
+    if let Some((kind, data)) = picture { parts.push(Json::map(vec![("type", Json::text("image")), ("source", Json::map(vec![("type", Json::text("base64")), ("media_type", Json::text(kind)), ("data", Json::Text(base64(data)))]))])); }
+    parts.push(Json::map(vec![("type", Json::text("text")), ("text", Json::text(text))]));
+    Json::map(vec![("type", Json::text("user")), ("message", Json::map(vec![("role", Json::text("user")), ("content", Json::List(parts))]))]).write()
+}
+/// It should leave what it is at. It says then that it is over.
+pub fn interrupts(number: u32) -> String { Json::map(vec![("type", Json::text("control_request")), ("request_id", Json::text(&format!("stop{}", number))), ("request", Json::map(vec![("subtype", Json::text("interrupt"))]))]).write() }

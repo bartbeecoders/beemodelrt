@@ -1,0 +1,106 @@
+//! A photograph all around as light: how bright it is that way, and ways to where it is bright.
+use bee_scene::{Picture, Vec3};
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+/// How finely it knows where it is bright.
+const WIDE: usize = 1024;
+const HIGH: usize = 512;
+
+#[derive(Debug)]
+pub struct Around { picture: Arc<Picture>, turn: (f32, f32), strength: f32, gw: usize, gh: usize, /** Each part's share with those before it: of its row, and of each row in all. */ parts: Arc<Vec<f32>>, rows: Arc<Vec<f32>>, /** Its mean, over all directions. */ pub mean: f32 }
+impl Around {
+    /// `turn` in degrees, about the way up.
+    pub fn of(picture: Arc<Picture>, turn: f32, strength: f32) -> Around {
+        let (w, h) = (picture.w as usize, picture.h as usize);
+        let (gw, gh) = (w.min(WIDE), h.min(HIGH));
+        let (mut parts, mut rows) = (Vec::with_capacity(gw * gh), Vec::with_capacity(gh));
+        let (mut all, mut area) = (0.0f64, 0.0f64);
+        // Between two pixels their light is blended: each gives some to those beside it, as much as is best for the choice
+        // (the root of the mean square of its share). Else a small sun would be missed all around its middle.
+        const SIDE: f32 = 0.175;
+        let bright = |y: usize| -> Vec<f32> {
+            let one: Vec<f32> = (0..w).map(|x| { let [r, g, b] = picture.at(x, y); r * 0.2126 + g * 0.7152 + b * 0.0722 }).collect();
+            (0..w).map(|x| one[x] * (1.0 - 2.0 * SIDE) + (one[if x > 0 { x - 1 } else { w - 1 }] + one[if x + 1 < w { x + 1 } else { 0 }]) * SIDE).collect()
+        };
+        // The row before, the one it is at, and the next.
+        let mut three: [Vec<f32>; 3] = [bright(0), bright(0), bright(1.min(h - 1))];
+        let mut at = 0;
+        for j in 0..gh {
+            let (a, b) = (j * h / gh, ((j + 1) * h / gh).max(j * h / gh + 1));
+            let round = ((j as f32 + 0.5) / gh as f32 * PI).sin();
+            let mut row = vec![0.0f32; gw];
+            for y in a..b {
+                while at < y { at += 1; three.rotate_left(1); three[2] = bright((at + 1).min(h - 1)); }
+                for (i, to) in row.iter_mut().enumerate() {
+                    let (c, d) = (i * w / gw, ((i + 1) * w / gw).max(i * w / gw + 1));
+                    let mut s = 0.0f32;
+                    for x in c..d { s += three[1][x] * (1.0 - 2.0 * SIDE) + (three[0][x] + three[2][x]) * SIDE; }
+                    *to += s / ((b - a) * (d - c)) as f32;
+                }
+            }
+            let mean = row.iter().fold(0.0f32, |a, b| a + *b) / gw as f32;
+            let mut sum = 0.0f32;
+            for v in row.iter() { sum += *v + mean * 0.01 + 1.0e-9; parts.push(sum); }
+            for v in parts[j * gw..].iter_mut() { *v /= sum; }
+            all += (sum * round) as f64;
+            area += (gw as f32 * round) as f64;
+            rows.push(all as f32);
+        }
+        for r in rows.iter_mut() { *r /= all as f32; }
+        let (s, c) = (turn * 0.017453292).sin_cos();
+        Around { picture, turn: (s, c), strength, gw, gh, parts: Arc::new(parts), rows: Arc::new(rows), mean: (all / area) as f32 * strength }
+    }
+    /// The same with another turn and strength.
+    pub fn turned(&self, turn: f32, strength: f32) -> Around {
+        let (s, c) = (turn * 0.017453292).sin_cos();
+        let mean = if self.strength > 0.0 { self.mean / self.strength * strength } else { return Around::of(self.picture.clone(), turn, strength) };
+        Around { picture: self.picture.clone(), turn: (s, c), strength, gw: self.gw, gh: self.gh, parts: self.parts.clone(), rows: self.rows.clone(), mean }
+    }
+    pub fn is_of(&self, p: &Arc<Picture>, turn: f32, strength: f32) -> bool { self.picture.key() == p.key() && self.strength == strength && self.turn == (turn * 0.017453292).sin_cos() }
+    pub fn picture(&self) -> &Arc<Picture> { &self.picture }
+    pub fn turn(&self) -> (f32, f32) { self.turn }
+    pub fn grid(&self) -> (u32, u32) { (self.gw as u32, self.gh as u32) }
+    pub fn tables(&self) -> (&[f32], &[f32]) { (&self.parts, &self.rows) }
+    /// Where a way is in the picture, both from 0 to 1.
+    fn place(&self, d: Vec3) -> (f32, f32) {
+        let (s, c) = self.turn;
+        let (x, y) = (d.x * c + d.y * s, d.y * c - d.x * s);
+        let u = 0.5 - y.atan2(x) / (2.0 * PI);
+        (if u >= 1.0 { u - 1.0 } else { u }, d.z.max(-1.0).min(1.0).acos() / PI)
+    }
+    pub fn light(&self, d: Vec3) -> Vec3 {
+        let (u, v) = self.place(d);
+        let (w, h) = (self.picture.w as usize, self.picture.h as usize);
+        let (x, y) = (u * w as f32 - 0.5, (v * h as f32 - 0.5).max(0.0));
+        let x = if x < 0.0 { x + w as f32 } else { x };
+        let (i, j) = ((x as usize).min(w - 1), (y as usize).min(h - 1));
+        let (a, b) = (x - i as f32, y - j as f32);
+        let (i2, j2) = (if i + 1 < w { i + 1 } else { 0 }, (j + 1).min(h - 1));
+        let (p, q, r, s) = (self.picture.at(i, j), self.picture.at(i2, j), self.picture.at(i, j2), self.picture.at(i2, j2));
+        let one = |k: usize| ((p[k] * (1.0 - a) + q[k] * a) * (1.0 - b) + (r[k] * (1.0 - a) + s[k] * a) * b) * self.strength;
+        Vec3::new(one(0), one(1), one(2))
+    }
+    fn chance(&self, i: usize, j: usize, v: f32) -> f32 {
+        let row = self.rows[j] - if j > 0 { self.rows[j - 1] } else { 0.0 };
+        let k = j * self.gw + i;
+        let part = self.parts[k] - if i > 0 { self.parts[k - 1] } else { 0.0 };
+        row * part * (self.gw * self.gh) as f32 / (2.0 * PI * PI * (v * PI).sin().max(1.0e-6))
+    }
+    /// How often `sample` goes that way.
+    pub fn often(&self, d: Vec3) -> f32 {
+        let (u, v) = self.place(d);
+        self.chance(((u * self.gw as f32) as usize).min(self.gw - 1), ((v * self.gh as f32) as usize).min(self.gh - 1), v)
+    }
+    pub fn sample(&self, u: (f32, f32)) -> (Vec3, f32) {
+        let within = |list: &[f32], u: f32| { let i = list.partition_point(|s| *s <= u).min(list.len() - 1); let before = if i > 0 { list[i - 1] } else { 0.0 }; (i, ((u - before) / (list[i] - before).max(1.0e-12)).max(0.0).min(0.9999)) };
+        let (j, b) = within(&self.rows, u.1);
+        let (i, a) = within(&self.parts[j * self.gw..(j + 1) * self.gw], u.0);
+        let v = (j as f32 + b) / self.gh as f32;
+        let (s, c) = ((0.5 - (i as f32 + a) / self.gw as f32) * 2.0 * PI).sin_cos();
+        let (r, z) = (v * PI).sin_cos();
+        let (x, y) = (c * r, s * r);
+        let (s, c) = self.turn;
+        (Vec3::new(x * c - y * s, y * c + x * s, z), self.chance(i, j, v))
+    }
+}

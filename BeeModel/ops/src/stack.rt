@@ -1,0 +1,215 @@
+//! The commands for an object's modifiers.
+use crate::model::{Doc, Eye, Model};
+use crate::table::named;
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{Modifier, ObjectId, Scene, Sort, Work, MODIFIERS, STACK};
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+const fn need(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: true, about } }
+pub(crate) const KINDS: &[&str] = &["Mirror", "Array", "Solidify", "Subdivision", "Bevel", "Boolean", "Decimate", "Remesh"];
+pub(crate) const HOWS: &[&str] = &["Difference", "Union", "Intersect"];
+const NAME: Arg = arg("name", Kind::Text, "of which object; without it, of each that is selected");
+const INDEX: Arg = arg("index", Kind::Whole, "which modifier, from 1; without it, the last");
+const X: Arg = arg("x", Kind::Flag, "Mirror: from left to right (usual)");
+const Y: Arg = arg("y", Kind::Flag, "Mirror: from front to back");
+const Z: Arg = arg("z", Kind::Flag, "Mirror: from top to bottom");
+const MERGE: Arg = arg("merge", Kind::Number, "Mirror, Array: vertices this close become one, in metres; 0: none do");
+const COUNT: Arg = arg("count", Kind::Whole, "Array: how many, with the first");
+const RELATIVE: Arg = arg("relative", Kind::Vector, "Array: how far the next one is, times its own size (usual 1,0,0)");
+const OFFSET: Arg = arg("offset", Kind::Vector, "Array: how much farther, in metres along its own axes");
+const THICKNESS: Arg = arg("thickness", Kind::Number, "Solidify: in metres");
+const SIDE: Arg = arg("side", Kind::Number, "Solidify: -1 inward (usual), 1 outward, 0 both");
+const EVEN: Arg = arg("even", Kind::Flag, "Solidify: as thick at corners (usual)");
+const LEVELS: Arg = arg("levels", Kind::Whole, "Subdivision: how many times each face is cut in four, to 6");
+const SIMPLE: Arg = arg("simple", Kind::Flag, "Subdivision: cut only, and round nothing");
+const WIDTH: Arg = arg("width", Kind::Number, "Bevel: in metres");
+const SEGMENTS: Arg = arg("segments", Kind::Whole, "Bevel: more is rounder");
+const ANGLE: Arg = arg("angle", Kind::Number, "Bevel: only edges sharper than this, in degrees");
+const HOW: Arg = arg("how", Kind::OneOf(HOWS), "Boolean: what is done with the other object");
+const OBJECT: Arg = arg("object", Kind::Text, "Boolean: the name of the other object");
+const RATIO: Arg = arg("ratio", Kind::Number, "Decimate: how much of the triangles is left, from 0 to 1");
+const SIZE: Arg = arg("size", Kind::Number, "Remesh: of the squares, in metres");
+const SHARP: Arg = arg("sharp", Kind::Flag, "Remesh: keeps edges and corners (usual)");
+const ON: Arg = arg("on", Kind::Flag, "whether it does anything");
+pub(crate) const ADD_ARGS: &[Arg] = &[need("kind", Kind::OneOf(KINDS), "which"), NAME, X, Y, Z, MERGE, COUNT, RELATIVE, OFFSET, THICKNESS, SIDE, EVEN, LEVELS, SIMPLE, WIDTH, SEGMENTS, ANGLE, HOW, OBJECT, RATIO, SIZE, SHARP, ON];
+pub(crate) const SET_ARGS: &[Arg] = &[INDEX, NAME, X, Y, Z, MERGE, COUNT, RELATIVE, OFFSET, THICKNESS, SIDE, EVEN, LEVELS, SIMPLE, WIDTH, SEGMENTS, ANGLE, HOW, OBJECT, RATIO, SIZE, SHARP, ON];
+pub(crate) const BOOLEAN_ARGS: &[Arg] = &[need("how", Kind::OneOf(HOWS), "what is done with the others")];
+pub(crate) const WHICH_ARGS: &[Arg] = &[INDEX, NAME];
+pub(crate) const APPLY_ARGS: &[Arg] = &[arg("index", Kind::Whole, "which modifier, from 1; without it, all of them"), NAME];
+pub(crate) const PLACE_ARGS: &[Arg] = &[INDEX, need("to", Kind::Whole, "its new place, from 1"), NAME];
+
+/// This many corners of faces are done at once, within a frame; more goes to a thread.
+pub const SMALL: usize = 60_000;
+
+fn on(d: &Doc, g: &Given) -> Result<Vec<ObjectId>, String> {
+    let ids = match g.text("name") { Some(n) => vec![named(&d.scene, n)?], None => { let s = d.scene.selected(); if s.is_empty() { match d.scene.active() { Some(a) => vec![a], None => return Err("select an object first".to_string()) } } else { s } } };
+    Ok(ids)
+}
+/// Gives a modifier the values that were given, and says what is wrong with them.
+fn values(g: &Given, m: &mut Modifier) -> Result<(), String> {
+    for a in SET_ARGS.iter() {
+        if a.name == "index" || a.name == "name" { continue; }
+        if a.name == "on" { if let Some(v) = g.flag("on") { m.on = v; } continue; }
+        if a.name == "object" { continue; }
+        if a.name == "how" {
+            if let Some(h) = g.text("how") { match (m.place("how"), HOWS.iter().position(|k| *k == h)) { (Some(at), Some(k)) => m.values[at] = k as f32, _ => return Err(format!("a {} modifier has no how", m.name())) } }
+            continue;
+        }
+        let (n, w, f, v) = (g.number(a.name), g.whole(a.name), g.flag(a.name), g.vector(a.name));
+        if n.is_none() && w.is_none() && f.is_none() && v.is_none() { continue; }
+        let p = match m.params().iter().find(|p| p.name == a.name) { Some(p) => p, None => return Err(format!("a {} modifier has no {}: {}", m.name(), a.name, m.params().iter().map(|p| p.name).collect::<Vec<&str>>().join(", "))) };
+        let at = m.place(p.name).unwrap_or(0);
+        let given: Vec<f32> = if let Some(v) = v { v.to_vec() } else if let Some(n) = n { vec![n] } else if let Some(w) = w { vec![w as f32] } else { vec![if f == Some(true) { 1.0 } else { 0.0 }] };
+        for (i, v) in given.iter().enumerate() {
+            if !(*v >= p.low && *v <= p.high) { return Err(format!("{} should be from {} to {}", p.name, p.low, p.high)); }
+            if let Some(o) = m.values.get_mut(at + i) { *o = *v; }
+        }
+    }
+    Ok(())
+}
+/// The other object that was given, if `id` can need it.
+fn other(d: &Doc, g: &Given, m: &mut Modifier, id: ObjectId) -> Result<(), String> {
+    let name = match g.text("object") { Some(n) => n, None => return Ok(()) };
+    if !MODIFIERS[m.kind].object { return Err(format!("a {} modifier needs no other object", m.name())); }
+    let o = named(&d.scene, name)?;
+    if !shape(d, o) { return Err(format!("{} has no shape", name)); }
+    if d.scene.needs(o, id) { return Err(format!("{} can't be it: it is the object itself, or needs it", name)); }
+    m.object = Some(o);
+    Ok(())
+}
+/// Its place in a stack of `n`, from 0.
+fn which(g: &Given, n: usize) -> Result<usize, String> {
+    match g.whole("index") { _ if n == 0 => Err("it has no modifiers".to_string()), None => Ok(n - 1), Some(i) if i >= 1 && i as usize <= n => Ok(i as usize - 1), Some(_) => Err(format!("it has {} modifier{}", n, if n == 1 { "" } else { "s" })) }
+}
+fn shape(d: &Doc, id: ObjectId) -> bool { d.scene.get(id).map(|o| o.is_mesh()) == Some(true) }
+fn has(d: &Doc, id: ObjectId) -> usize { match d.scene.get(id) { Some(o) => o.modifiers.len(), None => 0 } }
+
+pub(crate) fn add(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = on(d, g)?.into_iter().filter(|i| shape(d, *i)).collect();
+    if ids.is_empty() { return Err("lights and cameras have no shape to change".to_string()); }
+    let mut m = match Modifier::new(g.text("kind").unwrap_or("")) { Some(m) => m, None => return Err("there is no such modifier".to_string()) };
+    values(g, &mut m)?;
+    for id in ids.iter() {
+        if has(d, *id) >= STACK { return Err(format!("{} modifiers at most", STACK)); }
+        other(d, g, &mut m, *id)?;
+        if let Some(o) = d.scene.edit(*id) { o.modify().push(m); }
+    }
+    Ok(String::new())
+}
+/// The active object with each other that is selected.
+pub(crate) fn boolean(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let a = match d.scene.active() { Some(a) if d.scene.is_selected(a) => a, _ => return Err("select the others first, and then the object that is changed".to_string()) };
+    let others: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| *i != a && shape(d, *i)).collect();
+    if !shape(d, a) { return Err("a light or a camera has no shape to cut".to_string()); }
+    if others.is_empty() { return Err("select the others first, and then the object that is changed".to_string()); }
+    if has(d, a) + others.len() > STACK { return Err(format!("{} modifiers at most", STACK)); }
+    let mut m = match Modifier::new("Boolean") { Some(m) => m, None => return Err("there is no such modifier".to_string()) };
+    values(g, &mut m)?;
+    for o in others.iter() {
+        if d.scene.needs(*o, a) { return Err("one of them is itself made with this one".to_string()); }
+        m.object = Some(*o);
+        if let Some(o) = d.scene.edit(a) { o.modify().push(m); }
+    }
+    Ok("The others are drawn as edges now: move them, or hide them".to_string())
+}
+pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    for id in on(d, g)?.iter() {
+        let k = which(g, has(d, *id))?;
+        let mut m = match d.scene.get(*id) { Some(o) => o.modifiers[k], None => continue };
+        values(g, &mut m)?;
+        other(d, g, &mut m, *id)?;
+        if let Some(o) = d.scene.edit(*id) { o.modify()[k] = m; }
+    }
+    Ok(String::new())
+}
+pub(crate) fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    for id in on(d, g)?.iter() { let k = which(g, has(d, *id))?; if let Some(o) = d.scene.edit(*id) { o.modify().remove(k); } }
+    Ok(String::new())
+}
+pub(crate) fn place(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let to = g.whole("to").unwrap_or(1);
+    for id in on(d, g)?.iter() {
+        let n = has(d, *id);
+        let k = which(g, n)?;
+        if to < 1 || to as usize > n { return Err(format!("it has {} modifier{}", n, if n == 1 { "" } else { "s" })); }
+        if let Some(o) = d.scene.edit(*id) { let l = o.modify(); let m = l.remove(k); l.insert(to as usize - 1, m); }
+    }
+    Ok(String::new())
+}
+/// From the active object to the others that are selected.
+pub(crate) fn copy(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let from = match d.scene.active() { Some(a) => a, None => return Err("nothing is active".to_string()) };
+    let mods = match d.scene.get(from) { Some(o) => o.modifiers.clone(), None => return Err("it is gone".to_string()) };
+    let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| *i != from && shape(d, *i)).collect();
+    if ids.is_empty() { return Err("select the objects that get them too".to_string()); }
+    for id in ids.iter() {
+        if mods.iter().any(|m| match m.object { Some(i) => d.scene.needs(i, *id), None => false }) { return Err("one of them is needed by these modifiers itself".to_string()); }
+        if let Some(o) = d.scene.edit(*id) { o.modifiers = mods.clone(); }
+    }
+    Ok(format!("Copied to {} object{}", ids.len(), if ids.len() == 1 { "" } else { "s" }))
+}
+/// Makes what they do part of the mesh.
+pub(crate) fn apply(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = on(d, g)?.into_iter().filter(|i| has(d, *i) > 0).collect();
+    if ids.is_empty() { return Err("it has no modifiers".to_string()); }
+    if d.scene.editing().map(|e| ids.contains(&e)) == Some(true) { return Err("leave edit mode first".to_string()); }
+    d.scene.finish_these(Some(&ids));
+    let first = match g.whole("index") { Some(i) => i > 1, None => false };
+    for id in ids.iter() {
+        let (mesh, one) = match g.whole("index") {
+            Some(_) => {
+                let k = which(g, has(d, *id))?;
+                if d.scene.get(*id).map(|o| o.modifiers[k].on) == Some(false) { return Err("it is switched off: switch it on, or remove it".to_string()); }
+                let (m, base) = match d.scene.get(*id) { Some(o) => (o.modifiers[k], d.scene.mesh(o)), None => continue };
+                let other = match (m.object, d.scene.get(*id).and_then(|o| o.matrix().inverse())) { (Some(i), Some(back)) => d.scene.get(i).map(|o| (d.scene.shown(i).clone(), back.times(&o.matrix()))), _ => None };
+                (m.run(base, other.as_ref())?.bare(), Some(k))
+            }
+            None => {
+                for (i, w) in d.scene.said(*id).iter().enumerate() { if let Some(w) = w { return Err(format!("modifier {}: {}", i + 1, w)); } }
+                (d.scene.shown(*id).clone().bare(), None)
+            }
+        };
+        if mesh.count() == 0 { return Err("nothing would be left".to_string()); }
+        let new = d.scene.add_mesh(mesh);
+        d.scene.give_mesh(*id, new);
+        if let Some(o) = d.scene.edit(*id) { match one { Some(k) => { o.modify().remove(k); } None => o.modify().clear() } }
+    }
+    Ok(if first { "Applied to its own mesh, without those before it".to_string() } else { String::new() })
+}
+
+impl Model {
+    /// Brings what is shown up to date with the document, as far as that takes no more than `most`; the rest is
+    /// given back, for another thread.
+    pub fn refresh(&mut self, most: usize) -> Vec<Work> {
+        loop {
+            if self.worked == self.doc.scene.version() { return Vec::new(); }
+            let all = self.doc.scene.work();
+            if all.is_empty() { self.doc.scene.tidy(); self.worked = self.doc.scene.version(); return all; }
+            // Many small ones take long too.
+            let mut sum = 0usize;
+            let (small, large): (Vec<Work>, Vec<Work>) = all.into_iter().partition(|w| { let c = w.cost(); let now = c <= most && sum <= most.saturating_mul(4); if now { sum = sum.saturating_add(c); } now });
+            if small.is_empty() { return large; }
+            for w in small.into_iter() { self.doc.scene.take(w.run()); }
+            if !large.is_empty() && most < usize::MAX { return large; }
+        }
+    }
+    /// All of it, now.
+    pub fn work_out(&mut self) { self.refresh(usize::MAX); }
+    pub fn took(&mut self, done: (Vec<ObjectId>, bee_scene::Shown)) { self.doc.scene.take(done); }
+}
+/// Is all of it shown as it should be?
+impl Model { pub fn is_worked_out(&self) -> bool { self.worked == self.doc.scene.version() } }
+/// A modifier with its values, as a command takes it.
+pub fn told(s: &Scene, m: &Modifier) -> String {
+    let mut out = m.name().to_string();
+    let mut at = 0;
+    for p in m.params().iter() {
+        let v = |i: usize| m.values[at + i];
+        out.push_str(&format!(" {}={}", p.name, match p.sort { Sort::Vector => format!("{},{},{}", v(0), v(1), v(2)), Sort::Flag => (v(0) >= 0.5).to_string(), Sort::OneOf(l) => l.get(v(0) as usize).map(|s| s.to_string()).unwrap_or(String::new()), _ => v(0).to_string() }));
+        at += p.long();
+    }
+    if let Some(o) = m.object.and_then(|i| s.get(i)) { out.push_str(&format!(" object={}", bee_commands::quoted(&o.name))); }
+    if !m.on { out.push_str(" on=false"); }
+    out
+}
+pub fn kinds() -> usize { MODIFIERS.len() }

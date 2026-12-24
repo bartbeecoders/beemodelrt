@@ -1,7 +1,7 @@
 //! The other editors: a list of the objects, the active one's values, the history, and the keys.
 use crate::{BeeModel, HEAD};
-use bee_scene::{ObjectId, LIMIT};
-use bee_shell::{Area, Rect, Stats, Ui};
+use bee_scene::{Wrap, WRAPS, Film, Lamp, What, FILMS, LAMPS, Object, ObjectId, Sort, LIMIT, MODIFIERS};
+use bee_shell::{quoted, Area, Color, Rect, Stats, Ui};
 use std::collections::HashMap;
 
 /// A line of the Outliner: a group with its parts, or an object, perhaps under its group.
@@ -10,7 +10,7 @@ enum Line { Group(String, Vec<ObjectId>), One(ObjectId, bool) }
 /// What a panel's sections belong to, so that one stays folded whatever is active.
 const ALL: u64 = u64::MAX;
 
-fn body(a: &Area) -> Rect { Rect::new(a.rect.x, a.rect.y + HEAD, a.rect.w, (a.rect.h - HEAD).max(0.0)) }
+pub fn body(a: &Area) -> Rect { Rect::new(a.rect.x, a.rect.y + HEAD, a.rect.w, (a.rect.h - HEAD).max(0.0)) }
 
 impl BeeModel {
     /// What the Outliner `area` shows, if that isn't everything.
@@ -121,6 +121,7 @@ impl BeeModel {
         if let Some((id, o)) = active {
             let mut o = o;
             let mut changed: Option<&'static str> = None;
+            let has_map = self.model.scene().shown(id).map().is_some();
             let far = LIMIT;
             ui.about(id.number());
             let mut name = o.name.clone();
@@ -141,13 +142,96 @@ impl BeeModel {
                 for (label, i) in [("Scale X", 0), ("Scale Y", 1), ("Scale Z", 2)].iter() { let mut v = o.scale.get(*i); if ui.number(label, &mut v, 0.01, -far, far) { o.scale = o.scale.with(*i, v); changed = Some(label); } }
                 ui.about(ALL);
             }
-            if ui.section("Shading") {
+            let shape = o.is_mesh();
+            if !shape && ui.section(if o.light().is_some() { "Light" } else { "Camera" }) {
                 ui.about(id.number());
-                if ui.checkbox("Shade smooth", &mut o.smooth) { changed = Some("Shade smooth"); }
-                for (label, i) in [("Red", 0usize), ("Green", 1), ("Blue", 2)].iter() { if ui.slider(label, &mut o.color[*i], 0.0, 1.0) { changed = Some(label); } }
+                match &mut o.what {
+                    What::Mesh => {}
+                    What::Light(l) => {
+                        if ui.chooser("Kind", l.lamp.name()) { for k in LAMPS.iter() { if ui.item_if(k, "", true, *k == l.lamp.name()) { if let Some(k) = Lamp::of(k) { if k != l.lamp { *l = bee_scene::Light::new(k); changed = Some("Kind of light"); } } } } ui.end_menu(); }
+                        let step = (l.power * 0.01).max(0.01);
+                        if ui.number("Power", &mut l.power, step, 0.0, 1.0e9) { changed = Some("Power"); }
+                        ui.tip(if l.lamp == Lamp::Sun { "In watts on a square metre: 3 is a clear day" } else { "In watts, as in Blender: 500 for a point light four metres away" });
+                        let (label, most, tip) = match l.lamp { Lamp::Sun => ("Angle", 180.0, "How wide it is in the sky, in degrees: wider gives softer shadows"), Lamp::Area => ("Width", 1.0e4, "In metres: larger gives softer shadows"), _ => ("Radius", 1.0e4, "In metres: larger gives softer shadows") };
+                        if ui.number(label, &mut l.size, 0.01, 0.0, most) { changed = Some(label); }
+                        ui.tip(tip);
+                        if l.lamp == Lamp::Area && ui.number("Height", &mut l.height, 0.01, 0.0, 1.0e4) { changed = Some("Height"); }
+                        if l.lamp == Lamp::Spot { if ui.number("Cone", &mut l.cone, 0.5, 1.0, 180.0) { changed = Some("Cone"); } ui.tip("Degrees from side to side"); if ui.slider("Soft edge", &mut l.soft, 0.0, 1.0) { changed = Some("Soft edge"); } }
+                    }
+                    What::Camera(l) => {
+                        if ui.number("Lens", &mut l.length, 0.2, 1.0, 5000.0) { changed = Some("Lens"); }
+                        ui.tip("In mm: 50 is usual, 24 is wide, 100 brings things closer");
+                        if ui.number("f-stop", &mut l.stop, 0.05, 0.0, 128.0) { if l.stop > 0.0 && l.stop < 0.1 { l.stop = 0.0; } changed = Some("f-stop"); }
+                        ui.tip("0: everything is sharp. 1.4: only what is at the focus is");
+                        if ui.number("Focus", &mut l.focus, 0.02, 0.001, 1.0e6) { changed = Some("Focus"); }
+                        ui.tip("How far away it is sharp, in metres");
+                    }
+                }
+                if o.light().is_some() { for (label, i) in [("Red", 0usize), ("Green", 1), ("Blue", 2)].iter() { if ui.slider(label, &mut o.color[*i], 0.0, 1.0) { changed = Some(label); } } }
                 ui.about(ALL);
             }
-            if ui.section("Mesh") {
+            let mut order: Option<String> = None;
+            if shape && ui.section("Material") {
+                ui.about(id.number());
+                let all = self.model.scene().materials();
+                if ui.chooser("Material", if o.material.is_empty() { "Its own" } else { &o.material }) {
+                    if ui.item_if("Its own", "", true, o.material.is_empty()) && !o.material.is_empty() { order = Some("material.clear".to_string()); }
+                    for n in all.iter() { if ui.item_if(&format!("{}##material", n), "", true, *n == o.material) && *n != o.material { order = Some(format!("material.assign name={}", quoted(n))); } }
+                    if ui.item("New", "") { let mut n = "Material".to_string(); let mut i = 1; while all.contains(&n) { i += 1; n = format!("Material {}", i); } order = Some(format!("material.assign name={}", quoted(&n))); }
+                    ui.end_menu();
+                }
+                ui.tip("All that is made of one material changes together");
+                if !o.material.is_empty() {
+                    let old = o.material.clone();
+                    let mut new = match &self.renaming_material { Some((a, b)) if *a == old => b.clone(), _ => old.clone() };
+                    let done = ui.field("Its name", &mut new, "", false);
+                    self.renaming_material = if ui.types() && new != old { Some((old.clone(), new.clone())) } else { None };
+                    if done && new.trim() != old { order = Some(format!("material.rename name={} to={}", quoted(&old), quoted(new.trim()))); }
+                }
+                let name = match &o.cover { Some(c) => c.picture.name.clone(), None => "None".to_string() };
+                if ui.chooser("Picture", &name) {
+                    if ui.item("Open a picture…", "") { order = Some("file.texture".to_string()); }
+                    if ui.item_if("None##picture", "", true, o.cover.is_none()) && o.cover.is_some() { order = Some("file.texture none=true".to_string()); }
+                    ui.end_menu();
+                }
+                ui.tip("A picture on it, as wood or cloth: its colour is multiplied by that. Seen in material shading and in pictures");
+                if let Some(c) = &mut o.cover {
+                    if ui.chooser("Lies", c.wrap.name()) { for w in WRAPS.iter() { if ui.item_if(w, "", true, *w == c.wrap.name()) { if let Some(w) = Wrap::of(w) { c.wrap = w; changed = Some("Lies"); } } } ui.end_menu(); }
+                    ui.tip("Box: from all six sides. Flat: from above. Ball: around it, as a map of the world. Map: by the mesh's own map (UV), which comes with it from another program");
+                    if c.wrap == Wrap::Map && has_map { ui.label("Placed by the mesh's own map"); } else {
+                    let step = c.size * 0.005;
+                    if ui.number("Picture size", &mut c.size, step, 1.0e-4, 1.0e6) { changed = Some("Picture size"); }
+                    ui.tip(if c.wrap == Wrap::Ball { "What part of the way round it is: 0.5 has it twice" } else { "How wide it is, in metres. After that it begins again" });
+                    if ui.number("Picture turn", &mut c.turn, 0.5, -1.0e6, 1.0e6) { changed = Some("Picture turn"); }
+                    }
+                }
+                for (label, i) in [("Red", 0usize), ("Green", 1), ("Blue", 2)].iter() { if ui.slider(label, &mut o.color[*i], 0.0, 1.0) { changed = Some(label); } }
+                for (label, v, tip) in [("Metallic", &mut o.metallic, "0 for plastic, wood and stone, 1 for metal"), ("Roughness", &mut o.roughness, "0 for a mirror, 1 for chalk")] { if ui.slider(label, v, 0.0, 1.0) { changed = Some(label); } ui.tip(&format!("{}; seen in material shading, {} in the view", tip, self.commands.keys.of("app.shading_menu"))); }
+                let p = &mut o.paint;
+                if ui.slider("Glass", &mut p.glass, 0.0, 1.0) { changed = Some("Glass"); }
+                ui.tip("How clear it is. Pictures show what is behind it, bent; views only hint at it");
+                if ui.number("IOR", &mut p.ior, 0.005, 1.0, 4.0) { changed = Some("IOR"); }
+                ui.tip("How much it bends and mirrors light: water 1.33, glass 1.5, diamond 2.4");
+                if ui.slider("Coat", &mut p.coat, 0.0, 1.0) { changed = Some("Coat"); }
+                ui.tip("A layer of varnish over it, as on a car");
+                if p.coat > 0.0 && ui.slider("Coat roughness", &mut p.coat_roughness, 0.0, 1.0) { changed = Some("Coat roughness"); }
+                if ui.slider("Opacity", &mut p.alpha, 0.0, 1.0) { changed = Some("Opacity"); }
+                ui.tip("Below 1 pictures show what is behind it, not bent");
+                let step = (p.strength * 0.01).max(0.01);
+                if ui.number("Glow", &mut p.strength, step, 0.0, 1.0e6) { changed = Some("Glow"); }
+                ui.tip("1 is as bright as white paper; more lights what is around it");
+                if p.strength > 0.0 { for (label, i) in [("Glow red", 0usize), ("Glow green", 1), ("Glow blue", 2)].iter() { if ui.slider(label, &mut p.glow[*i], 0.0, 1.0) { changed = Some(label); } } }
+                ui.about(ALL);
+            }
+            if shape && ui.section("Shading") { ui.about(id.number()); if ui.checkbox("Shade smooth", &mut o.smooth) { changed = Some("Shade smooth"); }
+                let (mut sees, mut dark) = (!o.unseen, !o.shadowless);
+                if ui.checkbox("The camera sees it", &mut sees) { o.unseen = !sees; changed = Some("The camera sees it"); }
+                ui.tip("In pictures. What it doesn't see still gives light, and mirrors show it");
+                if ui.checkbox("Throws a shadow", &mut dark) { o.shadowless = !dark; changed = Some("Throws a shadow"); }
+                ui.tip("In pictures. Light goes through what throws none");
+                ui.about(ALL); }
+            if shape && ui.section("Modifiers") { self.modifiers(ui, id, &mut o, &mut changed, &mut order); }
+            if shape && ui.section("Mesh") {
                 let (points, faces) = { let m = self.model.scene().mesh(&o); (m.points().len(), m.count()) };
                 ui.fact("Mesh vertices", &points.to_string());
                 ui.fact("Mesh faces", &faces.to_string());
@@ -156,11 +240,51 @@ impl BeeModel {
                 if users > 1 && ui.button("Make mesh single") { self.model.order("object.unlink"); changed = None; }
             }
             if let Some(name) = changed { self.model.tweak(id, &o, name); }
+            if let Some(o) = order { self.model.end_tweak(); self.order(ui, &o); }
         } else { ui.label("Nothing active"); }
         if ui.section("View") {
             ui.slider("Field of view", &mut self.model.eye.camera.fov, 10.0, 100.0);
             ui.checkbox("Turntable", &mut self.model.eye.spin);
         }
+        let mut s = self.model.scene().setup().clone();
+        let mut order: Option<&'static str> = None;
+        let mut changed: Option<&'static str> = None;
+        if ui.section("World") {
+            let name = match &s.around { Some(p) => p.name.clone(), None => "One colour".to_string() };
+            if ui.chooser("Sky", &name) {
+                if ui.item("Open a picture…", "") { order = Some("file.sky"); }
+                if ui.item_if("One colour", "", true, s.around.is_none()) && s.around.is_some() { order = Some("file.sky none=true"); }
+                ui.end_menu();
+            }
+            ui.tip("A photograph all around gives its light: .hdr files have the most of that");
+            if s.around.is_some() { if ui.number("Sky turn", &mut s.turn, 0.5, -1.0e6, 1.0e6) { changed = Some("Sky turn"); } }
+            else { for (label, i) in [("Sky red", 0usize), ("Sky green", 1), ("Sky blue", 2)].iter() { if ui.slider(label, &mut s.sky[*i], 0.0, 1.0) { changed = Some(label); } } }
+            if ui.number("Sky strength", &mut s.strength, 0.01, 0.0, 1.0e6) { changed = Some("Sky strength"); }
+            ui.tip("The light from all around, in pictures");
+        }
+        if ui.section("Render") {
+            for (label, v, step, low, high, tip) in [("Picture width", &mut s.width, 1.0f32, 4.0f32, 8192.0f32, "In pixels"), ("Picture height", &mut s.height, 1.0, 4.0, 8192.0, "In pixels"), ("Samples", &mut s.samples, 1.0, 1.0, 65536.0, "Rays for each pixel: four times as many halve the grain"), ("Bounces", &mut s.bounces, 0.05, 0.0, 64.0, "How often light is thrown on")] {
+                let mut x = *v as f32;
+                if ui.number(label, &mut x, step, low, high) { *v = x.round() as u32; changed = Some(label); }
+                ui.tip(tip);
+            }
+            if ui.number("Noise", &mut s.noise, 0.0002, 0.0, 1.0) { changed = Some("Noise"); }
+            ui.tip("Where there is less grain than this no more rays are sent. 0: everywhere as many as Samples says");
+            if ui.checkbox("Denoise", &mut s.denoise) { changed = Some("Denoise"); }
+            ui.tip("Takes out what is left of the grain, once all samples are there. Far fewer samples do then");
+            if ui.number("Exposure", &mut s.exposure, 0.01, -20.0, 20.0) { changed = Some("Exposure"); }
+            ui.tip("Each step is twice as bright. The picture that is there follows");
+            if ui.chooser("Film", s.film.name()) { for f in FILMS.iter() { if ui.item_if(f, "", true, *f == s.film.name()) { if let Some(f) = Film::of(f) { s.film = f; changed = Some("Film"); } } } ui.end_menu(); }
+            ui.tip("AgX shows bright light as film does; Standard keeps the colours that you chose");
+            if self.view.as_ref().map(|v| v.can_trace()) == Some(true) {
+                let now = if self.render_gpu() { 0 } else { 1 };
+                if ui.chooser("Render with", ["Graphics card", "Processor"][now]) { for (i, (n, o)) in [("Graphics card", "render.device use=GPU"), ("Processor", "render.device use=CPU")].iter().enumerate() { if ui.item_if(n, "", true, i == now) { self.order(ui, o); } } ui.end_menu(); }
+                ui.tip("Who makes pictures. Both make the same, but for grain; a fast graphics card needs far less time");
+            }
+            if ui.button("Render a picture") { self.order(ui, "render.start"); }
+        }
+        if let Some(n) = changed { self.model.tweak_setup(s, n); }
+        if let Some(o) = order { self.model.end_tweak(); self.order(ui, o); }
         if ui.section("Statistics") {
             let t = self.model.totals();
             ui.fact("Objects", &format!("{} ({} selected)", t.objects, t.selected));
@@ -170,6 +294,77 @@ impl BeeModel {
             ui.fact("GPU frame", &format!("{:.3} ms", stats.gpu));
         }
         ui.end_panel();
+    }
+
+    /// The stack of an object, with every value.
+    fn modifiers(&mut self, ui: &mut Ui, id: ObjectId, o: &mut Object, changed: &mut Option<&'static str>, order: &mut Option<String>) {
+        let said = self.model.scene().said(id);
+        let (row, warn) = (ui.theme.row, Color::hex(0xff9a6b));
+        for i in 0..o.modifiers.len() {
+            let mut m = o.modifiers[i];
+            let was = m;
+            ui.about(id.number() ^ (i as u64 + 1) << 48);
+            let r = ui.row(row);
+            let fill = ui.theme.field;
+            ui.draw.rect(r, 3.0, fill);
+            let open = !self.folded.contains(&(id.number(), i));
+            if ui.fold_in(Rect::new(r.x, r.y, 18.0, r.h), &format!("Open {}##{}", m.name(), i), open) { if open { self.folded.push((id.number(), i)); } else { self.folded.retain(|f| *f != (id.number(), i)); } ui.again = true; }
+            let text = if m.on { ui.theme.text } else { ui.theme.dim };
+            ui.text_fit(Rect::new(r.x + 20.0, r.y, (r.w - 74.0).max(0.0), r.h), m.name(), text);
+            if ui.eye_in(Rect::new(r.x + r.w - 50.0, r.y, 20.0, r.h), &format!("Use {}##{}", m.name(), i), m.on) { m.on = !m.on; }
+            ui.tip("Whether it does anything");
+            if ui.button_in(Rect::new(r.x + r.w - 26.0, r.y + 1.0, 24.0, r.h - 2.0), &format!("…##modifier{}", i)) { self.modifier = Some((id, i)); ui.open_popup("modifier"); }
+            ui.tip("Up, down, apply, remove");
+            if let Some(Some(w)) = said.get(i) { let r = ui.row(row); ui.text_fit(Rect::new(r.x + 4.0, r.y, r.w - 8.0, r.h), w, warn); ui.tip(w); }
+            if open {
+                let mut at = 0;
+                for p in m.params().iter() {
+                    match p.sort {
+                        Sort::Flag => { let mut v = m.values[at] >= 0.5; if ui.checkbox(p.label, &mut v) { m.values[at] = if v { 1.0 } else { 0.0 }; } }
+                        Sort::Whole => { let mut v = m.values[at] as i32; if ui.whole(p.label, &mut v, p.step, p.low as i32, p.high as i32) { m.values[at] = v as f32; } }
+                        Sort::Vector => for (k, axis) in ["X", "Y", "Z"].iter().enumerate() { ui.number(&format!("{} {}", p.label, axis), &mut m.values[at + k], p.step, p.low, p.high); },
+                        Sort::Number => { ui.number(p.label, &mut m.values[at], p.step, p.low, p.high); }
+                        Sort::OneOf(l) => {
+                            ui.split(2);
+                            ui.label(p.label);
+                            if ui.chooser(p.label, l.get(m.values[at] as usize).map(|s| *s).unwrap_or("")) { for (k, name) in l.iter().enumerate() { if ui.item_if(name, "", true, k as f32 == m.values[at]) { m.values[at] = k as f32; } } ui.end_menu(); }
+                        }
+                    }
+                    ui.tip(p.about);
+                    at += p.long();
+                }
+            }
+            if open && MODIFIERS[m.kind].object {
+                let s = self.model.scene();
+                ui.split(2);
+                ui.label("Object");
+                if ui.chooser("Object", m.object.and_then(|i| s.get(i)).map(|o| o.name.as_str()).unwrap_or("Choose…")) {
+                    for i in s.ids().iter().filter(|i| !s.needs(**i, id)) { if let Some(o) = s.get(*i) { if ui.item_if(&format!("{}##{}", o.name, i.number()), "", true, m.object == Some(*i)) { m.object = Some(*i); } } }
+                    ui.end_menu();
+                }
+            }
+            if m != was { m.bound(); o.modify()[i] = m; *changed = Some("Modifier"); }
+            ui.space(3.0);
+        }
+        ui.about(ALL);
+        if ui.button("Add modifier") { *order = Some("app.modifier_menu".to_string()); }
+        ui.tip("What an object goes through before it is shown. Its mesh stays as it is.");
+    }
+    pub fn modifier_items(&mut self, ui: &mut Ui) {
+        for k in MODIFIERS.iter() { if ui.item(k.name, "") { self.order(ui, &format!("modifier.add kind={}", k.name)); } ui.tip(k.about); }
+    }
+    /// The menu of one of them.
+    pub fn one_modifier(&mut self, ui: &mut Ui) {
+        let (id, i) = match self.modifier { Some(m) => m, None => return };
+        let (name, n) = match self.model.scene().get(id) { Some(o) if i < o.modifiers.len() => (quoted(&o.name), o.modifiers.len()), _ => return };
+        let mut order = None;
+        if ui.item_if("Up", "", i > 0, false) { order = Some(format!("modifier.place index={} to={} name={}", i + 1, i, name)); }
+        if ui.item_if("Down", "", i + 1 < n, false) { order = Some(format!("modifier.place index={} to={} name={}", i + 1, i + 2, name)); }
+        ui.group("");
+        if ui.item("Apply", "") { order = Some(format!("modifier.apply index={} name={}", i + 1, name)); }
+        ui.tip("Makes what it does a part of the mesh");
+        if ui.item("Remove", "") { order = Some(format!("modifier.remove index={} name={}", i + 1, name)); }
+        if let Some(o) = order { self.order(ui, &o); }
     }
 
     /// Every change, and the ones taken back: a press goes to that moment.
@@ -201,6 +396,7 @@ impl BeeModel {
     }
 
     pub fn other_popups(&mut self, ui: &mut Ui) {
+        self.missing_list(ui);
         let mut done = None;
         if ui.popup("rename") {
             if let Some((id, name, fresh)) = &mut self.renaming {

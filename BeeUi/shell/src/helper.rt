@@ -1,0 +1,68 @@
+//! A program that works for this one in the background, and says what it does in lines. Nothing here waits for it.
+use bee_link::{start, Pipe, Program};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A line longer than this ends the talk.
+const MOST: usize = 64 << 20;
+/// Of its complaints so much is kept, from the end.
+const TAIL: usize = 2000;
+
+/// So many lines wait to be heard; then it has to wait itself.
+const MANY: usize = 4000;
+
+struct Heard { lines: VecDeque<Vec<u8>>, over: bool, ended: bool, wrong: Vec<u8> }
+struct Says { lines: VecDeque<Vec<u8>>, over: bool }
+pub struct Helper { program: Program, heard: Arc<Mutex<Heard>>, says: Arc<Mutex<Says>>, /** Since when it isn't there any more, though somebody holds its output. */ gone: Option<Instant> }
+
+impl Helper {
+    pub fn start(words: &[&str], dir: &Path) -> Result<Helper, String> {
+        let (program, mouth, voice, wrong) = start(words, dir).map_err(|e| if e == 2 { "it isn't there".to_string() } else if e == 13 { "this user may not start it".to_string() } else { format!("the system can't start it (error {})", e) })?;
+        let heard = Arc::new(Mutex::new(Heard { lines: VecDeque::new(), over: false, ended: false, wrong: Vec::new() }));
+        let says = Arc::new(Mutex::new(Says { lines: VecDeque::new(), over: false }));
+        let there = heard.clone();
+        std::thread::spawn(move || { listen(&voice, &there); if let Ok(mut h) = there.lock() { h.ended = true; } bee_window::wake(); });
+        let there = heard.clone();
+        std::thread::spawn(move || while let Some(p) = wrong.read() { if let Ok(mut h) = there.lock() { h.wrong.extend_from_slice(&p); let n = h.wrong.len(); if n > TAIL { h.wrong.drain(..n - TAIL); } } });
+        let there = says.clone();
+        std::thread::spawn(move || loop {
+            let next = match there.lock() { Ok(mut s) => { if s.over { return; } s.lines.pop_front() } Err(_) => return };
+            match next { Some(l) => if !mouth.write(&l) { return; }, None => std::thread::sleep(std::time::Duration::from_millis(4)) }
+        });
+        Ok(Helper { program, heard, says, gone: None })
+    }
+    pub fn say(&self, line: &str) { if let Ok(mut s) = self.says.lock() { s.lines.push_back(format!("{}\n", line).into_bytes()); } }
+    pub fn hear(&self) -> Option<Vec<u8>> { match self.heard.lock() { Ok(mut h) => h.lines.pop_front(), Err(_) => None } }
+    pub fn number(&self) -> i32 { self.program.number() }
+    /// It has gone, and all that it said was heard.
+    pub fn ended(&mut self) -> bool {
+        if self.gone.is_none() && self.program.ended() { self.gone = Some(Instant::now()); }
+        let late = self.gone.map(|t| t.elapsed().as_secs_f32() > 0.5) == Some(true);
+        match self.heard.lock() { Ok(h) => (h.ended || late) && h.lines.is_empty(), Err(_) => true }
+    }
+    /// The last that it complained of.
+    pub fn wrong(&self) -> String { match self.heard.lock() { Ok(h) => String::from_utf8_lossy(&h.wrong).trim().to_string(), Err(_) => String::new() } }
+}
+impl Drop for Helper { fn drop(&mut self) { if let Ok(mut s) = self.says.lock() { s.over = true; } if let Ok(mut h) = self.heard.lock() { h.over = true; } self.program.stop(); } }
+
+fn listen(voice: &Pipe, to: &Arc<Mutex<Heard>>) {
+    let mut part: Vec<u8> = Vec::new();
+    while let Some(p) = voice.read() {
+        let mut rest: &[u8] = &p;
+        let mut some = false;
+        while let Some(i) = rest.iter().position(|b| *b == b'\n') {
+            part.extend_from_slice(&rest[..i]);
+            rest = &rest[i + 1..];
+            let line = std::mem::take(&mut part);
+            if !line.is_empty() {
+                loop { match to.lock() { Ok(h) => { if h.over { return; } if h.lines.len() < MANY { break; } } Err(_) => return } std::thread::sleep(Duration::from_millis(2)); }
+                if let Ok(mut h) = to.lock() { h.lines.push_back(line); some = true; }
+            }
+        }
+        part.extend_from_slice(rest);
+        if some { bee_window::wake(); }
+        if part.len() > MOST { return; }
+    }
+}

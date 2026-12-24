@@ -1,0 +1,384 @@
+//! glTF 2.0, as GLB in one file or with its data beside it. Y is up in it; here Z is.
+use crate::world::miss as lose;
+use crate::nodes::mirrors;
+use crate::stl::Weld;
+use crate::world::{Losses, moved, scaled, spun, times, Kind, Photo, Shape, Stuff, Thing, World, ONE};
+use bee_wire::Json;
+
+const MOST: usize = 100_000;
+/// Z up from Y up, and back.
+const UP: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+const BACK: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+fn go<'a>(j: &'a Json, path: &[&str]) -> Option<&'a Json> { let mut j = j; for p in path.iter() { j = j.get(p)?; } Some(j) }
+fn whole(j: &Json, path: &[&str]) -> Option<usize> { let v = go(j, path)?.as_number()?; if v >= 0.0 && v < 4.0e9 { Some(v as usize) } else { None } }
+fn number(j: &Json, path: &[&str], usual: f32) -> f32 { match go(j, path) { Some(v) => match v.as_number() { Some(v) if v.is_finite() => v as f32, _ => usual }, None => usual } }
+fn text(j: &Json, name: &str) -> String { match j.get(name) { Some(Json::Text(t)) => t.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').take(200).collect(), _ => String::new() } }
+fn list<'a>(j: &'a Json, name: &str) -> &'a [Json] { match j.get(name) { Some(Json::List(l)) => l, _ => &[] } }
+fn numbers(j: Option<&Json>) -> Vec<f64> { match j { Some(Json::List(l)) => l.iter().map(|v| match v.as_number() { Some(v) if v.is_finite() => v, _ => 0.0 }).collect(), _ => Vec::new() } }
+fn three(j: Option<&Json>, usual: f64) -> [f64; 3] { match numbers(j).as_slice() { [x, y, z, ..] => [*x, *y, *z], _ => [usual; 3] } }
+
+fn base64(d: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(d.len());
+    let (mut v, mut n) = (0u32, 0u32);
+    for c in d.iter() {
+        let b = match *c { b'A'..=b'Z' => c.wrapping_sub(b'A'), b'a'..=b'z' => c.wrapping_sub(b'a').wrapping_add(26), b'0'..=b'9' => c.wrapping_sub(b'0').wrapping_add(52), b'+' | b'-' => 62, b'/' | b'_' => 63, _ => continue };
+        v = v.wrapping_shl(6) | b as u32;
+        n = n.saturating_add(6);
+        if n >= 8 { n = n.saturating_sub(8); out.push(v.wrapping_shr(n) as u8); }
+    }
+    out
+}
+/// Without the %20 and the like.
+fn plain(uri: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut d = uri.as_bytes();
+    loop {
+        match d {
+            [b'%', a, b, rest @ ..] => { match ((*a as char).to_digit(16), (*b as char).to_digit(16)) { (Some(a), Some(b)) => { out.push(a.wrapping_mul(16).wrapping_add(b) as u8); d = rest; } _ => { out.push(b'%'); d = d.get(1..).unwrap_or(&[]); } } }
+            [c, rest @ ..] => { out.push(*c); d = rest; }
+            [] => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+/// What is in the text itself.
+fn within(uri: &str) -> Option<Vec<u8>> { if !uri.starts_with("data:") { return None; } match uri.find(',') { Some(i) => Some(base64(uri.as_bytes().get(i..).unwrap_or(&[]))), None => Some(Vec::new()) } }
+
+fn long(d: &[u8]) -> Option<(u32, &[u8])> { match d { [a, b, c, e, rest @ ..] => Some((u32::from_le_bytes([*a, *b, *c, *e]), rest)), _ => None } }
+/// The description, and what is in the same file.
+fn open(d: &[u8]) -> Result<(Json, Option<&[u8]>), &'static str> {
+    const CUT: &str = "it was cut off, or changed";
+    if !d.starts_with(b"glTF") { let d = crate::words::unmarked(d); return match Json::read(d) { Ok(j) if j.get("asset").is_some() => Ok((j, None)), Ok(_) => Err("it isn't a glTF file"), Err(_) => Err("it isn't a glTF file, or was cut off") }; }
+    let rest = d.get(4..).unwrap_or(&[]);
+    let (version, rest) = match long(rest) { Some(v) => v, None => return Err(CUT) };
+    if version != 2 { return Err("it is of an older kind of glTF: only 2.0 can be read"); }
+    let mut rest = match long(rest) { Some((_, r)) => r, None => return Err(CUT) };
+    let (mut json, mut bin) = (None, None);
+    while let Some((n, r)) = long(rest) {
+        let (kind, r) = match long(r) { Some(k) => k, None => return Err(CUT) };
+        let body = match r.get(..n as usize) { Some(b) => b, None => return Err(CUT) };
+        if kind == 0x4e4f_534a && json.is_none() { json = Some(match Json::read(body) { Ok(j) => j, Err(_) => return Err("its description is damaged") }); }
+        if kind == 0x004e_4942 && bin.is_none() { bin = Some(body); }
+        rest = r.get((n as usize).saturating_add(3) & !3..).unwrap_or(&[]);
+    }
+    match json { Some(j) => Ok((j, bin)), None => Err(CUT) }
+}
+/// The files beside it that hold its data. Pictures aren't among them.
+pub fn gltf_needs(d: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok((j, _)) = open(d) { for b in list(&j, "buffers").iter() { if let Some(Json::Text(u)) = b.get("uri") { if !u.starts_with("data:") && out.len() < 1000 { out.push(plain(u)); } } } }
+    out
+}
+
+fn floats(d: &[u8], count: usize, n: usize, size: usize, step: usize, kind: usize, part: bool) -> Option<Vec<f32>> {
+    if count > d.len() { return None; }
+    let mut out = Vec::with_capacity(count.saturating_mul(n));
+    for k in 0..count {
+        let e = d.get(k.saturating_mul(step)..)?;
+        for c in e.chunks_exact(size.max(1)).take(n) {
+            let v = match (kind, c) {
+                (5126, [a, b, c, d]) => f32::from_le_bytes([*a, *b, *c, *d]),
+                (5123, [a, b]) => { let v = u16::from_le_bytes([*a, *b]) as f32; if part { v / 65535.0 } else { v } }
+                (5122, [a, b]) => { let v = i16::from_le_bytes([*a, *b]) as f32; if part { (v / 32767.0).max(-1.0) } else { v } }
+                (5121, [a]) => { let v = *a as f32; if part { v / 255.0 } else { v } }
+                (5120, [a]) => { let v = *a as i8 as f32; if part { (v / 127.0).max(-1.0) } else { v } }
+                (5125, [a, b, c, d]) => u32::from_le_bytes([*a, *b, *c, *d]) as f32,
+                _ => return None,
+            };
+            out.push(if v.is_finite() { v } else { 0.0 });
+        }
+    }
+    Some(out)
+}
+struct Data<'a> { j: &'a Json, buffers: Vec<&'a [u8]> }
+impl<'a> Data<'a> {
+    fn view(&self, i: usize) -> Option<(&'a [u8], usize)> {
+        let v = list(self.j, "bufferViews").get(i)?;
+        if go(v, &["extensions", "EXT_meshopt_compression"]).is_some() || go(v, &["extensions", "KHR_meshopt_compression"]).is_some() { return None; }
+        let from = whole(v, &["byteOffset"]).unwrap_or(0);
+        let d = self.buffers.get(whole(v, &["buffer"])?)?.get(from..from.checked_add(whole(v, &["byteLength"])?)?)?;
+        Some((d, whole(v, &["byteStride"]).unwrap_or(0)))
+    }
+    /// Its numbers, one after another, and how many go together.
+    fn numbers(&self, i: usize) -> Option<(Vec<f32>, usize)> {
+        let a = list(self.j, "accessors").get(i)?;
+        let few = match a.get("sparse") { Some(s) => s, None => return self.plain_numbers(i) };
+        // Only some of them are said, over others or over nothing.
+        let n = match a.get("type")?.as_text()? { "SCALAR" => 1usize, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, _ => return None };
+        let mut out = if a.get("bufferView").is_some() { self.plain_numbers(i)?.0 } else {
+            let all = whole(a, &["count"])?.checked_mul(n)?;
+            // No more than there could be points for anything here.
+            if all > 400_000_000 { return None; }
+            vec![0.0f32; all]
+        };
+        let count = whole(few, &["count"])?;
+        let (d, step) = self.view(whole(few, &["indices", "bufferView"])?)?;
+        let kind = whole(few, &["indices", "componentType"])?;
+        let size = match kind { 5121 => 1usize, 5123 => 2, 5125 => 4, _ => return None };
+        let at = self.whole_ones(d.get(whole(few, &["indices", "byteOffset"]).unwrap_or(0)..)?, count, size, if step == 0 { size } else { step }, kind)?;
+        let kind = whole(a, &["componentType"])?;
+        let size = match kind { 5120 | 5121 => 1usize, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => return None };
+        let (d, step) = self.view(whole(few, &["values", "bufferView"])?)?;
+        let one = n.saturating_mul(size);
+        let new = floats(d.get(whole(few, &["values", "byteOffset"]).unwrap_or(0)..)?, count, n, size, if step == 0 { one } else { step }, kind, a.get("normalized") == Some(&Json::Bool(true)))?;
+        for (i, v) in at.iter().zip(new.chunks_exact(n.max(1))) {
+            let from = (*i as usize).saturating_mul(n);
+            for (to, v) in out.get_mut(from..from.saturating_add(n))?.iter_mut().zip(v.iter()) { *to = *v; }
+        }
+        Some((out, n))
+    }
+    fn plain_numbers(&self, i: usize) -> Option<(Vec<f32>, usize)> { let (d, count, n, size, step, kind, part) = self.open(i)?; Some((floats(d, count, n, size, step, kind, part)?, n)) }
+    fn open(&self, i: usize) -> Option<(&'a [u8], usize, usize, usize, usize, usize, bool)> {
+        let a = list(self.j, "accessors").get(i)?;
+        let (count, kind) = (whole(a, &["count"])?, whole(a, &["componentType"])?);
+        let n = match a.get("type")?.as_text()? { "SCALAR" => 1usize, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, _ => return None };
+        let size = match kind { 5120 | 5121 => 1usize, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => return None };
+        let (d, step) = self.view(whole(a, &["bufferView"])?)?;
+        let one = n.saturating_mul(size);
+        let step = if step == 0 { one } else { step };
+        let d = d.get(whole(a, &["byteOffset"]).unwrap_or(0)..)?;
+        if step < one || count == 0 || count.checked_sub(1)?.checked_mul(step)?.checked_add(one)? > d.len() { return None; }
+        Some((d, count, n, size, step, kind, a.get("normalized") == Some(&Json::Bool(true))))
+    }
+    fn indices(&self, i: usize) -> Option<Vec<u32>> {
+        let (d, count, n, size, step, kind, _) = self.open(i)?;
+        if n != 1 || list(self.j, "accessors").get(i)?.get("sparse").is_some() { return None; }
+        self.whole_ones(d, count, size, step, kind)
+    }
+    fn whole_ones(&self, d: &[u8], count: usize, size: usize, step: usize, kind: usize) -> Option<Vec<u32>> {
+        if count > d.len() { return None; }
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let from = k.saturating_mul(step);
+            out.push(match (kind, d.get(from..from.saturating_add(size))?) { (5125, [a, b, c, d]) => u32::from_le_bytes([*a, *b, *c, *d]), (5123, [a, b]) => u16::from_le_bytes([*a, *b]) as u32, (5121, [a]) => *a as u32, _ => return None });
+        }
+        Some(out)
+    }
+}
+
+/// `None`: its data isn't there, or in a way that isn't known.
+fn shape(j: &Data, mesh: &Json, lost: &mut Losses) -> Option<(Shape, Vec<Option<usize>>)> {
+    let mut weld = Weld::new();
+    let mut s = Shape { points: Vec::new(), starts: vec![0], corners: Vec::new(), uv: Vec::new(), others: Vec::new(), slots: Vec::new(), smooth: false };
+    let mut stuffs: Vec<Option<usize>> = Vec::new();
+    let (mut round, mut any_uv) = (0usize, false);
+    for p in list(mesh, "primitives").iter() {
+        let mode = whole(p, &["mode"]).unwrap_or(4);
+        if mode < 4 || mode > 6 { lose(lost, "lines and loose points"); continue; }
+        if p.get("targets").is_some() { lose(lost, "shape keys"); }
+        if go(p, &["attributes", "COLOR_0"]).is_some() { lose(lost, "colours of vertices"); }
+        let (points, n) = j.numbers(whole(p, &["attributes", "POSITION"])?)?;
+        if n != 3 { return None; }
+        let count = points.len() / 3;
+        let at = |i: u32| -> Option<[f32; 3]> { let k = (i as usize).saturating_mul(3); match points.get(k..k.saturating_add(3))? { [x, y, z] => Some([*x, -*z, *y]), _ => None } };
+        let normals = match whole(p, &["attributes", "NORMAL"]) { Some(i) => match j.numbers(i) { Some((n, 3)) => n, _ => Vec::new() }, None => Vec::new() };
+        let up = |i: u32| -> Option<[f32; 3]> { let k = (i as usize).saturating_mul(3); match normals.get(k..k.saturating_add(3))? { [x, y, z] => Some([*x, -*z, *y]), _ => None } };
+        let map = match whole(p, &["attributes", "TEXCOORD_0"]) { Some(i) => match j.numbers(i) { Some((n, 2)) => n, _ => Vec::new() }, None => Vec::new() };
+        if !map.is_empty() { any_uv = true; }
+        let uv = |i: u32| -> [f32; 2] { let k = (i as usize).saturating_mul(2); match map.get(k..k.saturating_add(2)) { Some([u, v]) => [*u, 1.0 - *v], _ => [0.0; 2] } };
+        let order: Vec<u32> = match whole(p, &["indices"]) { Some(i) => j.indices(i)?, None => (0..count.min(0xffff_ffff) as u32).collect() };
+        let stuff = whole(p, &["material"]);
+        let slot = match stuffs.iter().position(|s| *s == stuff) { Some(i) => i, None => { stuffs.push(stuff); stuffs.len().saturating_sub(1) } }.min(65535) as u16;
+        let faces = if mode == 4 { order.len() / 3 } else { order.len().saturating_sub(2) };
+        for f in 0..faces {
+            let get = |k: usize| match order.get(k) { Some(i) => *i, None => 0xffff_ffff };
+            let (a, b, c) = match mode { 4 => { let k = f.saturating_mul(3); (get(k), get(k.saturating_add(1)), get(k.saturating_add(2))) } 5 => if f & 1 == 0 { (get(f), get(f.saturating_add(1)), get(f.saturating_add(2))) } else { (get(f.saturating_add(1)), get(f), get(f.saturating_add(2))) }, _ => (get(0), get(f.saturating_add(1)), get(f.saturating_add(2))) };
+            let (pa, pb, pc) = match (at(a), at(b), at(c)) { (Some(a), Some(b), Some(c)) => (a, b, c), _ => { lose(lost, "damaged faces"); continue; } };
+            let (ia, ib, ic) = (weld.find(&pa), weld.find(&pb), weld.find(&pc));
+            if ia == ib || ib == ic || ia == ic { continue; }
+            for (i, k) in [(ia, a), (ib, b), (ic, c)].iter() { s.corners.push(*i); s.uv.push(uv(*k)); }
+            s.starts.push(s.corners.len().min(0xffff_ffff) as u32);
+            s.slots.push(slot);
+            // Whether its corners look elsewhere than itself.
+            let ([ax, ay, az], [bx, by, bz], [cx, cy, cz]) = (pa, pb, pc);
+            let (ux, uy, uz, vx, vy, vz) = (bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az);
+            let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+            let l = (nx * nx + ny * ny + nz * nz).sqrt();
+            let off = |k: u32| match up(k) { Some([x, y, z]) => x * nx + y * ny + z * nz < 0.9995 * l * (x * x + y * y + z * z).sqrt(), None => false };
+            if l > 0.0 && (off(a) || off(b) || off(c)) { round = round.saturating_add(1); }
+        }
+    }
+    s.points = weld.points;
+    if !any_uv { s.uv = Vec::new(); }
+    if stuffs.len() < 2 { s.slots = Vec::new(); }
+    s.smooth = round.saturating_mul(2) > s.starts.len().saturating_sub(1);
+    Some((s, stuffs))
+}
+
+fn stuff(m: &Json, called: String, j: &Json, lost: &mut Losses) -> Stuff {
+    let mut s = Stuff::new(called);
+    let base = numbers(go(m, &["pbrMetallicRoughness", "baseColorFactor"]));
+    let mut alpha = 1.0f32;
+    s.color = [1.0; 3];
+    if let [r, g, b, rest @ ..] = base.as_slice() { s.color = [*r as f32, *g as f32, *b as f32]; if let Some(a) = rest.first() { alpha = *a as f32; } }
+    s.metallic = number(m, &["pbrMetallicRoughness", "metallicFactor"], 1.0);
+    s.roughness = number(m, &["pbrMetallicRoughness", "roughnessFactor"], 1.0);
+    let photo = |t: usize| -> Option<usize> { let t = list(j, "textures").get(t)?; match whole(t, &["source"]) { Some(i) => Some(i), None => whole(t, &["extensions", "EXT_texture_webp", "source"]) } };
+    if let Some(t) = whole(m, &["pbrMetallicRoughness", "baseColorTexture", "index"]) {
+        s.picture = photo(t);
+        let t = go(m, &["pbrMetallicRoughness", "baseColorTexture"]);
+        if let Some(t) = t {
+            if whole(t, &["texCoord"]).unwrap_or(0) != 0 { lose(lost, "second maps (UV)"); }
+            if let Some(k) = go(t, &["extensions", "KHR_texture_transform"]) {
+                let two = |n: &str, other: f32| match numbers(k.get(n)).as_slice() { [a, b, ..] => (*a as f32, *b as f32), _ => (other, other) };
+                let ((x, y), (w, h)) = (two("offset", 0.0), two("scale", 1.0));
+                let (sin, cos) = number(k, &["rotation"], 0.0).sin_cos();
+                // There up is down.
+                s.lie.by = [cos * w, 0.0 - sin * h, 0.0, x + h * sin, sin * w, cos * h, 0.0, 1.0 - y - h * cos, 0.0, 0.0, 1.0, 0.0];
+            }
+        }
+    }
+    if go(m, &["pbrMetallicRoughness", "metallicRoughnessTexture"]).is_some() || m.get("emissiveTexture").is_some() { lose(lost, "pictures for roughness, metal and glow"); }
+    if m.get("normalTexture").is_some() { lose(lost, "bumps and normal maps"); }
+    let mode = text(m, "alphaMode");
+    if mode.as_str() == "BLEND" { s.alpha = alpha; }
+    s.solid = mode.as_str() != "BLEND" && mode.as_str() != "MASK";
+    // All of it or nothing; what its picture says is in that.
+    if mode.as_str() == "MASK" && alpha < number(m, &["alphaCutoff"], 0.5) { s.alpha = 0.0; }
+    let glow = numbers(m.get("emissiveFactor"));
+    if let [r, g, b, ..] = glow.as_slice() { if *r > 0.0 || *g > 0.0 || *b > 0.0 { s.glow = [*r as f32, *g as f32, *b as f32]; s.strength = number(m, &["extensions", "KHR_materials_emissive_strength", "emissiveStrength"], 1.0); } }
+    s.glass = number(m, &["extensions", "KHR_materials_transmission", "transmissionFactor"], 0.0);
+    s.ior = number(m, &["extensions", "KHR_materials_ior", "ior"], 1.5);
+    s.coat = number(m, &["extensions", "KHR_materials_clearcoat", "clearcoatFactor"], 0.0);
+    if s.coat > 0.0 { s.coat_roughness = number(m, &["extensions", "KHR_materials_clearcoat", "clearcoatRoughnessFactor"], 0.0); }
+    if let Some(Json::Map(all)) = m.get("extensions") { for (n, v) in all.iter() {
+        match n.as_str() {
+            "KHR_materials_unlit" => lose(lost, "materials without light and shadow (unlit)"),
+            "KHR_materials_sheen" => lose(lost, "sheen"),
+            "KHR_materials_volume" => if number(v, &["thicknessFactor"], 0.0) > 0.0 { lose(lost, "fog and other volumes"); },
+            "KHR_materials_specular" => {
+                let k = number(v, &["specularFactor"], 1.0);
+                if v.get("specularTexture").is_some() || v.get("specularColorTexture").is_some() || k != 1.0 && s.glass > 0.0 { lose(lost, "how strong it mirrors (Specular)"); }
+                if k != 1.0 && s.glass <= 0.0 { s.ior = mirrors(s.ior, k); }
+                if let [r, g, b, ..] = numbers(v.get("specularColorFactor")).as_slice() { if (*r - 1.0).abs() > 0.01 || (*g - 1.0).abs() > 0.01 || (*b - 1.0).abs() > 0.01 { lose(lost, "colours of what it mirrors"); } }
+            }
+            "KHR_materials_iridescence" => lose(lost, "thin films"),
+            "KHR_materials_anisotropy" => lose(lost, "brushed metal (Anisotropic)"),
+            "KHR_materials_pbrSpecularGlossiness" => {
+                // An older way to say what it is: its colour and picture are of use.
+                if m.get("pbrMetallicRoughness").is_none() {
+                    if let [r, g, b, ..] = numbers(v.get("diffuseFactor")).as_slice() { s.color = [*r as f32, *g as f32, *b as f32]; }
+                    s.metallic = 0.0;
+                    s.roughness = 1.0 - number(v, &["glossinessFactor"], 1.0);
+                    if let Some(t) = whole(v, &["diffuseTexture", "index"]) { s.picture = photo(t); }
+                }
+                lose(lost, "colours of what it mirrors");
+            }
+            _ => {}
+        }
+    } }
+    s
+}
+
+/// Where the copies of one thing are.
+fn copies(d: &Data, a: &Json) -> Option<Vec<[f64; 16]>> {
+    let get = |name: &str, n: usize| -> Option<Vec<f32>> { match whole(a, &[name]) { Some(i) => { let (v, k) = d.numbers(i)?; if k == n { Some(v) } else { None } } None => Some(Vec::new()) } };
+    let (at, turn, size) = (get("TRANSLATION", 3)?, get("ROTATION", 4)?, get("SCALE", 3)?);
+    let count = (at.len() / 3).max(turn.len() / 4).max(size.len() / 3);
+    if count == 0 || count > MOST { return None; }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let three = |v: &[f32], other: f64| { let k = i.saturating_mul(3); match v.get(k..k.saturating_add(3)) { Some([x, y, z]) => [*x as f64, *y as f64, *z as f64], _ => [other; 3] } };
+        let k = i.saturating_mul(4);
+        let q = match turn.get(k..k.saturating_add(4)) { Some([x, y, z, w]) => [*w as f64, *x as f64, *y as f64, *z as f64], _ => [1.0, 0.0, 0.0, 0.0] };
+        out.push(times(&moved(three(&at, 0.0)), &times(&spun(q), &scaled(three(&size, 1.0)))));
+    }
+    Some(out)
+}
+/// `files`: what `gltf_needs` asked for, as far as it is there. `called`: for things without a name.
+pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<World, &'static str> {
+    let (j, bin) = open(d)?;
+    for e in list(&j, "extensionsRequired").iter() { if let Some(e) = e.as_text() { if e == "KHR_draco_mesh_compression" || e.ends_with("meshopt_compression") { return Err("its meshes are compressed: export it without compression"); } } }
+    const KNOWN: [&str; 14] = ["KHR_lights_punctual", "KHR_texture_transform", "KHR_mesh_quantization", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_clearcoat", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_materials_sheen", "KHR_materials_volume", "KHR_materials_specular", "KHR_materials_pbrSpecularGlossiness", "EXT_mesh_gpu_instancing", "EXT_texture_webp"];
+    let unknown = list(&j, "extensionsRequired").iter().any(|e| match e.as_text() { Some(e) => !KNOWN.iter().any(|k| *k == e), None => true });
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    for b in list(&j, "buffers").iter() { held.push(match b.get("uri") { Some(Json::Text(u)) => match within(u) { Some(d) => d, None => { let n = plain(u); match files.iter().find(|f| f.0 == n) { Some(f) => f.1.clone(), None => return Err("the file with its data isn't beside it") } } }, _ => Vec::new() }); }
+    let mut buffers: Vec<&[u8]> = Vec::new();
+    for (i, h) in held.iter().enumerate() { buffers.push(if i == 0 && h.is_empty() { match bin { Some(b) => b, None => h.as_slice() } } else { h.as_slice() }); }
+    let data = Data { j: &j, buffers };
+    let mut w = World::new();
+    if unknown { lose(&mut w.lost, "something that it says it can't be shown rightly without"); }
+    if !list(&j, "animations").is_empty() { lose(&mut w.lost, "movement"); }
+    if !list(&j, "skins").is_empty() { lose(&mut w.lost, "bones"); }
+    if list(&j, "scenes").len() > 1 { lose(&mut w.lost, "other scenes"); }
+    for (i, m) in list(&j, "materials").iter().enumerate() { let n = text(m, "name"); w.lost.now = n.clone(); let s = stuff(m, if n.is_empty() { format!("Material {}", i.saturating_add(1)) } else { n }, &j, &mut w.lost); w.stuffs.push(s); }
+    w.lost.now = String::new();
+    for i in list(&j, "images").iter() {
+        let n = text(i, "name");
+        let mut p = Photo { name: n, data: None, path: String::new() };
+        match i.get("uri") { Some(Json::Text(u)) => match within(u) { Some(d) => p.data = Some(d), None => { p.path = plain(u); if p.name.is_empty() { p.name = p.path.rsplit('/').next().unwrap_or("").to_string(); } } }, _ => if let Some(v) = whole(i, &["bufferView"]) { p.data = data.view(v).map(|v| v.0.to_vec()); } }
+        if p.name.is_empty() { p.name = "Picture".to_string(); }
+        w.photos.push(p);
+    }
+    for s in w.stuffs.iter_mut() { if let Some(p) = s.picture { if p >= w.photos.len() { s.picture = None; } } }
+
+    let nodes = list(&j, "nodes");
+    let roots: Vec<usize> = match list(&j, "scenes").get(whole(&j, &["scene"]).unwrap_or(0)) { Some(s) => list(s, "nodes").iter().filter_map(|n| match n.as_number() { Some(v) if v >= 0.0 && v < 4.0e9 => Some(v as usize), _ => None }).collect(), None => {
+        // Without a scene, those that are in no other.
+        let mut inner = vec![false; nodes.len()];
+        for n in nodes.iter() { for c in list(n, "children").iter() { if let Some(v) = c.as_number() { if let Some(i) = inner.get_mut(v as usize) { *i = true; } } } }
+        inner.iter().enumerate().filter(|i| !*i.1).map(|i| i.0).collect()
+    } };
+    // Of each mesh: `None` as long as nobody asked for it.
+    let mut known: Vec<Option<(Option<usize>, Vec<Option<usize>>)>> = vec![None; list(&j, "meshes").len()];
+    let mut todo: Vec<(usize, [f64; 16], String, usize)> = roots.iter().rev().map(|r| (*r, ONE, String::new(), 0usize)).collect();
+    let mut visited = 0usize;
+    while let Some((i, by, group, deep)) = todo.pop() {
+        visited = visited.saturating_add(1);
+        if deep > nodes.len() { return Err("some of its objects are inside themselves"); }
+        if visited > MOST || w.things.len() > MOST { return Err("it has more than 100000 objects"); }
+        let n = match nodes.get(i) { Some(n) => n, None => continue };
+        let own = match numbers(n.get("matrix")).as_slice() {
+            [a, b, c, _, d, e, f, _, g, h, i, _, x, y, z, _] => [*a, *b, *c, 0.0, *d, *e, *f, 0.0, *g, *h, *i, 0.0, *x, *y, *z, 1.0],
+            _ => { let q = match numbers(n.get("rotation")).as_slice() { [x, y, z, w] => [*w, *x, *y, *z], _ => [1.0, 0.0, 0.0, 0.0] }; times(&moved(three(n.get("translation"), 0.0)), &times(&spun(q), &scaled(three(n.get("scale"), 1.0)))) }
+        };
+        // What bones carry is where they are, not where its own node is.
+        let m = if n.get("skin").is_some() { ONE } else { times(&by, &own) };
+        let name = text(n, "name");
+        w.lost.now = name.clone();
+        let mesh = whole(n, &["mesh"]);
+        let children = list(n, "children");
+        let inside = if mesh.is_none() && !name.is_empty() { name.clone() } else { group.clone() };
+        for c in children.iter().rev() { if let Some(v) = c.as_number() { if v >= 0.0 && todo.len() < MOST { todo.push((v as usize, m, inside.clone(), deep.saturating_add(1))); } } }
+        if n.get("skin").is_some() { lose(&mut w.lost, "bones"); }
+        if let Some(k) = mesh {
+            let js = match list(&j, "meshes").get(k) { Some(m) => m, None => continue };
+            let have = match known.get(k) { Some(Some(h)) => h.clone(), _ => {
+                let h = match shape(&data, js, &mut w.lost) { Some((s, stuffs)) => if s.corners.is_empty() { (None, Vec::new()) } else { w.shapes.push(s); (Some(w.shapes.len().saturating_sub(1)), stuffs) }, None => { lose(&mut w.lost, "meshes whose data is missing or of an unknown kind"); (None, Vec::new()) } };
+                if let Some(k) = known.get_mut(k) { *k = Some(h.clone()); }
+                h
+            } };
+            if let (Some(s), stuffs) = have {
+                let other = text(js, "name");
+                let there = w.stuffs.len();
+// One of them, or many by numbers of their own.
+                let many = match go(n, &["extensions", "EXT_mesh_gpu_instancing", "attributes"]) { Some(a) => match copies(&data, a) { Some(c) => c, None => { lose(&mut w.lost, "copies whose places can't be read"); vec![ONE] } }, None => vec![ONE] };
+                for own in many.iter() {
+                    if w.things.len() > MOST { break; }
+                    w.things.push(Thing { name: if !name.is_empty() { name.clone() } else if !other.is_empty() { other.clone() } else { called.to_string() }, group: group.clone(), kind: Kind::Shape(s), matrix: times(&times(&UP, &times(&m, own)), &BACK), stuffs: stuffs.iter().map(|s| match s { Some(i) if *i < there => Some(*i), _ => None }).collect(), shown: true, unseen: false, shadowless: false, changes: Vec::new() });
+                }
+            }
+        }
+        let mut other = None;
+        if let Some(c) = whole(n, &["camera"]) { if let Some(c) = list(&j, "cameras").get(c) {
+            if c.get("perspective").is_none() { lose(&mut w.lost, "cameras without perspective"); }
+            let (fov, wide) = (number(c, &["perspective", "yfov"], 0.7), number(c, &["perspective", "aspectRatio"], 1.0));
+            if w.camera.is_none() { w.camera = Some(w.things.len()); }
+            other = Some((Kind::Camera { length: 18.0 / (fov * 0.5).tan().max(1.0e-4) / wide.max(1.0), stop: 0.0, focus: 10.0 }, "Camera"));
+        } }
+        if let Some(l) = whole(n, &["extensions", "KHR_lights_punctual", "light"]) { if let Some(Json::List(all)) = go(&j, &["extensions", "KHR_lights_punctual", "lights"]) { if let Some(l) = all.get(l) {
+            let kind = text(l, "type");
+            let lamp = match kind.as_str() { "directional" => 1usize, "spot" => 2, _ => 0 };
+            let k = number(l, &["intensity"], 1.0);
+            let c = three(l.get("color"), 1.0);
+            let [r, g, b] = c;
+            let (inner, outer) = (number(l, &["spot", "innerConeAngle"], 0.0), number(l, &["spot", "outerConeAngle"], 0.7853982));
+            // Candela and lux, by 683 lumens to a watt; a sun's are taken as they are, as Blender does.
+            other = Some((Kind::Light { lamp, color: [r as f32, g as f32, b as f32], power: if lamp == 1 { k / 683.0 } else { k * 12.566371 / 683.0 }, size: if lamp == 1 { 0.5 } else { 0.1 }, height: 0.1, cone: (outer * 2.0).to_degrees(), soft: if outer > 0.0 { (1.0 - inner / outer).max(0.0) } else { 0.0 } }, "Light"));
+        } } }
+        if let Some((kind, usual)) = other { w.things.push(Thing { name: if name.is_empty() { usual.to_string() } else { name }, group, kind, matrix: times(&UP, &m), stuffs: Vec::new(), shown: true, unseen: false, shadowless: false, changes: Vec::new() }); }
+    }
+    if w.things.is_empty() { return Err("there is nothing in it that BeeModel can show"); }
+    Ok(w)
+}

@@ -1,9 +1,9 @@
 //! Edit mode: what is chosen of a mesh, and the commands that change its shape.
 use crate::command::Run;
-use crate::model::{Doc, Eye, Model};
+use crate::model::{Doc, Eye, Model, Shading};
 use crate::transform::{across, slide, stretched, Transform, Way};
 use bee_commands::Given;
-use bee_scene::{bevel, connect, delete, dissolve, distances, falloff, fill, loop_cut, merge, Knife, Mark, Merge, Mesh, Under, double, flip, looks, raise, raise_edges, Chosen, Level, Mat4, MeshId, ObjectId, Sight, Slid, Topo, Vec3};
+use bee_scene::{Camera, bevel, connect, delete, dissolve, distances, falloff, fill, loop_cut, loop_lines, merge, Knife, Mark, Merge, Mesh, Under, double, flip, looks, raise, raise_edges, Chosen, Level, Mat4, MeshId, ObjectId, Sight, Slid, Topo, Vec3};
 use std::sync::Arc;
 
 /// As the user knows them.
@@ -15,6 +15,9 @@ fn vector(g: &Given, name: &str) -> Option<Vec3> { g.vector(name).map(|v| Vec3::
 /// The mesh in edit mode: whose it is, its edges, what is chosen of it, and where it is.
 pub struct Edited { pub id: ObjectId, pub mesh: MeshId, pub topo: Arc<Topo>, pub chosen: Arc<Chosen>, pub to: Mat4 }
 
+/// A line in pixels of the view, and whether it isn't hidden.
+pub type Drawn = ((f32, f32), (f32, f32), bool);
+const NO_ROW: &str = "there is no row of four-sided faces across this edge";
 impl Doc {
     /// The edges of a mesh; the last ones are kept.
     pub fn topo(&mut self, id: MeshId) -> Option<Arc<Topo>> {
@@ -34,10 +37,13 @@ impl Doc {
     /// The edited mesh takes on another shape, in which the same level is chosen as before.
     fn reshape(&mut self, e: &Edited, m: bee_scene::Mesh) {
         let made = match m.chosen() { Some(c) => c.clone(), None => return };
-        self.scene.edit_mesh(e.mesh, |old| *old = m);
+        self.was = self.scene.shared(e.mesh).filter(|m| m.map().is_some()).map(|m| (e.mesh, m.clone()));
+        self.scene.edit_mesh(e.mesh, |old| *old = m.mapped_as(old));
         if made.level == e.chosen.level { return; }
         if let Some(t) = self.topo(e.mesh) { if let Some(c) = self.scene.shared(e.mesh).map(|m| made.to(e.chosen.level, m, &t)) { self.scene.choose(e.mesh, c); } }
     }
+    /// New points have gone where they belong: so do their places in a picture.
+    pub(crate) fn lay(&mut self) { if let Some((id, was)) = self.was.take() { self.scene.edit_mesh(id, |m| *m = m.clone().with_map(None).mapped_as(&was)); } }
     fn mesh_of(&self, e: &Edited) -> Result<&bee_scene::Mesh, String> { match self.scene.shared(e.mesh) { Some(m) => Ok(m), None => Err("it is gone".to_string()) } }
     /// The points that are chosen, and their middle in the scene.
     fn points(&mut self, e: &Edited) -> Result<(Vec<u32>, Vec3), String> {
@@ -83,7 +89,7 @@ impl Doc {
     fn loop_cut(&mut self, edge: u32, cuts: usize) -> Result<(Edited, Vec<Slid>), String> {
         let e = self.edited()?;
         let m = self.mesh_of(&e)?;
-        let r = match loop_cut(m, &e.topo, &e.to, edge, cuts) { Some(r) => r, None => return Err("there is no row of four-sided faces across this edge".to_string()) };
+        let r = match loop_cut(m, &e.topo, &e.to, edge, cuts) { Some(r) => r, None => return Err(NO_ROW.to_string()) };
         self.reshape(&e, r.mesh);
         Ok((self.edited()?, r.slid))
     }
@@ -117,6 +123,7 @@ pub fn toggle(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
     if d.scene.editing().is_some() { if let Ok(e) = d.edited() { d.level = e.chosen.level; } d.scene.set_editing(None); return Ok(String::new()); }
     let id = match d.scene.active() { Some(i) => i, None => return Err("select an object first".to_string()) };
     let (mesh, to, seen) = match d.scene.get(id) { Some(o) => (o.mesh(), o.matrix(), o.visible), None => return Err("select an object first".to_string()) };
+    if d.scene.get(id).map(|o| o.is_mesh()) != Some(true) { return Err("a light or a camera has no shape to edit".to_string()); }
     if !seen { return Err("it is hidden: Alt H shows it".to_string()); }
     squashed(&to)?;
     let t = match d.topo(mesh) { Some(t) => t, None => return Err("it is gone".to_string()) };
@@ -198,6 +205,7 @@ pub fn inset(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let (e, slid) = d.inset(g.flag("each") == Some(true))?;
     let back = squashed(&e.to)?;
     d.scene.edit_mesh(e.mesh, |m| slide(m.points_mut(), &slid, &back, thick, deep));
+    d.lay();
     Ok(String::new())
 }
 pub fn copy(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let e = d.copy_faces()?; d.shift(&e, vector(g, "by").unwrap_or(Vec3::zero()))?; Ok(String::new()) }
@@ -219,12 +227,14 @@ pub fn cut_edges(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let (back, wide) = (squashed(&e.to)?, g.number("width").unwrap_or(0.0));
     if !(wide > 0.0) { return Err("a bevel is wider than 0".to_string()); }
     d.scene.edit_mesh(e.mesh, |m| slide(m.points_mut(), &slid, &back, wide, 0.0));
+    d.lay();
     Ok(String::new())
 }
 pub fn cut_loop(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let (e, slid) = d.loop_cut(g.whole("edge").unwrap_or(0).max(0) as u32, many(g, "cuts"))?;
     let (back, by) = (squashed(&e.to)?, g.number("slide").unwrap_or(0.0));
     d.scene.edit_mesh(e.mesh, |m| across(m.points_mut(), &slid, &back, by));
+    d.lay();
     Ok(String::new())
 }
 pub const MERGES: &[&str] = &["Centre", "Groups", "Distance"];
@@ -279,7 +289,8 @@ pub fn turn_over(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
 pub(crate) enum Tool {
     None,
     /// The mesh as it was, for the pointer to find edges in.
-    Ring { mesh: Mesh, topo: Arc<Topo>, to: Mat4 },
+    Ring { mesh: Mesh, topo: Arc<Topo>, to: Mat4, /** Where the cut would be. */ line: Vec<(Vec3, Vec3)>, /** The same in the view, for this camera, size and see-through. */ drawn: Option<(Camera, (f32, f32), bool, Vec<Drawn>)> },
+
     /** Each line that was drawn, and how it was before each click. */ Knife { cut: Box<Knife>, to: Mat4, path: Vec<Vec<Mark>>, was: Vec<(Knife, Vec<Vec<Mark>>)> },
 }
 const FLAT: &str = "the object is scaled to 0, so its mesh can't be edited";
@@ -291,6 +302,8 @@ impl Model {
     pub fn editing(&self) -> bool { self.doc.scene.editing().is_some() }
     /// What is in edit mode now, for the view to show.
     pub fn edited(&mut self) -> Option<Edited> { if self.editing() { self.doc.edited().ok() } else { None } }
+    /// What is behind something is shown and selected too: in wireframe always.
+    pub fn sees_through(&self) -> bool { self.through || self.eye.shading == Shading::Wireframe }
     pub fn level(&self) -> Level {
         let s = &self.doc.scene;
         match s.editing().and_then(|i| s.get(i)).and_then(|o| s.mesh(o).chosen()) { Some(c) => c.level, None => self.doc.level }
@@ -299,7 +312,7 @@ impl Model {
     /// Selects what is under the pointer, or closest to it. `along`: the whole loop through it.
     pub(crate) fn click_mesh(&mut self, extend: bool, along: bool) {
         let e = match self.edited() { Some(e) => e, None => return };
-        let (sight, at, through, level) = (self.sight(&e.to), self.pointer, self.through, e.chosen.level);
+        let (sight, at, through, level) = (self.sight(&e.to), self.pointer, self.sees_through(), e.chosen.level);
         let hit = {
             let m = match self.doc.mesh_of(&e) { Ok(m) => m, Err(_) => return };
             // A loop is one of edges, or of faces.
@@ -320,7 +333,7 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
     pub(crate) fn box_mesh(&mut self, a: (f32, f32), how: i32) {
         let e = match self.edited() { Some(e) => e, None => return };
         let b = self.pointer;
-        let on = match self.doc.mesh_of(&e) { Ok(m) => self.sight(&e.to).within(m, &e.topo, e.chosen.level, (a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)), self.through), Err(_) => return };
+        let on = match self.doc.mesh_of(&e) { Ok(m) => self.sight(&e.to).within(m, &e.topo, e.chosen.level, (a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)), self.sees_through()), Err(_) => return };
         self.choose_in_mesh(&e, if how == 0 { Chosen { level: e.chosen.level, on } } else { e.chosen.with(&on, how == 2) });
     }
     /// All that hangs together with what is under the pointer.
@@ -329,7 +342,7 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
         let new = {
             let m = self.doc.mesh_of(&e)?;
             let level = e.chosen.level;
-            let i = match self.sight(&e.to).pick(m, &e.topo, level, self.pointer, NEAR, self.through) { Some(i) => i, None => return Err("nothing is under the pointer".to_string()) };
+            let i = match self.sight(&e.to).pick(m, &e.topo, level, self.pointer, NEAR, self.sees_through()) { Some(i) => i, None => return Err("nothing is under the pointer".to_string()) };
             e.chosen.with(&Chosen { level, on: vec![i] }.linked(m, &e.topo).on, false)
         };
         self.choose_in_mesh(&e, new);
@@ -361,7 +374,7 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
         self.begin(|m| {
             let e = m.doc.edited()?;
             squashed(&e.to)?;
-            m.tool = Tool::Ring { mesh: m.doc.mesh_of(&e)?.clone(), topo: e.topo.clone(), to: e.to };
+            m.tool = Tool::Ring { mesh: m.doc.mesh_of(&e)?.clone(), topo: e.topo.clone(), to: e.to, line: Vec::new(), drawn: None };
             Ok(Transform::tool(Way::Ring, 1, m.pointer))
         })
     }
@@ -376,13 +389,32 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
     /// While an edge is being chosen: the cut that the pointer means shows at once.
     pub(crate) fn seek(&mut self) {
         let new = match (&self.tool, &self.transform) {
-            (Tool::Ring { mesh, topo, to }, Some(t)) if t.way == Way::Ring => { let new = self.sight(to).pick(mesh, topo, Level::Edge, self.pointer, 200.0, self.through); if new == t.edge { return; } new }
+            (Tool::Ring { mesh, topo, to, .. }, Some(t)) if t.way == Way::Ring => { let (sight, through) = (self.sight(to), self.sees_through()); let pick = |far: f32| sight.pick(mesh, topo, Level::Edge, self.pointer, far, through); let mut new = None; for far in [8.0f32, 20.0, 50.0, 100.0, 200.0].iter() { new = pick(*far); if new.is_some() { break; } } if new == t.edge { return; } new }
             _ => return,
         };
         self.cut_ring(new);
     }
+    /// Of the loop cut that the pointer means, in pixels of the view; and whether each line isn't hidden.
+    pub fn ring_line(&mut self) -> Vec<Drawn> {
+        let (camera, size, through) = (self.eye.camera, self.size, self.sees_through());
+        if let Tool::Ring { mesh, to, line, drawn, .. } = &mut self.tool {
+            if let Some(d) = drawn { if d.0 == camera && d.1 == size && d.2 == through { return d.3.clone(); } }
+            let l = Sight::new(&camera, to, size).lines(mesh, line, through);
+            *drawn = Some((camera, size, through, l.clone()));
+            l
+        } else { Vec::new() }
+    }
     fn cut_ring(&mut self, edge: Option<u32>) {
         let mut t = match self.transform.take() { Some(t) => t, None => return };
+        // Only shown until it is sure: cutting a large mesh takes a while.
+        if t.way == Way::Ring {
+            t.edge = edge;
+            let mut none = false;
+            if let Tool::Ring { mesh, topo, line, drawn, .. } = &mut self.tool { *drawn = None; *line = match edge { Some(i) => match loop_lines(mesh, topo, i, t.count) { Some(l) => l, None => { none = true; Vec::new() } }, None => Vec::new() }; }
+            self.said = (if none { NO_ROW.to_string() } else { String::new() }, true);
+            self.transform = Some(t);
+            return;
+        }
         self.doc.scene.roll_back();
         t.edge = edge;
         let mut why = String::new();
@@ -481,7 +513,10 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
             if !cut.has_cut() { self.said = ("nothing was cut: a line has to go from edge to edge".to_string(), true); return; }
             lost = cut.has_lost();
             if let Ok(e) = self.doc.edited() { self.doc.reshape(&e, cut.done()); }
-        } else if !keep || t.edge.is_none() || why.1 && !why.0.is_empty() { self.doc.scene.roll_back(); if keep { self.said = if why.1 && !why.0.is_empty() { why } else { ("there was no edge under the pointer".to_string(), true) }; } return; } else if let Some(i) = t.edge { order = Some(format!("mesh.loop_cut edge={} cuts={} slide=0", i, t.count)); }
+        } else if !keep || t.edge.is_none() || why.1 && !why.0.is_empty() { self.doc.scene.roll_back(); if keep { self.said = if why.1 && !why.0.is_empty() { why } else { ("there was no edge under the pointer".to_string(), true) }; } return; } else if let Some(i) = t.edge {
+            // Only its lines showed until now.
+            if let Err(e) = self.doc.loop_cut(i, t.count) { self.doc.scene.roll_back(); self.said = (e, true); return; }
+            order = Some(format!("mesh.loop_cut edge={} cuts={} slide=0", i, t.count)); }
         match self.keep(t.name) { Ok(any) => if any { self.did(order, true); if lost { self.said = ("A part of the line was left out: it ended inside a face".to_string(), false); } }, Err(e) => self.said = (e, true) }
     }
     /// What is near goes along from now on, or no longer, while something moves.
