@@ -15,6 +15,9 @@
 //!           how many values, and those f32 each. Its shape has no points
 //!     PAIN  only if there are such: how many, and for each: its object, its material's name's length u32 and the name in UTF-8 (rounded up to 4),
 //!           how many values, and those f32 each: what it glows in (3), how strongly, glass, ior, coat, that one's roughness, alpha; and if a picture is on it: which, from 1, how it lies (0 box, 1 flat, 2 ball), its width, its turn
+//!     SLOT  only if something is made of several materials: how many slots there are but for the first ones, and for each: its object, its material's name as in PAIN,
+//!           how many values, and those f32 each: colour (3), metallic, roughness, and then as PAIN has them. An object's own are in their order
+//!     MATS  behind the MESH that it is of, if its faces aren't all of the first slot: for each face u16 which slot, from 0
 //!     SCEN  only if it isn't the usual: the camera + 1 or 0, how many values, and those f32 each: how a picture is made
 //!     PICT  for each picture that is used: its name's length u32, that in UTF-8, and its file as it was. SCEN counts them from 1
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
@@ -35,6 +38,8 @@ const PAIN: u32 = 0x4e49_4150;
 const SCEN: u32 = 0x4e45_4353;
 /// Behind the shape that it is of.
 const MAPS: u32 = 0x5350_414d;
+const MATS: u32 = 0x5354_414d;
+const SLOT: u32 = 0x544f_4c53;
 const PICT: u32 = 0x5443_4950;
 const END: u32 = 0x2044_4e45;
 const RECORD: u32 = 60;
@@ -124,16 +129,13 @@ impl Writer {
         let mut b: Vec<u8> = Vec::new();
         let mut n = 0u32;
         for (i, t) in all.iter().enumerate() {
-            if let Some((name, values)) = &t.paint {
-                n = n.saturating_add(1);
-                put(&mut b, i as u32); put(&mut b, name.len() as u32);
-                b.extend_from_slice(name.as_bytes());
-                for _ in 0..(4 - name.len() % 4) % 4 { b.push(0); }
-                put(&mut b, values.len() as u32);
-                for v in values.iter() { put(&mut b, v.to_bits()); }
-            }
+            if let Some((name, values)) = &t.paint { n = n.saturating_add(1); stuff(&mut b, i as u32, name, values); }
         }
         self.some(PAIN, n, &b);
+        let mut b: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for (i, t) in all.iter().enumerate() { for (name, values) in t.more.iter() { n = n.saturating_add(1); stuff(&mut b, i as u32, name, values); } }
+        self.some(SLOT, n, &b);
     }
     /// A part with so many of something, if there are any.
     fn some(&mut self, name: u32, n: u32, b: &[u8]) {
@@ -147,6 +149,12 @@ impl Writer {
     pub fn map(&mut self, map: &[[f32; 2]]) {
         self.head(MAPS, (map.len() as u64).saturating_mul(8));
         for u in map.iter() { for v in u.iter() { put(&mut self.out, v.to_bits()); } }
+        self.round();
+    }
+    /// Which slot each face of the shape that was written last is of.
+    pub fn slots(&mut self, slots: &[u16]) {
+        self.head(MATS, (slots.len() as u64).saturating_mul(2));
+        for s in slots.iter() { self.out.extend_from_slice(&s.to_le_bytes()); }
         self.round();
     }
     pub fn setup(&mut self, camera: Option<u32>, values: &[f32]) {
@@ -171,12 +179,20 @@ impl Writer {
         w.out
     }
 }
+/// What one of an object's slots is made of.
+fn stuff(b: &mut Vec<u8>, thing: u32, name: &str, values: &[f32]) {
+    put(b, thing); put(b, name.len() as u32);
+    b.extend_from_slice(name.as_bytes());
+    for _ in 0..(4 - name.len() % 4) % 4 { b.push(0); }
+    put(b, values.len() as u32);
+    for v in values.iter() { put(b, v.to_bits()); }
+}
 /// All of it at once.
 pub fn write(f: &File) -> Vec<u8> {
     let mut w = Writer::new();
     if !f.of.is_empty() { w.of(&f.of); }
     if let Some(v) = &f.view { w.view(v, f.active); }
-    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } }
+    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } }
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     for (n, d) in f.pictures.iter() { w.picture(n, d); }
@@ -199,6 +215,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut modified: Option<&[u8]> = None;
     let (mut lamps, mut setup): (Option<&[u8]>, Option<&[u8]>) = (None, None);
     let mut paints: Option<&[u8]> = None;
+    let mut slots: Option<&[u8]> = None;
     loop {
         let (kind, size) = (word(d, at)?, long(d, at.checked_add(8)?)?);
         // Not used yet: what a later version says there isn't lost without a word.
@@ -227,6 +244,12 @@ pub fn read(d: &[u8]) -> Option<File> {
             MODS => modified = Some(c),
             LAMP => lamps = Some(c),
             PAIN => paints = Some(c),
+            SLOT => slots = Some(c),
+            MATS => {
+                let mut of: Vec<u16> = Vec::with_capacity(c.len() / 2);
+                for w in c.chunks_exact(2) { if let [a, b] = w { of.push(u16::from_le_bytes([*a, *b])); } }
+                match f.shapes.last_mut() { Some(s) if s.slots.is_empty() && s.starts.len().saturating_sub(1) == of.len() => s.slots = of, _ => lose(&mut f.lost, "which materials faces are made of") }
+            }
             PICT => { let n = word(c, 0)? as usize; let named = name(part(c, 4, n)?); f.pictures.push((named, c.get(n.checked_add(4)?..)?.to_vec())); }
             SCEN => setup = Some(c),
             _ => lose(&mut f.lost, "parts that this version doesn't know"),
@@ -274,7 +297,7 @@ pub fn read(d: &[u8]) -> Option<File> {
         let t = Thing {
             name: name(part(c, from, long)?), shape: word(c, at)?,
             at: sound(three(c, at.checked_add(4)?)?, 0.0), turn: sound(three(c, at.checked_add(16)?)?, 0.0), scale: sound(three(c, at.checked_add(28)?)?, 1.0),
-            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, paint: None,
+            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, paint: None, more: Vec::new(),
         };
         at = from.checked_add(long)?;
         if t.shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }
@@ -305,7 +328,8 @@ pub fn read(d: &[u8]) -> Option<File> {
             if let Some(t) = f.things.get_mut(place as usize) { t.lamp = Some((kind, v)); }
         }
     }
-    if let Some(m) = paints {
+    for (m, first) in [(paints, true), (slots, false)].iter() {
+        let m = match m { Some(m) => *m, None => continue };
         let mut at = 4usize;
         for _ in 0..word(m, 0)? {
             let (thing, long) = (word(m, at)?, word(m, at.checked_add(4)?)? as usize);
@@ -315,7 +339,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             let (v, next) = values(m, from.checked_add(long.checked_add(3)? / 4 * 4)?)?;
             at = next;
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "materials of what isn't there"); continue; } };
-            if let Some(t) = f.things.get_mut(place as usize) { t.paint = Some((name, v)); }
+            if let Some(t) = f.things.get_mut(place as usize) { if *first { t.paint = Some((name, v)); } else { t.more.push((name, v)); } }
         }
     }
     if let Some(m) = setup {

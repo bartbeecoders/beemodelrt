@@ -2,12 +2,29 @@
 use crate::model::Model;
 use bee_commands::{Document, Lost};
 use bee_files::{File, Thing, View, Writer};
-use bee_scene::{Cover, Wrap, Paint, Film, Lamp, Lens, Light, Setup, What, Camera, Mesh, MeshId, Modifier, Names, Object, ObjectId, Scene, Vec3, STACK};
+use bee_scene::{Look, Stuff, SLOTS, Cover, Wrap, Paint, Film, Lamp, Lens, Light, Setup, What, Camera, Mesh, MeshId, Modifier, Names, Object, ObjectId, Scene, Vec3, STACK};
 use std::collections::HashMap;
 
 fn three(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
 fn vec(v: [f32; 3]) -> Vec3 { Vec3::new(v[0], v[1], v[2]) }
 
+/// What a surface is besides its colour, metallic and roughness. `kept` gives the number of a picture in the file.
+fn values(l: &Look, kept: &mut dyn FnMut(&std::sync::Arc<bee_scene::Picture>) -> f32) -> Vec<f32> {
+    let mut v = l.paint.glow.to_vec();
+    v.extend_from_slice(&l.paint.values());
+    if let Some(c) = l.cover { v.extend_from_slice(&[kept(&c.picture), c.wrap as u32 as f32, c.size, c.turn]); }
+    v
+}
+/// And back; what isn't right there stays as usual, and is told of.
+fn surface(v: &[f32], pictures: &[Option<std::sync::Arc<bee_scene::Picture>>], lost: &mut Vec<&'static str>) -> (Paint, Option<Cover>) {
+    let (mut paint, mut cover) = (Paint::new(), None);
+    match v[..] { [r, g, b, a1, a2, a3, a4, a5, a6, ..] => { let p = Paint::of([r, g, b], [a1, a2, a3, a4, a5, a6]); if p.is_sound() { paint = p; } else { lost.push("materials of some things"); } } _ => {} }
+    if let [which, wrap, size, turn, ..] = v.get(9..).unwrap_or(&[])[..] {
+        let c = match (pictures.get((which as usize).max(1) - 1), [Wrap::Box, Wrap::Flat, Wrap::Ball, Wrap::Map].get(wrap as usize)) { (Some(Some(p)), Some(w)) if which >= 1.0 => Some(Cover { picture: p.clone(), wrap: *w, size, turn, under: None }), _ => None };
+        match c { Some(c) if c.is_sound() => cover = Some(c), _ => lost.push("pictures on some things") }
+    }
+    (paint, cover)
+}
 /// The document as it was at one moment. It shares its meshes with the document, so it costs little.
 pub struct Snapshot { pub(crate) scene: Scene, camera: Camera, /** See `History::state`. */ pub state: u64 }
 impl Snapshot {
@@ -36,11 +53,13 @@ impl Snapshot {
                 let points: Vec<[f32; 3]> = m.points().iter().map(|p| three(*p)).collect();
                 w.shape(&points, &m.faces().starts, &m.faces().corners);
                 if let Some(u) = m.map() { w.map(u); }
+                if let Some(p) = m.parts() { if p.used() != [0] { w.slots(p.of()); } }
                 next
             });
             let group = if o.group.is_empty() { None } else { Some(*group_at.entry(o.group.clone()).or_insert_with(|| { groups.push(o.group.clone()); groups.len() as u32 - 1 })) };
             things.push(Thing { name: o.name.clone(), shape, at: three(o.at), turn: three(o.turn), scale: three(o.scale), color: o.color, surface: [o.metallic, o.roughness], selected: self.scene.is_selected(*id), smooth: o.smooth, visible: o.visible, unseen: o.unseen, shadowless: o.shadowless, locked: o.locked, absent: o.absent, folder: o.folder, group,
-                paint: if o.material.is_empty() && o.paint == Paint::new() && o.cover.is_none() { None } else { let mut v = o.paint.glow.to_vec(); v.extend_from_slice(&o.paint.values()); if let Some(c) = &o.cover { v.extend_from_slice(&[kept(&c.picture), c.wrap as u32 as f32, c.size, c.turn]); } Some((o.material.clone(), v)) },
+                paint: if o.material.is_empty() && o.paint == Paint::new() && o.cover.is_none() { None } else { Some((o.material.clone(), values(&o.look(0), &mut kept))) },
+                more: o.more.iter().map(|s| { let mut v = s.color.to_vec(); v.extend_from_slice(&[s.metallic, s.roughness]); v.extend(values(&s.look(), &mut kept)); (s.material.clone(), v) }).collect(),
                 lamp: match &o.what { What::Mesh => None, What::Light(l) => Some((l.lamp as u32, vec![l.power, l.size, l.height, l.cone, l.soft])), What::Camera(l) => Some((16, vec![l.length, l.stop, l.focus])) },
                 modifiers: o.modifiers.iter().map(|m| bee_files::Modifier { kind: m.kind as u32, on: m.on, values: m.values[..m.params().iter().map(|p| p.long()).sum::<usize>()].to_vec(), object: m.object.and_then(|i| index.get(&i.number()).map(|i| *i)) }).collect() });
         }
@@ -82,10 +101,12 @@ impl Opened {
         let mut used = vec![false; f.shapes.len()];
         for t in f.things.iter() { if let Some(u) = used.get_mut(t.shape as usize) { *u = true; } }
         let mut meshes: Vec<Option<MeshId>> = Vec::new();
-        for (i, sh) in f.shapes.into_iter().enumerate() {
+        for (i, mut sh) in f.shapes.into_iter().enumerate() {
             if !used[i] { meshes.push(None); continue; }
+            // No object has that many, and each one that is used is drawn on its own.
+            for k in sh.slots.iter_mut() { *k = (*k).min(bee_scene::SLOTS as u16 - 1); }
             let points = sh.points.iter().map(|p| vec(*p)).collect();
-            meshes.push(Mesh::from_parts(points, sh.starts, sh.corners).map(|m| s.add_mesh(if sh.map.is_empty() { m } else { m.with_map(Some(sh.map)) })));
+            meshes.push(Mesh::from_parts(points, sh.starts, sh.corners).map(|m| if sh.map.is_empty() { m } else { m.with_map(Some(sh.map)) }).map(|m| s.add_mesh(if sh.slots.is_empty() { m } else { m.with_parts(Some(sh.slots)) })));
         }
         // Large ones take long: all at once.
         let work: Vec<_> = f.pictures.into_iter().map(|(n, d)| std::thread::spawn(move || crate::read_picture(&n, d).ok())).collect();
@@ -105,14 +126,17 @@ impl Opened {
             [o.metallic, o.roughness] = t.surface;
             o.color = t.color; o.smooth = t.smooth; o.visible = t.visible; o.unseen = t.unseen; o.shadowless = t.shadowless; o.locked = t.locked; o.absent = t.absent;
             o.folder = if s.folder(t.folder).is_some() { t.folder } else { 0 };
-            if let Some((name, v)) = &t.paint {
-                o.material = name.clone();
-                match v[..] { [r, g, b, a1, a2, a3, a4, a5, a6, ..] => { let p = Paint::of([r, g, b], [a1, a2, a3, a4, a5, a6]); if p.is_sound() { o.paint = p; } else { lost.push("materials of some things"); } } _ => {} }
-                if let [which, wrap, size, turn, ..] = v.get(9..).unwrap_or(&[])[..] {
-                    let c = match (pictures.get((which as usize).max(1) - 1), [Wrap::Box, Wrap::Flat, Wrap::Ball, Wrap::Map].get(wrap as usize)) { (Some(Some(p)), Some(w)) if which >= 1.0 => Some(Cover { picture: p.clone(), wrap: *w, size, turn, under: None }), _ => None };
-                    match c { Some(c) if c.is_sound() => o.cover = Some(c), _ => lost.push("pictures on some things") }
-                }
-            }
+            if let Some((name, v)) = &t.paint { o.material = name.clone(); (o.paint, o.cover) = surface(v, &pictures, &mut lost); }
+            let more: Vec<Stuff> = t.more.iter().take(SLOTS - 1).map(|(name, v)| {
+                let mut s = Stuff { material: name.clone(), ..Stuff::new() };
+                if let [r, g, b, metallic, roughness, ..] = v[..] {
+                    (s.paint, s.cover) = surface(&v[5..], &pictures, &mut lost);
+                    let ok = |c: f32| c >= 0.0 && c <= 1.0;
+                    if [r, g, b, metallic, roughness].iter().all(|c| ok(*c)) { s.color = [r, g, b]; s.metallic = metallic; s.roughness = roughness; } else { lost.push("materials of some things"); }
+                } else { lost.push("materials of some things"); }
+                s
+            }).collect();
+            if !more.is_empty() { o.more = std::sync::Arc::new(more); }
             if let Some((kind, v)) = &t.lamp { match lamp(*kind, v) { Some(w) => o.what = w, None => lost.push("lights that this version doesn't know") } }
             if let Some(g) = t.group { if let Some(g) = groups.get(g as usize) { o.group = g.clone(); } }
             let id = s.add(o);

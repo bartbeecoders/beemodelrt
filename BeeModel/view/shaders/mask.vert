@@ -6,6 +6,8 @@ layout(location=0) in vec3 pos;
 layout(location=0) flat out uint o_id;
 void main() {
     Object o = objects[seen[gl_InstanceIndex]];
-    o_id = (seen[gl_InstanceIndex] + 1) << 1 | (o.state > 1.5 ? 1u : 0u);
+    // The same for all parts of one object.
+    uint s = uint(o.state);
+    o_id = ((s >> 2) + 1) << 1 | ((s & 3u) == 2u ? 1u : 0u);
     gl_Position = cam.vp * vec4(placed(o, pos), 1);
 }

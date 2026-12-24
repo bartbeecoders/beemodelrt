@@ -3,7 +3,7 @@ use crate::exchange::shown;
 use crate::model::Model;
 use bee_exchange::miss as lose;
 use bee_exchange::{By, Kind, Lie, Shape, Thing, World};
-use bee_scene::{Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
+use bee_scene::{Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -153,15 +153,30 @@ fn laid(s: &Shape, lie: &Lie) -> Vec<[f32; 2]> {
     }
     out
 }
-/// `slots`: only the faces of those. `by`: what is done to its points.
-fn mesh(s: &Shape, slots: Option<&[u16]>, by: Option<&[f64; 16]>, lie: &Lie) -> Option<Mesh> {
+/// The same, if faces of another slot lie by another one of these.
+fn laid_each(s: &Shape, lies: &[&Lie]) -> Vec<[f32; 2]> {
+    let first = match lies.first() { Some(l) => *l, None => return s.uv.clone() };
+    if lies.iter().all(|l| **l == *first) { return laid(s, first); }
+    let mut out = if s.uv.is_empty() { vec![[0.0; 2]; s.corners.len()] } else { s.uv.clone() };
+    let mut had: Vec<usize> = Vec::new();
+    for i in 0..lies.len() {
+        if had.iter().any(|h| *lies[*h] == *lies[i]) { continue; }
+        had.push(i);
+        let map = laid(s, lies[i]);
+        if map.len() != out.len() { continue; }
+        for (f, w) in s.starts.windows(2).enumerate() { if *lies[s.slots.get(f).map(|k| *k as usize).unwrap_or(0).min(lies.len() - 1)] == *lies[i] { let r = w[0] as usize..w[1] as usize; out[r.clone()].copy_from_slice(&map[r]); } }
+    }
+    out
+}
+/// `slots`: only the faces of those. `by`: what is done to its points. `lies`: how the picture of each slot lies; one is for all.
+fn mesh(s: &Shape, slots: Option<&[u16]>, by: Option<&[f64; 16]>, lies: &[&Lie]) -> Option<Mesh> {
     let mut points: Vec<Vec3> = s.points.iter().map(|p| match by {
         None => Vec3::new(p[0], p[1], p[2]),
         Some(m) => { let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64); Vec3::new((m[0] * x + m[4] * y + m[8] * z) as f32, (m[1] * x + m[5] * y + m[9] * z) as f32, (m[2] * x + m[6] * y + m[10] * z) as f32) }
     }).collect();
     if points.iter().any(|v| !(v.x.abs() <= LIMIT && v.y.abs() <= LIMIT && v.z.abs() <= LIMIT)) { return None; }
     let (mut starts, mut corners) = (s.starts.clone(), s.corners.clone());
-    let all = laid(s, lie);
+    let all = laid_each(s, lies);
     let mut map = all.clone();
     if let Some(slots) = slots {
         map.clear();
@@ -234,7 +249,7 @@ impl Model {
                 o
             }).collect();
             let mut lies: Vec<Lie> = vec![Lie::plain()];
-            let mut known: HashMap<(usize, Option<Vec<u16>>, usize), Option<MeshId>> = HashMap::new();
+            let mut known: HashMap<(usize, Option<Vec<u16>>, Vec<usize>), Option<MeshId>> = HashMap::new();
             let mut new: Vec<ObjectId> = Vec::new();
             // Of each thing the object that it is here, or the first of them.
             let mut of: Vec<Option<ObjectId>> = Vec::new();
@@ -243,7 +258,8 @@ impl Model {
             for i in d.scene.ids().to_vec().iter() { if let Some(o) = d.scene.get(*i) { groups.hold(&o.group); } }
             for t in world.things.iter() { groups.hold(&t.group); }
             let folders = d.take_folders(&world);
-            for t in world.things.iter() {
+            let cutters: std::collections::HashSet<usize> = world.things.iter().flat_map(|t| t.changes.iter()).filter_map(|c| c.thing).collect();
+            for (nth_thing, t) in world.things.iter().enumerate() {
                 lost.now = t.name.clone();
                 let (at, turn, size, bent) = parts(&t.matrix, scale as f64);
                 slants.push(bent);
@@ -263,10 +279,49 @@ impl Model {
                         slots.sort_unstable();
                         let first_of = |slot: u16| match same.binary_search_by(|s| s.0.cmp(&slot)) { Ok(i) => same[i].1, Err(_) => slot };
                         let several = slots.len() > 1;
-                        if several && (!split || !t.changes.is_empty()) { lose(&mut lost, "second materials (an object has one here)"); }
-                        let pieces: Vec<Option<u16>> = if several && split && t.changes.is_empty() { slots.iter().map(|s| Some(*s)).collect() } else { vec![None] };
+                        // Whole, with a slot for each: also if another object cuts it, which may leave faces of a slot that has none yet.
+                        // What cuts another one stays whole too, and keeps the numbers of its slots.
+                        let cuts = cutters.contains(&nth_thing);
+                        let whole = !split || !t.changes.is_empty() || cuts;
+                        let slotted = t.stuffs.len() > 1 && (several && whole || cuts || t.changes.iter().any(|c| c.name == "Boolean"));
+                        if slotted && t.stuffs.len() > SLOTS { lose(&mut lost, "more than 1000 materials on one object"); }
+                        let pieces: Vec<Option<u16>> = if several && !whole { slots.iter().map(|s| Some(*s)).collect() } else { vec![None] };
                         let group = if pieces.len() > 1 { groups.take(&t.name) } else { t.group.clone() };
                         let mut mine = None;
+                        let size = if t.stuffs.iter().flatten().any(|i| stuffs.get(*i).map(|l| l.cover.is_some()) == Some(true)) { (wide(s, t) * scale).max(1.0e-4) } else { 1.0 };
+                        // How the picture of a material lies on it. Another one may have it lie elsewhere on the same mesh.
+                        let lie_of = |stuff: Option<usize>| match stuff.and_then(|i| world.stuffs.get(i)) { Some(s) if s.picture.is_some() => s.lie.clone(), _ => Lie::plain() };
+                        // What a slot is made of, on this one.
+                        let worn = |stuff: Option<usize>| -> Stuff {
+                            let mut l = match stuff.and_then(|i| stuffs.get(i)) { Some(l) => l.look(0).kept(), None => Stuff { color: [shown(0.8); 3], ..Stuff::new() } };
+                            // By its own map, or one that was made for how it lies.
+                            if let Some(c) = &mut l.cover { c.size = size; if lie_of(stuff).from != By::Map || !s.uv.is_empty() { c.wrap = Wrap::Map; } }
+                            l
+                        };
+                        if slotted {
+                            let worns: Vec<Option<usize>> = t.stuffs.iter().take(SLOTS).cloned().collect();
+                            let mine_lie: Vec<Lie> = worns.iter().map(|i| lie_of(*i)).collect();
+                            for l in mine_lie.iter() {
+                                if l.from == By::Space && !t.changes.is_empty() { lose(&mut lost, "pictures that lie by the object's own space, on what has modifiers"); }
+                                if l.edge && laid(s, l).iter().flatten().any(|v| *v < -0.001 || *v > 1.001) { lose(&mut lost, "pictures that end at their edge, or turn back there (they begin again here)"); }
+                            }
+                            let nths: Vec<usize> = mine_lie.iter().map(|l| match lies.iter().position(|k| *k == *l) { Some(i) => i, None => { lies.push(l.clone()); lies.len() - 1 } }).collect();
+                            let each: Vec<&Lie> = mine_lie.iter().collect();
+                            let make = |by: Option<&[f64; 16]>| mesh(s, None, by, &each).map(|m| if s.slots.is_empty() { m } else { m.with_parts(Some(s.slots.iter().map(|k| (*k).min(SLOTS as u16 - 1)).collect())) });
+                            let key = (*n, None, nths);
+                            let had = if bent.is_some() { None } else { known.get(&key).map(|i| *i) };
+                            let id = match had { Some(i) => i, None => { let i = make(bent.as_ref()).map(|m| d.scene.add_mesh(m)); if bent.is_none() { known.insert(key, i); } i } };
+                            let id = match id { Some(i) => i, None => { lose(&mut lost, "meshes that are damaged or too large"); of.push(None); continue; } };
+                            let mut o = Object::new(&names.take(if t.name.is_empty() { "Object" } else { &t.name }), id);
+                            put(&mut o);
+                            o.smooth = s.smooth;
+                            o.more = Arc::new(vec![Stuff::new(); worns.len() - 1]);
+                            for (k, i) in worns.iter().enumerate() { o.put_look(k, worn(*i)); }
+                            let id = d.scene.add(o);
+                            of.push(Some(id));
+                            new.push(id);
+                            continue;
+                        }
                         for p in pieces.iter() {
                             let slot = match p { Some(p) => *p as usize, None => {
                                 // The one that most of it has.
@@ -277,24 +332,19 @@ impl Model {
                             // Blender takes the last one for a slot that isn't there.
                             let stuff = t.stuffs.get(slot.min(t.stuffs.len().saturating_sub(1))).cloned().flatten();
                             let look = stuff.and_then(|i| stuffs.get(i));
-                            // Another material may have it lie elsewhere on the same mesh.
-                            let lie = match stuff.and_then(|i| world.stuffs.get(i)) { Some(s) if s.picture.is_some() => s.lie.clone(), _ => Lie::plain() };
-                            let has_map = lie.from != By::Map || !s.uv.is_empty();
+                            let lie = lie_of(stuff);
                             if lie.from == By::Space && !t.changes.is_empty() { lose(&mut lost, "pictures that lie by the object's own space, on what has modifiers"); }
                             if lie.edge && laid(s, &lie).iter().flatten().any(|v| *v < -0.001 || *v > 1.001) { lose(&mut lost, "pictures that end at their edge, or turn back there (they begin again here)"); }
                             let all: Option<Vec<u16>> = p.map(|p| same.iter().filter(|s| s.1 == p).map(|s| s.0).collect());
                             let nth = match lies.iter().position(|l| *l == lie) { Some(i) => i, None => { lies.push(lie.clone()); lies.len() - 1 } };
-                            let id = if let Some(m) = &bent { mesh(s, all.as_deref(), Some(m), &lie).map(|m| d.scene.add_mesh(m)) } else { { let key = (*n, all.clone(), nth); let all = all.as_deref(); match known.get(&key) { Some(i) => *i, None => { let i = mesh(s, all, None, &lie).map(|m| d.scene.add_mesh(m)); known.insert(key, i); i } } } };
+                            let id = if let Some(m) = &bent { mesh(s, all.as_deref(), Some(m), &[&lie]).map(|m| d.scene.add_mesh(m)) } else { { let key = (*n, all.clone(), vec![nth]); let all = all.as_deref(); match known.get(&key) { Some(i) => *i, None => { let i = mesh(s, all, None, &[&lie]).map(|m| d.scene.add_mesh(m)); known.insert(key, i); i } } } };
                             let id = match id { Some(i) => i, None => { lose(&mut lost, "meshes that are damaged or too large"); continue; } };
                             let called = match (p, look) { (Some(_), Some(l)) if !l.material.is_empty() => format!("{} {}", t.name, l.material), _ => t.name.clone() };
                             let mut o = Object::new(&names.take(if called.is_empty() { "Object" } else { &called }), id);
                             put(&mut o);
                             o.group = group.clone();
                             o.smooth = s.smooth;
-                            if let Some(l) = look { o.wear(l); if let Some(c) = &mut o.cover { c.size = (wide(s, t) * scale).max(1.0e-4);
-                                // By its own map, or one that was made for how it lies.
-                                if has_map { c.wrap = Wrap::Map; } } }
-                            else { o.color = [shown(0.8); 3]; }
+                            o.put_look(0, worn(stuff));
                             let id = d.scene.add(o);
                             if mine.is_none() { mine = Some(id); }
                             new.push(id);

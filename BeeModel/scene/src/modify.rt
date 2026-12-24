@@ -127,7 +127,9 @@ impl Modifier {
                 let mut loose = [0.0f64; 3];
                 let origin = t.point(Vec3::zero());
                 for k in 0..3 { let row = Vec3::new(x(0).get(k), x(1).get(k), x(2).get(k)); loose[k] = (row.length() * far + origin.get(k).abs()) as f64; }
-                boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose)?.0
+                let (r, from) = boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose)?;
+                // What the other one leaves is of the slot with the same number, as in Blender.
+                if m.parts().is_none() && o.parts().is_none() { r } else { let n = m.count(); r.with_parts(Some(from.iter().map(|f| if (*f as usize) < n { m.part(*f as usize) } else { o.part(*f as usize - n) }).collect())) }
             }
             "Decimate" => decimate(m, self.get("ratio")),
             "Remesh" => remesh(m, self.get("size"), self.is("sharp"))?,
@@ -156,7 +158,7 @@ fn unpaired(made: Made) -> Mesh {
         seen.entry(round(c, false)).or_insert_with(Vec::new).push(f);
     }
     let mut out = Made::of(&m);
-    for f in 0..m.count() { if !gone[f] { out.face(m.face(f)); } }
+    for f in 0..m.count() { if !gone[f] { out.like(&m, f); out.face(m.face(f)); } }
     if any { out.done().0 } else { m }
 }
 
@@ -169,13 +171,14 @@ fn mirror(m: &Mesh, axis: usize, merge: f32) -> Mesh {
     // What lies in the mirror would be a wall inside.
     let flat: Vec<bool> = (0..m.count()).map(|f| m.face(f).iter().all(|c| to[*c as usize] == *c)).collect();
     let all = flat.iter().all(|f| *f);
-    for f in 0..m.count() { if !flat[f] || all { made.face(m.face(f)); } }
+    for f in 0..m.count() { if !flat[f] || all { made.like(m, f); made.face(m.face(f)); } }
     if all { return made.done().0; }
     let mut back: Vec<u32> = Vec::new();
     for f in 0..m.count() {
         if flat[f] { continue; }
         back.clear();
         for c in m.face(f).iter().rev() { back.push(to[*c as usize]); }
+        made.like(m, f);
         made.face(&back);
     }
     let made = made.done().0;
@@ -209,13 +212,13 @@ fn array(m: &Mesh, count: usize, relative: Vec3, offset: Vec3, merge: f32) -> Me
         }
     }
     let mut made = Made::of(m);
-    for f in 0..m.count() { made.face(m.face(f)); }
+    for f in 0..m.count() { made.like(m, f); made.face(m.face(f)); }
     let mut last: Vec<u32> = (0..n as u32).collect();
     let mut c: Vec<u32> = Vec::new();
     for k in 1..count {
         let far = by.times(k as f32);
         let next: Vec<u32> = (0..n).map(|i| match on[i] { Some(q) => last[q as usize], None => made.point(m.points()[i].plus(far)) }).collect();
-        for f in 0..m.count() { c.clear(); for i in m.face(f).iter() { c.push(next[*i as usize]); } made.face(&c); }
+        for f in 0..m.count() { c.clear(); for i in m.face(f).iter() { c.push(next[*i as usize]); } made.like(m, f); made.face(&c); }
         last = next;
     }
     if merge > 0.0 { return unpaired(made); }
@@ -266,6 +269,7 @@ fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, Str
     for i in 0..n { made.point(m.points()[i].plus(out[i].times(low))); }
     let mut c: Vec<u32> = Vec::new();
     for f in 0..m.count() {
+        made.like(m, f);
         made.face(m.face(f));
         c.clear();
         for p in m.face(f).iter().rev() { c.push(*p + n as u32); }
@@ -276,6 +280,7 @@ fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, Str
     for e in 0..t.edges.len() as u32 {
         if t.uses(e).len() != 1 { continue; }
         let (a, b) = t.ends(t.uses(e)[0]);
+        made.like(m, t.face[t.uses(e)[0] as usize] as usize);
         made.face(&[b, a, a + n as u32, b + n as u32]);
     }
     Ok(made.done().0)
@@ -331,7 +336,7 @@ fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
         c.push((n + e) as u32 + t.face[k as usize]);
         c.push(n as u32 + t.of[t.last(k) as usize]);
     }
-    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c) {
+    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize)) {
         Some(new) => match m.map() {
             None => new,
             Some(u) => {
@@ -388,7 +393,7 @@ fn sharp(m: &Mesh, width: f32, segments: usize, angle: f32) -> Result<Mesh, Stri
 pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3, f32), /** Of each modifier: why it did nothing. */ pub said: Vec<Option<String>> }
 /// The stamps of its own mesh and of what others showed, with where those were.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, pub others: Vec<Option<(u64, Mat4)>> }
+pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, /** With them: on which slot of this one each of theirs goes. */ pub others: Vec<Option<(u64, Mat4, Vec<u16>)>> }
 /// What has to be done for a result. It can be done on any thread.
 pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4)>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
 impl Work {

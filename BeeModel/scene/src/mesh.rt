@@ -12,6 +12,8 @@ pub struct Mesh {
     pub(crate) faces: Arc<Faces>,
     /// Where each corner of a face is in a picture that lies on it by its own map: to the right and up, from 0 to 1 and again.
     pub(crate) map: Option<Arc<Vec<[f32; 2]>>>,
+    /// Which of an object's materials each face is made of.
+    pub(crate) parts: Option<Arc<crate::parts::Parts>>,
     /// The same only for meshes that are the same. 0 until a scene has it.
     pub(crate) stamp: u64,
     /// What is chosen of it in edit mode; `None` if it was never there. It is no part of its shape.
@@ -25,7 +27,7 @@ pub struct Faces {
 }
 impl PartialEq for Mesh {
     fn eq(&self, o: &Mesh) -> bool {
-        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map
+        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map && self.parts == o.parts
     }
 }
 
@@ -37,7 +39,7 @@ impl Build {
         self.corners.extend_from_slice(corners);
         self.starts.push(self.corners.len() as u32);
     }
-    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, stamp: 0, chosen: None } }
+    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, parts: None, stamp: 0, chosen: None } }
 }
 
 /// A direction in 32 bits: folded onto a square of 65535 steps each way, so that a mirror shows no steps either (octahedral,
@@ -61,7 +63,7 @@ impl Mesh {
         for w in starts.windows(2) { if w[1] < w[0] || w[1] - w[0] < 3 { return None; } }
         let n = points.len() as u32;
         if corners.iter().any(|c| *c >= n) { return None; }
-        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, stamp: 0, chosen: None })
+        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, parts: None, stamp: 0, chosen: None })
     }
     pub fn stamp(&self) -> u64 { self.stamp }
     pub fn map(&self) -> Option<&[[f32; 2]]> { match &self.map { Some(m) => Some(m.as_slice()), None => None } }
@@ -71,10 +73,18 @@ impl Mesh {
         self.map = match map { Some(m) if m.len() == self.faces.corners.len() && m.iter().all(|u| u[0].abs() < 1.0e6 && u[1].abs() < 1.0e6) => Some(Arc::new(m)), _ => None };
         self
     }
-    /// With what `old` had of a map, from which it was made.
-    pub fn mapped_as(self, old: &Mesh) -> Mesh { if old.map.is_none() || self.map.is_some() { return self; } let m = crate::lay::carried(old, &self); self.with_map(m) }
+    /// With what `old`, from which it was made, had of a map, and of what its faces are made.
+    pub fn mapped_as(self, old: &Mesh) -> Mesh {
+        let (lies, made) = (old.map.is_some() && self.map.is_none(), old.parts.is_some() && self.parts.is_none());
+        if !lies && !made { return self; }
+        let o = crate::lay::origins(old, &self);
+        let map = if lies { crate::lay::carried(old, &self, &o) } else { None };
+        let new = if made { self.parted_as(old, |f| o.from.get(f).map(|g| *g as usize).unwrap_or(0)) } else { self };
+        if lies { new.with_map(map) } else { new }
+    }
     /// Each corner of a face is a vertex of its own for the GPU: a smooth one's points can't have the places of all.
-    fn is_split(&self, smooth: bool) -> bool { !smooth || self.map.is_some() }
+    /// That also holds for one of several slots, each of which has points of its own.
+    pub(crate) fn is_split(&self, smooth: bool) -> bool { !smooth || self.map.is_some() || self.parts.is_some() }
     /// Its shape alone, for a mesh of its own.
     pub fn bare(mut self) -> Mesh { self.stamp = 0; self.chosen = None; self }
     pub fn chosen(&self) -> Option<&Arc<Chosen>> { self.chosen.as_ref() }
@@ -88,7 +98,7 @@ impl Mesh {
     pub fn faces_kept(&self) -> &Arc<Faces> { &self.faces }
     /// To change them. It isn't the mesh that it was, so its stamp goes.
     pub fn points_mut(&mut self) -> &mut Vec<Vec3> { self.stamp = 0; Arc::make_mut(&mut self.points) }
-    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; Arc::make_mut(&mut self.faces) }
+    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; self.parts = None; Arc::make_mut(&mut self.faces) }
     pub fn count(&self) -> usize { self.faces.starts.len().saturating_sub(1) }
     pub fn face(&self, f: usize) -> &[u32] { &self.faces.corners[self.faces.starts[f] as usize..self.faces.starts[f + 1] as usize] }
 
@@ -360,7 +370,8 @@ impl Mesh {
         let (p, f) = match o { Some(o) => (Arc::ptr_eq(&self.points, &o.points), Arc::ptr_eq(&self.faces, &o.faces)), None => (false, false) };
         let c = match (&self.chosen, o) { (Some(a), Some(Mesh { chosen: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.on.len() * 4, _ => 0 };
         let m = match (&self.map, o) { (Some(a), Some(Mesh { map: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 8, _ => 0 };
-        c + m + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
+        let k = match (&self.parts, o) { (Some(a), Some(Mesh { parts: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.of().len() * 2, _ => 0 };
+        c + m + k + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
     }
 
     /// Every edge is between two faces that run along it in opposite directions.
@@ -402,7 +413,7 @@ impl Mesh {
 }
 
 /// Another part to send, or more of the last one if it follows that.
-fn part(parts: &mut Vec<u32>, first: u32, count: u32) {
+pub(crate) fn part(parts: &mut Vec<u32>, first: u32, count: u32) {
     let n = parts.len();
     if n >= 2 && parts[n - 2] + parts[n - 1] == first { parts[n - 1] += count; } else { parts.push(first); parts.push(count); }
 }

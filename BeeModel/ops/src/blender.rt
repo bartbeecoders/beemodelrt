@@ -16,11 +16,13 @@ fn linear(c: [f32; 3]) -> [f32; 3] { let [r, g, b] = c; [light(r), light(g), lig
 struct Shapes { bin: Vec<u8>, all: Vec<String>, known: HashMap<(u64, bool, Vec<u32>), usize> }
 impl Shapes {
     fn add(&mut self, name: &str, m: &Mesh, smooth: bool, map: Option<&[[f32; 2]]>) -> usize {
+        let slots = m.parts().map(|p| p.of()).filter(|p| p.iter().any(|k| *k > 0));
         let from = self.bin.len();
         for p in m.points().iter() { for x in [p.x, p.y, p.z].iter() { self.bin.extend_from_slice(&x.to_le_bytes()); } }
         for v in m.faces().starts.iter().chain(m.faces().corners.iter()) { self.bin.extend_from_slice(&v.to_le_bytes()); }
         if let Some(u) = map { for [a, b] in u.iter() { self.bin.extend_from_slice(&a.to_le_bytes()); self.bin.extend_from_slice(&b.to_le_bytes()); } }
-        self.all.push(format!("{{\"name\":{},\"at\":{},\"points\":{},\"faces\":{},\"corners\":{},\"map\":{},\"smooth\":{}}}", quoted(name), from, m.points().len(), m.count(), m.corners(), map.is_some(), smooth));
+        if let Some(k) = slots { for k in k.iter() { self.bin.extend_from_slice(&(*k as u32).to_le_bytes()); } }
+        self.all.push(format!("{{\"name\":{},\"at\":{},\"points\":{},\"faces\":{},\"corners\":{},\"map\":{},\"slots\":{},\"smooth\":{}}}", quoted(name), from, m.points().len(), m.count(), m.corners(), map.is_some(), slots.is_some(), smooth));
         self.all.len() - 1
     }
 }
@@ -64,20 +66,37 @@ impl Snapshot {
                 What::Mesh => {
                     let mesh = s.mesh(o);
                     // As it lies on what it starts from: that goes through the modifiers with it.
-                    let own = match &o.cover { Some(c) => { let c = c.on(mesh); if c.wrap == Wrap::Map { None } else { if !o.is_plain() { note("pictures that wrap by themselves lie on the shape before its modifiers"); } Some(c) } } None => None };
-                    let key: Vec<u32> = match &own { Some(c) => [o.scale.x, o.scale.y, o.scale.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits()).collect(), None => Vec::new() };
+                    let own: Vec<Option<bee_scene::Cover>> = (0..o.slots()).map(|k| match o.look(k).cover { Some(c) => { let c = c.on(mesh); if c.wrap == Wrap::Map { None } else { if !o.is_plain() { note("pictures that wrap by themselves lie on the shape before its modifiers"); } Some(c) } } None => None }).collect();
+                    let laid = own.iter().any(|c| c.is_some());
+                    let mut key: Vec<u32> = Vec::new();
+                    if laid { for c in own.iter() { match c { Some(c) => key.extend([o.scale.x, o.scale.y, o.scale.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits())), None => key.push(0) } } }
                     // Those that are only alike stay apart: what is changed on one there would change the others.
                     let key = (o.mesh().number(), o.smooth, key);
                     let shape = match shapes.known.get(&key) { Some(i) => *i, None => {
-                        let laid = own.as_ref().map(|c| lying(mesh, o, c));
+                        // Every slot's picture as it lies, on that slot's own faces.
+                        let laid: Option<Vec<[f32; 2]>> = if laid {
+                            let mut all = match mesh.map() { Some(u) => u.to_vec(), None => vec![[0.0; 2]; mesh.corners()] };
+                            for (k, c) in own.iter().enumerate() {
+                                let l = match c { Some(c) => lying(mesh, o, c), None => continue };
+                                for f in 0..mesh.count() { if (mesh.part(f) as usize).min(o.slots() - 1) == k { let r = mesh.faces().starts[f] as usize..mesh.faces().starts[f + 1] as usize; all[r.clone()].copy_from_slice(&l[r]); } }
+                            }
+                            Some(all)
+                        } else { None };
                         let i = shapes.add(&o.name, mesh, o.smooth, match &laid { Some(l) => Some(l.as_slice()), None => mesh.map() });
                         shapes.known.insert(key, i);
                         i
                     } };
-                    let p = &o.paint;
-                    let look = format!("\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{}", row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match &o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match &o.cover { Some(c) => c.picture.has_holes(), None => false });
-                    let next = stuffs.len();
-                    let stuff = *colors.entry(format!("{}{}", look, o.material)).or_insert_with(|| { stuffs.push(format!("{{\"name\":{},{}}}", if o.material.is_empty() { format!("\"Color {}\"", next + 1) } else { quoted(&o.material) }, look)); next });
+                    // One for each slot that there is, or that a face is of.
+                    let most = mesh.parts().and_then(|p| p.used().last().map(|k| *k as usize + 1)).unwrap_or(1).max(o.slots());
+                    let mut mine: Vec<String> = Vec::new();
+                    for k in 0..most {
+                        let o = o.look(k);
+                        let p = o.paint;
+                        let look = format!("\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{}", row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match o.cover { Some(c) => c.picture.has_holes(), None => false });
+                        let next = stuffs.len();
+                        let stuff = *colors.entry(format!("{}{}{}", look, if o.material.is_empty() { k.to_string() + " " } else { String::new() }, o.material)).or_insert_with(|| { stuffs.push(format!("{{\"name\":{},{}}}", if o.material.is_empty() { format!("\"Color {}\"", next + 1) } else { quoted(o.material) }, look)); next });
+                        mine.push(stuff.to_string());
+                    }
                     let mut changes: Vec<String> = Vec::new();
                     for m in o.modifiers.iter() {
                         if m.name() == "Decimate" { note("Decimate works out a bit differently there"); }
@@ -88,7 +107,7 @@ impl Snapshot {
                         let with = match m.object.and_then(|i| place.get(&i.number()).map(|i| *i)) { Some(i) => i.to_string(), None => "null".to_string() };
                         changes.push(format!("{{\"kind\":\"{}\",\"on\":{},\"with\":{},{}}}", m.name(), m.on, with, values.join(",")));
                     }
-                    line.push_str(&format!(",\"mesh\":{},\"stuff\":{},\"changes\":[{}]", shape, stuff, changes.join(",")));
+                    line.push_str(&format!(",\"mesh\":{},\"stuffs\":[{}],\"changes\":[{}]", shape, mine.join(","), changes.join(",")));
                 }
             }
             line.push('}');

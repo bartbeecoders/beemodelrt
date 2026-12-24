@@ -1,0 +1,349 @@
+//! Several materials on one object: which of its slots each face of a mesh is made of, and what is in those.
+use crate::cover::Cover;
+use crate::mesh::Mesh;
+use crate::paint::Paint;
+use crate::scene::{Object, ObjectId, Scene};
+use std::sync::Arc;
+
+/// An object has no more slots than this.
+pub const SLOTS: usize = 1000;
+
+/// For each face the number of its slot, from 0. An object with fewer slots shows the last one that it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parts { of: Vec<u16>, /** Those that some face has, from low to high. */ used: Vec<u16> }
+impl Parts {
+    pub fn new(of: Vec<u16>) -> Parts {
+        let mut has = vec![false; 65536];
+        for k in of.iter() { has[*k as usize] = true; }
+        let used = (0..=65535u16).filter(|k| has[*k as usize]).collect();
+        Parts { of, used }
+    }
+    pub fn of(&self) -> &[u16] { &self.of }
+    pub fn used(&self) -> &[u16] { &self.used }
+}
+/// The faces of one slot, as `Mesh::triangles`, `lines` and `map` give those of a whole mesh.
+pub struct Piece { pub part: u16, pub vertices: Vec<u32>, pub triangles: Vec<u32>, pub lines: Vec<u32>, pub map: Vec<f32> }
+
+impl Mesh {
+    /// Nothing if all of it is of the first slot.
+    pub fn parts(&self) -> Option<&Parts> { match &self.parts { Some(p) => Some(&**p), None => None } }
+    pub fn part(&self, f: usize) -> u16 { match &self.parts { Some(p) => p.of[f], None => 0 } }
+    /// With these, if there is one for each face; or without.
+    pub fn with_parts(mut self, of: Option<Vec<u16>>) -> Mesh {
+        self.stamp = 0;
+        self.parts = match of { Some(p) if p.len() == self.count() => Some(Arc::new(Parts::new(p))), _ => None };
+        self
+    }
+    /// With those of `old`, from whose face `from` says each face was made.
+    pub(crate) fn parted_as<F: Fn(usize) -> usize>(self, old: &Mesh, from: F) -> Mesh {
+        let of: Vec<u16> = match &old.parts { Some(p) => (0..self.count()).map(|f| match p.of.get(from(f)) { Some(k) => *k, None => 0 }).collect(), None => return self };
+        self.with_parts(Some(of))
+    }
+    /// Where each face is in the piece of its slot.
+    pub fn layout(&self) -> Option<Layout> {
+        let parts = self.parts.clone()?;
+        let mut nth = vec![0u32; 65536];
+        for (i, k) in parts.used.iter().enumerate() { nth[*k as usize] = i as u32; }
+        let mut corners = vec![0u32; parts.used.len()];
+        let mut faces = vec![0u32; parts.used.len()];
+        let mut at = Vec::with_capacity(parts.of.len());
+        for (f, k) in parts.of.iter().enumerate() {
+            let i = nth[*k as usize];
+            at.push([i, corners[i as usize], faces[i as usize]]);
+            corners[i as usize] += self.faces.starts[f + 1] - self.faces.starts[f];
+            faces[i as usize] += 1;
+        }
+        Some(Layout { parts, at, corners })
+    }
+    /// As `moved`, for the pieces that `divided` gives, one after another.
+    pub fn moved_in(&self, l: &Layout, points: &[u32], smooth: bool) -> Vec<(Vec<u32>, Vec<u32>)> {
+        let (runs, words) = self.moved(points, smooth);
+        let starts = &self.faces.starts;
+        let all = self.corners() as u32;
+        let n = l.corners.len();
+        // Triangles come after all vertices, and never in one run with them.
+        let mut out: Vec<[(Vec<u32>, Vec<u32>); 2]> = (0..n).map(|_| [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]).collect();
+        let mut had = 0;
+        for r in runs.chunks_exact(2) {
+            let (mut a, end) = (r[0], r[0] + r[1]);
+            while a < end {
+                let cut = a >= all * 4;
+                // Which face it is of: triangles by the corner that they would begin at, two fewer for each face before.
+                let f = if !cut { starts.partition_point(|s| *s <= a / 4) - 1 } else {
+                    let t = (a - all * 4) / 3;
+                    let (mut low, mut high) = (0usize, self.count());
+                    while high - low > 1 { let m = (low + high) / 2; if starts[m] - 2 * m as u32 <= t { low = m; } else { high = m; } }
+                    low
+                };
+                let [i, corner, face] = l.at[f];
+                let (from, to, here) = if !cut { (starts[f] * 4, starts[f + 1] * 4, corner * 4) } else { let g = f as u32; (all * 4 + (starts[f] - 2 * g) * 3, all * 4 + (starts[f + 1] - 2 * g - 2) * 3, l.corners[i as usize] * 4 + (corner - 2 * face) * 3) };
+                let k = to.min(end) - a;
+                let (w, o) = (&words[had..had + k as usize], &mut out[i as usize][cut as usize]);
+                crate::mesh::part(&mut o.0, here + (a - from), k);
+                if cut { for c in w.iter() { o.1.push(*c - starts[f] + corner); } } else { o.1.extend_from_slice(w); }
+                had += k as usize;
+                a += k;
+            }
+        }
+        out.into_iter().map(|[(mut a, mut b), (c, d)]| { a.extend(c); b.extend(d); (a, b) }).collect()
+    }
+    /// Each face goes from its slot to the one that `to` has for that.
+    pub(crate) fn turned_over(self, to: &[u16]) -> Mesh {
+        if to.iter().enumerate().all(|(i, k)| i == *k as usize) && self.parts.as_ref().map(|p| p.used.iter().all(|k| (*k as usize) < to.len())) != Some(false) { return self; }
+        let of: Vec<u16> = (0..self.count()).map(|f| to[(self.part(f) as usize).min(to.len() - 1)]).collect();
+        let stamp = self.stamp;
+        let mut m = self.with_parts(if of.iter().all(|k| *k == 0) { None } else { Some(of) });
+        m.stamp = stamp;
+        m
+    }
+    /// Each slot's faces on their own, for the GPU. Smooth ones look as they do in the whole mesh.
+    pub fn divided(&self, smooth: bool, edges: bool) -> Vec<Piece> {
+        let parts = match &self.parts { Some(p) => p.clone(), None => return Vec::new() };
+        let (v, t) = self.triangles(smooth);
+        let mut nth = vec![0u32; 65536];
+        for (i, k) in parts.used.iter().enumerate() { nth[*k as usize] = i as u32; }
+        // The faces of each, one after another.
+        let mut first = vec![0usize; parts.used.len() + 1];
+        for k in parts.of.iter() { first[nth[*k as usize] as usize + 1] += 1; }
+        for i in 0..parts.used.len() { first[i + 1] += first[i]; }
+        let mut next = first.clone();
+        let mut order = vec![0u32; parts.of.len()];
+        for (f, k) in parts.of.iter().enumerate() { let n = &mut next[nth[*k as usize] as usize]; order[*n] = f as u32; *n += 1; }
+        // The edges of each, by corners.
+        let mut lines: Vec<Vec<u32>> = vec![Vec::new(); parts.used.len()];
+        if edges {
+            let mut face = vec![0u32; self.corners()];
+            for f in 0..self.count() { for i in self.faces.starts[f]..self.faces.starts[f + 1] { face[i as usize] = f as u32; } }
+            for w in self.lines(false).chunks_exact(2) { let k = nth[parts.of[face[w[0] as usize] as usize] as usize]; lines[k as usize].extend_from_slice(w); }
+        }
+        // Each corner has a place of its own.
+        let mut to = vec![0u32; v.len() / 4];
+        let mut out = Vec::with_capacity(parts.used.len());
+        for (i, part) in parts.used.iter().enumerate() {
+            let mut p = Piece { part: *part, vertices: Vec::new(), triangles: Vec::new(), lines: Vec::with_capacity(lines[i].len()), map: Vec::new() };
+            for f in order[first[i]..first[i + 1]].iter() {
+                let (a, b) = (self.faces.starts[*f as usize] as usize, self.faces.starts[*f as usize + 1] as usize);
+                for c in a..b { to[c] = (p.vertices.len() / 4 + c - a) as u32; }
+                p.vertices.extend_from_slice(&v[a * 4..b * 4]);
+                if let Some(m) = &self.map { for u in m[a..b].iter() { p.map.extend_from_slice(u); } }
+                // Each face before it has two triangles fewer than corners.
+                let k = (a - 2 * *f as usize) * 3;
+                for c in t[k..k + (b - a - 2) * 3].iter() { p.triangles.push(to[*c as usize]); }
+            }
+            for c in lines[i].iter() { p.lines.push(to[*c as usize]); }
+            out.push(p);
+        }
+        out
+    }
+}
+
+/// Where each face is in the piece of its slot: which piece, after how many corners and faces; and the corners of each piece.
+pub struct Layout { parts: Arc<Parts>, at: Vec<[u32; 3]>, corners: Vec<u32> }
+impl Layout {
+    pub fn fits(&self, m: &Mesh) -> bool { match &m.parts { Some(p) => Arc::ptr_eq(p, &self.parts), None => false } }
+    pub fn used(&self) -> &[u16] { &self.parts.used }
+}
+/// What one slot is made of.
+#[derive(Clone, Copy)]
+pub struct Look<'a> { pub color: [f32; 3], pub metallic: f32, pub roughness: f32, pub paint: &'a Paint, pub cover: Option<&'a Cover>, pub material: &'a str }
+/// The same, kept: every slot of an object but its first, which is the object's own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stuff { pub color: [f32; 3], pub metallic: f32, pub roughness: f32, pub paint: Paint, pub cover: Option<Cover>, pub material: String }
+impl<'a> Look<'a> {
+    /// The same to look at, whatever it is called.
+    pub fn is_as(&self, o: &Look) -> bool { self.color == o.color && self.metallic == o.metallic && self.roughness == o.roughness && *self.paint == *o.paint && match (self.cover, o.cover) { (Some(a), Some(b)) => *a == *b, (None, None) => true, _ => false } }
+    pub fn kept(&self) -> Stuff { Stuff { color: self.color, metallic: self.metallic, roughness: self.roughness, paint: *self.paint, cover: self.cover.map(|c| c.clone()), material: self.material.to_string() } }
+}
+impl Stuff {
+    /// As a new object is.
+    pub fn new() -> Stuff { Stuff { color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: Paint::new(), cover: None, material: String::new() } }
+    pub fn look(&self) -> Look<'_> { Look { color: self.color, metallic: self.metallic, roughness: self.roughness, paint: &self.paint, cover: self.cover.as_ref(), material: &self.material } }
+    pub fn is_sound(&self) -> bool { [self.metallic, self.roughness].iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.paint.is_sound() && self.color.iter().all(|c| *c >= 0.0 && *c <= 1.0) }
+}
+impl Object {
+    /// On which slot of this one the faces of another go when that cuts it or joins it, as in Blender: on the one with the same
+    /// material, or else with the same number, or else on the first.
+    pub fn slots_for(&self, other: &Object) -> Vec<u16> {
+        let n = self.slots();
+        (0..other.slots()).map(|k| {
+            let name = other.look(k).material;
+            let same = |i: usize| self.look(i).material == name;
+            if k < n && (name.is_empty() || same(k)) { return k as u16; }
+            if !name.is_empty() { if let Some(i) = (0..n).find(|i| same(*i)) { return i as u16; } }
+            if k < n { k as u16 } else { 0 }
+        }).collect()
+    }
+    /// How many there are: one at least.
+    pub fn slots(&self) -> usize { 1 + self.more.len() }
+    /// What a slot is made of; the last one for those beyond.
+    pub fn look(&self, slot: usize) -> Look<'_> {
+        match slot.min(self.more.len()) {
+            0 => Look { color: self.color, metallic: self.metallic, roughness: self.roughness, paint: &self.paint, cover: self.cover.as_ref(), material: &self.material },
+            k => self.more[k - 1].look(),
+        }
+    }
+    /// Gives a slot that is there another look, with the name of its material.
+    pub fn put_look(&mut self, slot: usize, s: Stuff) {
+        if slot == 0 { self.color = s.color; self.metallic = s.metallic; self.roughness = s.roughness; self.paint = s.paint; self.cover = s.cover; self.material = s.material; }
+        else if slot <= self.more.len() { Arc::make_mut(&mut self.more)[slot - 1] = s; }
+    }
+    /// The first slot and this one change places: what is done to the object itself then is done to the slot. A second
+    /// time puts them back.
+    pub fn swap_look(&mut self, slot: usize) {
+        if slot == 0 || slot > self.more.len() { return; }
+        let (a, b) = (self.look(0).kept(), self.look(slot).kept());
+        self.put_look(0, b);
+        self.put_look(slot, a);
+    }
+}
+impl Scene {
+    /// What an object is drawn as: all of it, or some of its faces, and which slot that is made of.
+    pub fn parts(&self, id: ObjectId) -> Vec<(Option<u16>, usize)> {
+        let o = match self.get(id) { Some(o) => o, None => return Vec::new() };
+        let last = o.more.len();
+        let used = match self.shown(id).parts() { Some(p) if last > 0 => p.used(), _ => return vec![(None, 0)] };
+        let first = used.first().map(|k| (*k as usize).min(last)).unwrap_or(0);
+        if used.iter().all(|k| (*k as usize).min(last) == first) { return vec![(None, first)]; }
+        used.iter().map(|k| (Some(*k), (*k as usize).min(last))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::{Mat4, Vec3};
+    use crate::modify::Modifier;
+    use crate::topo::{delete, double, flip, raise, Chosen, Level, Topo};
+    /// Its faces by height: what looks up is of slot 1, what looks down of 2, the sides of 0.
+    fn made() -> Mesh { let m = Mesh::cube(2.0); let of = (0..6).map(|f| { let z = m.normal(f).z; if z > 0.5 { 1 } else if z < -0.5 { 2 } else { 0 } }).collect(); m.with_parts(Some(of)) }
+    fn counts(m: &Mesh) -> [usize; 3] { let mut n = [0; 3]; for f in 0..m.count() { n[m.part(f) as usize] += 1; } n }
+    /// Every face that looks up or down is of the slot that did so.
+    fn fits(m: &Mesh) -> bool { m.parts().is_some() && (0..m.count()).all(|f| { let z = m.normal(f).z; m.part(f) == if z > 0.99 { 1 } else if z < -0.99 { 2 } else { 0 } }) }
+    #[test]
+    fn tools_keep_what_faces_are_made_of() {
+        let m = made();
+        let t = Topo::of(&m);
+        let to = Mat4::identity();
+        assert!(fits(&m) && counts(&m) == [4, 1, 1]);
+        let c = crate::tools::loop_cut(&m, &t, &to, 0, 3).expect("a cut").mesh.mapped_as(&m);
+        assert!(c.count() > 6 && fits(&c));
+        // The new sides are made of what was lifted.
+        let top: Vec<bool> = (0..6).map(|f| m.part(f) == 1).collect();
+        let mut r = raise(&m, &t, &to, &top, false, false).expect("it rises").mesh.mapped_as(&m);
+        assert!(counts(&r) == [4, 5, 1]);
+        for p in r.points_mut().iter_mut() { *p = p.times(2.0); }
+        assert!(counts(&r) == [4, 5, 1]);
+        assert!(counts(&double(&m, &top)) == [4, 2, 1]);
+        let f = flip(&m, &vec![true; 6]);
+        assert!(counts(&f) == [4, 1, 1] && !fits(&f));
+        let on = (0..6u32).filter(|f| m.part(*f as usize) == 0).take(1).collect();
+        assert!(counts(&delete(&m, &t, &Chosen { level: Level::Face, on }, Level::Face)) == [3, 1, 1]);
+    }
+    #[test]
+    fn modifiers_keep_what_faces_are_made_of() {
+        let m = made();
+        let run = |name: &str, values: &[(&str, f32)], other: Option<&(Mesh, Mat4)>| { let mut k = Modifier::new(name).expect("one"); for (n, v) in values.iter() { let at = k.place(n).expect("a value"); k.values[at] = *v; } k.run(&m, other).expect("it works") };
+        let r = run("Subdivision", &[("levels", 2.0), ("simple", 1.0)], None);
+        assert!(fits(&r) && counts(&r) == [64, 16, 16]);
+        for merge in [0.0f32, 0.01].iter() { let r = run("Array", &[("count", 3.0), ("merge", *merge)], None); assert!(fits(&r) && counts(&r)[1] == 3, "{:?}", counts(&r)); }
+        assert!(counts(&run("Solidify", &[("thickness", 0.2)], None)) == [8, 2, 2]);
+        let r = run("Bevel", &[("width", 0.1)], None);
+        assert!((0..r.count()).all(|f| r.normal(f).z < 0.999 || r.part(f) == 1));
+        // Half of it, and that mirrored.
+        let half = { let mut h = m.clone(); for p in h.points_mut().iter_mut() { p.x += 1.0; } h };
+        let r = Modifier::new("Mirror").expect("one").run(&half, None).expect("it mirrors");
+        assert!(fits(&r) && r.count() == 10, "{:?}", counts(&r));
+        let r = run("Remesh", &[("size", 0.25), ("sharp", 1.0)], None);
+        assert!(counts(&r)[1] > 20 && (0..r.count()).all(|f| r.normal(f).z < 0.99 || r.part(f) == 1));
+        // Few faces are left of many, and what they are made of still ends where it did.
+        let many = { let mut k = Modifier::new("Subdivision").expect("one"); k.values[0] = 3.0; if let Some(i) = k.place("simple") { k.values[i] = 1.0; } k.run(&m, None).expect("it divides") };
+        let few = crate::reduce::decimate(&many, 0.1);
+        assert!(few.count() < 90 && fits(&few), "{} {:?}", few.count(), counts(&few));
+        // What it is cut with leaves its own.
+        let mut bit = Mesh::cube(1.0).with_parts(Some(vec![2; 6]));
+        for p in bit.points_mut().iter_mut() { p.z += 1.0; }
+        let r = run("Boolean", &[], Some(&(bit, Mat4::identity())));
+        assert!(counts(&r)[0] == 4 && counts(&r)[1] >= 1 && counts(&r)[2] == 6, "{:?}", counts(&r));
+    }
+    #[test]
+    fn a_mesh_is_divided() {
+        let m = made();
+        for smooth in [false, true].iter() {
+            let d = m.divided(*smooth, true);
+            assert!(d.len() == 3 && d.iter().map(|p| p.part).collect::<Vec<u16>>() == vec![0, 1, 2]);
+            assert!(d.iter().map(|p| p.triangles.len()).collect::<Vec<usize>>() == vec![24, 6, 6] && d.iter().map(|p| p.lines.len()).sum::<usize>() == 24);
+            assert!(d.iter().map(|p| p.vertices.len() / 4).collect::<Vec<usize>>() == vec![16, 4, 4]);
+            // The same triangles as those of the whole one.
+            let at = |v: &[u32], t: &[u32]| { let mut out: Vec<Vec<u32>> = t.chunks_exact(3).map(|t| t.iter().flat_map(|i| v[*i as usize * 4..*i as usize * 4 + 4].to_vec()).collect()).collect(); out.sort(); out };
+            let (v, t) = m.triangles(*smooth);
+            let mut all: Vec<Vec<u32>> = d.iter().flat_map(|p| at(&p.vertices, &p.triangles)).collect();
+            all.sort();
+            assert!(all == at(&v, &t));
+        }
+    }
+    #[test]
+    fn a_slot_is_worked_on_in_front() {
+        let mut s = Scene::new();
+        let m = s.add_mesh(made());
+        let mut o = Object::new("a", m);
+        Arc::make_mut(&mut o.more).push(Stuff { material: "Oak".to_string(), ..Stuff::new() });
+        o.swap_look(1);
+        o.roughness = 0.9;
+        o.swap_look(1);
+        assert!(o.roughness == 0.5 && o.look(1).roughness == 0.9 && o.look(7).material == "Oak" && o.look(0).material.is_empty());
+        let a = s.add(o);
+        let mut b = Object::new("b", m);
+        b.material = "Oak".to_string();
+        let b = s.add(b);
+        // The last slot is also for the faces of those beyond it; one that has only one is of that.
+        assert!(s.parts(a) == vec![(Some(0), 0), (Some(1), 1), (Some(2), 1)] && s.parts(b) == vec![(None, 0)]);
+        s.spread(a, 1);
+        assert!(s.get(b).map(|o| o.roughness) == Some(0.9) && s.made_of("Oak") == vec![a, b] && s.materials().len() == 1);
+        assert!(s.get(a).map(|o| o.is_sound()) == Some(true) && Vec3::zero().length() == 0.0);
+    }
+}
+
+#[test]
+fn what_moves_is_sent_to_its_slot() {
+    // A grid with dents, triangles and slots that take turns.
+    let mut m = Mesh::cube(2.0);
+    for _ in 0..3 { let mut s = crate::Modifier::new("Subdivision").unwrap(); s.values[0] = 1.0; m = s.run(&m, None).unwrap(); }
+    let n = m.count();
+    let m = crate::delete(&m, &crate::Topo::of(&m), &crate::Chosen { level: crate::Level::Face, on: (0..n as u32).filter(|f| f % 11 == 3).collect() }, crate::Level::Face).with_parts(None);
+    let k = m.count();
+    let m = m.with_parts(Some((0..k).map(|f| [0u16, 7, 7, 2, 900][f % 5]).collect()));
+    let l = m.layout().unwrap();
+    let mut new = m.clone();
+    let points: Vec<u32> = vec![0, 1, 5, 40, 41, 42, m.points().len() as u32 - 1];
+    for i in points.iter() { let p = &mut new.points_mut()[*i as usize]; *p = p.plus(crate::Vec3::new(0.3, -0.2, 0.7 * *i as f32 / 40.0)); }
+    assert!(l.fits(&new));
+    for smooth in [false, true].iter() {
+        let (old, want) = (m.divided(*smooth, false), new.divided(*smooth, false));
+        for (i, (runs, words)) in new.moved_in(&l, &points, *smooth).into_iter().enumerate() {
+            let mut all = old[i].vertices.clone();
+            all.extend_from_slice(&old[i].triangles);
+            let mut had = 0;
+            for r in runs.chunks_exact(2) { let (a, k) = (r[0] as usize, r[1] as usize); assert!(a >= old[i].vertices.len() || a + k <= old[i].vertices.len()); all[a..a + k].copy_from_slice(&words[had..had + k]); had += k; }
+            assert!(had == words.len());
+            let mut w = want[i].vertices.clone();
+            w.extend_from_slice(&want[i].triangles);
+            assert!(all == w);
+        }
+    }
+}
+#[test]
+fn a_bevel_is_made_of_what_is_beside_it() {
+    let m = Mesh::cube(2.0);
+    let t = crate::Topo::of(&m);
+    let m = m.with_parts(Some(vec![3, 3, 3, 3, 3, 3]));
+    let r = crate::tools::bevel(&m, &t, &crate::Mat4::identity(), &vec![true; 12], 3).unwrap().mesh;
+    assert!((0..r.count()).all(|f| r.part(f) == 3));
+}
+
+#[test]
+fn what_cuts_goes_to_the_slot_of_its_material() {
+    let of = |names: &[&str]| { let mut o = Object::new("a", crate::MeshId::none()); o.more = Arc::new(vec![Stuff::new(); names.len() - 1]); for (i, n) in names.iter().enumerate() { let mut s = Stuff::new(); s.material = n.to_string(); o.put_look(i, s); } o };
+    let a = of(&["Red", "Green", "Blue", "Green"]);
+    assert_eq!(a.slots_for(&of(&["Blue", "White", "Green", "Green", "", "Red"])), [2, 1, 1, 3, 0, 0]);
+    assert_eq!(a.slots_for(&of(&["", "", "Black"])), [0, 1, 2]);
+}

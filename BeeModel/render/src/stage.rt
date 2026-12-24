@@ -46,10 +46,11 @@ pub fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) 
 pub fn lights(c: [f32; 3]) -> Vec3 { Vec3::new(light(c[0]), light(c[1]), light(c[2])) }
 fn three(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
 
-fn body(m: &Mesh, smooth: bool, stop: &AtomicBool) -> Body {
+/// `part`: only the faces of that slot, but as smooth as in the whole mesh.
+fn body(m: &Mesh, smooth: bool, part: Option<u16>, stop: &AtomicBool) -> Body {
     let p = m.points();
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(m.count() * 2);
-    cut(m, |t| tris.push(t));
+    cut(m, part, |t| tris.push(t));
     let boxes: Vec<Bounds> = tris.iter().map(|t| { let mut b = Bounds::none(); for i in t.iter() { b.add(three(p[*i as usize])); } b }).collect();
     let mut tree = Tree::of(&boxes, 4, stop);
     let count = tris.len();
@@ -77,6 +78,7 @@ fn body(m: &Mesh, smooth: bool, stop: &AtomicBool) -> Body {
     let map = m.map().map(|u| {
         let (mut out, mut cut) = (Vec::with_capacity(count), Vec::new());
         for f in 0..m.count() {
+            if part.is_some() && part != Some(m.part(f)) { continue; }
             let u = &u[m.faces().starts[f] as usize..m.faces().starts[f + 1] as usize];
             if u.len() == 3 { out.push([u[0], u[1], u[2]]); } else { m.cut(f, &mut cut); for t in cut.iter() { out.push([u[t[0] as usize], u[t[1] as usize], u[t[2] as usize]]); } }
         }
@@ -91,12 +93,13 @@ pub const ONWARD: u32 = 2;
 pub const SHADOW: u32 = 4;
 /// What a tracer has to know of a scene, but for the triangles: on the processor they go in trees, and the GPU makes its own.
 pub struct Set { pub items: Vec<Placed>, pub matters: Vec<Matter>, pub lamps: Vec<Lit>, /** No lamp, not even one that is turned down to nothing. */ dark: bool }
-pub struct Placed { pub id: ObjectId, pub smooth: bool, cover: Option<(bee_scene::Cover, [f32; 4])>, size: Vec3, pub to: Mat4, pub back: Mat4, pub matter: u32, pub lamp: u32, pub rays: u32 }
+/// An object, or what is of one slot of it.
+pub struct Placed { pub id: ObjectId, pub smooth: bool, pub part: Option<u16>, cover: Option<(bee_scene::Cover, [f32; 4])>, size: Vec3, pub to: Mat4, pub back: Mat4, pub matter: u32, pub lamp: u32, pub rays: u32 }
 impl Placed { pub fn cover(&self) -> Option<&(bee_scene::Cover, [f32; 4])> { self.cover.as_ref() } pub fn size(&self) -> Vec3 { self.size } }
 /// Its triangles, by their points.
-fn cut(m: &Mesh, mut each: impl FnMut([u32; 3])) {
+fn cut(m: &Mesh, part: Option<u16>, mut each: impl FnMut([u32; 3])) {
     let mut cut = Vec::new();
-    for f in 0..m.count() { let c = m.face(f); if c.len() == 3 { each([c[0], c[1], c[2]]); } else { m.cut(f, &mut cut); for t in cut.iter() { each([c[t[0] as usize], c[t[1] as usize], c[t[2] as usize]]); } } }
+    for f in 0..m.count() { if part.is_some() && part != Some(m.part(f)) { continue; } let c = m.face(f); if c.len() == 3 { each([c[0], c[1], c[2]]); } else { m.cut(f, &mut cut); for t in cut.iter() { each([c[t[0] as usize], c[t[1] as usize], c[t[2] as usize]]); } } }
 }
 impl Set {
     pub fn of(s: &Scene) -> Set {
@@ -114,17 +117,20 @@ impl Set {
             let size = Vec3::new(thick(o.scale.x), thick(o.scale.y), thick(o.scale.z));
             let to = Mat4::placed(o.at, o.turn, size);
             let back = match to.inverse() { Some(b) => b, None => continue };
-            let key: Vec<u32> = o.color.iter().chain([o.metallic, o.roughness].iter()).chain(o.paint.glow.iter()).chain(o.paint.values().iter()).map(|v| v.to_bits()).collect();
-            let matters = &mut out.matters;
-            let matter = *painted.entry(key).or_insert_with(|| {
-                let p = &o.paint;
-                // So that there aren't too many tables.
-                let ior = (p.ior * 100.0).round() / 100.0;
-                // Without a bend it is no more than coloured air.
-                matters.push(Matter { base: lights(o.color), metallic: o.metallic, roughness: o.roughness, ior: ior.max(1.001), glass: p.glass, coat: p.coat, coat_roughness: p.coat_roughness, alpha: p.alpha, glow: lights(p.glow).times(p.strength) });
-                matters.len() as u32 - 1
-            });
-            out.items.push(Placed { id: *id, smooth: o.smooth, cover: o.cover.as_ref().map(|c| { let c = c.on(s.shown(*id)); let k = c.steps(); (c, k) }), size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()), to, back, matter, lamp: NONE, rays: if o.unseen { 0 } else { CAMERA } | ONWARD | if o.shadowless { 0 } else { SHADOW } });
+            for (part, slot) in s.parts(*id).into_iter() {
+                let look = o.look(slot);
+                let key: Vec<u32> = look.color.iter().chain([look.metallic, look.roughness].iter()).chain(look.paint.glow.iter()).chain(look.paint.values().iter()).map(|v| v.to_bits()).collect();
+                let matters = &mut out.matters;
+                let matter = *painted.entry(key).or_insert_with(|| {
+                    let p = look.paint;
+                    // So that there aren't too many tables.
+                    let ior = (p.ior * 100.0).round() / 100.0;
+                    // Without a bend it is no more than coloured air.
+                    matters.push(Matter { base: lights(look.color), metallic: look.metallic, roughness: look.roughness, ior: ior.max(1.001), glass: p.glass, coat: p.coat, coat_roughness: p.coat_roughness, alpha: p.alpha, glow: lights(p.glow).times(p.strength) });
+                    matters.len() as u32 - 1
+                });
+                out.items.push(Placed { id: *id, smooth: o.smooth, part, cover: look.cover.map(|c| { let c = c.on(s.shown(*id)); let k = c.steps(); (c, k) }), size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()), to: to.clone(), back: back.clone(), matter, lamp: NONE, rays: if o.unseen { 0 } else { CAMERA } | ONWARD | if o.shadowless { 0 } else { SHADOW } });
+            }
         }
         for i in out.items.iter_mut() {
             let m = &out.matters[i.matter as usize];
@@ -133,7 +139,7 @@ impl Set {
             if mesh.points().len() > GLOWING { continue; }
             let p = mesh.points();
             let mut tris = Vec::new();
-            cut(mesh, |t| {
+            cut(mesh, i.part, |t| {
                 let a = p[t[0] as usize];
                 let (e, g) = (i.to.direction(p[t[1] as usize].minus(a)), i.to.direction(p[t[2] as usize].minus(a)));
                 if e.cross(g).length() > 0.0 { tris.push([i.to.point(a), e, g]); }
@@ -185,11 +191,11 @@ impl Stage {
     pub fn of(s: &Scene, view: &Camera, aspect: f32, stop: &AtomicBool) -> Option<Stage> {
         let mut set = Set::of(s);
         // Those that share a mesh share all of this too.
-        let mut which: HashMap<(u64, bool), u32> = HashMap::new();
-        let mut need: Vec<(ObjectId, bool)> = Vec::new();
+        let mut which: HashMap<(u64, bool, Option<u16>), u32> = HashMap::new();
+        let mut need: Vec<(ObjectId, bool, Option<u16>)> = Vec::new();
         let items: Vec<Item> = set.items.iter().map(|i| {
             let next = need.len() as u32;
-            let b = *which.entry((s.shown(i.id).stamp(), i.smooth)).or_insert_with(|| { need.push((i.id, i.smooth)); next });
+            let b = *which.entry((s.shown(i.id).stamp(), i.smooth, i.part)).or_insert_with(|| { need.push((i.id, i.smooth, i.part)); next });
             Item { cover: i.cover.as_ref().map(|c| (c.0.clone(), c.1, i.size)), body: b, to: i.to, back: i.back, matter: i.matter, lamp: i.lamp, rays: i.rays }
         }).collect();
         // The largest is worked at by many threads itself; the others several at a time.
@@ -198,7 +204,7 @@ impl Stage {
         std::thread::scope(|t| { for _ in 0..need.len().min(8) { t.spawn(|| loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= need.len() || stop.load(Ordering::Relaxed) { break; }
-            let b = body(s.shown(need[i].0), need[i].1, stop);
+            let b = body(s.shown(need[i].0), need[i].1, need[i].2, stop);
             if let Ok(mut m) = made.lock() { m.push((i, b)); }
         }); } });
         let mut made = match made.into_inner() { Ok(m) => m, Err(_) => Vec::new() };
