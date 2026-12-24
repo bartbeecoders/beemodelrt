@@ -2,11 +2,12 @@
 // Who includes this says what NET(i) is, a word of what worn.rt makes, and has pictures.glsl. With NET_SMALL a picture is taken as small as it is seen.
 const uint HELD = 24, STEPS = 2048;
 struct Feel { vec3 color; float metallic, roughness; bool bent; vec3 normal; }; // the last only if it is bent: in metres along the object's axes
-const uint N_VALUE = 1, N_COLOR = 2, N_PLACE = 3, N_MAPPING = 4, N_NOISE = 5, N_VORONOI = 6, N_WAVE = 7, N_CHECKER = 8, N_GRADIENT = 9, N_BRICK = 10, N_MAGIC = 11, N_RAMP = 12, N_MIX = 13, N_MATH = 14, N_RANGE = 15, N_HUE = 16, N_BRIGHT = 17, N_INVERT = 18, N_GAMMA = 19, N_SPLIT = 20, N_JOIN = 21, N_PICTURE = 22, N_BUMP = 23, N_RELIEF = 24;
+const uint N_VALUE = 1, N_COLOR = 2, N_PLACE = 3, N_MAPPING = 4, N_NOISE = 5, N_VORONOI = 6, N_WAVE = 7, N_CHECKER = 8, N_GRADIENT = 9, N_BRICK = 10, N_MAGIC = 11, N_RAMP = 12, N_MIX = 13, N_MATH = 14, N_RANGE = 15, N_HUE = 16, N_BRIGHT = 17, N_INVERT = 18, N_GAMMA = 19, N_SPLIT = 20, N_JOIN = 21, N_PICTURE = 22, N_BUMP = 23, N_RELIEF = 24, N_VECTORS = 25;
 vec3 net_held[HELD];
 vec3 net_whole, net_looks; vec2 net_map; // at the place where the order at hand is run
 uint net_numbers;
 float unit_(float v) { return clamp(v, 0.0, 1.0); }
+float even_(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
 float ease_(float t) { return t * t * (3.0 - 2.0 * t); }
 vec3 net_number(uint i) { uint k = net_numbers + i * 3; return uintBitsToFloat(uvec3(NET(k), NET(k + 1), NET(k + 2))); }
 vec3 net_read(uint a) {
@@ -70,6 +71,9 @@ vec3 hsv_(vec3 c) {
 }
 vec3 rgb_(vec3 c) { return c.z * (1.0 - c.y + c.y * clamp(abs(mod(c.x * 6.0 + vec3(0, 4, 2), 6.0) - 3.0) - 1.0, 0.0, 1.0)); }
 float power_(float a, float b) { if (b == 0.0) return 1.0; if (a == 0.0) return b > 0.0 ? 0.0 : 0.0; float r = pow(abs(a), b); return a < 0.0 && mod(b, 2.0) == 1.0 ? -r : r; }
+float snap_(float a, float b) { return b != 0.0 ? floor(a / b) * b : 0.0; }
+float wrapped_(float a, float most, float least) { float r = most - least; return r != 0.0 ? a - r * floor((a - least) / r) : least; }
+float softer_(float a, float b, float k) { if (k == 0.0) return min(a, b); float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * h * k / 6.0; }
 float sum_(uint way, float a, float b, float c) {
     float r = 0.0;
     switch (way) {
@@ -78,9 +82,29 @@ float sum_(uint way, float a, float b, float c) {
         case 6u: r = a > 0.0 && b > 0.0 && b != 1.0 ? log(a) / log(b) : 0.0; break;
         case 7u: r = sqrt(max(a, 0.0)); break; case 8u: r = abs(a); break; case 9u: r = min(a, b); break; case 10u: r = max(a, b); break; case 11u: r = a < b ? 1.0 : 0.0; break; case 12u: r = a > b ? 1.0 : 0.0; break;
         case 13u: r = floor(a + 0.5); break; case 14u: r = floor(a); break; case 15u: r = ceil(a); break; case 16u: r = a - floor(a); break; case 17u: r = b != 0.0 ? a - trunc(a / b) * b : 0.0; break;
-        case 18u: r = sin(a); break; case 19u: r = cos(a); break; case 20u: r = tan(a); break; default: r = atan(a);
+        case 18u: r = sin(a); break; case 19u: r = cos(a); break; case 20u: r = tan(a); break; case 21u: r = atan(a); break;
+        case 22u: r = asin(clamp(a, -1.0, 1.0)); break; case 23u: r = acos(clamp(a, -1.0, 1.0)); break; case 24u: r = a == 0.0 && b == 0.0 ? 0.0 : atan(a, b); break; case 25u: r = a > 0.0 ? 1.0 / sqrt(a) : 0.0; break; case 26u: r = sign(a); break; case 27u: r = exp(a); break;
+        case 28u: r = a * 0.017453292; break; case 29u: r = a * 57.29578; break; case 30u: r = sinh(a); break; case 31u: r = cosh(a); break; case 32u: r = tanh(clamp(a, -20.0, 20.0)); break; case 33u: r = trunc(a); break; case 34u: r = snap_(a, b); break; case 35u: r = wrapped_(a, b, c); break;
+        case 36u: r = abs(a - b) <= max(c, 1.1920929e-7) ? 1.0 : 0.0; break;
+        case 37u: { float k = b != 0.0 ? (a - b) / (b * 2.0) : 0.0; r = b != 0.0 ? abs((k - floor(k)) * b * 2.0 - b) : 0.0; break; }
+        case 38u: r = softer_(a, b, c); break; case 39u: r = -softer_(-a, -b, c); break;
+        default: r = b != 0.0 ? a - floor(a / b) * b : 0.0;
     }
     return abs(r) <= 3.4e38 ? r : 0.0;
+}
+vec3 vectors_(uint way, vec3 a, vec3 b, vec3 c, float k) {
+    const vec3 none = vec3(0); const bvec3 zero = equal(b, none);
+    vec3 r = none;
+    switch (way) {
+        case 0u: r = a + b; break; case 1u: r = a - b; break; case 2u: r = a * b; break; case 3u: r = mix(a / b, none, zero); break; case 4u: r = cross(a, b); break;
+        case 5u: { float l = dot(b, b); r = l != 0.0 ? b * (dot(a, b) / l) : none; break; }
+        case 6u: { float l = length(b); vec3 n = l > 0.0 ? b / l : none; r = a - n * (2.0 * dot(a, n)); break; }
+        case 7u: r = vec3(dot(a, b)); break; case 8u: r = vec3(length(a - b)); break; case 9u: r = vec3(length(a)); break; case 10u: r = a * k; break; case 11u: { float l = length(a); r = l > 0.0 ? a / l : none; break; }
+        case 12u: r = mix(floor(a / b) * b, none, zero); break; case 13u: r = floor(a); break; case 14u: r = ceil(a); break; case 15u: r = mix(a - trunc(a / b) * b, none, zero); break; case 16u: r = a - floor(a); break; case 17u: r = abs(a); break; case 18u: r = min(a, b); break; case 19u: r = max(a, b); break;
+        case 20u: r = vec3(wrapped_(a.x, b.x, c.x), wrapped_(a.y, b.y, c.y), wrapped_(a.z, b.z, c.z)); break; case 21u: r = sin(a); break; case 22u: r = cos(a); break; case 23u: r = tan(a); break; case 24u: r = a * b + c; break;
+        case 25u: r = vec3(sum_(5u, a.x, b.x, 0.0), sum_(5u, a.y, b.y, 0.0), sum_(5u, a.z, b.z, 0.0)); break; case 26u: r = sign(a); break; default: r = floor(a + 0.5);
+    }
+    return mix(none, r, lessThanEqual(abs(r), vec3(3.4e38)));
 }
 vec3 blend_(uint way, float k, vec3 a, vec3 b) {
     float r = 1.0 - k;
@@ -201,8 +225,13 @@ Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 size, vec3 u, vec
             case N_NOISE: r = o == 0u ? cloud.xxx : cloud; break;
             case N_VORONOI: {
                 p *= a[1].x;
-                vec3 c = floor(p), f = p - c, cell = c; float best = 1e30, w = unit_(a[2].x);
-                for (int k = 0; k < 27; k++) { vec3 q = vec3(k % 3, k / 3 % 3, k / 9) - 1.0; float d = length(q + dots_(c + q) * w - f); if (d < best) { best = d; cell = c + q; } }
+                vec3 c = floor(p), f = p - c, cell = c, other = c, near_ = vec3(0); float best = 1e30, next = 1e30, w = unit_(a[2].x);
+                for (int k = 0; k < 27; k++) { vec3 q = vec3(k % 3, k / 3 % 3, k / 9) - 1.0, v = q + dots_(c + q) * w - f; float d = length(v); if (d < best) { next = best; other = cell; best = d; cell = c + q; near_ = v; } else if (d < next) { next = d; other = c + q; } }
+                if (way == 1u) { best = next; cell = other; }
+                if (way == 2u && o == 0u) {
+                    best = 1e30;
+                    for (int k = 0; k < 27; k++) { vec3 q = vec3(k % 3, k / 3 % 3, k / 9) - 1.0, v = q + dots_(c + q) * w - f, e = v - near_; if (dot(e, e) > 0.0001) best = min(best, dot((near_ + v) * 0.5, normalize(e))); }
+                }
                 r = o == 0u ? vec3(best) : dots_(cell);
                 break;
             }
@@ -263,13 +292,14 @@ Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 size, vec3 u, vec
             }
             case N_MIX: r = blend_(way, unit_(a[0].x), a[1], a[2]); break;
             case N_MATH: r = vec3(sum_(way, a[0].x, a[1].x, a[2].x)); break;
-            case N_RANGE: { float t = a[2].x != a[1].x ? (a[0].x - a[1].x) / (a[2].x - a[1].x) : 0.0; r = vec3(mix(a[3].x, a[4].x, way == 0u ? unit_(t) : way == 1u ? t : ease_(unit_(t)))); break; }
+            case N_RANGE: { float t = a[2].x != a[1].x ? (a[0].x - a[1].x) / (a[2].x - a[1].x) : 0.0; r = vec3(mix(a[3].x, a[4].x, way == 0u ? unit_(t) : way == 1u ? t : way == 2u ? ease_(unit_(t)) : even_(unit_(t)))); break; }
             case N_HUE: { vec3 c = hsv_(p); r = max(mix(p, rgb_(vec3(fract(c.x + a[1].x + 0.5), unit_(c.y * a[2].x), c.z * a[3].x)), a[4].x), 0.0); break; }
             case N_BRIGHT: r = max(p * (1.0 + a[2].x) + a[1].x - a[2].x * 0.5, 0.0); break;
             case N_INVERT: r = mix(p, 1.0 - p, a[1].x); break;
             case N_GAMMA: r = mix(p, pow(max(p, vec3(1e-30)), a[1].xxx), greaterThan(p, vec3(0))); break;
-            case N_SPLIT: r = vec3(p[min(o, 2u)]); break;
-            case N_JOIN: r = vec3(a[0].x, a[1].x, a[2].x); break;
+            case N_SPLIT: if (way == 1u) p = hsv_(p); r = vec3(p[min(o, 2u)]); break;
+            case N_JOIN: r = vec3(a[0].x, a[1].x, a[2].x); if (way == 1u) r = rgb_(r); break;
+            case N_VECTORS: r = vectors_(way, a[0], a[1], a[2], a[3].x); break;
             case N_PICTURE: {
                 const uint i = NET(args + 1);
                 if (i == 0u) break;

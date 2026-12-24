@@ -1,6 +1,6 @@
 //! Blender's own files: what is in them, for BeeModel. Known: 4.1 to 5.3.
 use crate::dna::{At, Blend};
-use crate::nodes::{first, hot, input, Nodes};
+use crate::nodes::{first, hot, input, Nodes, Tex};
 use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::zstd::{unzstd, MARK};
 
@@ -287,7 +287,7 @@ fn place_of(list: &[(Which, usize)], old: Which) -> Option<usize> { match list.b
 /// `false` if it is there already.
 fn note(list: &mut Vec<(Which, usize)>, old: Which, new: usize) -> bool { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(_) => false, Err(i) => { if i <= list.len() { list.insert(i, (old, new)); } true } } }
 impl<'a> Reader<'a> {
-    fn photo(&mut self, i: &At) -> Option<usize> {
+    fn photo(&mut self, i: &At, told: bool) -> Option<usize> {
         if let Some(n) = place_of(&self.photos, i.me()) { return Some(n); }
         let mut data = None;
         let mut packs: Vec<At> = i.chain("packedfiles").iter().filter_map(|p| p.go("packedfile")).collect();
@@ -295,7 +295,7 @@ impl<'a> Reader<'a> {
         if let Some(p) = packs.first() { if let Some(d) = p.bytes("data") { data = Some(d.get(..p.int("size").max(0) as usize).unwrap_or(d).to_vec()); } }
         let path = i.text("name").replace("\\", "/");
         if data.is_none() && (path.is_empty() || i.int("source") == 4) { lose(&mut self.world.lost, "pictures that Blender makes itself"); return None; }
-        if let Some(c) = i.sub("colorspace_settings") {
+        if let (Some(c), true) = (i.sub("colorspace_settings"), told) {
             let (c, low) = (c.text("name"), path.to_lowercase());
             // Those that hold light are linear, all others aren't.
             let light = low.ends_with(".hdr") || low.ends_with(".exr");
@@ -306,14 +306,37 @@ impl<'a> Reader<'a> {
         self.world.photos.push(Photo { name: if name.is_empty() { i.name() } else { name }, data, path: i.beside(&path) });
         Some(self.world.photos.len().saturating_sub(1))
     }
-    fn stuff(&mut self, m: &At) -> usize {
+    /// Gives it the picture that is its colour. `told`: what is lost by that is said.
+    fn cover(&mut self, n: &mut Nodes<'a>, s: &mut Stuff, photo: &Option<Tex<'a>>, told: bool) {
+        let p = match photo { Some(p) => p, None => return };
+        let mut quiet = Losses::new();
+        s.lie = n.lie(p, if told { &mut self.world.lost } else { &mut quiet });
+        if let Some(i) = p.image() { match i.int("alpha_mode") { 3 => s.solid = true, 2 => {} _ => s.dims = s.solid && !n.is_clear_used(p) } s.picture = self.photo(&i, told); }
+    }
+    fn stuff(&mut self, m: &At<'a>) -> usize {
         if let Some(n) = place_of(&self.stuffs, m.me()) { return n; }
         let before = std::mem::replace(&mut self.world.lost.now, m.name());
         let mut s = Stuff::new(m.name());
         s.color = [m.float("r"), m.float("g"), m.float("b")];
         s.metallic = m.float("metallic");
         s.roughness = m.float("roughness");
-        if let Some(mut n) = Nodes::of(m) { if let Some(p) = n.surface(&mut s, &mut self.world.lost) { s.lie = n.lie(&p, &mut self.world.lost); if let Some(i) = p.image() { match i.int("alpha_mode") { 3 => s.solid = true, 2 => {} _ => s.dims = s.solid && !n.is_clear_used(&p) } s.picture = self.photo(&i); } } }
+        if let Some(mut n) = Nodes::of(m) { 
+            let mut first = Losses::new();
+            first.now = m.name();
+            let mut photo = n.surface(&mut s, &mut first);
+            let bare = s.clone();
+            match n.weave(m, &mut s, photo, &first, &mut self.world.lost) {
+                Some((images, holes)) => {
+                    let mut bare = bare;
+                    self.cover(&mut n, &mut bare, &photo, false);
+                    if let Some(w) = &mut s.web { w.instead = Some(Box::new(bare)); w.lost = first.list.iter().map(|l| l.what).collect(); }
+                    let all: Vec<Option<usize>> = images.iter().map(|i| self.photo(i, false)).collect();
+                    if let Some(w) = &mut s.web { for k in w.knots.iter_mut() { if let Some(p) = k.picture { k.picture = match all.get(p) { Some(p) => *p, None => None }; } } }
+                    if !holes { photo = None; s.tone = None; }
+                }
+                None => for l in first.list.iter() { lose(&mut self.world.lost, l.what); }
+            }
+            self.cover(&mut n, &mut s, &photo, true); }
         note(&mut self.stuffs, m.me(), self.world.stuffs.len());
         self.world.lost.now = before;
         self.world.stuffs.push(s);
@@ -669,7 +692,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                     r.world.sky = Some(c.v);
                     if c.rough || c.photo.is_some() { match n.picture(at, i.old, "ShaderNodeTexEnvironment") {
                         Some(i) => {
-                            r.world.around = r.photo(&i); r.world.turn = n.about(&i, &mut r.world.lost);
+                            r.world.around = r.photo(&i, true); r.world.turn = n.about(&i, &mut r.world.lost);
                             // Only stronger or weaker is as good as that.
                             let [x, y, z] = c.v;
                             if c.rough || (x - y).abs() > 0.001 || (y - z).abs() > 0.001 { lose(&mut r.world.lost, "what nodes do to the picture of the sky"); } else { r.world.strength *= y * 2.0; }

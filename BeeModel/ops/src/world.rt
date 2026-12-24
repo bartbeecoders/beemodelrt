@@ -3,7 +3,8 @@ use crate::exchange::shown;
 use crate::model::Model;
 use bee_exchange::miss as lose;
 use bee_exchange::{By, Kind, Lie, Shape, Thing, World};
-use bee_scene::{Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
+use bee_exchange::{Stuff as Stuffed, Web};
+use bee_scene::{Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ pub fn told(l: &bee_exchange::Losses) -> Vec<String> {
 impl Guest {
     pub fn new<F: Fn(&str) -> Option<Vec<u8>>>(mut world: World, beside: F) -> Guest {
         let mut used: Vec<bool> = vec![false; world.photos.len()];
-        for s in world.stuffs.iter() { if let Some(p) = s.picture { if let Some(u) = used.get_mut(p) { *u = true; } } }
+        for s in world.stuffs.iter() { if let Some(p) = s.picture { if let Some(u) = used.get_mut(p) { *u = true; } } if let Some(w) = &s.web { for k in w.knots.iter() { if let Some(u) = k.picture.and_then(|p| used.get_mut(p)) { *u = true; } } } }
         if let Some(p) = world.around { if let Some(u) = used.get_mut(p) { *u = true; } }
         let mut pictures = Vec::new();
         let photos = std::mem::take(&mut world.photos);
@@ -219,6 +220,54 @@ fn wide(s: &Shape, t: &Thing) -> f32 {
     if k >= 1.0e-3 && k <= 1.0e5 { k } else { 1.0 }
 }
 
+/// The net that was read, with its pictures. `None`: it can't be one here.
+fn woven(w: &Web, pictures: &[Option<Arc<Picture>>]) -> Option<Net> {
+    let mut n = Net::new();
+    for k in w.knots.iter().skip(1) { n.add(Sort::of(k.kind)?).ok()?; }
+    let base = w.knots.first()?.at;
+    for (m, k) in n.nodes.iter_mut().zip(w.knots.iter()) {
+        let a = m.kind.about();
+        m.at = (k.at[0] - base[0], k.at[1] - base[1]);
+        if !k.way.is_empty() { m.way = a.ways.iter().position(|w| *w == k.way)? as u8; }
+        for (name, v, from) in k.ins.iter() {
+            let i = m.ins.get_mut(a.ins.iter().position(|i| i.name == *name)?)?;
+            i.value = *v;
+            i.from = from.map(|f| (f.0 as u32, f.1));
+        }
+        if m.kind == Sort::Ramp { m.stops = k.stops.clone(); }
+        if let Some(p) = k.picture { m.picture = pictures.get(p).cloned().flatten(); }
+    }
+    // A mix with nothing of its other colour only makes a colour of what goes in: that matters where a number is wanted.
+    let through: Vec<Option<(u32, u8)>> = n.nodes.iter().map(|k| if k.kind == Sort::Mix && k.way == 0 && k.ins[0].from.is_none() && k.ins[0].value[0] <= 0.0 { k.ins[1].from } else { None }).collect();
+    for k in n.nodes.iter_mut() {
+        let a = k.kind.about();
+        for (i, w) in k.ins.iter_mut().zip(a.ins.iter()) {
+            if w.sort == Flows::Number { continue; }
+            for _ in 0..through.len() { match i.from.and_then(|f| through.get(f.0 as usize).copied().flatten()) { Some(t) => i.from = Some(t), None => break } }
+        }
+    }
+    // What leads to nothing isn't needed.
+    loop {
+        let idle: Vec<u32> = n.nodes.iter().skip(1).filter(|k| !n.nodes.iter().any(|m| m.ins.iter().any(|i| i.from.map(|f| f.0) == Some(k.id)))).map(|k| k.id).collect();
+        if idle.is_empty() { break; }
+        for i in idle.iter() { n.remove(*i).ok()?; }
+    }
+    if n.crowded() { n.tidy(); }
+    if !n.is_sound() || n.tape().is_err() { return None; }
+    Some(n)
+}
+/// About what colour it has, as a screen shows it: where nodes aren't shown, and for files that have none.
+fn mostly(n: &Net) -> Option<[f32; 3]> {
+    let t = n.tape().ok()?;
+    let (mut sum, mut seed) = ([0.0f32; 3], 7u32);
+    let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+    for _ in 0..256 {
+        let whole = Vec3::new(next(), next(), next());
+        let c = t.run(&Point { own: whole, whole, map: [next(), next()], ..Point::none() }).color;
+        for (s, c) in sum.iter_mut().zip(c.iter()) { *s += c / 256.0; }
+    }
+    Some(sum.map(|c| shown(c)))
+}
 /// Of which things their own numbers, with those that they hang on, say exactly where they are here.
 fn exact(w: &bee_exchange::World) -> Vec<bool> {
     let mut known: Vec<Option<bool>> = vec![None; w.things.len()];
@@ -244,9 +293,19 @@ fn exact(w: &bee_exchange::World) -> Vec<bool> {
 impl Model {
     /// Adds all of it, selected, as one step to undo. `split`: an object of several materials becomes several objects.
     pub fn welcome(&mut self, g: Guest, scale: f32, split: bool, what: &str) -> Result<(String, Vec<String>), String> {
-        let Guest { world, pictures } = g;
+        let Guest { mut world, pictures } = g;
         let pictures: Vec<Option<Arc<Picture>>> = pictures.into_iter().map(|p| p.map(|p| self.known(p))).collect();
         let mut lost = world.lost.clone();
+        // One whose net can't be here is as it is without.
+        let nets: Vec<Option<Net>> = world.stuffs.iter_mut().map(|s| {
+            let w = match &mut s.web { Some(w) => w, None => return None };
+            if let Some(n) = woven(w, &pictures) { return Some(n); }
+            lost.now = s.name.clone();
+            lose(&mut lost, "nets of nodes that are too large");
+            for l in w.lost.iter() { lose(&mut lost, l); }
+            match w.instead.take() { Some(b) => *s = *b, None => s.web = None }
+            None
+        }).collect();
         // The scene that BeeModel starts with makes room, if nothing was done with it.
         let start = self.history().is_fresh() && self.scene().ids().len() == 1 && self.starts == self.opened();
         let says = self.edit(&format!("Import {}", what), |d, _| {
@@ -259,7 +318,7 @@ impl Model {
             for m in d.scene.materials().iter() { materials.hold(m); }
             // A plain object that looks as each material.
             let nothing = MeshId::none();
-            let stuffs: Vec<Object> = world.stuffs.iter().map(|s| {
+            let stuffs: Vec<Object> = world.stuffs.iter().zip(nets).map(|(s, net)| {
                 let mut o = Object::new("", nothing);
                 let c = |v: f32, l: f32, h: f32| if v >= l { v.min(h) } else { l };
                 o.color = [shown(c(s.color[0], 0.0, 1.0)), shown(c(s.color[1], 0.0, 1.0)), shown(c(s.color[2], 0.0, 1.0))];
@@ -270,6 +329,12 @@ impl Model {
                 let (glow, strength) = if k > 0.0 && s.strength > 0.0 { let k2 = if k > 1.0 { k } else { 1.0 }; ([shown(c(s.glow[0] / k2, 0.0, 1.0)), shown(c(s.glow[1] / k2, 0.0, 1.0)), shown(c(s.glow[2] / k2, 0.0, 1.0))], c(s.strength * k2, 0.0, 1.0e6)) } else { ([1.0; 3], 0.0) };
                 o.paint = Paint { glow, strength, glass: c(s.glass, 0.0, 1.0), ior: c(s.ior, 1.0, 4.0), coat: c(s.coat, 0.0, 1.0), coat_roughness: c(s.coat_roughness, 0.0, 1.0), alpha: c(s.alpha, 0.0, 1.0) };
                 if let Some(Some(p)) = s.picture.map(|p| pictures.get(p).cloned().flatten()) { if !p.light { o.cover = Some(Cover::new(p)); } }
+                match net {
+                    // Without a line it is as plain as any.
+                    Some(n) if n.nodes[0].ins.iter().all(|i| i.from.is_none()) => {}
+                    Some(n) => { if n.nodes[0].ins[0].from.is_some() { if let Some(c) = mostly(&n) { o.color = c; } } o.net = Some(Arc::new(n)); }
+                    None => {}
+                }
                 o.material = if s.name.is_empty() { String::new() } else { materials.take(&s.name) };
                 o
             }).collect();
@@ -319,7 +384,15 @@ impl Model {
                         let mut mine = None;
                         let size = if t.stuffs.iter().flatten().any(|i| stuffs.get(*i).map(|l| l.cover.is_some()) == Some(true)) { (wide(s, t) * scale).max(1.0e-4) } else { 1.0 };
                         // How the picture of a material lies on it. Another one may have it lie elsewhere on the same mesh.
-                        let lie_of = |stuff: Option<usize>| match stuff.and_then(|i| world.stuffs.get(i)) { Some(s) if s.picture.is_some() => s.lie.clone(), _ => Lie::plain() };
+                        let lie_of = |stuff: Option<usize>| match stuff.and_then(|i| world.stuffs.get(i)) { Some(m) if m.picture.is_some() => m.lie.clone(), Some(Stuffed { web: Some(w), .. }) => Lie { named: w.maps.iter().find(|m| s.others.iter().any(|o| o.0 == **m)).cloned().unwrap_or_default(), ..Lie::plain() }, _ => Lie::plain() };
+                        for w in t.stuffs.iter().flatten().filter_map(|i| world.stuffs.get(*i)).filter_map(|m| m.web.as_ref()) {
+                            // The usual map may be named too: that is one that the others aren't.
+                            let mut maps: Vec<&str> = w.maps.iter().map(|m| if s.others.iter().any(|o| o.0 == *m) { m.as_str() } else { "" }).collect();
+                            maps.sort_unstable();
+                            maps.dedup();
+                            if maps.len() > 1 { lose(&mut lost, "more than one map (UV) in one material"); }
+                            if w.edges.iter().any(|l| laid(s, l).iter().flatten().any(|v| *v < -0.001 || *v > 1.001)) { lose(&mut lost, "pictures that end at their edge, or turn back there (they begin again here)"); }
+                        }
                         // What a slot is made of, on this one.
                         let worn = |stuff: Option<usize>| -> Stuff {
                             let mut l = match stuff.and_then(|i| stuffs.get(i)) { Some(l) => l.look(0).kept(), None => Stuff { color: [shown(0.8); 3], ..Stuff::new() } };

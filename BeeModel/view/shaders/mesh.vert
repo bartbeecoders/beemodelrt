@@ -5,6 +5,7 @@
 layout(location=0) in vec3 pos; layout(location=1) in uint packed_n; layout(location=2) in vec2 uv; // the last says something only of meshes with a map
 layout(location=0) out vec3 o_n; layout(location=1) flat out vec3 o_color; layout(location=2) flat out uint o_mirror; layout(location=3) out vec3 o_at; layout(location=4) flat out vec4 o_surface; layout(location=5) out vec3 o_own; layout(location=6) flat out vec4 o_cover;
 layout(location=7) out vec2 o_uv; layout(location=8) flat out uint o_which;
+invariant gl_Position; // drawn twice, it is in the same place
 void main() {
     Object o = objects[seen[gl_InstanceIndex]];
     vec3 n = unfolded(packed_n), r0 = o.row0.xyz, r1 = o.row1.xyz, r2 = o.row2.xyz;

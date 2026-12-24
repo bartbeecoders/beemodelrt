@@ -8,6 +8,7 @@
 layout(location=0) in vec3 n; layout(location=1) flat in vec3 color; layout(location=2) flat in uint mirror; layout(location=3) in vec3 at; layout(location=4) flat in vec4 surface; layout(location=5) in vec3 own; layout(location=6) flat in vec4 cover;
 layout(location=7) in vec2 mapped; layout(location=8) flat in uint which;
 layout(location=0) out vec4 o;
+layout(constant_id=0) const bool only_holes = false; // it is only for how far everything is
 // A studio: a bright ceiling, a dark floor, and three lamps, which are softer in what is rough.
 float lamp(vec3 d, vec3 to, float size, float rough) { float w = mix(0.03, 0.75, rough); return smoothstep(size - w, size + w * 0.3, dot(d, normalize(to))) / (1.0 + 1.5 * rough * rough); }
 vec3 studio(vec3 d, float rough) {
@@ -68,6 +69,7 @@ vec3 material(vec3 m, vec3 view, bool behind) {
     return pow(max(c, 0.0), vec3(1.0 / 2.2));
 }
 void main() {
+    if (only_holes) { covered(vec3(1)); o = vec4(0); return; }
     vec3 m = normalize(n);
     const bool behind = gl_FrontFacing == (mirror == 1u);
     if (behind) m = -m; // the inside of an open mesh

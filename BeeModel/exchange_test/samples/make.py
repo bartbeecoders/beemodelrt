@@ -1,7 +1,8 @@
 # Makes src/samples.rt: one small scene as two versions of Blender save it, and where Blender says that everything is.
 #   blender -b --factory-startup -P make.py -- scene OUT.blend      in each version
 #   blender -b --factory-startup -P make.py -- links LINKS.blend B.blend      it has one thing from the other
-#   python3 make.py pack src/samples.rt A.blend B.blend LINKS.blend
+#   blender -b --factory-startup -P make.py -- nets NETS.blend      in each version: materials made of nodes
+#   python3 make.py pack src/samples.rt A.blend B.blend LINKS.blend NETS_A.blend NETS_B.blend
 import sys, struct, base64, subprocess, os
 def scene(out):
     import bpy
@@ -58,9 +59,42 @@ def links(out, other):
     with bpy.data.libraries.load(other, link=True, relative=True) as (a, b): b.objects = ['Sheet']
     for o in b.objects: bpy.context.scene.collection.objects.link(o)
     bpy.ops.wm.save_as_mainfile(filepath=out, compress=False)
+def nets(out):
+    import bpy
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    D = bpy.data
+    im = D.images.new('Leaf', 4, 4, alpha=True); im.pixels = [c for i in range(16) for c in (.2, .6, .1, float(i % 2))]; im.pack()
+    class M:
+        def __init__(self, name):
+            self.m = D.materials.new(name); self.m.use_nodes = True; self.t = self.m.node_tree; self.t.nodes.clear()
+            self.end, self.p = self.n('OutputMaterial'), self.n('BsdfPrincipled'); self.l(self.p, 0, self.end, 0)
+            me = D.meshes.new(name); me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)]); me.uv_layers.new(name='UV'); me.materials.append(self.m)
+            a = me.attributes.new('wear', 'FLOAT', 'POINT'); [setattr(d, 'value', .25) for d in a.data]
+            bpy.context.scene.collection.objects.link(D.objects.new(name, me))
+        def n(self, kind, **k):
+            x = self.t.nodes.new('ShaderNode' + kind)
+            for a, v in k.items(): setattr(x, a, v)
+            return x
+        def l(self, a, i, b, j): self.t.links.new(a.outputs[i], b.inputs[j])
+    # Holes by a mix with nothing.
+    m = M('Leaf'); q, e, x = m.n('TexImage', image=im), m.n('BsdfTransparent'), m.n('MixShader')
+    m.l(q, 0, m.p, 'Base Color'); m.l(q, 1, x, 0); m.l(e, 0, x, 1); m.l(m.p, 0, x, 2); m.l(x, 0, m.end, 0)
+    # A pattern in a group, whose size comes from outside; and a bump.
+    g = D.node_groups.new('Spots', 'ShaderNodeTree'); s = g.interface.new_socket('Size', in_out='INPUT', socket_type='NodeSocketFloat'); s.default_value = 3; g.interface.new_socket('Much', in_out='OUTPUT', socket_type='NodeSocketFloat')
+    i, o, k = g.nodes.new('NodeGroupInput'), g.nodes.new('NodeGroupOutput'), g.nodes.new('ShaderNodeTexNoise'); g.links.new(i.outputs[0], k.inputs['Scale']); g.links.new(k.outputs[0], o.inputs[0])
+    m = M('Spots'); q, r, b = m.n('Group', node_tree=g), m.n('ValToRGB'), m.n('Bump'); q.inputs[0].default_value = 7
+    m.l(q, 0, r, 0); m.l(r, 0, m.p, 'Base Color'); m.l(q, 0, b, 'Height'); m.l(b, 0, m.p, 'Normal'); m.p.inputs['Roughness'].default_value = .3
+    # A mix that goes on beyond its colours, by what points have by a name.
+    m = M('Beyond'); q, x, c = m.n('Attribute', attribute_name='wear'), m.n('Mix', data_type='FLOAT', clamp_factor=False), m.n('TexChecker')
+    m.l(c, 1, x, 0); x.inputs[2].default_value, x.inputs[3].default_value = .1, .4; m.l(x, 0, m.p, 'Roughness'); m.l(q, 2, m.p, 'Metallic')
+    # Layer on layer, thirty deep.
+    m = M('Layers'); last = m.n('TexNoise'), 1
+    for i in range(30): x = m.n('HueSaturation'); x.inputs[0].default_value = .51; m.t.links.new(last[0].outputs[last[1]], x.inputs['Color']); last = x, 0
+    m.l(last[0], 0, m.p, 'Base Color')
+    bpy.ops.wm.save_as_mainfile(filepath=out, compress=False)
 def pack(to, files):
     text = '//! Made by samples/make.py: a small scene as Blender 4.2 and 5.3 save it, without what is only about its windows, and where Blender says that everything is.\n'
-    for name, f in zip(('OLD', 'NEW', 'LINKS'), files):
+    for name, f in zip(('OLD', 'NEW', 'LINKS', 'NETS_OLD', 'NETS_NEW'), files):
         d = open(f, 'rb').read(); new = d[7:8] != b'-'; at = 17 if new else 12; out = [d[:at]]; keep = True
         while True:
             code = d[at:at + 4]
@@ -76,4 +110,4 @@ def pack(to, files):
     a, b = (sorted(open(f + '.txt').read().split('\n')) for f in files[:2]); assert a == b, 'the two versions differ'
     open(to, 'w').write(text)
 a = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else sys.argv[1:]
-scene(a[1]) if a[0] == 'scene' else links(a[1], a[2]) if a[0] == 'links' else pack(a[1], a[2:])
+scene(a[1]) if a[0] == 'scene' else nets(a[1]) if a[0] == 'nets' else links(a[1], a[2]) if a[0] == 'links' else pack(a[1], a[2:])
