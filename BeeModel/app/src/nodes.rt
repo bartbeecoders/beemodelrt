@@ -1,0 +1,719 @@
+//! The node editor: the nodes of the active object's material, with their values in them and the lines between them.
+use crate::{BeeModel, HEAD};
+use crate::view_3d::SLACK;
+use bee_ops::{fits, net_change, node_copied, node_kept, node_told};
+use bee_scene::{ready, shown, Flows, Kind, Net, Node, ObjectId, LINE, READY, STOPS, TITLE, WIDE};
+use bee_shell::{chord, Area, Color, Event, Icon, Rect, Ui, CTRL, SHIFT};
+use std::collections::HashMap;
+
+pub const NODES: u32 = 9;
+/// Below this no values can be changed in them: they would be too small to hit.
+const SMALL: f32 = 0.5;
+
+/// The place in the net that is in the middle, and how large it is.
+#[derive(Clone, Copy, PartialEq)]
+struct Sight { at: (f32, f32), zoom: f32 }
+impl Sight {
+    /// By steps of half a pixel in the size of letters: each size that there is takes room on the GPU.
+    fn k(&self) -> f32 { (self.zoom * 28.0).round().max(5.0) / 28.0 }
+    fn place(&self, r: Rect, x: f32, y: f32) -> (f32, f32) { ((x - r.x - r.w * 0.5) / self.k() + self.at.0, (y - r.y - r.h * 0.5) / self.k() + self.at.1) }
+}
+/// Where a line that is drawn begins: at an output, or at an input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End { Out(u32, u8), In(u32, usize) }
+#[derive(Clone, Copy, PartialEq)]
+enum Hit { None, Node(u32), End(End) }
+#[derive(Clone, Copy, PartialEq)]
+enum Pull { None, Pan,
+    /// From where, with which keys, and on which node.
+    Press(f32, f32, i32, Option<u32>), Box(f32, f32, i32),
+    /// From where; and whether the button is down, or a click ends it.
+    Carry(f32, f32, bool),
+    /// From where; the end that it hangs on; and the input that it was taken from.
+    Line(f32, f32, End, Option<(u32, usize)>),
+}
+
+pub struct Nodes {
+    sights: HashMap<u32, Sight>,
+    /// Whose nodes they are: the object's number, and the slot.
+    of: (u64, usize),
+    pub chosen: Vec<u32>,
+    pull: Pull,
+    /// Whose drag it is.
+    on: u32,
+    /// Where the next node goes, and what it is linked to.
+    next: (Option<(f32, f32)>, Option<End>),
+    /// The colour of a ramp that is worked at.
+    stop: (u32, usize),
+    /// What is carried are copies of these, that aren't there yet; and whether they keep their lines.
+    copies: Option<(Vec<u32>, bool)>,
+    /// What is typed to find a node to add.
+    seek: String,
+    /// The menu to add one was just opened: the keys go to its search.
+    fresh: bool,
+}
+impl Nodes {
+    pub fn new() -> Nodes { Nodes { sights: HashMap::new(), of: (0, 0), chosen: Vec::new(), pull: Pull::None, on: 0, next: (None, None), stop: (0, 0), copies: None, seek: String::new(), fresh: false } }
+    pub fn pulls(&self) -> bool { self.pull != Pull::None }
+    pub fn pans(&self) -> bool { self.pull == Pull::Pan }
+    /// Whatever is dragged is as it was.
+    fn leave(&mut self) { self.pull = Pull::None; if let Some((old, _)) = self.copies.take() { self.chosen = old; } }
+    fn list(&self) -> String { let l: Vec<String> = self.chosen.iter().map(|i| i.to_string()).collect(); l.join(",") }
+}
+fn flow_color(f: Flows) -> Color { Color::hex(match f { Flows::Number => 0xa1a1a1, Flows::Color => 0xc7c729, Flows::Vector => 0x7070d8 }) }
+fn title_color(k: Kind) -> Color {
+    Color::hex(match k {
+        Kind::Surface => 0x2b652b, Kind::Value | Kind::Color | Kind::Place => 0x83314a,
+        Kind::Noise | Kind::Voronoi | Kind::Wave | Kind::Checker | Kind::Gradient | Kind::Brick | Kind::Magic => 0x79461d,
+        Kind::Hue | Kind::Bright | Kind::Invert | Kind::Gamma | Kind::Mix => 0x6e6e1d, Kind::Mapping => 0x3c3c83, _ => 0x246283,
+    })
+}
+/// What the menu to add one offers.
+const GROUPS: &[(&str, &[(Kind, &str)])] = &[
+    ("Patterns", &[(Kind::Noise, "clouds, dirt, wear"), (Kind::Voronoi, "cells"), (Kind::Wave, "bands, rings"), (Kind::Checker, "squares"), (Kind::Brick, "walls, tiles"), (Kind::Gradient, "from one side"), (Kind::Magic, "swirls")]),
+    ("Where on the object", &[(Kind::Place, "coordinates"), (Kind::Mapping, "move, turn, size")]),
+    ("Colours", &[(Kind::Ramp, "number to colour"), (Kind::Mix, "two into one"), (Kind::Hue, "shift, fade"), (Kind::Bright, "and contrast"), (Kind::Gamma, ""), (Kind::Invert, ""), (Kind::Color, "one colour")]),
+    ("Numbers", &[(Kind::Math, "add, power, sine"), (Kind::Range, "from here to there"), (Kind::Value, "one number"), (Kind::Split, "vector to X Y Z"), (Kind::Join, "X Y Z to vector")]),
+];
+fn dot_out(i: usize) -> (f32, f32) { (WIDE, TITLE + (i as f32 + 0.5) * LINE) }
+fn dot_in(n: &Node, i: usize) -> (f32, f32) { (0.0, TITLE + (n.line_of(i) as f32 + 0.5) * LINE) }
+fn end_at(net: &Net, e: End) -> Option<(f32, f32)> {
+    let (id, d) = match e { End::Out(id, _) | End::In(id, _) => { let n = net.get(id)?; (n.at, match e { End::Out(_, o) => dot_out(o as usize), End::In(_, i) => dot_in(n, i) }) } };
+    Some((id.0 + d.0, id.1 + d.1))
+}
+fn end_flows(net: &Net, e: End) -> Flows { match e { End::Out(id, o) => net.get(id).and_then(|n| n.kind.about().outs.get(o as usize)).map(|o| o.1), End::In(id, i) => net.get(id).and_then(|n| n.kind.about().ins.get(i)).map(|i| i.sort) }.unwrap_or(Flows::Number) }
+/// From an output to an input, as a cord hangs.
+fn cord(ui: &mut Ui, a: (f32, f32), b: (f32, f32), wide: f32, c: Color) {
+    let bend = ((b.0 - a.0).abs() * 0.5).max(28.0).min(160.0);
+    let clip = ui.draw.clip();
+    let all = Rect::new(a.0.min(b.0) - bend, a.1.min(b.1) - 3.0, (a.0 - b.0).abs() + bend * 2.0, (a.1 - b.1).abs() + 6.0);
+    let part = all.meet(&clip);
+    if part.w <= 0.0 || part.h <= 0.0 { return; }
+    let mut from = a;
+    for i in 1..25 {
+        let t = i as f32 / 24.0;
+        let u = 1.0 - t;
+        let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        let to = (p * a.0 + q * (a.0 + bend) + r * (b.0 - bend) + s * b.0, p * a.1 + q * a.1 + r * b.1 + s * b.1);
+        ui.draw.line(from, to, wide, c);
+        from = to;
+    }
+}
+/// All of a net in `r`, not larger than it is.
+fn whole(r: Rect, net: &Net) -> Sight {
+    let (mut x, mut y, mut z, mut w) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for n in net.nodes.iter() { x = x.min(n.at.0); y = y.min(n.at.1); z = z.max(n.at.0 + WIDE); w = w.max(n.at.1 + n.tall()); }
+    if !(x <= z) { return Sight { at: (0.0, 0.0), zoom: 1.0 }; }
+    Sight { at: ((x + z) * 0.5, (y + w) * 0.5), zoom: ((r.w - 50.0) / (z - x)).min((r.h - 40.0) / (w - y)).max(0.2).min(1.0) }
+}
+/// The colour of a ramp at a place, as light.
+fn ramp_at(n: &Node, t: f32) -> [f32; 3] {
+    let s = &n.stops;
+    let k = match s.iter().position(|s| s.0 > t) { Some(0) => return s[0].1, Some(k) => k, None => return s.last().map(|s| s.1).unwrap_or([0.0; 3]) };
+    let (a, b) = (s[k - 1], s[k]);
+    let u = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 1.0 };
+    let u = match n.way { 1 => 0.0, 2 => u * u * (3.0 - 2.0 * u), _ => u };
+    [a.1[0] + (b.1[0] - a.1[0]) * u, a.1[1] + (b.1[1] - a.1[1]) * u, a.1[2] + (b.1[2] - a.1[2]) * u]
+}
+fn is_light(ui: &Ui) -> bool { ui.theme.panel.g > 0.5 }
+fn color(c: [f32; 3]) -> Color { let [r, g, b] = c; Color { r, g, b, a: 1.0 } }
+
+impl BeeModel {
+    /// Whose nodes are shown: the active object, and the slot that the Material tab is about.
+    fn node_target(&self) -> Result<(ObjectId, usize), String> {
+        let id = match self.model.scene().active() { Some(id) => id, None => return Err("Nothing is active".to_string()) };
+        let o = match self.model.scene().get(id) { Some(o) if o.is_mesh() => o, _ => return Err("Lights and cameras have no material".to_string()) };
+        Ok((id, if self.slot.0 == id.number() { self.slot.1.min(o.slots() - 1) } else { 0 }))
+    }
+    fn node_net(&self) -> Option<Net> { let (id, k) = self.node_target().ok()?; self.model.scene().get(id)?.look(k).net.map(|n| (**n).clone()) }
+    /// Behind a command: about which slot it is.
+    fn node_slot(&self) -> String { match self.node_target() { Ok((_, k)) if k > 0 => format!(" slot={}", k + 1), _ => String::new() } }
+    fn node_change<T>(&mut self, name: &str, makes: bool, f: impl FnOnce(&mut Net) -> Result<T, String>) -> Option<T> {
+        let (id, k) = match self.node_target() { Ok(t) => t, Err(e) => { self.model.said = (e, true); return None; } };
+        let mut o = self.model.scene().get(id)?.clone();
+        match net_change(&mut o, k, makes, f) {
+            Ok(v) => { self.model.end_tweak(); self.model.tweak(id, &o, name); self.model.end_tweak(); Some(v) }
+            Err(e) => { self.model.said = (e, true); None }
+        }
+    }
+    pub fn node_forget(&mut self) { let (areas, pages) = (&self.areas, &self.pages); self.nodes.sights.retain(|id, _| areas.has(*id) || pages.iter().any(|p| p.areas.has(*id))); }
+
+    pub fn node_area(&mut self, ui: &mut Ui, a: &Area) {
+        let r = BeeModel::inner(a);
+        ui.draw.push_clip(r);
+        let ground = Color::hex(if is_light(ui) { 0xb4b4b4 } else { 0x232323 });
+        ui.draw.rect(r, 0.0, ground);
+        match self.node_target() {
+            Err(e) => { self.nodes.leave(); let c = ui.theme.dim; ui.text_middle(r, &e, c); }
+            Ok((id, k)) => {
+                if self.nodes.of != (id.number(), k) { self.nodes.of = (id.number(), k); self.nodes.leave(); self.nodes.chosen.clear(); self.nodes.sights.clear(); }
+                match self.node_net() { Some(n) => self.node_draw(ui, a.id, r, id, k, &n), None => { self.nodes.leave(); self.nodes.chosen.clear(); self.nodes.sights.clear(); self.node_bare(ui, r); } }
+            }
+        }
+        ui.draw.pop_clip();
+    }
+    /// There are none yet: what to begin with.
+    fn node_bare(&mut self, ui: &mut Ui, r: Rect) {
+        let c = ui.theme.text;
+        let y = r.y + r.h * 0.5;
+        ui.text_middle(Rect::new(r.x, y - 62.0, r.w, 20.0), "Its material has no nodes yet", c);
+        if r.w < 290.0 || r.h < 150.0 { return; }
+        let mut order = None;
+        for i in 0..READY.len() + 1 {
+            let b = if i == 0 { Rect::new(r.x + r.w * 0.5 - 70.0, y - 34.0, 140.0, 22.0) } else { Rect::new(r.x + r.w * 0.5 - 133.0 + ((i - 1) % 3) as f32 * 90.0, y + ((i - 1) / 3) as f32 * 27.0, 86.0, 22.0) };
+            ui.cover(b);
+            if ui.button_in(b, if i == 0 { "Use nodes" } else { READY[i - 1] }) { order = Some(if i == 0 { "node.use".to_string() } else { format!("node.use like={}", READY[i - 1]) }); }
+            ui.tip(if i == 0 { "Only the surface: you add the rest" } else { "A pattern that is ready, to change as you like" });
+        }
+        if let Some(o) = order { let o = format!("{}{}", o, self.node_slot()); self.order(ui, &o); }
+    }
+    fn node_draw(&mut self, ui: &mut Ui, area: u32, r: Rect, id: ObjectId, slot: usize, net: &Net) {
+        let mut net = net.clone();
+        if let Some((old, lines)) = &self.nodes.copies { if node_copied(&mut net, old, *lines).is_err() { self.nodes.leave(); } }
+        self.nodes.chosen.retain(|c| net.get(*c).is_some());
+        let mut s = *self.nodes.sights.entry(area).or_insert_with(|| {
+            let mut s = whole(r, &net);
+            // Where there is little room one begins at the surface, large enough to work in.
+            if s.zoom < 0.6 { s.zoom = 0.6; let n = &net.nodes[0]; s.at = (n.at.0 + WIDE + 20.0 - r.w * 0.5 / s.k(), n.at.1 - 12.0 + r.h * 0.5 / s.k()); }
+            s
+        });
+        // Over a value the wheel and the other buttons are still the canvas's.
+        if !ui.has_menu() && !ui.holds() && self.nodes.pull == Pull::None && ui.input.inside && r.has(ui.input.x, ui.input.y) {
+            if ui.input.scroll != 0.0 { (self.x, self.y) = (ui.input.x, ui.input.y); let by = ui.input.scroll; self.node_zoom(area, r, by); s = self.nodes.sights.get(&area).copied().unwrap_or(s); }
+            if ui.input.pressed[2] && ui.input.down[2] { self.nodes.pull = Pull::Pan; self.nodes.on = area; (self.x, self.y) = (ui.input.x, ui.input.y); }
+            if ui.input.pressed[1] { (self.x, self.y) = (ui.input.x, ui.input.y); self.node_context(ui, area); }
+        }
+        let k = s.k();
+        let mine = self.nodes.on == area;
+        let free = self.nodes.pull == Pull::None;
+        let carried = match self.nodes.pull { Pull::Carry(x, y, _) => ((self.x - x) / k, (self.y - y) / k), _ => (0.0, 0.0) };
+        // As they are drawn: what is carried has moved already.
+        for n in net.nodes.iter_mut() { if self.nodes.chosen.contains(&n.id) { n.at.0 += carried.0; n.at.1 += carried.1; } }
+        // Behind the nodes: whose they are.
+        if let Some(o) = self.model.scene().get(id) {
+            let (l, many) = (o.look(slot), o.slots() > 1);
+            let mut what = o.name.to_string();
+            if many || !l.material.is_empty() { what.push_str("  ›  "); what.push_str(if l.material.is_empty() { "Its own" } else { l.material }); }
+            if many { what.push_str(&format!("  ›  slot {}", slot + 1)); }
+            let c = ui.theme.dim;
+            ui.text_fit(Rect::new(r.x + 10.0, r.y + 4.0, r.w - 20.0, 20.0), &what, c);
+        }
+        ui.lens(k);
+        let mid = ((r.x + r.w * 0.5) / k - s.at.0, (r.y + r.h * 0.5) / k - s.at.1);
+        let seen = ui.draw.clip();
+        // Dots, further apart when they are small.
+        let step = if k < 0.4 { 100.0 } else { 50.0 };
+        let light = is_light(ui);
+        let dot = Color::hex(if light { 0x9a9a9a } else { 0x3d3d3d });
+        let (nx, ny) = (((seen.x - mid.0) / step).floor(), ((seen.y - mid.1) / step).floor());
+        for j in 0..(seen.h / step) as i32 + 2 { for i in 0..(seen.w / step) as i32 + 2 { ui.draw.rect(Rect::new(mid.0 + (nx + i as f32) * step - 0.75, mid.1 + (ny + j as f32) * step - 0.75, 1.5, 1.5), 0.0, dot); } }
+        let to = |p: (f32, f32)| (p.0 + mid.0, p.1 + mid.1);
+        // The line that is held isn't at its old input any more.
+        let taken = match self.nodes.pull { Pull::Line(_, _, _, t) => t, _ => None };
+        for n in net.nodes.iter() { for (i, input) in n.ins.iter().enumerate() {
+            let (f, o) = match input.from { Some(f) if taken != Some((n.id, i)) => f, _ => continue };
+            if let (Some(p), Some(q)) = (end_at(&net, End::Out(f, o)), end_at(&net, End::In(n.id, i))) {
+                let lit = self.nodes.chosen.contains(&f) || self.nodes.chosen.contains(&n.id);
+                cord(ui, to(p), to(q), 3.4, Color::hex(0x101010).fade(if light { 0.6 } else { 0.8 }));
+                cord(ui, to(p), to(q), 1.8, if lit { Color::hex(0xffffff) } else { flow_color(end_flows(&net, End::Out(f, o))) });
+            }
+        } }
+        // The chosen ones lie on top, and the pointer is only over the topmost.
+        let talls: Vec<f32> = net.nodes.iter().map(|n| n.tall()).collect();
+        let mut line: Vec<usize> = (0..net.nodes.len()).collect();
+        line.sort_by_key(|i| self.nodes.chosen.contains(&net.nodes[*i].id));
+        let (x, y) = (ui.input.x, ui.input.y);
+        let top = line.iter().rev().find(|i| { let n = &net.nodes[**i]; let p = to(n.at); Rect::new(p.0, p.1, WIDE, n.tall()).has(x, y) }).copied();
+        let mut o = match self.model.scene().get(id) { Some(o) => o.clone(), None => { ui.end_lens(); return; } };
+        let mut own = o.look(slot).kept();
+        let mut new = net.clone();
+        let mut changed: Option<String> = None;
+        let inside = ui.input.inside;
+        for (j, i) in line.iter().enumerate() {
+            let n = &net.nodes[*i];
+            let p = to(n.at);
+            let b = Rect::new(p.0, p.1, WIDE, n.tall());
+            let part = b.inset(-8.0).meet(&seen);
+            if part.w <= 0.0 || part.h <= 0.0 { continue; }
+            if !ui.has_menu() { ui.input.inside = inside && free && top == Some(*i); }
+            // A widget keeps presses for itself; where another node may lie on it, only while the pointer is on this one.
+            let under = line[j + 1..].iter().any(|o| { let q = to(net.nodes[*o].at); let m = Rect::new(q.0, q.1, WIDE, talls[*o]).meet(&b); m.w > 0.0 && m.h > 0.0 });
+            let covers = free && (!under || top == Some(*i));
+            self.node_box(ui, area, n, b, k, covers, &mut own, &mut new.nodes[*i], &mut changed);
+        }
+        ui.input.inside = inside;
+        // What is drawn now.
+        if let (Pull::Line(_, _, end, _), true) = (self.nodes.pull, mine) {
+            if let Some(p) = end_at(&net, end) {
+                let c = flow_color(end_flows(&net, end));
+                let q = (self.x / k, self.y / k);
+                match end { End::Out(..) => cord(ui, to(p), q, 2.2, c), End::In(..) => cord(ui, q, to(p), 2.2, c) }
+            }
+        }
+        if let (Pull::Box(u, v, _), true) = (self.nodes.pull, mine) {
+            let b = Rect::new(u.min(self.x) / k, v.min(self.y) / k, (self.x - u).abs() / k, (self.y - v).abs() / k);
+            let c = ui.theme.accent;
+            ui.draw.rect(b, 0.0, c.fade(0.12));
+            ui.draw.border(b, 0.0, 1.0 / k, c);
+        }
+        ui.end_lens();
+        if let Some(name) = changed {
+            // Not while they are carried: they aren't there yet.
+            if !free { return; }
+            o.put_look(slot, own);
+            match net_change(&mut o, slot, false, |n| { *n = new; Ok(()) }) { Ok(()) => self.model.tweak(id, &o, &name), Err(e) => self.model.said = (e, true) }
+        }
+    }
+    /// One node, with what can be changed in it.
+    fn node_box(&mut self, ui: &mut Ui, area: u32, n: &Node, b: Rect, k: f32, covers: bool, own: &mut bee_scene::Stuff, new: &mut Node, changed: &mut Option<String>) {
+        let t = ui.theme;
+        let about = n.kind.about();
+        let chosen = self.nodes.chosen.contains(&n.id);
+        ui.draw.shadow(Rect::new(b.x, b.y + 2.0, b.w, b.h), 5.0, 7.0, Color::hex(0).fade(0.45));
+        let light = is_light(ui);
+        ui.draw.rect(b, 5.0, if light { t.panel } else { Color::hex(0x303030) });
+        let c = title_color(n.kind);
+        ui.draw.rect(Rect::new(b.x, b.y, b.w, TITLE), 5.0, c);
+        ui.draw.rect(Rect::new(b.x, b.y + TITLE - 6.0, b.w, 6.0), 0.0, c);
+        ui.draw.border(b, 5.0, if chosen { 1.6 } else { 1.0 }, if chosen { if light { t.accent } else { Color::hex(0xf2f2f2) } } else { Color::hex(if light { 0x707070 } else { 0x141414 }) });
+        let white = Color::hex(0xf0f0f0);
+        ui.text_fit(Rect::new(b.x + 9.0, b.y, b.w - 18.0, TITLE), about.id, white);
+        ui.mark(&format!("{} {}", about.id, n.id), Rect::new(b.x, b.y, b.w, TITLE));
+        let line = |i: usize| Rect::new(b.x + 10.0, b.y + TITLE + i as f32 * LINE + 0.5, b.w - 20.0, 20.0);
+        let detail = k >= SMALL;
+        let place = format!("node{} {}", area, n.id);
+        // A widget's place, which is the UI's and not the canvas's.
+        let clip = ui.draw.clip();
+        let begin = |ui: &mut Ui, r: Rect| { if covers { ui.cover(r.meet(&clip)); } ui.spot_for(&place, r); };
+        for (i, out) in about.outs.iter().enumerate() {
+            let r = line(i);
+            ui.text_right(r, out.0, t.text);
+            let d = dot_out(i);
+            self.node_dot(ui, (b.x + d.0, b.y + d.1), out.1, &format!("{} {} gives {}", about.id, n.id, out.0));
+        }
+        let mut at = about.outs.len();
+        if !about.ways.is_empty() {
+            let now = about.ways.get(n.way as usize).copied().unwrap_or("");
+            if detail {
+                begin(ui, line(at));
+                if ui.chooser_in(line(at), "Way", now) {
+                    for (i, w) in about.ways.iter().enumerate() { if n.kind == Kind::Wave && i % 8 == 0 { ui.group(["As a sine", "As a saw", "As a triangle"][i / 8 % 3]); } if ui.item_if(w, "", true, i == n.way as usize) { new.way = i as u8; *changed = Some(format!("{}: {}", about.id, w)); } }
+                    ui.end_menu();
+                }
+                ui.end_spot();
+            } else { ui.text_fit(line(at), now, t.text); }
+            at += 1;
+        }
+        if n.kind == Kind::Ramp { self.node_ramp(ui, n, line(at), line(at + 1), detail, &begin, new, changed); }
+        for (i, a) in about.ins.iter().enumerate() {
+            if !n.uses(i) { continue; }
+            let r = line(n.line_of(i));
+            let d = dot_in(n, i);
+            self.node_dot(ui, (b.x + d.0, b.y + d.1), a.sort, &format!("{} {} takes {}", about.id, n.id, a.name));
+            if n.ins[i].from.is_some() || a.place || !detail { ui.text_fit(r, a.name, t.text); if n.ins[i].from.is_some() || a.place { continue; } }
+            if !detail { continue; }
+            // The surface's own values are those of the material.
+            let surface = n.kind == Kind::Surface;
+            let mut v = if surface { match i { 0 => own.color, 1 => [own.metallic; 3], _ => [own.roughness; 3] } } else { node_told(n.kind, i, n.ins[i].value) };
+            let was = v;
+            match a.sort {
+                Flows::Color => { begin(ui, r); let mut c = v.map(|c| c.max(0.0).min(1.0)); if ui.color(a.name, &mut c) { v = c; } ui.end_spot(); }
+                Flows::Number => {
+                    begin(ui, r);
+                    let part = surface || a.name.ends_with("Factor") || ["Randomness", "Detail Roughness", "Mortar Smooth", "Offset"].contains(&a.name) || n.kind == Kind::Noise && a.name == "Roughness";
+                    let step = (v[0].abs() * 0.01).max(0.005);
+                    if part && v[0] >= 0.0 && v[0] <= 1.0 { ui.slider(a.name, &mut v[0], 0.0, 1.0); } else { ui.number(a.name, &mut v[0], step, -1.0e5, 1.0e5); }
+                    v = [v[0]; 3];
+                    ui.end_spot();
+                }
+                Flows::Vector => {
+                    ui.text_fit(r, a.name, t.text);
+                    let r = line(n.line_of(i) + 1);
+                    begin(ui, r);
+                    let wide = (r.w + 3.0) / 3.0;
+                    for j in 0..3 {
+                        let step = if a.name == "Rotation" { 0.5 } else { (v[j].abs() * 0.01).max(0.005) };
+                        ui.number_in(Rect::new(r.x + wide * j as f32, r.y, wide - 3.0, r.h), &format!("{} {}", a.name, ["X", "Y", "Z"][j]), &mut v[j], if a.name == "Rotation" { "°" } else { "" }, step, -1.0e5, 1.0e5, t.axes[j]);
+                    }
+                    ui.end_spot();
+                }
+            }
+            if v == was { continue; }
+            if surface { match i { 0 => own.color = v, 1 => own.metallic = v[0], _ => own.roughness = v[0] } }
+            else {
+                // Only what was changed: the way there and back would move the others a little.
+                let to = node_kept(n.kind, i, v);
+                for j in 0..3 { if v[j] != was[j] { new.ins[i].value[j] = to[j]; } }
+            }
+            *changed = Some(format!("{}: {}", about.id, a.name));
+        }
+    }
+    fn node_dot(&mut self, ui: &mut Ui, p: (f32, f32), f: Flows, name: &str) {
+        let r = Rect::new(p.0 - 5.0, p.1 - 5.0, 10.0, 10.0);
+        ui.draw.rect(r, 5.0, Color::hex(0x101010));
+        ui.draw.rect(r.inset(1.0), 4.0, flow_color(f));
+        ui.mark(name, r);
+    }
+    /// The colours of a ramp: the strip with its handles, and the one that is worked at.
+    fn node_ramp(&mut self, ui: &mut Ui, n: &Node, r: Rect, low: Rect, detail: bool, begin: &dyn Fn(&mut Ui, Rect), new: &mut Node, changed: &mut Option<String>) {
+        let bar = Rect::new(r.x + 3.0, r.y + 2.0, r.w - 6.0, r.h - 6.0);
+        for i in 0..44 { let w = bar.w / 44.0; ui.draw.rect(Rect::new(bar.x + w * i as f32, bar.y, w + 0.4, bar.h), 0.0, color(shown(ramp_at(n, (i as f32 + 0.5) / 44.0)))); }
+        if !detail { return; }
+        let last = n.stops.len().saturating_sub(1);
+        // Only one ramp is worked at: the others show their first colour, until one of their marks is taken.
+        let first = if self.nodes.stop.0 == n.id { self.nodes.stop.1.min(last) } else { 0 };
+        let mut k = first;
+        begin(ui, r);
+        ui.spot(r, "Colours");
+        ui.tip("Drag a mark. Its place and colour are below");
+        if let Some(by) = ui.slides() {
+            if ui.input.pressed[0] {
+                self.nodes.stop = (n.id, k);
+                let x = (ui.input.x - bar.x) / bar.w;
+                // Of those that lie together the one that can go that way.
+                k = (0..n.stops.len()).min_by(|a, b| { let far = |i: usize| (n.stops[i].0 - x).abs(); far(*a).partial_cmp(&far(*b)).unwrap_or(std::cmp::Ordering::Equal) }).unwrap_or(0);
+                while k < last && n.stops[k + 1].0 == n.stops[k].0 && x > n.stops[k].0 { k += 1; }
+            } else if by.0 != 0.0 {
+                let (from, to) = (if k > 0 { n.stops[k - 1].0 } else { 0.0 }, if k < last { n.stops[k + 1].0 } else { 1.0 });
+                let v = ((ui.input.x - bar.x) / bar.w).max(from).min(to);
+                if v == v && v != n.stops[k].0 { new.stops[k].0 = v; *changed = Some("Ramp".to_string()); }
+            }
+        }
+        ui.end_spot();
+        for (i, s) in n.stops.iter().enumerate() {
+            let x = bar.x + s.0 * bar.w;
+            let m = Rect::new(x - 3.0, bar.y + 3.0, 6.0, bar.h + 1.0);
+            ui.draw.rect(m, 2.0, Color::hex(if i == k { 0xffffff } else { 0x101010 }));
+            ui.draw.rect(m.inset(1.0), 1.0, color(shown(s.1)));
+        }
+        begin(ui, low);
+        let w = low.w;
+        if ui.button_as(Rect::new(low.x, low.y, 18.0, low.h), "Add a colour", "+") {
+            // In the widest gap beside it, or behind the last one.
+            let after = if k < last && (k == 0 || n.stops[k + 1].0 - n.stops[k].0 >= n.stops[k].0 - n.stops[k - 1].0) { k } else if k > 0 { k - 1 } else { k };
+            if n.stops.len() >= STOPS { self.model.said = (format!("{} colours at most", STOPS), true); }
+            else {
+                let t = if after < last { (n.stops[after].0 + n.stops[after + 1].0) * 0.5 } else { (n.stops[after].0 + 1.0) * 0.5 };
+                new.stops.insert(after + 1, (t, ramp_at(n, t)));
+                k = after + 1;
+                *changed = Some("Ramp".to_string());
+            }
+        }
+        ui.tip("One more colour");
+        if ui.button_as(Rect::new(low.x + 20.0, low.y, 18.0, low.h), "Remove the colour", "−") && last > 0 { new.stops.remove(k); k = k.min(last - 1); *changed = Some("Ramp".to_string()); }
+        ui.tip("Without this colour");
+        if k < new.stops.len() && new.stops.len() == n.stops.len() {
+            let mut v = n.stops[k].0;
+            let (from, to) = (if k > 0 { n.stops[k - 1].0 } else { 0.0 }, if k < last { n.stops[k + 1].0 } else { 1.0 });
+            if ui.number_in(Rect::new(low.x + 41.0, low.y, 46.0, low.h), "Place of the colour", &mut v, "", 0.003, from, to, ui.theme.dim) { new.stops[k].0 = v; *changed = Some("Ramp".to_string()); }
+            let mut c = shown(n.stops[k].1);
+            if ui.color_in(Rect::new(low.x + 90.0, low.y, w - 90.0, low.h), "The colour", &mut c) { new.stops[k].1 = node_kept(Kind::Color, 0, c); *changed = Some("Ramp".to_string()); }
+        }
+        ui.end_spot();
+        if k != first { self.nodes.stop = (n.id, k); }
+    }
+
+    // ---- its header and menus
+    pub fn node_head(&mut self, ui: &mut Ui, a: &Area) {
+        let (id, slot) = match self.node_target() { Ok(t) => t, Err(_) => return };
+        let has = self.node_net().is_some();
+        if has {
+            if ui.menu_button("Add") { self.at = Some(a.id); self.nodes.next = (None, None); self.node_adds(ui); ui.end_menu(); }
+            if ui.menu_button("Node") { self.at = Some(a.id); self.node_items(ui); ui.end_menu(); }
+        }
+        if ui.menu_button("Ready-made") { self.node_ready_items(ui); ui.end_menu(); }
+        let n = self.model.scene().get(id).map(|o| o.slots()).unwrap_or(1);
+        if n > 1 && ui.chooser("Slot", &format!("Slot {}", slot + 1)) {
+            for i in 0..n {
+                let name = self.model.scene().get(id).map(|o| o.look(i).material.to_string()).unwrap_or_default();
+                if ui.item_if(&format!("{}  {}", i + 1, if name.is_empty() { "Its own" } else { &name }), "", true, i == slot) { self.slot = (id.number(), i, self.slot.2); }
+            }
+            ui.end_menu();
+        }
+    }
+    pub fn node_ready_items(&mut self, ui: &mut Ui) {
+        let slot = self.node_slot();
+        for n in READY.iter() { self.item(ui, n, &format!("node.use like={}{}", n, slot)); }
+        ui.group("");
+        self.item(ui, "Only the surface", &format!("node.use{}", slot));
+        self.item(ui, "Without nodes", &format!("node.clear{}", slot));
+    }
+    pub fn node_items(&mut self, ui: &mut Ui) {
+        for (label, order) in [("Add…", "app.node_menu"), ("Copy", "app.node_copy"), ("Move", "app.node_move"), ("Delete", "app.node_delete"), ("", ""), ("Select all", "app.node_select how=All"), ("Select none", "app.node_select how=None"), ("Invert", "app.node_select how=Invert"), ("", ""), ("Fit all in view", "app.node_fit")].iter() {
+            if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+        }
+        let slot = self.node_slot();
+        self.item(ui, "Tidy", &format!("node.tidy{}", slot));
+        self.item(ui, "Without nodes", &format!("node.clear{}", slot));
+    }
+    pub fn node_adds(&mut self, ui: &mut Ui) {
+        let mut new = None;
+        ui.wide_menu(230.0);
+        let r = ui.row(ui.theme.row);
+        if std::mem::replace(&mut self.nodes.fresh, false) { ui.type_into("Find node"); }
+        if ui.field_in(r, "Find node", &mut self.nodes.seek, "Type a part of its name", true) { ui.first_item(); }
+        let seek = self.nodes.seek.trim().to_lowercase();
+        for (name, kinds) in GROUPS.iter() {
+            let fits = |k: &(Kind, &str)| seek.is_empty() || k.0.about().id.to_lowercase().contains(&seek) || k.1.contains(seek.as_str());
+            if !kinds.iter().any(|k| fits(k)) { continue; }
+            ui.group(name);
+            for (k, what) in kinds.iter().filter(|k| fits(*k)) { if ui.item(k.about().id, what) { new = Some(*k); } }
+        }
+        if let Some(k) = new { self.nodes.seek.clear(); self.node_new(k); }
+    }
+    fn node_new(&mut self, kind: Kind) {
+        let (at, end) = std::mem::replace(&mut self.nodes.next, (None, None));
+        let id = self.node_change("Add node", true, |n| {
+            let free = n.free(kind);
+            let id = n.add(kind)?;
+            let about = kind.about();
+            let wish = end.map(|e| end_flows(n, e));
+            let out = about.outs.iter().position(|o| Some(o.1) == wish).unwrap_or(0);
+            let into = wish.and_then(|w| fits(n, id, w));
+            let new = match n.nodes.last_mut() { Some(k) => k, None => return Err("it is gone".to_string()) };
+            // Its dot comes where the line was let go.
+            new.at = match (at, end) { (Some(p), Some(End::In(..))) => { let d = dot_out(out); (p.0 - d.0, p.1 - d.1) } (Some(p), Some(End::Out(..))) => { let d = into.map(|i| dot_in(new, i)).unwrap_or((0.0, 0.0)); (p.0 - d.0, p.1 - d.1) } (Some(p), None) => (p.0 - WIDE * 0.5, p.1 - TITLE * 0.5), (None, _) => free };
+            match end { Some(End::In(to, i)) => n.link(id, out as u8, to, i)?, Some(End::Out(f, o)) => if let Some(i) = into { n.link(f, o, id, i)?; }, None => {} }
+            Ok(id)
+        });
+        if let Some(id) = id { self.nodes.chosen = vec![id]; }
+    }
+
+    // ---- commands
+    /// The node editor that has the pointer, or else the first.
+    fn node_here(&self) -> Result<Area, String> {
+        match self.shown.iter().find(|a| a.kind == NODES && Some(a.id) == self.at).or_else(|| self.shown.iter().find(|a| a.kind == NODES)) { Some(a) => Ok(*a), None => Err("no node editor is open".to_string()) }
+    }
+    fn node_some(&self) -> Result<Net, String> { match self.node_net() { Some(n) => if self.nodes.chosen.is_empty() { Err("select a node first".to_string()) } else { Ok(n) }, None => Err("it has no nodes".to_string()) } }
+    pub fn node_menu(&mut self, ui: &mut Ui) -> Result<String, String> {
+        let a = self.node_here()?;
+        let _ = self.node_target()?;
+        let r = BeeModel::inner(&a);
+        let at = match self.nodes.sights.get(&a.id) { Some(s) if r.has(self.x, self.y) => Some(s.place(r, self.x, self.y)), _ => None };
+        self.nodes.next = (at, None);
+        self.nodes.seek.clear();
+        self.nodes.fresh = true;
+        ui.open_popup("nodes_add");
+        Ok(String::new())
+    }
+    pub fn node_delete(&mut self) -> Result<String, String> {
+        self.node_some()?;
+        self.nodes.chosen.retain(|i| *i != 0);
+        if self.nodes.chosen.is_empty() { return Err("the Surface stays: what else is there hangs on it".to_string()); }
+        let o = format!("node.remove ids={}{}", self.nodes.list(), self.node_slot());
+        let r = self.model.run_text(&o);
+        if r.is_ok() { self.nodes.chosen.clear(); }
+        r
+    }
+    pub fn node_copy(&mut self, lines: bool) -> Result<String, String> {
+        let mut n = self.node_some()?;
+        self.nodes.leave();
+        self.nodes.chosen.retain(|i| *i != 0);
+        if self.nodes.chosen.is_empty() { return Err("there is one Surface only".to_string()); }
+        let old = self.nodes.chosen.clone();
+        let a = self.node_here().ok().filter(|a| BeeModel::inner(a).has(self.x, self.y));
+        match a {
+            // They are there once they are put down: that is one step.
+            Some(a) => { self.nodes.chosen = node_copied(&mut n, &old, lines)?; self.nodes.copies = Some((old, lines)); self.nodes.on = a.id; self.nodes.pull = Pull::Carry(self.x, self.y, false); }
+            None => if let Some(new) = self.node_change("Copy nodes", false, |n| node_copied(n, &old, lines)) { self.nodes.chosen = new; },
+        }
+        Ok(String::new())
+    }
+    pub fn node_carry(&mut self) -> Result<String, String> {
+        self.node_some()?;
+        self.nodes.on = self.node_here()?.id;
+        self.nodes.pull = Pull::Carry(self.x, self.y, false);
+        Ok(String::new())
+    }
+    pub fn node_select(&mut self, how: &str) -> Result<String, String> {
+        let n = match self.node_net() { Some(n) => n, None => return Err("it has no nodes".to_string()) };
+        let was = std::mem::replace(&mut self.nodes.chosen, Vec::new());
+        self.nodes.chosen = n.nodes.iter().map(|n| n.id).filter(|i| match how { "None" => false, "Invert" => !was.contains(i), _ => true }).collect();
+        Ok(String::new())
+    }
+    pub fn node_fit(&mut self) -> Result<String, String> {
+        let a = self.node_here()?;
+        let n = match self.node_net() { Some(n) => n, None => return Err("it has no nodes".to_string()) };
+        self.nodes.sights.insert(a.id, whole(BeeModel::inner(&a), &n));
+        Ok(String::new())
+    }
+
+    // ---- the pointer
+    fn node_zoom(&mut self, area: u32, r: Rect, dy: f32) {
+        let (x, y) = (self.x, self.y);
+        if let Some(s) = self.nodes.sights.get_mut(&area) {
+            let was = s.place(r, x, y);
+            let zoom = (s.zoom * 1.12f32.powf(-dy / 15.0)).max(0.2).min(2.0);
+            if zoom == zoom { s.zoom = zoom; }
+            // What is under the pointer stays there.
+            let now = s.place(r, x, y);
+            s.at = (s.at.0 + was.0 - now.0, s.at.1 + was.1 - now.1);
+        }
+    }
+    fn node_hit(&self, a: &Area, x: f32, y: f32) -> Hit {
+        let (n, s) = match (self.node_net(), self.nodes.sights.get(&a.id)) { (Some(n), Some(s)) => (n, *s), _ => return Hit::None };
+        let p = s.place(BeeModel::inner(a), x, y);
+        let near = (8.0 / s.k()).max(7.0).min(13.0);
+        // The topmost first: what lies under it can't be hit. The chosen ones lie on top.
+        for on in [true, false].iter() { for k in n.nodes.iter().rev() {
+            if self.nodes.chosen.contains(&k.id) != *on { continue; }
+            let mut best = (near * near, Hit::None);
+            let ends = (0..k.kind.about().outs.len()).map(|i| End::Out(k.id, i as u8)).chain((0..k.ins.len()).filter(|i| k.uses(*i)).map(|i| End::In(k.id, i)));
+            for e in ends { if let Some(q) = end_at(&n, e) { let d = (q.0 - p.0) * (q.0 - p.0) + (q.1 - p.1) * (q.1 - p.1); if d < best.0 { best = (d, Hit::End(e)); } } }
+            if best.1 != Hit::None { return best.1; }
+            if Rect::new(k.at.0, k.at.1, WIDE, k.tall()).has(p.0, p.1) { return Hit::Node(k.id); }
+        } }
+        Hit::None
+    }
+    /// The menu at the pointer, which is about the node that is there.
+    fn node_context(&mut self, ui: &mut Ui, area: u32) {
+        let a = match self.shown.iter().find(|a| a.id == area) { Some(a) => *a, None => return };
+        match self.node_hit(&a, self.x, self.y) { Hit::Node(n) | Hit::End(End::Out(n, _)) | Hit::End(End::In(n, _)) => if !self.nodes.chosen.contains(&n) { self.nodes.chosen = vec![n]; }, Hit::None => {} }
+        self.at = Some(area);
+        ui.open_popup("nodes");
+    }
+    /// Lets go of a line here.
+    fn node_drop(&mut self, ui: &mut Ui, a: &Area, end: End, taken: Option<(u32, usize)>, moved: bool) {
+        let hit = self.node_hit(a, self.x, self.y);
+        let line = match (end, hit) {
+            (End::Out(f, o), Hit::End(End::In(t, i))) | (End::In(t, i), Hit::End(End::Out(f, o))) => Some((f, o, t, i)),
+            // On a node: where it fits best.
+            (End::Out(f, o), Hit::Node(t)) if t != f => match self.node_net().and_then(|n| { let s = end_flows(&n, end); fits(&n, t, s) }) { Some(i) => Some((f, o, t, i)), None => { self.model.said = ("No input of it is free".to_string(), true); None } },
+            (End::In(t, i), Hit::Node(f)) if t != f => self.node_net().and_then(|n| { let s = end_flows(&n, end); let outs = n.get(f)?.kind.about().outs; if outs.is_empty() { None } else { Some((f, outs.iter().position(|o| o.1 == s).unwrap_or(0) as u8, t, i)) } }),
+            _ => None,
+        };
+        let cut = |n: &mut Net| if let Some((id, i)) = taken { if let Some(k) = n.nodes.iter_mut().find(|k| k.id == id) { if let Some(i) = k.ins.get_mut(i) { i.from = None; } } };
+        match line {
+            Some((_, _, t, i)) if taken == Some((t, i)) => {}
+            Some((f, o, t, i)) => { self.node_change("Link nodes", false, |n| { cut(n); n.link(f, o, t, i) }); }
+            None if hit != Hit::None || !moved => {}
+            None if taken.is_some() => { self.node_change("Cut a line", false, |n| { cut(n); Ok(()) }); }
+            None => {
+                let r = BeeModel::inner(a);
+                if !r.has(self.x, self.y) { return; }
+                self.nodes.next = (self.nodes.sights.get(&a.id).map(|s| s.place(r, self.x, self.y)), Some(end));
+                self.nodes.seek.clear();
+        self.nodes.fresh = true;
+        ui.open_popup("nodes_add");
+            }
+        }
+    }
+    /// What was carried stays here.
+    fn node_put(&mut self, area: u32, x: f32, y: f32) {
+        self.nodes.pull = Pull::None;
+        let k = self.nodes.sights.get(&area).map(|s| s.k()).unwrap_or(1.0);
+        let by = ((self.x - x) / k, (self.y - y) / k);
+        if let Some((old, lines)) = self.nodes.copies.take() {
+            let new = self.node_change("Copy nodes", false, |n| { let new = node_copied(n, &old, lines)?; for k in n.nodes.iter_mut() { if new.contains(&k.id) { k.at = ((k.at.0 + by.0).max(-1.0e5).min(1.0e5), (k.at.1 + by.1).max(-1.0e5).min(1.0e5)); } } Ok(new) });
+            self.nodes.chosen = new.unwrap_or(old);
+            return;
+        }
+        if by == (0.0, 0.0) || self.nodes.chosen.is_empty() { return; }
+        let o = format!("node.move ids={} x={} y={}{}", self.nodes.list(), by.0, by.1, self.node_slot());
+        self.model.order(&o);
+    }
+    /// `true` if it was for a node editor.
+    pub fn node_event(&mut self, event: &Event, ui: &mut Ui) -> bool {
+        if self.model.transform.is_some() || self.drag != crate::view_3d::Drag::None || self.uv.pulls() { return false; }
+        let busy = self.nodes.pull != Pull::None;
+        let found = if busy { self.shown.iter().find(|a| a.id == self.nodes.on) } else { self.shown.iter().find(|a| a.kind == NODES && BeeModel::inner(a).has(self.x, self.y)) };
+        let a = match found { Some(a) if a.kind == NODES => *a, _ => { self.nodes.leave(); return busy; } };
+        let r = BeeModel::inner(&a);
+        if !busy && self.node_net().is_none() { return match event { Event::Button(..) | Event::Scroll(..) => true, _ => false }; }
+        match event {
+            Event::Move(x, y) => {
+                if !busy { return false; }
+                let (dx, dy) = (*x - self.x, *y - self.y);
+                self.x = *x;
+                self.y = *y;
+                match self.nodes.pull {
+                    Pull::Pan => if let Some(s) = self.nodes.sights.get_mut(&a.id) { let k = s.k(); s.at = (s.at.0 - dx / k, s.at.1 - dy / k); },
+                    Pull::Press(u, v, mods, on) => if (*x - u).abs() > SLACK || (*y - v).abs() > SLACK {
+                        self.nodes.pull = match on {
+                            Some(n) => { if !self.nodes.chosen.contains(&n) { if mods & SHIFT == 0 { self.nodes.chosen.clear(); } self.nodes.chosen.push(n); } Pull::Carry(u, v, true) }
+                            None => Pull::Box(u, v, mods),
+                        };
+                    },
+                    _ => {}
+                }
+                true
+            }
+            Event::Button(0, true, mods) => {
+                match self.nodes.pull {
+                    Pull::Carry(x, y, false) => { self.node_put(a.id, x, y); return true; }
+                    Pull::None => {}
+                    _ => return true,
+                }
+                self.nodes.on = a.id;
+                let (x, y) = (self.x, self.y);
+                self.nodes.pull = match self.node_hit(&a, x, y) {
+                    // A line is taken off the input that it goes to.
+                    Hit::End(End::In(t, i)) => match self.node_net().and_then(|n| n.get(t).and_then(|n| n.ins.get(i).and_then(|i| i.from))) { Some((f, o)) => Pull::Line(x, y, End::Out(f, o), Some((t, i))), None => Pull::Line(x, y, End::In(t, i), None) },
+                    Hit::End(e) => Pull::Line(x, y, e, None),
+                    Hit::Node(n) => Pull::Press(x, y, *mods, Some(n)),
+                    Hit::None => Pull::Press(x, y, *mods, None),
+                };
+                true
+            }
+            Event::Button(2, true, _) => { if !busy { self.nodes.on = a.id; self.nodes.pull = Pull::Pan; } true }
+            Event::Button(1, true, _) => {
+                match self.nodes.pull {
+                    Pull::None => { self.node_context(ui, a.id); }
+                    Pull::Pan => {}
+                    _ => self.nodes.leave(),
+                }
+                true
+            }
+            // Only the button that began it ends it.
+            Event::Button(b, false, _) if *b != (if self.nodes.pull == Pull::Pan { 2 } else { 0 }) => busy,
+            Event::Button(_, false, _) => {
+                match self.nodes.pull {
+                    Pull::None => return false,
+                    Pull::Carry(_, _, false) => return true,
+                    Pull::Carry(x, y, true) => self.node_put(a.id, x, y),
+                    Pull::Line(x, y, end, taken) => { self.nodes.pull = Pull::None; let moved = (self.x - x).abs() > SLACK || (self.y - y).abs() > SLACK; self.node_drop(ui, &a, end, taken, moved); }
+                    Pull::Press(_, _, mods, on) => {
+                        let more = mods & (SHIFT | CTRL) != 0;
+                        let had = on.map(|n| self.nodes.chosen.contains(&n)) == Some(true);
+                        if !more { self.nodes.chosen.clear(); }
+                        if let Some(n) = on { if more && had { self.nodes.chosen.retain(|i| *i != n); } else { self.nodes.chosen.push(n); } }
+                    }
+                    Pull::Box(x, y, mods) => if let (Some(n), Some(s)) = (self.node_net(), self.nodes.sights.get(&a.id)) {
+                        let (p, q) = (s.place(r, x.min(self.x), y.min(self.y)), s.place(r, x.max(self.x), y.max(self.y)));
+                        let b = Rect::new(p.0, p.1, q.0 - p.0, q.1 - p.1);
+                        if mods & (SHIFT | CTRL) == 0 { self.nodes.chosen.clear(); }
+                        for k in n.nodes.iter() {
+                            if k.at.0 > b.x + b.w || k.at.0 + WIDE < b.x || k.at.1 > b.y + b.h || k.at.1 + k.tall() < b.y { continue; }
+                            self.nodes.chosen.retain(|i| *i != k.id);
+                            if mods & CTRL == 0 { self.nodes.chosen.push(k.id); }
+                        }
+                    },
+                    Pull::Pan => {}
+                }
+                self.nodes.pull = Pull::None;
+                true
+            }
+            Event::Scroll(dy, _, _) => { let c = match self.nodes.pull { Pull::Carry(x, y, h) => Some((x, y, h)), _ => None }; if !busy || c.is_none() { self.node_zoom(a.id, r, *dy); } true }
+            Event::Leave => { if !matches!(self.nodes.pull, Pull::Carry(_, _, false)) { self.nodes.leave(); } false }
+            Event::Key(sym, true, mods) if busy => {
+                let c = chord(*sym, *mods);
+                if c == "Escape" { self.nodes.leave(); }
+                if c == "Enter" { if let Pull::Carry(x, y, _) = self.nodes.pull { self.node_put(a.id, x, y); } }
+                true
+            }
+            Event::Key(..) | Event::Repeat(..) => busy,
+            _ => false,
+        }
+    }
+    /// What the line at the bottom says there.
+    pub fn node_hint(&self) -> String {
+        let k = |o: &str| self.commands.keys.of(o);
+        if self.node_net().is_none() { return "A net of nodes works out the colour, metallic and roughness of each place on the object".to_string(); }
+        match self.nodes.pull {
+            Pull::Line(..) => return "Let go on an input, on a node, or on nothing for a new node    Esc: leave it".to_string(),
+            Pull::Carry(_, _, false) => return "Click: put it here    Esc: leave it".to_string(),
+            _ => {}
+        }
+        format!("Drag a dot: link    Drag a title: move    {}: add    {}: delete    {}: copy    Middle drag, wheel: look    {}: all of them    Right click: menu", k("app.node_menu"), k("app.node_delete"), k("app.node_copy"), k("app.node_fit"))
+    }
+}

@@ -1,5 +1,6 @@
 // Follows light on the GPU's ray hardware, a little in each frame, so that the window never waits for it.
 // It keeps no pointer that it is given, and checks every length and index: shaders get addresses, and nothing stops them.
+#include "nets.h"
 #include "trace.h"
 #include "pictures.h"
 #include <stdio.h>
@@ -7,7 +8,7 @@
 #include <string.h>
 
 #define FRAMES BEE_FRAMES
-#define THING 40u // words, as in plan.rt and trace.glsl
+#define THING 44u // words, as in plan.rt and trace.glsl
 #define MATTER 16u
 #define LAMP 24u
 #define CAMERA 20u
@@ -28,7 +29,7 @@ typedef struct {
     bool fresh; // it has to begin anew
     uint64_t tried; // the frame in which there was no room for it
 } Job;
-typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; } Said; // as in trace.glsl
+typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows, nets, spare; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; } Said; // as in trace.glsl
 typedef struct { uint64_t job, grains; uint32_t first, count, row, rows, step, wide, high, fresh; } Go;
 
 static VkDevice dev; static VkPhysicalDevice phys; static bool rays, fast;
@@ -40,9 +41,9 @@ static Tree *blas; static uint32_t blas_n; static Room scratch;
 static Gone *gone; static uint32_t gone_n, gone_room;
 // The scene, as it was given.
 typedef struct {
-    uint32_t *things; float *matters, *lamps, *numbers; uint32_t things_n, matters_n, lamps_n, numbers_n, version, built, full /* the version there was no room for */; float plain[3], turn[4]; bool thin; uint32_t bounces, samples;
+    uint32_t *things, *nets; float *matters, *lamps, *numbers; uint32_t nets_n, things_n, matters_n, lamps_n, numbers_n, version, built, full /* the version there was no room for */; float plain[3], turn[4]; bool thin; uint32_t bounces, samples;
     struct { BeeBuf dots, tables; uint32_t grid[4]; bool light, there; } sky;
-    struct { BeeBuf things, matters, lamps, numbers, instances, jobs; uint32_t version; } frame[FRAMES];
+    struct { BeeBuf things, matters, lamps, numbers, nets, instances, jobs; uint32_t version; } frame[FRAMES];
     Tree tree;
 } Scene;
 static Scene live, still_life; // what the views show; and what a picture is made of, which stays as it was
@@ -90,9 +91,9 @@ static void *copied(const void *p, size_t bytes) { void *q = malloc(bytes + 4); 
 int32_t bee_trace_can(void) { return rays ? 1 + fast : 0; }
 // The scene in numbers. `how`: plain sky, sine, cosine, strength and mean of the photograph, whether light can pass
 // something, bounces, samples. 1 fine; 0 it isn't sound, or there is no room.
-int32_t bee_trace_scene(uint32_t k, const uint32_t *t, size_t tn, const float *m, size_t mn, const float *l, size_t ln, const float *n, size_t nn, const float *how, size_t hn) {
+int32_t bee_trace_scene(uint32_t k, const uint32_t *t, size_t tn, const float *m, size_t mn, const float *l, size_t ln, const float *n, size_t nn, const uint32_t *w, size_t wn, const float *how, size_t hn) {
     Scene *x = which(k);
-    if (!rays || tn % THING || mn % MATTER || ln % LAMP || hn != 10 || tn / THING > 1u << 22 || mn > 1u << 28 || ln > 1u << 28 || nn > 1u << 29 || nn < TABLES) return 0;
+    if (!rays || tn % THING || mn % MATTER || ln % LAMP || hn != 10 || tn / THING > 1u << 22 || mn > 1u << 28 || ln > 1u << 28 || nn > 1u << 29 || nn < TABLES || !net_sound(w, wn, t + 42, tn / THING, THING)) return 0;
     for (size_t i = 0; i < tn; i += THING) {
         BeeShape s;
         if (!bee_view_shape(t[i + 24], &s) || t[i + 28] >= mn / MATTER || (t[i + 29] != UINT32_MAX && t[i + 29] >= ln / LAMP) || (t[i + 36] & 0xffffu) > BEE_PICTURES || (t[i + 36] >> 16 == 3 && !s.map)) return 0;
@@ -102,8 +103,9 @@ int32_t bee_trace_scene(uint32_t k, const uint32_t *t, size_t tn, const float *m
         uint32_t first, many; memcpy(&first, l + i + 19, 4); memcpy(&many, l + i + 22, 4);
         if (!(l[i + 3] >= 0 && l[i + 3] <= 5) || (l[i + 3] == 4 && (!many || first > nn || (uint64_t)many * 10 > nn - first)) || (l[i + 3] == 5 && !x->sky.there)) return 0;
     }
-    uint32_t *a = copied(t, tn * 4); float *b = copied(m, mn * 4), *c = copied(l, ln * 4), *d = copied(n, nn * 4);
-    if (!a || !b || !c || !d) { free(a); free(b); free(c); free(d); return 0; }
+    uint32_t *a = copied(t, tn * 4); float *b = copied(m, mn * 4), *c = copied(l, ln * 4), *d = copied(n, nn * 4); uint32_t *e = copied(w, wn * 4);
+    if (!a || !b || !c || !d || !e) { free(a); free(b); free(c); free(d); free(e); return 0; }
+    free(x->nets); x->nets = e; x->nets_n = (uint32_t)wn;
     free(x->things); free(x->matters); free(x->lamps); free(x->numbers);
     x->things = a; x->matters = b; x->lamps = c; x->numbers = d;
     x->things_n = (uint32_t)(tn / THING); x->matters_n = (uint32_t)mn; x->lamps_n = (uint32_t)(ln / LAMP); x->numbers_n = (uint32_t)nn;
@@ -270,9 +272,9 @@ static bool filled(unsigned f, Scene *x) {
     if (x->frame[f].version == x->version) return true;
     x->frame[f].version = 0;
     const size_t n = x->things_n;
-    if (!room(&x->frame[f].things, n * THING * 4 + 16, s) || !room(&x->frame[f].matters, x->matters_n * 4ull + 16, s) || !room(&x->frame[f].lamps, x->lamps_n * LAMP * 4ull + 16, s) || !room(&x->frame[f].numbers, x->numbers_n * 4ull + 16, s) ||
+    if (!room(&x->frame[f].things, n * THING * 4 + 16, s) || !room(&x->frame[f].matters, x->matters_n * 4ull + 16, s) || !room(&x->frame[f].lamps, x->lamps_n * LAMP * 4ull + 16, s) || !room(&x->frame[f].numbers, x->numbers_n * 4ull + 16, s) || !room(&x->frame[f].nets, x->nets_n * 4ull + 16, s) ||
         !room(&x->frame[f].instances, n * sizeof(VkAccelerationStructureInstanceKHR) + 16, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)) return false;
-    memcpy(x->frame[f].matters.p, x->matters, x->matters_n * 4ull); memcpy(x->frame[f].lamps.p, x->lamps, x->lamps_n * LAMP * 4ull); memcpy(x->frame[f].numbers.p, x->numbers, x->numbers_n * 4ull);
+    memcpy(x->frame[f].matters.p, x->matters, x->matters_n * 4ull); memcpy(x->frame[f].lamps.p, x->lamps, x->lamps_n * LAMP * 4ull); memcpy(x->frame[f].numbers.p, x->numbers, x->numbers_n * 4ull); memcpy(x->frame[f].nets.p, x->nets, x->nets_n * 4ull);
     uint32_t *t = x->frame[f].things.p; VkAccelerationStructureInstanceKHR *in = x->frame[f].instances.p;
     for (size_t i = 0; i < n; i++) {
         uint32_t w[THING]; memcpy(w, x->things + i * THING, sizeof w);
@@ -281,6 +283,7 @@ static bool filled(unsigned f, Scene *x) {
         const uint64_t a = address(m.b) + m.at, b = a + (uint64_t)m.vertices * 16;
         memcpy(w + 24, &a, 8); memcpy(w + 26, &b, 8);
         if (w[36] >> 16 == 3) { if (!m.map) return false; const uint64_t p = address(m.map) + m.at / 2; memcpy(w + 37, &p, 8); }
+        w[40] = w[41] = 0; if (w[42] && m.map) { const uint64_t p = address(m.map) + m.at / 2; memcpy(w + 40, &p, 8); }
         memcpy(t + i * THING, w, sizeof w);
         VkAccelerationStructureInstanceKHR k = {.instanceCustomIndex = (uint32_t)i & 0xffffffu, .mask = w[31] & 0xffu, .flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR, .accelerationStructureReference = blas[slot].at};
         memcpy(&k.transform, w, 48);
@@ -291,7 +294,7 @@ static bool filled(unsigned f, Scene *x) {
 }
 static void told(unsigned f, uint32_t i, const Scene *x, const Job *j) {
     const float *v = j->camera;
-    Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0,
+    Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0, address(x->frame[f].nets.b), 0,
         .size = {j->w, j->h, x->bounces, x->lamps_n}, .flags = {x->sky.there, x->sky.light, x->thin}};
     memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16);
     memcpy((uint8_t *)x->frame[f].jobs.p + i * 512, &s, sizeof s);
@@ -482,8 +485,8 @@ void bee_trace_close(void) {
     for (uint32_t k = 0; k < 2; k++) {
         Scene *x = which(k);
         destroy_as(dev, x->tree.as, 0); room_free(&x->tree.room); bee_buf_free(&x->sky.dots); bee_buf_free(&x->sky.tables);
-        for (int i = 0; i < FRAMES; i++) { bee_buf_free(&x->frame[i].things); bee_buf_free(&x->frame[i].matters); bee_buf_free(&x->frame[i].lamps); bee_buf_free(&x->frame[i].numbers); bee_buf_free(&x->frame[i].instances); bee_buf_free(&x->frame[i].jobs); }
-        free(x->things); free(x->matters); free(x->lamps); free(x->numbers); *x = (Scene){};
+        for (int i = 0; i < FRAMES; i++) { bee_buf_free(&x->frame[i].things); bee_buf_free(&x->frame[i].matters); bee_buf_free(&x->frame[i].lamps); bee_buf_free(&x->frame[i].numbers); bee_buf_free(&x->frame[i].nets); bee_buf_free(&x->frame[i].instances); bee_buf_free(&x->frame[i].jobs); }
+        free(x->things); free(x->matters); free(x->lamps); free(x->numbers); free(x->nets); *x = (Scene){};
     }
     vkDestroyPipeline(dev, trace_pipe, 0); vkDestroyPipeline(dev, clean_pipe, 0); vkDestroyPipeline(dev, show_pipe, 0); vkDestroyPipelineLayout(dev, layout, 0); vkDestroyPipelineLayout(dev, show_layout, 0); vkDestroyQueryPool(dev, queries, 0);
     free(gone); free(blas);
