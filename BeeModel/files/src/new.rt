@@ -5,8 +5,10 @@
 //!     VIEW  target 3 f32, distance, yaw, pitch, fov, flat u32, the active object + 1 or 0
 //!     MESH  points, faces and corners u32 each; points 3 f32 each; faces + 1 starts u32; corners u32
 //!     GRUP  only if there are groups: a count, each one's name (its length u32, and UTF-8), and for each object u32: 0, or its group + 1
+//!     FOLD  only if there are folders: a count, for each its number, the one that it is in or 0, its colour and its name's length u32 and the name
+//!           in UTF-8, and for each object u32: the number of its folder, or 0
 //!     OBJS  a count, the size of a record (60 or 68; a later version may make it longer), and for each: shape u32, place, turn, scale and colour 3 f32 each, marks u32
-//!           (1 selected, 2 smooth, 4 hidden, 8 not seen by the camera, 16 without a shadow), the name's length u32, in 68 metallic and roughness f32 each (or they are 0 and 0.5), and the name in UTF-8
+//!           (1 selected, 2 smooth, 4 hidden, 8 not seen by the camera, 16 without a shadow, 32 locked, 64 not in pictures), the name's length u32, in 68 metallic and roughness f32 each (or they are 0 and 0.5), and the name in UTF-8
 //!     MODS  only if there are any: how many, and for each: its object, its number, marks u32 (1 on), the object it needs + 1 or 0,
 //!           how many values, and those f32 each. An object's own are in the order in which they work
 //!     LAMP  only if there are lights or cameras: how many, and for each: its object, its kind u32 (0 point, 1 sun, 2 spot, 3 area, 16 camera),
@@ -19,13 +21,14 @@
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
 use crate::bytes::{long, part, put, put_long, put_three, real, sum, three, word, MAGIC};
-use crate::{far, lose, FAR, PLAIN, name, shape, sound, File, Modifier, Shape, Thing, View};
+use crate::{far, Folder, lose, FAR, PLAIN, name, shape, sound, File, Modifier, Shape, Thing, View};
 
 const FROM: u32 = 0x4d4f_5246;
 const VIEW: u32 = 0x5745_4956;
 const MESH: u32 = 0x4853_454d;
 const OBJS: u32 = 0x534a_424f;
 const GRUP: u32 = 0x5055_5247;
+const FOLD: u32 = 0x444c_4f46;
 const MODS: u32 = 0x5344_4f4d;
 const LAMP: u32 = 0x504d_414c;
 const PAIN: u32 = 0x4e49_4150;
@@ -62,7 +65,16 @@ impl Writer {
         for w in corners.iter() { put(&mut self.out, *w); }
         self.round();
     }
-    pub fn things(&mut self, all: &[Thing], groups: &[String]) {
+    pub fn things(&mut self, all: &[Thing], groups: &[String], folders: &[Folder]) {
+        if !folders.is_empty() {
+            let mut b: Vec<u8> = Vec::new();
+            put(&mut b, folders.len() as u32);
+            for f in folders.iter() { put(&mut b, f.id); put(&mut b, f.inside); put(&mut b, f.color); put(&mut b, f.name.len() as u32); b.extend_from_slice(f.name.as_bytes()); }
+            for t in all.iter() { put(&mut b, t.folder); }
+            self.head(FOLD, b.len() as u64);
+            self.out.extend_from_slice(&b);
+            self.round();
+        }
         if !groups.is_empty() {
             let mut b: Vec<u8> = Vec::new();
             put(&mut b, groups.len() as u32);
@@ -79,7 +91,7 @@ impl Writer {
         for t in all.iter() {
             put(&mut b, t.shape);
             put_three(&mut b, t.at); put_three(&mut b, t.turn); put_three(&mut b, t.scale); put_three(&mut b, t.color);
-            put(&mut b, t.selected as u32 | (t.smooth as u32) << 1 | (!t.visible as u32) << 2 | (t.unseen as u32) << 3 | (t.shadowless as u32) << 4);
+            put(&mut b, t.selected as u32 | (t.smooth as u32) << 1 | (!t.visible as u32) << 2 | (t.unseen as u32) << 3 | (t.shadowless as u32) << 4 | (t.locked as u32) << 5 | (t.absent as u32) << 6);
             put(&mut b, t.name.len() as u32);
             if long { let [m, r] = t.surface; put(&mut b, m.to_bits()); put(&mut b, r.to_bits()); }
             b.extend_from_slice(t.name.as_bytes());
@@ -165,7 +177,7 @@ pub fn write(f: &File) -> Vec<u8> {
     if !f.of.is_empty() { w.of(&f.of); }
     if let Some(v) = &f.view { w.view(v, f.active); }
     for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } }
-    w.things(&f.things, &f.groups);
+    w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     for (n, d) in f.pictures.iter() { w.picture(n, d); }
     w.done()
@@ -179,10 +191,11 @@ pub(crate) fn of(d: &[u8]) -> Option<String> {
 }
 
 pub fn read(d: &[u8]) -> Option<File> {
-    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
     let mut at = 8usize;
     let (mut objects, mut active): (Option<&[u8]>, u32) = (None, 0);
     let mut grouped: Option<&[u8]> = None;
+    let mut foldered: Option<&[u8]> = None;
     let mut modified: Option<&[u8]> = None;
     let (mut lamps, mut setup): (Option<&[u8]>, Option<&[u8]>) = (None, None);
     let mut paints: Option<&[u8]> = None;
@@ -210,6 +223,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             }
             OBJS => objects = Some(c),
             GRUP => grouped = Some(c),
+            FOLD => foldered = Some(c),
             MODS => modified = Some(c),
             LAMP => lamps = Some(c),
             PAIN => paints = Some(c),
@@ -227,6 +241,15 @@ pub fn read(d: &[u8]) -> Option<File> {
             let from = member.checked_add(4)?;
             f.groups.push(name(part(g, from, long)?));
             member = from.checked_add(long)?;
+        }
+    }
+    let mut within = 4usize;
+    if let Some(g) = foldered {
+        for _ in 0..word(g, 0)? {
+            let (id, inside, color, long) = (word(g, within)?, word(g, within.checked_add(4)?)?, word(g, within.checked_add(8)?)?, word(g, within.checked_add(12)?)? as usize);
+            let from = within.checked_add(16)?;
+            f.folders.push(Folder { id, inside, color, name: name(part(g, from, long)?) });
+            within = from.checked_add(long)?;
         }
     }
     let c = objects?;
@@ -247,10 +270,11 @@ pub fn read(d: &[u8]) -> Option<File> {
             Some(g) => { let k = word(g, member.checked_add((i as usize).checked_mul(4)?)?)?; if k as usize > f.groups.len() { lose(&mut f.lost, "groups that aren't there"); None } else if k == 0 { None } else { Some(k - 1) } }
             None => None,
         };
+        let folder = match foldered { Some(g) => word(g, within.checked_add((i as usize).checked_mul(4)?)?)?, None => 0 };
         let t = Thing {
             name: name(part(c, from, long)?), shape: word(c, at)?,
             at: sound(three(c, at.checked_add(4)?)?, 0.0), turn: sound(three(c, at.checked_add(16)?)?, 0.0), scale: sound(three(c, at.checked_add(28)?)?, 1.0),
-            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, group, modifiers: Vec::new(), lamp: None, paint: None,
+            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, paint: None,
         };
         at = from.checked_add(long)?;
         if t.shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }

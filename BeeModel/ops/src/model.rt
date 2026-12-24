@@ -6,7 +6,7 @@ use bee_commands::{parted, Given};
 use crate::table::{good_name, COMMANDS};
 use crate::transform::{Transform, Way};
 use crate::mesh::{Last, AGAIN};
-use bee_scene::{pick, pick_lamp, pick_cutter, Setup, pick_line, within, Camera, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3};
+use bee_scene::{pick, pick_lamp, pick_cutter, Setup, pick_line, within, Camera, Folder, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -87,6 +87,51 @@ impl Doc {
         if !ids.is_empty() { self.names = None; }
         Ok(name.to_string())
     }
+    /// The folder of that name; or if there is none, a new one in `inside`.
+    pub fn folder(&mut self, name: &str, inside: u32) -> Result<u32, String> {
+        let name = name.trim();
+        if name.is_empty() { return Ok(0); }
+        if let Some(i) = self.scene.folder_named(name) { return Ok(i); }
+        good_name(name)?;
+        if self.scene.folders().len() >= bee_scene::FOLDERS { return Err("there are too many folders".to_string()); }
+        let id = self.scene.folders().iter().map(|f| f.id).max().unwrap_or(0).checked_add(1).ok_or("there are too many folders".to_string())?;
+        self.scene.edit_folders(|all| all.push(Folder { id, inside, name: name.to_string(), color: 0 }));
+        Ok(id)
+    }
+    /// A name that no folder has: this one, or with a number.
+    pub fn free_folder(&self, wanted: &str) -> String {
+        let mut names = Names::of(&Scene::new());
+        for f in self.scene.folders().iter() { names.hold(&f.name); }
+        names.take(if wanted.trim().is_empty() { "Folder" } else { wanted.trim() })
+    }
+    pub fn into_folder(&mut self, ids: &[ObjectId], folder: u32) { for id in ids.iter() { if self.scene.get(*id).map(|o| o.folder) != Some(folder) { if let Some(o) = self.scene.edit(*id) { o.folder = folder; } } } }
+    /// It goes, and what is in it moves up into the one around it.
+    pub fn remove_folder(&mut self, id: u32) {
+        let up = match self.scene.folder(id) { Some(f) => f.inside, None => return };
+        let own: Vec<ObjectId> = self.scene.ids().iter().filter(|i| self.scene.get(**i).map(|o| o.folder) == Some(id)).map(|i| *i).collect();
+        self.into_folder(&own, up);
+        self.scene.edit_folders(|all| { all.retain(|f| f.id != id); for f in all.iter_mut() { if f.inside == id { f.inside = up; } } });
+    }
+    /// The folders of a file, but for those with nothing in them: the number of each here.
+    pub fn take_folders(&mut self, w: &bee_exchange::World) -> Vec<u32> {
+        let mut used = vec![false; w.folders.len()];
+        for t in w.things.iter() {
+            let mut at = t.folder;
+            for _ in 0..=w.folders.len() { match at { Some(i) if i < used.len() && !used[i] => { used[i] = true; at = w.folders[i].inside; } _ => break } }
+        }
+        let mut out: Vec<u32> = Vec::new();
+        // One comes after the one that it is in.
+        for (i, f) in w.folders.iter().enumerate() {
+            if !used[i] { out.push(0); continue; }
+            let inside = f.inside.and_then(|i| out.get(i)).map(|i| *i).unwrap_or(0);
+            let name = self.free_folder(if good_name(&f.name).is_ok() { &f.name } else { "Folder" });
+            let id = self.folder(&name, inside).unwrap_or(0);
+            let color = f.color;
+            self.scene.edit_folders(|all| if let Some(f) = all.iter_mut().find(|f| f.id == id && id != 0) { f.color = color; });
+            out.push(id);
+        }
+        out
+    }
     /// Of the objects' locations.
     pub fn middle(&self, ids: &[ObjectId]) -> Vec3 {
         let (mut sum, mut n) = (Vec3::zero(), 0.0f32);
@@ -153,6 +198,8 @@ pub struct Model {
     pub through: bool,
     /// Others go along with the points that are moved, as far as this.
     pub wide: bool,
+    /// Moves, turns and scales go by whole steps, and Ctrl leaves them free.
+    pub snap: bool,
     pub reach: f32,
     pub(crate) tool: Tool,
     pub(crate) agent: Agent,
@@ -166,7 +213,7 @@ impl Model {
     pub fn new() -> Model {
         let mut m = Model {
             worked: u64::MAX, doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, shading: Shading::Solid, filled: Shading::Solid, aspect: 1.5, through: None }, transform: None, behind: false,
-            pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None,
+            snap: false, pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None,
         };
         m.start_anew();
         m
@@ -362,9 +409,13 @@ impl Model {
     /// active already. `part`: without its group.
     pub fn click(&mut self, extend: bool, part: bool) {
         if self.editing() { return self.click_mesh(extend, part); }
+        let hit = self.under();
+        match hit { Some(id) => { let ids = if part { vec![id] } else { let s = &self.doc.scene; s.whole(&[id]).into_iter().filter(|i| s.get(*i).map(|o| o.locked) != Some(true)).collect() }; self.choose_all(id, &ids, extend) } None => if !extend { self.order("select.none"); } }
+    }
+    /// What shows under the pointer.
+    fn under(&self) -> Option<ObjectId> {
         let c = self.eye.camera;
-        let hit = if let Some(i) = pick_lamp(&self.doc.scene, &c, self.pointer, self.size, 5.0 * self.point, self.point) { Some(i) } else if self.eye.shading == Shading::Wireframe { pick_line(&self.doc.scene, &c, self.pointer, self.size, 10.0) } else if let Some(i) = pick_cutter(&self.doc.scene, &c, self.pointer, self.size, 6.0) { Some(i) } else { pick(&self.doc.scene, c.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1)).map(|h| h.0) };
-        match hit { Some(id) => { let ids = if part { vec![id] } else { self.doc.scene.whole(&[id]) }; self.choose_all(id, &ids, extend) } None => if !extend { self.order("select.none"); } }
+        if let Some(i) = pick_lamp(&self.doc.scene, &c, self.pointer, self.size, 5.0 * self.point, self.point) { Some(i) } else if self.eye.shading == Shading::Wireframe { pick_line(&self.doc.scene, &c, self.pointer, self.size, 10.0) } else if let Some(i) = pick_cutter(&self.doc.scene, &c, self.pointer, self.size, 6.0) { Some(i) } else { pick(&self.doc.scene, c.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1)).map(|h| h.0) }
     }
     /// Selects an object that was clicked, here or in a list.
     pub fn choose(&mut self, id: ObjectId, extend: bool) { self.choose_all(id, &[id], extend) }
@@ -375,7 +426,7 @@ impl Model {
             // Someone who chooses an object is done with the mesh.
             s.set_editing(None);
             let ids: Vec<ObjectId> = ids.iter().filter(|i| s.get(**i).map(|o| o.visible) == Some(true)).map(|i| *i).collect();
-            let id = if ids.contains(&id) { id } else { match ids.first() { Some(i) => *i, None => return Err("it is hidden: Alt H shows it".to_string()) } };
+            let id = if ids.contains(&id) { id } else { match ids.first() { Some(i) => *i, None => return Err("it is hidden: Alt+H shows it".to_string()) } };
             if !extend { s.select_only(&ids); s.set_active(Some(id)); }
             else if s.active().map(|a| ids.contains(&a)) == Some(true) && ids.iter().all(|i| s.is_selected(*i)) { for i in ids.iter() { s.select(*i, false); } }
             else { for i in ids.iter() { s.select(*i, true); } s.set_active(Some(id)); }
@@ -403,6 +454,11 @@ impl Model {
         });
         if let Err(e) = r { self.said = (e, true); }
     }
+    /// The lock and the camera in a list.
+    pub fn set_locked(&mut self, ids: &[ObjectId], on: bool) { let r = self.edit(if on { "Lock" } else { "Unlock" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.locked = on; } } Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
+    pub fn set_absent(&mut self, ids: &[ObjectId], on: bool) { let r = self.edit(if on { "Not in pictures" } else { "In pictures" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.absent = on; } } Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
+    /// Objects, or another folder, are dropped on a folder; 0: on none.
+    pub fn drop_in_folder(&mut self, ids: &[ObjectId], folder: u32) { let r = self.edit("Move to folder", |d, _| { d.into_folder(ids, folder); Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
     /// The eye in a list. What is hidden isn't selected.
     pub fn set_visible(&mut self, ids: &[ObjectId], on: bool) {
         let r = self.edit(if on { "Show" } else { "Hide" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.visible = on; } if !on { d.scene.select(*id, false); } } Ok(String::new()) });
@@ -417,7 +473,7 @@ impl Model {
         let ids = within(&self.doc.scene, &self.eye.camera.view_projection(w / h.max(1.0)), (x(a.0.min(b.0)), y(a.1.max(b.1))), (x(a.0.max(b.0)), y(a.1.min(b.1))));
         let _ = self.edit("Box select", |d, _| {
             let s = &mut d.scene;
-            let ids: Vec<ObjectId> = s.whole(&ids).into_iter().filter(|i| s.get(*i).map(|o| o.visible) == Some(true)).collect();
+            let ids: Vec<ObjectId> = s.whole(&ids).into_iter().filter(|i| s.get(*i).map(|o| o.visible && !o.locked) == Some(true)).collect();
             let kept = match s.active() { Some(i) => ids.iter().any(|j| *j == i), None => false };
             if how == 0 { s.select_only(&[]); }
             for id in ids.iter() { s.select(*id, how != 2); }
@@ -427,6 +483,16 @@ impl Model {
     }
 
     // ---- following the pointer
+    /// A drag begins here: what isn't selected yet is first, and then it follows the pointer.
+    pub fn grab(&mut self, way: Way) -> Result<String, String> {
+        if !self.editing() {
+            if let Some(id) = self.under() { if !self.doc.scene.is_selected(id) { self.click(false, false); } }
+        } else {
+            if let Ok(s) = self.start(way) { return Ok(s); }
+            self.click(false, false);
+        }
+        self.start(way)
+    }
     pub fn start(&mut self, way: Way) -> Result<String, String> {
         if self.editing() { return self.start_mesh(way); }
         let ids = self.doc.scene.selected();
@@ -440,7 +506,7 @@ impl Model {
     pub(crate) fn follow(&mut self) {
         self.behind = false;
         self.seek();
-        if let Some(t) = &mut self.transform { t.apply(&mut self.doc.scene, &self.eye.camera, self.size); }
+        if let Some(t) = &mut self.transform { t.snaps = self.snap; t.apply(&mut self.doc.scene, &self.eye.camera, self.size); }
     }
     /// Before the scene is shown: a fast mouse moves many times in a frame, and only the last counts.
     pub fn settle(&mut self) { if self.behind { self.follow(); } }
@@ -453,7 +519,7 @@ impl Model {
         let t = match &mut self.transform { Some(t) => t, None => return };
         match sym { 0xffe1 | 0xffe2 => t.shift = down, 0xffe3 | 0xffe4 => t.ctrl = down, _ => {} }
         if down {
-            // Ctrl Z is meant for something else than the Z axis.
+            // Ctrl+Z is meant for something else than the Z axis.
             let knife = t.way == Way::Knife;
             if knife && (chord == "ctrl+Z" || chord == "Backspace") { self.unclick(); return; }
             let command = chord.contains("ctrl+") || chord.contains("alt+");

@@ -184,6 +184,8 @@ int32_t bee_view_scene(const float *o, size_t on, const uint32_t *r, size_t rn, 
     return 1;
 }
 // One camera for each view, and none for no view.
+static bool no_grid;
+void bee_view_grid(uint32_t on) { no_grid = !on; }
 int32_t bee_view_camera(const float *c, size_t n, float line) { line_width = line; if (n % CAMERA || n / CAMERA > VIEWS) return 0; if (n) memcpy(camera, c, n * 4); views = (uint32_t)(n / CAMERA); return 1; }
 // The mesh in edit mode, or nothing: rows of its matrix, whether single vertices are chosen (0) or whole edges, the
 // size of a pixel, and whether what is hidden shows; points of four words; pairs of points, those that are chosen
@@ -408,8 +410,7 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
         if (wire) vkCmdSetLineWidth(c, w);
         objects(c, f, i, wire ? WIRE : SOLID);
         if (!wire && chunks_of(EDGED)) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, wire_pipe); vkCmdSetLineWidth(c, w); objects(c, f, i, EDGED); }
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, grid_pipe);
-        vkCmdDraw(c, 3, 1, 0, 0);
+        if (!no_grid) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, grid_pipe); vkCmdDraw(c, 3, 1, 0, 0); }
         edited(c, edit.through || wire);
     }
     vkCmdEndRendering(c);

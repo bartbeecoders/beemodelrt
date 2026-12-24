@@ -1,7 +1,7 @@
 //! Blender's own files: what is in them, for BeeModel. Known: 4.1 to 5.3.
 use crate::dna::{At, Blend};
 use crate::nodes::{first, hot, input, Nodes};
-use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
+use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::zstd::{unzstd, MARK};
 
 /// More than any file has that BeeModel could show.
@@ -309,7 +309,7 @@ impl<'a> Reader<'a> {
         self.world.stuffs.len().saturating_sub(1)
     }
     /// One object as a thing of its own; `None`: it can't be shown.
-    fn bring(&mut self, o: &At<'a>, group: &str, by: &[f64; 16], shown: bool, copy: usize) -> Option<usize> {
+    fn bring(&mut self, o: &At<'a>, group: &str, folder: Option<usize>, by: &[f64; 16], shown: bool, copy: usize) -> Option<usize> {
         // 1 hidden in views, 4 in pictures; 8 the camera doesn't see it, 256 no shadow, 512 a hole in the picture, 1024 only shadows on it.
         let hides = hidden(o);
         if hides & 0x600 != 0 && o.int("type") == 1 { lose(&mut self.world.lost, "holdouts and shadow catchers"); }
@@ -389,7 +389,7 @@ impl<'a> Reader<'a> {
             for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m, creased) { if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
-        self.world.things.push(Thing { name: o.name(), group: group.to_string(), kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes });
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes });
         Some(me)
     }
     fn change(&mut self, m: &At<'a>, creased: bool) -> Option<(Change, Option<At<'a>>)> {
@@ -508,10 +508,10 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
     let mut seen: Vec<Which> = Vec::new();
     if let Some(v) = scene.chain("view_layers").first() { for b in v.chain("object_bases").iter() { if b.int("flag") & 128 != 0 { if let Some(o) = b.go("object") { seen.push(o.me()); } } } }
     seen.sort_unstable();
-    // Objects, the collection that each is in, and what moves it if it comes with an instance.
-    struct Todo<'a> { from: At<'a>, group: String, by: [f64; 16], /** `None`: not in a copy. */ shown: Option<bool>, copy: usize, deep: usize }
+    // Objects, the folder that each collection becomes, the instance that they come with, and what moves it if it comes with an instance.
+    struct Todo<'a> { from: At<'a>, group: String, folder: Option<usize>, by: [f64; 16], /** `None`: not in a copy. */ shown: Option<bool>, copy: usize, deep: usize }
     let mut todo: Vec<Todo> = Vec::new();
-    if let Some(m) = scene.go("master_collection") { todo.push(Todo { from: m, group: String::new(), by: ONE, shown: None, copy: 0, deep: 0 }); }
+    if let Some(m) = scene.go("master_collection") { todo.push(Todo { from: m, group: String::new(), folder: None, by: ONE, shown: None, copy: 0, deep: 0 }); }
     let mut copies = 0usize;
     if let Some(s) = scene.sub("r") {
         let (w, h) = (s.int("xsch").max(1) as f32, s.int("ysch").max(1) as f32);
@@ -527,7 +527,16 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         visited = visited.saturating_add(1);
         if t.deep > DEEP || visited > MOST { lose(&mut r.world.lost, "collections in collections, too many of them"); continue; }
         let mut inner: Vec<Todo> = Vec::new();
-        for c in t.from.chain("children").iter() { if let Some(c) = c.go("collection") { if c.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); } else { inner.push(Todo { from: c, group: if t.shown.is_some() { t.group.clone() } else { c.name() }, by: t.by, shown: match t.shown { Some(s) => Some(s && c.int("flag") & 8 == 0), None => None }, copy: t.copy, deep: t.deep.saturating_add(1) }); } } }
+        for c in t.from.chain("children").iter() { if let Some(c) = c.go("collection") { if c.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); } else {
+            // What an instance brings is a group; a collection is a folder.
+            let mut folder = t.folder;
+            if t.shown.is_none() && r.world.folders.len() < 5000 {
+                // None, red, orange, yellow, green, blue, violet, pink and brown.
+                let color = if c.has("color_tag") { match c.int("color_tag") { 0 => 1, 1 | 7 => 2, 2 => 3, 3 => 4, 4 => 6, 5 => 7, 6 => 8, _ => 0 } } else { 0 };
+                folder = Some(r.world.folders.len());
+                r.world.folders.push(Folder { name: c.name(), color, inside: t.folder });
+            }
+            inner.push(Todo { from: c, group: t.group.clone(), folder, by: t.by, shown: match t.shown { Some(s) => Some(s && c.int("flag") & 8 == 0), None => None }, copy: t.copy, deep: t.deep.saturating_add(1) }); } } }
         for c in t.from.chain("gobject").iter() {
             let o = match c.go("ob") { Some(o) => o, None => continue };
             if o.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); continue; }
@@ -547,11 +556,11 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                     let matrix = times(&t.by, &place(&o, &mut r.places, &mut r.world.lost));
                     let [x, y, z] = c.three("dupli_ofs");
                     copies = copies.saturating_add(1);
-                    inner.push(Todo { from: c, group: o.name(), by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
+                    inner.push(Todo { from: c, group: o.name(), folder: t.folder, by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
                 } }
                 continue;
             }
-            if let Some(me) = r.bring(&o, &t.group, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
+            if let Some(me) = r.bring(&o, &t.group, t.folder, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
         }
         r.world.lost.now = String::new();
         while let Some(i) = inner.pop() { todo.push(i); }
@@ -563,6 +572,8 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         let (thing, change, other, copy, by) = match r.waits.get(next) { Some(w) => (w.thing, w.change, w.other, w.copy, w.by), None => break };
         next = next.saturating_add(1);
         let there = among(&r.things, (copy, other.me()));
+        // In the folder of what it cuts.
+        let within = match r.world.things.get(thing) { Some(t) => t.folder, None => None };
         let seen = match there { Some(i) => match r.world.things.get(i) { Some(t) => t.shown, None => false }, None => false };
         // One that is only drawn as lines while working is meant to cut.
         let lines = matches!(other.int("dt"), 1 | 2);
@@ -570,8 +581,8 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         // One that is seen itself stays that: a hidden twin cuts.
         let to = match if seen && !lines { among(&twins, (copy, other.me())) } else { there } {
             Some(i) => Some(i),
-            None if seen && !lines => { let i = r.bring(&other, "", &by, false, copy); if let Some(i) = i { if let Some(t) = r.world.things.get_mut(i) { t.name = format!("{} cutter", t.name); } if let Err(k) = twins.binary_search_by(|t| t.0.cmp(&(copy, other.me()))) { if k <= twins.len() { twins.insert(k, ((copy, other.me()), i)); } } } i }
-            None => if r.world.things.len() >= MOST || other.is_elsewhere() || other.int("type") != 1 { None } else { r.world.lost.now = other.name(); r.bring(&other, "", &by, false, copy) },
+            None if seen && !lines => { let i = r.bring(&other, "", within, &by, false, copy); if let Some(i) = i { if let Some(t) = r.world.things.get_mut(i) { t.name = format!("{} cutter", t.name); } if let Err(k) = twins.binary_search_by(|t| t.0.cmp(&(copy, other.me()))) { if k <= twins.len() { twins.insert(k, ((copy, other.me()), i)); } } } i }
+            None => if r.world.things.len() >= MOST || other.is_elsewhere() || other.int("type") != 1 { None } else { r.world.lost.now = other.name(); r.bring(&other, "", within, &by, false, copy) },
         };
         let mut name = String::new();
         if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; } } }

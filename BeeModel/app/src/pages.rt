@@ -1,0 +1,217 @@
+//! The top of the window: its title, the menus, and the pages. Each page has areas of its own, for one kind of work.
+use crate::{BeeModel, EDITORS};
+use bee_ops::Eye;
+use bee_shell::{Areas, Color, Icon, Rect, Ui};
+
+/// The bar with the scene's name, and the one with the menus.
+pub const TITLE: f32 = 25.0;
+const MENUS: f32 = 26.0;
+pub const TOP: f32 = TITLE + MENUS;
+
+/// Those that come with the program: a page may be put back to one.
+pub const PAGES: &[&str] = &["Modeling", "Shading", "Rendering", "AI"];
+/// The place of an arrangement that is no page.
+pub const FOUR: usize = 4;
+/// The views of the pages that show materials, and the light.
+pub const MATERIALS: u32 = 21;
+pub const LIGHTS: u32 = 31;
+
+pub struct Page {
+    pub name: String,
+    /// Its place in `PAGES`, if it came with the program.
+    pub kind: Option<usize>,
+    /// Out of date for the page that is shown: that one's are the app's own.
+    pub areas: Areas,
+    pub fitted: Option<(f32, String)>,
+}
+
+/// The arrangements that come with the program, for a window this wide. The columns at the sides keep a width that fits.
+pub fn standard(kind: usize, wide: f32) -> String {
+    let w = wide.max(1.0);
+    let right = (1.0 - 330.0 / w).max(0.5).min(0.9);
+    let left = |points: f32, high: f32| (points / (w * right)).max(0.05).min(high);
+    let side = |n: u32| format!("below 0.36 area {} Outliner area {} Properties", n + 1, n + 2);
+    match kind {
+        1 => format!("beside {} area 21 3D_View {}", right, side(21)),
+        2 => format!("beside {} below 0.5 area 31 3D_View area 34 Render {}", right, side(31)),
+        3 => format!("beside {} beside {} area 44 Assistant area 1 3D_View {}", right, left(340.0, 0.5), side(41)),
+        _ => {
+            let views = if kind == FOUR { "below 0.5 beside 0.5 area 4 3D_View area 1 3D_View beside 0.5 area 5 3D_View area 6 3D_View" } else { "area 1 3D_View" };
+            // Without the tools where there is hardly room for the view.
+            if w < 1000.0 { format!("beside {} {} {}", right, views, side(1)) } else { format!("beside {} beside {} area 8 Tools {} {}", right, left(230.0, 0.3), views, side(1)) }
+        }
+    }
+}
+/// As they come.
+pub fn all() -> Vec<Page> { PAGES.iter().enumerate().map(|(i, n)| Page { name: n.to_string(), kind: Some(i), areas: Areas::new(0), fitted: Some((0.0, String::new())) }).collect() }
+
+impl BeeModel {
+    pub fn go_to(&mut self, i: usize) {
+        if i == self.page || i >= self.pages.len() { return; }
+        self.model.finish(false);
+        let (areas, fitted) = (std::mem::replace(&mut self.areas, Areas::new(0)), self.fitted.take());
+        if let Some(p) = self.pages.get_mut(self.page) { p.areas = areas; p.fitted = fitted; }
+        if let Some(p) = self.pages.get_mut(i) { self.areas = std::mem::replace(&mut p.areas, Areas::new(0)); self.fitted = p.fitted.take(); }
+        let own = |k: usize| self.pages.get(k).map(|p| p.kind.is_none()) == Some(true);
+        // The view goes along, but for the user's own pages: those keep theirs.
+        self.follows = if own(i) || own(self.page) { None } else { Some(self.model.eye.clone()) };
+        self.page = i;
+        self.at = None;
+    }
+    /// A new page with these areas, or with those of the one that is shown.
+    pub fn new_page(&mut self, name: &str, areas: Option<String>) {
+        let copied = areas.is_none();
+        let text = areas.unwrap_or_else(|| self.areas.write(EDITORS));
+        // Numbers of its own: what a view shows, and a filter, belong to the number.
+        let most = self.pages.iter().map(|p| highest(&p.areas.write(EDITORS))).max().unwrap_or(0).max(highest(&self.areas.write(EDITORS)));
+        let base = (most / 1000 + 1) * 1000;
+        let mut eyes: Vec<(u32, Eye)> = Vec::new();
+        let mut words: Vec<String> = text.split(' ').map(|w| w.to_string()).collect();
+        for i in 1..words.len() {
+            if words[i - 1] != "area" { continue; }
+            if let Ok(n) = words[i].parse::<u32>() { if copied { if let Some(e) = self.model.eye_of(n) { eyes.push((base + n % 1000, e.clone())); } } words[i] = (base + n % 1000).to_string(); }
+        }
+        let text = words.join(" ");
+        let areas = match Areas::read(&text, EDITORS) { Some(a) => a, None => return };
+        let name = self.free_name(name, usize::MAX);
+        self.pages.push(Page { name, kind: None, areas, fitted: None });
+        self.go_to(self.pages.len() - 1);
+        let (id, size) = (self.model.eye.id, self.model.size);
+        for (n, e) in eyes.iter() { if self.model.focus(*n, size) { self.model.eye = Eye { id: *n, ..e.clone() }; } }
+        self.model.focus(eyes.iter().find(|e| e.0 == base + id % 1000).map(|e| e.0).unwrap_or(id), size);
+        if !eyes.is_empty() { self.follows = None; }
+    }
+    /// This one, or with a number if another page than `but` has it.
+    fn free_name(&self, name: &str, but: usize) -> String {
+        let mut n = name.to_string();
+        let mut i = 1;
+        while self.pages.iter().enumerate().any(|(k, p)| k != but && p.name == n) { i += 1; n = format!("{} {}", name, i); }
+        n
+    }
+    pub fn close_page(&mut self, i: usize) {
+        if self.pages.len() < 2 || i >= self.pages.len() { return; }
+        if i == self.page { self.go_to(if i > 0 { i - 1 } else { 1 }); }
+        self.pages.remove(i);
+        if self.page > i { self.page -= 1; }
+    }
+    /// A page's own view starts as the one that was left, but for what it is there to show.
+    pub fn follow_page(&mut self, id: u32) {
+        let from: Eye = match &self.follows { Some(e) => e.clone(), None => return };
+        if from.id == id { return; }
+        if id != 1 && id != MATERIALS && id != LIGHTS { return; }
+        let new = self.model.eye_of(id).is_none();
+        let size = self.model.size;
+        if !self.model.focus(id, size) { return; }
+        let e = &mut self.model.eye;
+        e.camera = from.camera; e.by_axis = from.by_axis; e.through = from.through; e.spin = from.spin;
+        if new && id == MATERIALS { e.shade(bee_ops::Shading::Material); }
+        if new && id == LIGHTS { e.shade(if self.view.as_ref().map(|v| v.can_trace()) == Some(true) { bee_ops::Shading::Rendered } else { bee_ops::Shading::Material }); }
+    }
+
+    fn view_items(&mut self, ui: &mut Ui) {
+        for (label, order) in [("Show all", "view.all"), ("Show selected", "view.selected"), ("", ""), ("Front", "view.front"), ("Back", "view.back"), ("Right", "view.right"), ("Left", "view.left"), ("Top", "view.top"), ("Bottom", "view.bottom"), ("", "")].iter() {
+            if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+        }
+        let (flat, spin) = (self.model.eye.camera.flat, self.model.eye.spin);
+        if ui.item_if("Perspective", &self.commands.keys.of("view.flat"), true, !flat) { self.model.order("view.flat"); }
+        let inside = self.model.eye.through.is_some();
+        if ui.item_if("Through the camera", &self.commands.keys.of("view.camera"), true, inside) { self.model.order("view.camera"); }
+        self.item(ui, "Camera to view", "camera.here");
+        if ui.item_if("Turntable", "", true, spin) { self.model.order("view.turntable"); }
+        ui.group("Shading");
+        self.shading_items(ui);
+    }
+    pub fn select_items(&mut self, ui: &mut Ui) {
+        if self.model.editing() { self.mesh_select_items(ui); return; }
+        for (label, order) in [("All", "select.all"), ("None", "select.none"), ("Invert", "select.invert")].iter() { self.item(ui, label, order); }
+    }
+    /// The menus that a view has too. `button`: as they look there.
+    pub fn view_menu(&mut self, ui: &mut Ui, button: bool) -> bool { if button { ui.menu_button("View") } else { ui.menu("View") } }
+    pub fn show_view_items(&mut self, ui: &mut Ui) { self.view_items(ui); ui.end_menu(); }
+
+    pub fn top(&mut self, ui: &mut Ui, w: f32) {
+        let t = ui.theme;
+        ui.bar_on("title", Rect::new(0.0, 0.0, w, TITLE), t.title);
+        ui.space(4.0);
+        let r = ui.slot(20.0);
+        logo(ui, r, t.accent, t.title);
+        let wide = ui.text_width("BeeModel");
+        let r = ui.slot(wide);
+        ui.text(r, "BeeModel", t.name);
+        let label = format!(" -  {}", self.files.label(&self.model));
+        let r = ui.slot((w - 60.0 - wide).max(0.0));
+        ui.text_fit(r, &label, t.text);
+        ui.end_panel();
+        ui.bar_on("top", Rect::new(0.0, TITLE, w, MENUS), t.strip);
+        ui.space(2.0);
+        self.file_menu(ui);
+        self.edit_menu(ui);
+        if self.view_menu(ui, false) {
+            self.view_items(ui);
+            ui.group("Areas");
+            self.item(ui, "Standard layout", "app.layout kind=Standard");
+            self.item(ui, "Four views", "app.layout kind=\"Four views\"");
+            ui.end_menu();
+        }
+        let editing = self.model.editing();
+        if ui.menu("Select") { self.select_items(ui); ui.end_menu(); }
+        if ui.menu("Add") { if editing { self.item(ui, "Leave edit mode", "mesh.edit"); } else { self.add_items(ui); } ui.end_menu(); }
+        if ui.menu("Object") { if editing { self.item(ui, "Leave edit mode", "mesh.edit"); } else { self.object_items(ui); } ui.end_menu(); }
+        if ui.menu("Mesh") {
+            if editing { self.mesh_items(ui); } else { for (label, order) in [("Edit mode", "mesh.edit"), ("", ""), ("Shade smooth", "object.shade smooth=true"), ("Shade flat", "object.shade smooth=false"), ("Make mesh single", "object.unlink"), ("Apply modifiers", "modifier.apply")].iter() { if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); } } }
+            ui.end_menu();
+        }
+        if ui.menu("Render") {
+            for (icon, label, order) in [(Icon::RenderOn, "Render a picture", "render.start"), (Icon::Image, "Show the picture", "render.show"), (Icon::Save, "Save the picture…", "render.save"), (Icon::Stop, "Stop", "render.stop")].iter() { ui.picture(*icon); self.item(ui, label, order); }
+            ui.end_menu();
+        }
+        self.ai_menu(ui);
+        if ui.menu("Help") {
+            ui.picture(Icon::Search); self.item(ui, "Find any command…", "app.search");
+            ui.picture(Icon::Key); self.item(ui, "What each key does", "app.page name=Keys");
+            ui.group("");
+            let v = self.version.clone();
+            ui.group(&v);
+            ui.end_menu();
+        }
+        ui.space(14.0);
+        let mut to = None;
+        for (i, p) in self.pages.iter().enumerate() {
+            if ui.page(&format!("{}##page{}", p.name, i), i == self.page) { to = Some(i); }
+            if ui.second() { self.page_menu = i; ui.open_popup("page"); }
+        }
+        ui.tip("Right click: another name, or gone");
+        if ui.page("+##page", false) { self.new_page("Page", None); }
+        ui.tip("Another page, which begins as this one. Its areas are its own");
+        ui.end_panel();
+        if let Some(i) = to { self.go_to(i); }
+        if ui.popup("page") {
+            let i = self.page_menu.min(self.pages.len() - 1);
+            if ui.item("Rename…##page", "") { self.naming_page = Some((i, self.pages[i].name.clone(), true)); ui.open_dialog("name of page", 300.0); }
+            if ui.item_if("As it came", "", self.pages[i].kind.is_some(), false) { self.go_to(i); self.fitted = Some((0.0, String::new())); }
+            if ui.item_if("Remove page", "", self.pages.len() > 1, false) { self.close_page(i); }
+            ui.end_menu();
+        }
+        if ui.popup("name of page") {
+            let mut done = false;
+            if let Some((_, name, fresh)) = &mut self.naming_page {
+                if *fresh { ui.type_into("Name of page"); *fresh = false; }
+                ui.field("Name of page", name, "", true);
+                done = ui.item("Rename", "Enter");
+                ui.first_item();
+            }
+            ui.end_menu();
+            if done { if let Some((i, n, _)) = self.naming_page.take() { let n: String = n.trim().chars().filter(|c| !c.is_control()).take(40).collect(); if !n.is_empty() { let n = self.free_name(&n, i); if let Some(p) = self.pages.get_mut(i) { p.name = n; } } } }
+        }
+    }
+}
+
+/// The highest number of an area in what `Areas::write` gave.
+fn highest(text: &str) -> u32 { let w: Vec<&str> = text.split(' ').collect(); w.windows(2).filter(|w| w[0] == "area").filter_map(|w| w[1].parse::<u32>().ok()).max().unwrap_or(0) }
+
+/// A round bee: stripes on the accent.
+fn logo(ui: &mut Ui, r: Rect, c: Color, ground: Color) {
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    ui.draw.rect(Rect::new(x - 8.0, y - 8.0, 16.0, 16.0), 8.0, c);
+    for k in [-3.0f32, 2.0].iter() { ui.draw.rect(Rect::new(x - 8.0, y + k, 16.0, 2.0), 0.0, ground); }
+}

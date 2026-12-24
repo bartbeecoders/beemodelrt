@@ -7,24 +7,30 @@ mod blender;
 mod edit;
 mod editors;
 mod exchange;
+mod outliner;
+mod pages;
 mod render;
+mod tools;
 mod view_3d;
 
 use crate::exchange::{Exchange, Traded};
+use crate::outliner::Load;
+use crate::tools::Tool;
 use crate::view_3d::Drag;
 use bee_ops::{Way, in_a_mode, Model, Shading, SMALL};
 use bee_scene::{ObjectId, Shown, Work};
-use bee_shell::{chord, full, quoted, App, Area, Job, Areas, Called, Color, Commands, Event, Files, Rect, Stats, Ui, Window, LATEST};
+use bee_shell::{chord, full, quoted, App, Area, Icon, Job, Areas, Called, Color, Commands, Event, Files, Rect, Stats, Ui, Window, LATEST};
 use bee_view::{Editing, View};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-const TOP: f32 = 28.0;
+use crate::pages::{standard, Page, TOP};
 const STATUS: f32 = 22.0;
 /// An editor's own header.
 const HEAD: f32 = 26.0;
 /// What an area can show; its number is the place here.
-const EDITORS: &[&str] = &["3D View", "Outliner", "Properties", "History", "Keys", "Render", "Assistant"];
+const EDITORS: &[&str] = &["3D View", "Outliner", "Properties", "History", "Keys", "Render", "Assistant", "Tools"];
+const PICTURES: &[Icon] = &[Icon::Cube, Icon::Branch, Icon::Object, Icon::Undo, Icon::Key, Icon::Image, Icon::Sparkle, Icon::Select];
 pub const ASSISTANT: u32 = 6;
 
 /// What an Outliner shows only, and what that is: found once for each change of the scene or of the text.
@@ -68,6 +74,31 @@ struct BeeModel {
     renaming_in: u32,
     /// The same for a group, by the name it has.
     renaming_group: Option<(String, String, bool)>,
+    /// The same for a folder; the one that was clicked last; and those that are folded, in the scene that was opened as this one.
+    renaming_folder: Option<(u32, String, bool)>,
+    folder: Option<u32>,
+    shut: HashSet<u32>,
+    sorted: u64,
+    /// What is dragged through an Outliner, and the folder that it is over.
+    load: Option<Load>,
+    onto: Option<u32>,
+    /// What a drag in a view does.
+    tool: Tool,
+    /// The pages, which one is shown, the one whose menu is open, and one that gets another name.
+    pages: Vec<Page>,
+    page: usize,
+    page_menu: usize,
+    naming_page: Option<(usize, String, bool)>,
+    /// The view of the page that was left.
+    follows: Option<bee_ops::Eye>,
+    /// Which tab each Properties shows, and what views draw over the scene.
+    tabs: HashMap<u32, crate::editors::Tab>,
+    grid: bool,
+    /// A button of a view was dragged: letting it go is no click.
+    slid: bool,
+    overlays: bool,
+    /// How many edges the active mesh has: its stamp, and that.
+    edges: (u64, usize),
     /// The groups whose parts the Outliners show.
     opened: HashSet<String>,
     /// What the Outliners show, and the one whose field is to be typed in.
@@ -90,11 +121,10 @@ struct BeeModel {
 }
 
 /// In a view that isn't this wide, the header has short names.
-const TIGHT: f32 = 600.0;
 /// Modifiers of so many objects are worked out at once.
 const THREADS: usize = 8;
-/// The step of the plan, and which delivery of it: 0.12.0 is the first delivery of step 12. It goes up with each one.
-pub const VERSION: &str = "0.12.0";
+/// The step of the plan, and which delivery of it: 0.13.0 is the first delivery of step 13. It goes up with each one.
+pub const VERSION: &str = "0.13.0";
 /// With the commit it was built from, if run.sh started it; a + says that there were changes since that commit.
 fn version() -> String {
     match std::env::var("BEEMODEL_COMMIT") { Ok(c) if !c.is_empty() && c.len() <= 41 && c.chars().all(|c| c.is_ascii_hexdigit() || c == '+') => format!("{} ({})", VERSION, c), _ => VERSION.to_string() }
@@ -103,16 +133,9 @@ fn version() -> String {
 const FOLDER: &str = "beemodelrt";
 const CALLED: Called = Called { app: "BeeModel", what: "scene", end: ".bee", folder: FOLDER, copies: "BEEMODEL_COPIES", before: "The old BeeModel" };
 
-/// The two that come with the program. The column on the right keeps a width that its values fit in.
-fn standard(four: bool, wide: f32) -> String {
-    let at = (1.0 - 300.0 / wide.max(1.0)).max(0.5).min(0.9);
-    let views = if four { "below 0.5 beside 0.5 area 4 3D_View area 1 3D_View beside 0.5 area 5 3D_View area 6 3D_View" } else { "area 1 3D_View" };
-    format!("beside {} {} below 0.3 area 2 Outliner area 3 Properties", at, views)
-}
-
 impl BeeModel {
     fn new() -> BeeModel {
-        BeeModel { render: render::Render::new(), renaming_material: None, jobs: Vec::new(), folded: Vec::new(), modifier: None, adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new(), assistant: assistant::Assistant::new() }
+        BeeModel { renaming_folder: None, folder: None, shut: HashSet::new(), sorted: u64::MAX, load: None, onto: None, tool: Tool::Select, pages: pages::all(), page: 0, page_menu: 0, naming_page: None, follows: None, tabs: HashMap::new(), grid: true, slid: false, overlays: true, edges: (u64::MAX, 0), render: render::Render::new(), renaming_material: None, jobs: Vec::new(), folded: Vec::new(), modifier: None, adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new(), assistant: assistant::Assistant::new() }
     }
     /// Brings what modifiers do up to date: what is small at once, the rest on threads. Until that is there the last
     /// result shows. `true` if something new can be seen.
@@ -145,14 +168,10 @@ impl BeeModel {
     /// A line of a menu that gives a command.
     fn item(&mut self, ui: &mut Ui, label: &str, order: &str) { if self.commands.item(ui, label, order) { self.order(ui, order); } }
 
-    fn top(&mut self, ui: &mut Ui, w: f32) {
-        ui.bar("top", Rect::new(0.0, 0.0, w, TOP));
-        ui.space(6.0);
-        ui.label("BeeModel");
-        ui.space(8.0);
+    fn file_menu(&mut self, ui: &mut Ui) {
         if ui.menu("File") {
-            self.item(ui, "New", "file.new");
-            self.item(ui, "Open…", "file.open");
+            ui.picture(Icon::File); self.item(ui, "New", "file.new");
+            ui.picture(Icon::Open); self.item(ui, "Open…", "file.open");
             let recent = self.files.recent.clone();
             if !recent.is_empty() { ui.group("Opened lately"); }
             for (i, r) in recent.iter().enumerate() {
@@ -161,106 +180,84 @@ impl BeeModel {
                 ui.tip(r);
             }
             ui.group("");
-            self.item(ui, "Save", "file.save");
-            self.item(ui, "Save as…", "file.save_as");
+            ui.picture(Icon::Save); self.item(ui, "Save", "file.save");
+            ui.picture(Icon::Save); self.item(ui, "Save as…", "file.save_as");
             ui.group("");
-            self.item(ui, "Import…", "file.import");
-            if self.exchange.has_missing() { self.item(ui, "What wasn't imported", "file.missing"); }
-            self.item(ui, "Export…", "file.export");
+            ui.picture(Icon::Import); self.item(ui, "Import…", "file.import");
+            if self.exchange.has_missing() { ui.picture(Icon::Info); self.item(ui, "What wasn't imported", "file.missing"); }
+            ui.picture(Icon::Export); self.item(ui, "Export…", "file.export");
             ui.group("");
-            self.item(ui, "Quit", "app.quit");
+            ui.picture(Icon::Close); self.item(ui, "Quit", "app.quit");
             ui.end_menu();
         }
+    }
+    fn edit_menu(&mut self, ui: &mut Ui) {
         if ui.menu("Edit") {
             let h = self.model.history();
             let (done, undone) = (match h.done().last() { Some(c) => Some(c.name.clone()), None => None }, match h.undone().last() { Some(c) => Some(c.name.clone()), None => None });
             let name = |what: &str, n: &Option<String>| match n { Some(n) => format!("{} {}", what, n), None => what.to_string() };
+            ui.picture(Icon::Undo);
             if ui.item_if(&name("Undo", &done), &self.commands.keys.of("edit.undo"), done.is_some(), false) { self.model.order("edit.undo"); }
+            ui.picture(Icon::Redo);
             if ui.item_if(&name("Redo", &undone), &self.commands.keys.of("edit.redo"), undone.is_some(), false) { self.model.order("edit.redo"); }
             ui.group("");
-            self.item(ui, "Search…", "app.search");
-            self.item(ui, "Rename…", "app.rename");
-            self.item(ui, "Preferences…", "app.preferences");
+            ui.picture(Icon::Search); self.item(ui, "Search…", "app.search");
+            ui.picture(Icon::Edit); self.item(ui, "Rename…", "app.rename");
+            ui.picture(Icon::Gear); self.item(ui, "Preferences…", "app.preferences");
             ui.end_menu();
         }
-        if ui.menu("Render") {
-            for (label, order) in [("Render a picture", "render.start"), ("Show the picture", "render.show"), ("Save the picture…", "render.save"), ("Stop", "render.stop")].iter() { self.item(ui, label, order); }
-            ui.end_menu();
-        }
-        if ui.menu("Window") {
-            self.item(ui, "Standard layout", "app.layout kind=Standard");
-            self.item(ui, "Four views", "app.layout kind=\"Four views\"");
-            ui.end_menu();
-        }
-        self.ai_menu(ui);
-        ui.space(12.0);
-        let (label, t) = (self.files.label(&self.model), ui.theme);
-        let wide = ui.text_width(&label) + 4.0;
-        let r = ui.slot(wide);
-        ui.text_fit(r, &label, t.dim);
-        ui.end_panel();
     }
     fn head(&mut self, ui: &mut Ui, a: &Area) {
-        ui.bar(&format!("head{}", a.id), Rect::new(a.rect.x, a.rect.y, a.rect.w, HEAD.min(a.rect.h)));
-        ui.space(8.0);
-        let fill = self.commands.keys.of("app.fill");
-        self.areas.menu(ui, a, EDITORS, &fill);
+let fill = self.commands.keys.of("app.fill");
+        let lit = self.at.unwrap_or(self.model.eye.id) == a.id;
+        let room = self.areas.head(ui, a, HEAD, lit, if a.kind == 0 { if self.model.editing() { 800.0 } else { 690.0 } } else { 210.0 }, &fill);
+        let c = ui.theme.header;
+        ui.bar_on(&format!("head{}", a.id), room, c);
+        self.areas.menu(ui, a, EDITORS, PICTURES, &fill);
         // A menu of a view works on that view.
         let me = if a.kind == 0 { BeeModel::inner(a) } else { self.area };
         if a.kind == 0 {
-            let id = a.id;
-            self.mode_items(ui, a.rect.w < TIGHT);
-            if ui.menu("View") {
-                self.focus(id, me);
-                for (label, order) in [("Show all", "view.all"), ("Show selected", "view.selected"), ("", ""), ("Front", "view.front"), ("Back", "view.back"), ("Right", "view.right"), ("Left", "view.left"), ("Top", "view.top"), ("Bottom", "view.bottom"), ("", "")].iter() {
-                    if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
-                }
-                let (flat, spin) = (self.model.eye.camera.flat, self.model.eye.spin);
-                if ui.item_if("Perspective", &self.commands.keys.of("view.flat"), true, !flat) { self.model.order("view.flat"); }
-                let inside = self.model.eye.through.is_some();
-                if ui.item_if("Through the camera", &self.commands.keys.of("view.camera"), true, inside) { self.model.order("view.camera"); }
-                self.item(ui, "Camera to view", "camera.here");
-                if ui.item_if("Turntable", "", true, spin) { self.model.order("view.turntable"); }
-                ui.group("Shading");
-                self.shading_items(ui);
-                ui.end_menu();
-            }
-        }
-        let editing = a.kind == 0 && self.model.editing();
-        if editing {
-            if ui.menu("Select") { self.focus(a.id, me); self.mesh_select_items(ui); ui.end_menu(); }
-            if ui.menu("Mesh") { self.focus(a.id, me); self.mesh_items(ui); ui.end_menu(); }
-            self.wide_item(ui, a.rect.w < TIGHT);
-        } else if a.kind == 0 || a.kind == 1 {
-            if ui.menu("Select") {
-                for (label, order) in [("All", "select.all"), ("None", "select.none"), ("Invert", "select.invert")].iter() { if self.commands.item(ui, label, order) { self.order_in(ui, a.id, order); } }
-                ui.end_menu();
-            }
-        }
-        if a.kind == 1 {
-            if self.filter_in == Some(a.id) { self.filter_in = None; ui.type_into("Find"); }
-            let f = self.filters.entry(a.id).or_insert_with(|| Filter { text: String::new(), of: (u64::MAX, String::new()), ids: Vec::new() });
-            let r = ui.slot(if f.text.is_empty() { 150.0 } else { 124.0 });
-            ui.field_in(r, "Find", &mut f.text, "Find", true);
-            ui.tip("Shows only the objects with this in their names");
-            if !f.text.is_empty() { let r = ui.slot(22.0); if ui.button_in(r, "×") { f.text.clear(); } ui.tip("Shows every object again"); }
+            self.mode_items(ui);
+            let editing = self.model.editing();
+            if self.view_menu(ui, true) { self.focus(a.id, me); self.show_view_items(ui); }
+            if ui.menu_button("Select") { self.focus(a.id, me); self.select_items(ui); ui.end_menu(); }
+            if editing { if ui.menu_button("Mesh") { self.focus(a.id, me); self.mesh_items(ui); ui.end_menu(); } }
+            else if ui.menu_button("Object") { self.focus(a.id, me); self.object_items(ui); ui.end_menu(); }
+            ui.space(8.0);
+            self.view_switches(ui, a, me);
         }
         if a.kind == 5 { self.render_head(ui); }
         if a.kind == ASSISTANT { self.assistant_head(ui, a); }
-        if a.kind == 0 && !editing {
-            if ui.menu("Add") { self.focus(a.id, me); self.add_items(ui); ui.end_menu(); }
-            if ui.menu("Object") { self.focus(a.id, me); self.object_items(ui); ui.end_menu(); }
-        }
-        if a.kind == 0 && a.rect.w > if editing { TIGHT + 140.0 } else { 590.0 } {
-            let now = match self.model.eye_of(a.id) { Some(e) => e.shading, None => Shading::Solid };
-            if ui.chooser("Shading", now.name()) { self.focus(a.id, me); self.shading_items(ui); ui.end_menu(); }
-            ui.tip(&format!("What this view draws: {}", self.commands.keys.of("app.shading_menu")));
-        }
         ui.end_panel();
     }
-    fn add_items(&mut self, ui: &mut Ui) { for (label, order) in [("Cube", "object.add kind=Cube"), ("Sphere", "object.add kind=Sphere"), ("Cylinder", "object.add kind=Cylinder"), ("Cone", "object.add kind=Cone"), ("Plane", "object.add kind=Plane"), ("Torus", "object.add kind=Torus")].iter() { self.item(ui, label, order); } }
+    /// Whether the view is one of those that show it.
+    fn view_switches(&mut self, ui: &mut Ui, a: &Area, me: Rect) {
+        let now = match self.model.eye_of(a.id) { Some(e) => e.shading, None => Shading::Solid };
+        for (s, icon, about) in [("Wireframe", Icon::Wire, "Edges alone"), ("Solid", Icon::Solid, "Shapes in one light"), ("Material", Icon::Material, "What things are made of"), ("Rendered", Icon::Rendered, "The light of the scene itself")].iter() {
+            if ui.switch(s, *icon, now.name() == *s) { self.focus(a.id, me); self.model.order(&format!("view.shading kind={}", s)); }
+            ui.tip(&format!("{}: {}. {}", s, about, self.commands.keys.of("app.shading_menu")));
+        }
+        ui.space(8.0);
+        if ui.switch("Grid", Icon::Grid, self.grid) { self.grid = !self.grid; }
+        ui.tip("The grid on the ground, in every view");
+        if ui.switch("Snap", Icon::Snap, self.model.snap) { self.model.snap = !self.model.snap; }
+        ui.tip("Moves, turns and scales go by whole steps; Ctrl leaves them free while it is held");
+        if self.model.editing() {
+            if ui.switch("Proportional", Icon::Pivot, self.model.wide) { self.model.order("mesh.proportional"); }
+            ui.tip(&format!("Proportional editing: what is near goes along with what you move, turn or scale. The wheel changes how far: {}", self.commands.keys.of("mesh.proportional")));
+            if ui.switch("See through", Icon::Duplicate, self.model.through) { self.model.order("mesh.through"); }
+            ui.tip(&format!("Shows and selects what is hidden behind other parts too: {}", self.commands.keys.of("mesh.through")));
+        }
+        if ui.switch("Overlays", Icon::Overlays, self.overlays) { self.overlays = !self.overlays; }
+        ui.tip("Names, lights, cameras and the axes over the scene, in every view");
+    }
+    fn add_items(&mut self, ui: &mut Ui) {
+        for (label, icon, order) in tools::ADDS.iter() { ui.picture(*icon); self.item(ui, label, order); }
+        ui.group("");
+        for (label, icon, order) in tools::LAMPS.iter() { ui.picture(*icon); self.item(ui, label, order); }
+    }
     fn object_items(&mut self, ui: &mut Ui) {
-        for (label, order) in [("Move", "transform.move"), ("Rotate", "transform.rotate"), ("Scale", "transform.scale"), ("", ""), ("Duplicate", "object.duplicate_move"), ("Duplicate linked", "object.duplicate_linked_move"), ("Make mesh single", "object.unlink"), ("Group", "object.group"), ("Ungroup", "object.ungroup"), ("", ""),
+        for (label, order) in [("Move", "transform.move"), ("Rotate", "transform.rotate"), ("Scale", "transform.scale"), ("", ""), ("Duplicate", "object.duplicate_move"), ("Duplicate linked", "object.duplicate_linked_move"), ("Make mesh single", "object.unlink"), ("Group", "object.group"), ("Ungroup", "object.ungroup"), ("Move to folder…", "app.folder_menu"), ("", ""),
             ("Shade smooth", "object.shade smooth=true"), ("Shade flat", "object.shade smooth=false"), ("", ""), ("Cut the others out", "object.boolean how=Difference"), ("Join with the others", "object.boolean how=Union"), ("Leave what they share", "object.boolean how=Intersect"), ("", ""), ("Add modifier…", "app.modifier_menu"), ("Apply modifiers", "modifier.apply"), ("Copy modifiers to selected", "modifier.copy"), ("", ""), ("Hide", "object.hide"), ("Show hidden", "object.show_all"), ("", ""), ("Delete", "object.delete")].iter() {
             if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
         }
@@ -288,7 +285,7 @@ impl BeeModel {
                 Way::Ring if self.model.said.1 && !self.model.said.0.is_empty() => "Move to another edge    Right click or Esc: cancel",
                 Way::Ring => "Click: cut across this edge    Wheel: more cuts    Right click or Esc: cancel",
                 Way::Slide => "Click or Enter: keep    Right click: in the middle    Esc: cancel    Wheel: more cuts    0-9: exact    Ctrl: snap    Shift: slow",
-                Way::Knife => "Click: draw the line on    Enter: cut    Right click: another line    Ctrl Z: one click back    Esc: cancel    Ctrl: the middle of an edge    Middle drag, wheel: look",
+                Way::Knife => "Click: draw the line on    Enter: cut    Right click: another line    Ctrl+Z: one click back    Esc: cancel    Ctrl: the middle of an edge    Middle drag, wheel: look",
                 Way::Bevel => "Click or Enter: keep    Right click or Esc: cancel    Wheel: rounder    0-9: exact    Ctrl: snap    Shift: slow",
                 Way::Inset => "Click or Enter: keep    Right click or Esc: cancel    Tab: depth    0-9: exact    Ctrl: snap    Shift: slow",
                 _ if x.reach.is_some() => "Click or Enter: keep    Right click or Esc: cancel    Wheel: reach    X Y Z: lock    0-9: exact    Ctrl: snap    Shift: slow",
@@ -310,8 +307,9 @@ impl BeeModel {
             let mesh = format!("{} {} {}: vertices, edges, faces    Alt click: a loop    {}: extrude    {}: inset    {}: bevel    {}: loop cut    {}: knife    {} {} {}: move, rotate, scale    {}: delete    {}: see through    {}: shading    {}: leave edit mode", k("mesh.level kind=Vertices"), k("mesh.level kind=Edges"), k("mesh.level kind=Faces"), k("mesh.extrude_move"), k("mesh.inset_move"), k("mesh.bevel_move"), k("mesh.loop_cut_move"), k("mesh.knife"), k("transform.move"), k("transform.rotate"), k("transform.scale"), k("app.delete_menu"), k("mesh.through"), k("app.shading_menu"), k("mesh.edit"));
             let find = self.commands.keys.of("app.search");
             let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: shading    {}: fill the window    Drag a corner: split or join", find, self.commands.keys.of("app.add"), self.commands.keys.of("app.shading_menu"), self.commands.keys.of("app.fill"));
-            let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: write it    Ctrl F: search    Alt Up: folder above    Ctrl D: favourite    Ctrl N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt Up: folder above    Alt Left: back    Ctrl D: favourite    Right click: more    Esc: leave" } } else if self.render.open { "Wheel: zoom    Drag: move    Home: fit    F12: render again    Esc: back to the editors" } else { match self.place() {
-                "Outliner" => "Click: select    Shift: up to here    Ctrl: one more    Double click: rename    Right click: menu    Eye: show or hide",
+            let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: write it    Ctrl+F: search    Alt+Up: folder above    Ctrl+D: favourite    Ctrl+N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt+Up: folder above    Alt+Left: back    Ctrl+D: favourite    Right click: more    Esc: leave" } } else if self.render.open { "Wheel: zoom    Drag: move    Home: fit    F12: render again    Esc: back to the editors" } else { match self.place() {
+                "Outliner" => "Click: select    Shift: up to here    Ctrl: one more    Double click: rename    Right click: menu    Drag: into a folder",
+                "Tools" => "Click a tool: a drag in the view does that    Click a shape: it is added",
                 "Properties" => "Drag a value sideways, with Shift for small steps    Click it to type, sums too: 2*1.5, 10cm    Tab: the next one",
                 "Keys" => "Click a key to change it    Right click: more",
                 "History" => "Click a change to go back or forward to it",
@@ -331,7 +329,7 @@ impl App for BeeModel {
         let c = ui.draw.clip();
         self.scale = ui.draw.scale;
         self.model.point = 1.0;
-        if let Some((w, _)) = &self.fitted { if *w != c.w { let text = standard(false, c.w); let full = if *w > 0.0 { self.areas.filled() } else { None }; self.arrange(&text); if let Some(id) = full { self.areas.toggle_full(id); } self.fitted = Some((c.w, self.areas.write(EDITORS))); } }
+        if let Some((w, _)) = &self.fitted { if *w != c.w { let text = standard(self.pages.get(self.page).and_then(|p| p.kind).unwrap_or(0), c.w); let full = if *w > 0.0 { self.areas.filled() } else { None }; self.arrange(&text); if let Some(id) = full { self.areas.toggle_full(id); } self.fitted = Some((c.w, self.areas.write(EDITORS))); } }
         if self.files.browser.is_open() {
             // It takes the place of everything but the line at the bottom.
             self.shown.clear();
@@ -362,18 +360,21 @@ impl App for BeeModel {
         if !ui.holds() { self.fov = self.model.eye.camera.fov; }
         self.shown = self.areas.show(ui, body);
         self.model.settle();
+        if self.follows.is_some() { let views: Vec<u32> = self.shown.iter().filter(|a| a.kind == 0).map(|a| a.id).collect(); for id in views.iter() { self.follow_page(*id); } self.follows = None; }
         // The view that commands work on is one that is there.
         if self.model.transform.is_none() && !self.shown.iter().any(|a| a.kind == 0 && a.id == self.model.eye.id) {
             if let Some(a) = self.shown.iter().find(|a| a.kind == 0) { let a = *a; self.focus(a.id, BeeModel::inner(&a)); }
         }
         let all = self.shown.clone();
         for a in all.iter() {
-            match a.kind { 0 => self.view_3d(ui, a), 1 => self.outliner(ui, a), 2 => self.properties(ui, a, stats), 3 => self.history(ui, a), 5 => self.render_area(ui, a), ASSISTANT => self.assistant_area(ui, a), _ => self.key_editor(ui, a) }
+            match a.kind { 0 => self.view_3d(ui, a), 1 => self.outliner(ui, a), 2 => self.properties(ui, a, stats), 3 => self.history(ui, a), 5 => self.render_area(ui, a), ASSISTANT => self.assistant_area(ui, a), 7 => self.tools(ui, a), _ => self.key_editor(ui, a) }
             self.head(ui, a);
         }
-        let areas = &self.areas;
-        self.model.keep_eyes(|id| areas.has(id));
-        self.filters.retain(|id, _| areas.has(*id));
+        if !ui.holds() { self.load = None; self.slid = false; }
+        let (areas, pages) = (&self.areas, &self.pages);
+        self.model.keep_eyes(|id| areas.has(id) || pages.iter().any(|p| p.areas.has(id)));
+        self.filters.retain(|id, _| areas.has(*id) || pages.iter().any(|p| p.areas.has(*id)));
+        self.folder_menus(ui);
         self.top(ui, c.w);
         if ui.popup("object") { self.object_items(ui); ui.end_menu(); }
         if ui.popup("mesh") { self.mesh_items(ui); ui.end_menu(); }
@@ -460,6 +461,7 @@ impl App for BeeModel {
         let edited = if after { None } else { self.model.edited() };
         let (through, scale) = (self.model.through, self.scale);
         if let Some(v) = &mut self.view {
+            v.grid(self.grid);
             v.show(match self.model.proposal() { Some(p) if after => &p.scene, _ => self.model.scene() }, &views, scale);
             v.edit(match &edited { Some(e) => match self.model.scene().shared(e.mesh) { Some(m) => Some(Editing { mesh: m, topo: &e.topo, chosen: &e.chosen, to: e.to, through, scale }), None => None }, None => None });
         }
@@ -494,15 +496,22 @@ impl App for BeeModel {
         self.files.close(ui, &mut self.model)
     }
     fn ending(&mut self, ui: &mut Ui) { self.model.finish(false); self.model.end_tweak(); self.keep_name(ui); self.files.ending(&self.model); }
-    /// The areas, and which way each view looks.
+    /// The pages with their areas, and which way each view looks.
     fn layout(&self) -> String {
-        if self.fitted.is_some() { return String::new(); }
-        let mut out = format!("BeeModel layout 1\n{}\n", self.areas.write(EDITORS));
-        let mut all = self.areas.layout(Rect::new(0.0, 0.0, 1.0, 1.0));
-        all.sort_by_key(|a| a.id);
-        for a in all.iter().filter(|a| a.kind == 0) {
+        let own = |i: usize| if i == self.page { (&self.areas, self.fitted.is_some()) } else { match self.pages.get(i) { Some(p) => (&p.areas, p.fitted.is_some()), None => (&self.areas, false) } };
+        let usual = self.pages.len() == pages::PAGES.len() && self.pages.iter().enumerate().all(|(i, p)| p.kind == Some(i) && p.name.as_str() == pages::PAGES[i] && own(i).1);
+        if usual && self.page == 0 { return String::new(); }
+        let mut out = format!("BeeModel layout 2\nshown {}\n", self.page);
+        let mut views: Vec<u32> = Vec::new();
+        for (i, p) in self.pages.iter().enumerate() {
+            let (areas, fits) = own(i);
+            out.push_str(&format!("page {} {}\n{}\n", match p.kind { Some(k) => k.to_string(), None => "-".to_string() }, p.name, if fits { "as it came".to_string() } else { areas.write(EDITORS) }));
+            for a in areas.layout(Rect::new(0.0, 0.0, 1.0, 1.0)).iter() { if a.kind == 0 && !views.contains(&a.id) { views.push(a.id); } }
+        }
+        views.sort();
+        for id in views.iter() {
             // While it turns by itself it would be another at every frame.
-            if let Some(e) = self.model.eye_of(a.id) { if !e.spin { out.push_str(&format!("view {} {} {} {} {} {}\n", a.id, e.camera.yaw, e.camera.pitch, e.camera.flat, e.by_axis, e.shading.name())); } }
+            if let Some(e) = self.model.eye_of(*id) { if !e.spin { out.push_str(&format!("view {} {} {} {} {} {}\n", id, e.camera.yaw, e.camera.pitch, e.camera.flat, e.by_axis, e.shading.name())); } }
         }
         out
     }
@@ -511,16 +520,44 @@ impl App for BeeModel {
     fn latest(&self) -> &'static str { LATEST }
     fn prefer(&mut self, line: &str) -> bool { match line { "render GPU" => { self.render.device = Some(true); return true; } "render CPU" => { self.render.device = Some(false); return true; } _ => {} } self.assistant.read(line) || self.files.read(line) || self.exchange.read(line) || self.commands.keys.read(line) }
     fn restore(&mut self, text: &str) {
-        let mut lines = text.lines();
-        if lines.next() != Some("BeeModel layout 1") { return; }
-        let areas = match lines.next() { Some(l) => match Areas::read(l, EDITORS) { Some(a) => a, None => return }, None => return };
-        self.areas = areas;
-        self.fitted = None;
-        for l in lines {
+        let all: Vec<&str> = text.lines().collect();
+        let mut views = 0;
+        match all.first() {
+            // From before there were pages: that one is another page now.
+            Some(&"BeeModel layout 1") => {
+                let areas = match all.get(1).and_then(|l| Areas::read(l, EDITORS)) { Some(a) => a, None => return };
+                if areas.count() > 1 { self.pages.push(Page { name: "Mine".to_string(), kind: None, areas, fitted: None }); }
+                views = 2;
+            }
+            Some(&"BeeModel layout 2") => {
+                let mut pages: Vec<Page> = Vec::new();
+                let mut i = 2;
+                while let Some(l) = all.get(i) {
+                    let rest = match l.strip_prefix("page ") { Some(r) => r, None => break };
+                    let (kind, name) = match rest.find(' ') { Some(k) => (rest[..k].parse::<usize>().ok().filter(|k| *k < pages::PAGES.len()), rest[k + 1..].trim()), None => break };
+                    let areas = all.get(i + 1).map(|l| *l).unwrap_or("");
+                    i += 2;
+                    if name.is_empty() || pages.len() >= 100 { continue; }
+                    let fits = areas == "as it came" && kind.is_some();
+                    let areas = if fits { Areas::new(0) } else { match Areas::read(areas, EDITORS) { Some(a) => a, None => continue } };
+                    pages.push(Page { name: name.chars().take(40).collect(), kind, areas, fitted: if fits { Some((0.0, String::new())) } else { None } });
+                }
+                if pages.is_empty() { return; }
+                self.page = all.get(1).and_then(|l| l.strip_prefix("shown ")).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(pages.len() - 1);
+                self.pages = pages;
+                let p = &mut self.pages[self.page];
+                self.areas = std::mem::replace(&mut p.areas, Areas::new(0));
+                self.fitted = p.fitted.take();
+                views = i;
+            }
+            _ => return,
+        }
+        let shown = self.model.eye.id;
+        for l in all.iter().skip(views) {
             let w: Vec<&str> = l.split(' ').collect();
             if (w.len() != 6 && w.len() != 7) || w[0] != "view" { continue; }
             let (id, yaw, pitch) = match (w[1].parse::<u32>(), w[2].parse::<f32>(), w[3].parse::<f32>()) { (Ok(i), Ok(y), Ok(p)) => (i, y, p), _ => continue };
-            if !self.areas.has(id) || !(yaw.abs() <= 360.0 && pitch.abs() <= 90.0) { continue; }
+            if !(yaw.abs() <= 360.0 && pitch.abs() <= 90.0) { continue; }
             self.model.focus(id, (800.0, 600.0));
             let e = &mut self.model.eye;
             e.camera.yaw = yaw;
