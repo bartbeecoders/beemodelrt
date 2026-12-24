@@ -11,8 +11,9 @@
 //!           (1 selected, 2 smooth, 4 hidden, 8 not seen by the camera, 16 without a shadow, 32 locked, 64 not in pictures), the name's length u32, in 68 metallic and roughness f32 each (or they are 0 and 0.5), and the name in UTF-8
 //!     MODS  only if there are any: how many, and for each: its object, its number, marks u32 (1 on), the object it needs + 1 or 0,
 //!           how many values, and those f32 each. An object's own are in the order in which they work
-//!     LAMP  only if there are lights or cameras: how many, and for each: its object, its kind u32 (0 point, 1 sun, 2 spot, 3 area, 16 camera),
+//!     LAMP  only if there are lights or cameras: how many, and for each: its object, its kind u32 (0 point, 1 sun, 2 spot, 3 area, 16 camera, 17 empty),
 //!           how many values, and those f32 each. Its shape has no points
+//!     HANG  only if something hangs on another: how many, and for each: its object, its parent, and what is between them, three rows of four f32
 //!     PAIN  only if there are such: how many, and for each: its object, its material's name's length u32 and the name in UTF-8 (rounded up to 4),
 //!           how many values, and those f32 each: what it glows in (3), how strongly, glass, ior, coat, that one's roughness, alpha; and if a picture is on it: which, from 1, how it lies (0 box, 1 flat, 2 ball), its width, its turn
 //!     SLOT  only if something is made of several materials: how many slots there are but for the first ones, and for each: its object, its material's name as in PAIN,
@@ -34,6 +35,7 @@ const GRUP: u32 = 0x5055_5247;
 const FOLD: u32 = 0x444c_4f46;
 const MODS: u32 = 0x5344_4f4d;
 const LAMP: u32 = 0x504d_414c;
+const HANG: u32 = 0x474e_4148;
 const PAIN: u32 = 0x4e49_4150;
 const SCEN: u32 = 0x4e45_4353;
 /// Behind the shape that it is of.
@@ -129,6 +131,12 @@ impl Writer {
         let mut b: Vec<u8> = Vec::new();
         let mut n = 0u32;
         for (i, t) in all.iter().enumerate() {
+            if let Some((to, fix)) = &t.parent { n = n.saturating_add(1); put(&mut b, i as u32); put(&mut b, *to); for v in fix.iter() { put(&mut b, v.to_bits()); } }
+        }
+        self.some(HANG, n, &b);
+        let mut b: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for (i, t) in all.iter().enumerate() {
             if let Some((name, values)) = &t.paint { n = n.saturating_add(1); stuff(&mut b, i as u32, name, values); }
         }
         self.some(PAIN, n, &b);
@@ -214,6 +222,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut foldered: Option<&[u8]> = None;
     let mut modified: Option<&[u8]> = None;
     let (mut lamps, mut setup): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+    let mut hangs: Option<&[u8]> = None;
     let mut paints: Option<&[u8]> = None;
     let mut slots: Option<&[u8]> = None;
     loop {
@@ -243,6 +252,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             FOLD => foldered = Some(c),
             MODS => modified = Some(c),
             LAMP => lamps = Some(c),
+            HANG => hangs = Some(c),
             PAIN => paints = Some(c),
             SLOT => slots = Some(c),
             MATS => {
@@ -297,7 +307,7 @@ pub fn read(d: &[u8]) -> Option<File> {
         let t = Thing {
             name: name(part(c, from, long)?), shape: word(c, at)?,
             at: sound(three(c, at.checked_add(4)?)?, 0.0), turn: sound(three(c, at.checked_add(16)?)?, 0.0), scale: sound(three(c, at.checked_add(28)?)?, 1.0),
-            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, paint: None, more: Vec::new(),
+            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(),
         };
         at = from.checked_add(long)?;
         if t.shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }
@@ -326,6 +336,20 @@ pub fn read(d: &[u8]) -> Option<File> {
             at = next;
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "lights and cameras that aren't there"); continue; } };
             if let Some(t) = f.things.get_mut(place as usize) { t.lamp = Some((kind, v)); }
+        }
+    }
+    if let Some(m) = hangs {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let (thing, to) = (word(m, at)?, word(m, at.checked_add(4)?)?);
+            at = at.checked_add(8)?;
+            let mut fix = [0.0f32; 12];
+            for v in fix.iter_mut() { *v = real(m, at)?; at = at.checked_add(4)?; }
+            let here = |n: u32| match places.get(n as usize) { Some(p) if *p > 0 => Some(*p - 1), _ => None };
+            match (here(thing), here(to)) {
+                (Some(i), Some(p)) => { if let Some(t) = f.things.get_mut(i as usize) { t.parent = Some((p, fix)); } }
+                _ => lose(&mut f.lost, "parents that aren't there"),
+            }
         }
     }
     for (m, first) in [(paints, true), (slots, false)].iter() {

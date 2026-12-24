@@ -78,7 +78,7 @@ impl Snapshot {
     }
     /// Where its points are in the file, and whether its faces run the other way there.
     fn placed(&self, id: ObjectId, o: &Object, how: &How) -> (Vec<Vec3>, bool) {
-        let m = o.matrix();
+        let m = self.scene.place(o);
         let points = self.scene.shown(id).points().iter().map(|p| { let v = m.point(*p).times(how.scale); if how.y_up { to_y(v) } else { v } }).collect();
         (points, mirrors(&m))
     }
@@ -144,7 +144,7 @@ impl Snapshot {
                 out.push_str(&format!("usemtl Color {}\n", m));
                 // As its picture lies; or its own map, for a picture that it may get later.
                 let laid: Vec<[f32; 2]>;
-                let map = match &cover { Some((c, _)) => { laid = lying(mesh, o, c); Some(laid.as_slice()) } None => mesh.map() };
+                let map = match &cover { Some((c, _)) => { laid = lying(mesh, self.scene.place(o).lengths(), c); Some(laid.as_slice()) } None => mesh.map() };
                 let mine = |f: usize| match part { Some(p) => mesh.part(f) == p, None => true };
                 if let Some(u) = map { for f in 0..mesh.count() { if mine(f) { for u in u[mesh.faces().starts[f] as usize..mesh.faces().starts[f + 1] as usize].iter() { out.push_str(&format!("vt {} {}\n", u[0] + 0.0, u[1] + 0.0)); } } } }
                 for f in 0..mesh.count() {
@@ -174,6 +174,18 @@ impl Snapshot {
         let mut made: HashMap<Vec<(usize, usize)>, usize> = HashMap::new();
         for id in ids.iter() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
+            let m = self.scene.place(o);
+            let long = m.lengths();
+            let (at, turn, scale, slant) = if o.parent().is_some() { crate::world::parts(&m.m.map(|v| v as f64), 1.0) } else { (o.at, o.turn, o.scale, None) };
+            // A node can't hold a slant: such a one has points of its own.
+            let slanted = slant.map(|k| {
+                let mut m = self.scene.shown(*id).clone();
+                for p in m.points_mut().iter_mut() { let (x, y, z) = (p.x as f64, p.y as f64, p.z as f64); *p = Vec3::new((k[0] * x + k[4] * y + k[8] * z) as f32, (k[1] * x + k[5] * y + k[9] * z) as f32, (k[2] * x + k[6] * y + k[10] * z) as f32); }
+                m
+            });
+            let long = if slanted.is_some() { Vec3::new(scale.x.abs(), scale.y.abs(), scale.z.abs()) } else { long };
+            let shown = slanted.as_ref().unwrap_or(self.scene.shown(*id));
+            let which = if slanted.is_some() { u64::MAX - nodes.len() as u64 } else { o.mesh().number() };
             let mut all: Vec<(usize, usize)> = Vec::new();
             let mut runs: Vec<String> = Vec::new();
             for (part, slot) in self.scene.parts(*id).into_iter() {
@@ -192,11 +204,11 @@ impl Snapshot {
                 });
                 let (shape, places) = match &cover {
                     Some((c, _)) => {
-                        let how: Vec<u32> = [o.scale.x, o.scale.y, o.scale.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits()).collect();
-                        let s = *covered.entry((o.mesh().number(), self.scene.shown(*id).stamp(), o.smooth, part, how)).or_insert_with(|| g.covered(self.scene.shown(*id), o, c, part));
+                        let how: Vec<u32> = [long.x, long.y, long.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits()).collect();
+                        let s = *covered.entry((which, shown.stamp(), o.smooth, part, how)).or_insert_with(|| g.covered(shown, o, long, c, part));
                         ((s.0, s.1, s.2), format!(",\"TEXCOORD_0\":{}", s.3))
                     }
-                    None => (*shapes.entry((o.mesh().number(), self.scene.shown(*id).stamp(), o.smooth, part)).or_insert_with(|| g.shape(self.scene.shown(*id), o.smooth, part)), String::new()),
+                    None => (*shapes.entry((which, shown.stamp(), o.smooth, part)).or_insert_with(|| g.shape(shown, o.smooth, part)), String::new()),
                 };
                 all.push((shape.0, paint));
                 runs.push(format!("{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}{}}},\"indices\":{},\"material\":{}}}", shape.0, shape.1, places, shape.2, paint));
@@ -207,8 +219,8 @@ impl Snapshot {
                 meshes.push(format!("{{\"name\":{},\"primitives\":[{}]}}", quoted(&o.name), runs.join(",")));
                 next
             });
-            let (at, q) = (to_y(o.at), quaternion(o.turn));
-            nodes.push(format!("{{\"name\":{},\"mesh\":{},\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]}}", quoted(&o.name), mesh, at.x, at.y, at.z, q[0], q[2], -q[1], q[3], o.scale.x, o.scale.z, o.scale.y));
+            let (at, q) = (to_y(at), quaternion(turn));
+            nodes.push(format!("{{\"name\":{},\"mesh\":{},\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]}}", quoted(&o.name), mesh, at.x, at.y, at.z, q[0], q[2], -q[1], q[3], scale.x, scale.z, scale.y));
         }
         // A group is a node with its parts under it.
         for g in order.iter() { if let Some(p) = parts.get(g) { top.push(nodes.len()); nodes.push(format!("{{\"name\":{},\"children\":[{}]}}", quoted(g), p.iter().map(|i| i.to_string()).collect::<Vec<String>>().join(","))); } }
@@ -230,12 +242,11 @@ impl Snapshot {
     }
 }
 
-/// Where each corner is in the picture on it.
-pub(crate) fn lying(m: &Mesh, o: &Object, c: &bee_scene::Cover) -> Vec<[f32; 2]> {
+/// Where each corner is in the picture on it. `s`: how long a step along each of its axes is in the scene.
+pub(crate) fn lying(m: &Mesh, s: Vec3, c: &bee_scene::Cover) -> Vec<[f32; 2]> {
     let c = &c.on(m);
     if let (bee_scene::Wrap::Map, Some(u)) = (c.wrap, m.map()) { return u.to_vec(); }
     let k = c.steps();
-    let s = Vec3::new(o.scale.x.abs(), o.scale.y.abs(), o.scale.z.abs());
     let mut places: Vec<[f32; 2]> = Vec::with_capacity(m.corners());
     for f in 0..m.count() {
         let n = m.normal(f);
@@ -304,8 +315,8 @@ impl Glb {
         self.views.len() - 1
     }
     /// As `shape`, with each corner on its own, and where it is in the picture.
-    fn covered(&mut self, m: &Mesh, o: &Object, c: &bee_scene::Cover, part: Option<u16>) -> (usize, usize, usize, usize) {
-        let mut places = lying(m, o, c);
+    fn covered(&mut self, m: &Mesh, o: &Object, long: Vec3, c: &bee_scene::Cover, part: Option<u16>) -> (usize, usize, usize, usize) {
+        let mut places = lying(m, long, c);
         if part.is_some() { let all = std::mem::take(&mut places); for f in 0..m.count() { if part == Some(m.part(f)) { places.extend_from_slice(&all[m.faces().starts[f] as usize..m.faces().starts[f + 1] as usize]); } } }
         let (points, normals) = corners(m, o.smooth, part);
         let (p, n) = (self.vectors(&points, true), self.vectors(&normals, false));
@@ -455,7 +466,7 @@ impl Model {
         let mut box_: Option<(Vec3, Vec3)> = None;
         for id in s.ids().iter() {
             let o = match s.get(*id) { Some(o) if o.visible && (!selected || s.is_selected(*id)) => o, _ => continue };
-            let m = o.matrix();
+            let m = s.place(o);
             for p in s.shown(*id).points().iter() {
                 let v = m.point(*p);
                 box_ = Some(match box_ { None => (v, v), Some((a, b)) => (Vec3::new(a.x.min(v.x), a.y.min(v.y), a.z.min(v.z)), Vec3::new(b.x.max(v.x), b.y.max(v.y), b.z.max(v.z))) });

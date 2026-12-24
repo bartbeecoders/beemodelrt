@@ -2,14 +2,19 @@
 use crate::{BeeModel, HEAD};
 use bee_scene::{is_within, Folder, ObjectId, COLORS, SHOWN_AS};
 use bee_shell::{quoted, Area, Color, Icon, Rect, Ui};
-use std::collections::HashMap;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 /// A line of the list, and how deep it is: a folder with all that is in it, a group with its parts, or an object.
-enum Line { Folder(u32, usize), Group(String, Vec<ObjectId>, usize), One(ObjectId, usize) }
+pub enum Line { Folder(u32, usize), Group(String, Vec<ObjectId>, usize), /** And whether its children are shown, if it has any here. */ One(ObjectId, usize, Option<bool>, /** Its parent is elsewhere. */ bool) }
 
 /// What is dragged through the list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Load { Objects(Vec<ObjectId>), Folder(u32) }
+/// What it is over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Onto { Folder(u32), Object(ObjectId) }
 
 /// What a panel's widgets belong to that are about no object.
 const ALL: u64 = u64::MAX;
@@ -28,7 +33,7 @@ impl BeeModel {
     /// The lines of the list, and the objects in that order.
     fn lines(&self, ids: &[ObjectId], flat: bool) -> (Vec<Line>, Vec<ObjectId>) {
         let s = self.model.scene();
-        if flat { return (ids.iter().map(|i| Line::One(*i, 0)).collect(), ids.to_vec()); }
+        if flat { return (ids.iter().map(|i| Line::One(*i, 0, None, true)).collect(), ids.to_vec()); }
         let mut own: HashMap<u32, Vec<ObjectId>> = HashMap::new();
         for id in ids.iter() { if let Some(o) = s.get(*id) { own.entry(if s.folder(o.folder).is_some() { o.folder } else { 0 }).or_insert_with(Vec::new).push(*id); } }
         let (mut out, mut order) = (Vec::new(), Vec::with_capacity(ids.len()));
@@ -47,20 +52,40 @@ impl BeeModel {
             // A group stands where its first part would.
             let mut groups: Vec<Line> = Vec::new();
             let mut at: HashMap<&str, usize> = HashMap::new();
-            for i in own.get(&id).map(|v| v.as_slice()).unwrap_or(&[]).iter() {
+            // A child stands under its parent, if that is in the same folder and group.
+            let here = own.get(&id).map(|v| v.as_slice()).unwrap_or(&[]);
+            let mut under: HashMap<u64, Vec<ObjectId>> = HashMap::new();
+            let mut nested: HashSet<u64> = HashSet::new();
+            for i in here.iter() {
+                if let Some(o) = s.get(*i) { if let Some(p) = o.parent() { if let Some(q) = s.get(p) { if (if s.folder(q.folder).is_some() { q.folder } else { 0 }) == id && q.group == o.group { under.entry(p.number()).or_insert_with(Vec::new).push(*i); nested.insert(i.number()); } } } }
+            }
+            // One with all that is under it, the last first.
+            let tree = |top: ObjectId, deep: usize, out: Option<&mut Vec<Line>>, order: &mut Vec<ObjectId>| {
+                let mut none = Vec::new();
+                let (shows, out) = match out { Some(o) => (true, o), None => (false, &mut none) };
+                let mut todo = vec![(top, deep, shows)];
+                while let Some((i, d, seen)) = todo.pop() {
+                    if seen || !shows { order.push(i); }
+                    let kids = under.get(&i.number());
+                    let open = kids.map(|_| !self.closed.contains(&i.number()));
+                    if seen { out.push(Line::One(i, d, open, !nested.contains(&i.number()))); }
+                    if let Some(k) = kids { for c in k.iter().rev() { todo.push((*c, d + 1, seen && open == Some(true))); } }
+                }
+            };
+            for i in here.iter() {
                 let g = match s.get(*i) { Some(o) => o.group.as_str(), None => continue };
-                if g.is_empty() { groups.push(Line::One(*i, deep)); continue; }
+                if g.is_empty() { if !nested.contains(&i.number()) { groups.push(Line::One(*i, deep, None, false)); } continue; }
                 match at.get(g) { Some(k) => if let Line::Group(_, parts, _) = &mut groups[*k] { parts.push(*i); }, None => { at.insert(g, groups.len()); groups.push(Line::Group(g.to_string(), vec![*i], deep)); } }
             }
             for l in groups.into_iter() {
                 match l {
                     Line::Group(g, parts, d) => {
-                        order.extend(parts.iter().map(|i| *i));
-                        let open: Vec<ObjectId> = if self.opened.contains(&g) { parts.clone() } else { Vec::new() };
+                        let open = self.opened.contains(&g);
+                        let tops: Vec<ObjectId> = parts.iter().filter(|i| !nested.contains(&i.number())).map(|i| *i).collect();
                         out.push(Line::Group(g, parts, d));
-                        for i in open.iter() { out.push(Line::One(*i, d + 1)); }
+                        for i in tops.iter() { tree(*i, d + 1, if open { Some(&mut out) } else { None }, &mut order); }
                     }
-                    Line::One(i, d) => { order.push(i); out.push(Line::One(i, d)); }
+                    Line::One(i, d, _, _) => tree(i, d, Some(&mut out), &mut order),
                     _ => {}
                 }
             }
@@ -88,10 +113,15 @@ impl BeeModel {
         let room = if r.w > 190.0 { MARK * 3.0 } else { MARK };
         (Rect::new(x, r.y - 1.5, (r.x + r.w - room - x).max(0.0), r.h + 3.0), Rect::new(r.x - 8.0, r.y - 1.5, r.w + 16.0, r.h + 3.0))
     }
-    /// The left button is let go over a row while something is dragged: that goes into the folder of the row.
-    fn over_row(&mut self, ui: &mut Ui, ground: Rect, folder: u32) {
+    /// Something is dragged over a row: an object goes on the object of the row, or into its folder; a folder goes into its folder.
+    fn over_row(&mut self, ui: &mut Ui, ground: Rect, folder: u32, object: Option<ObjectId>) {
         if self.load.is_none() || !ground.has(ui.input.x, ui.input.y) { return; }
-        self.onto = Some(folder);
+        if let (Some(id), Some(Load::Objects(v))) = (object, &self.load) {
+            let s = self.model.scene();
+            if !v.contains(&id) && !s.above(id).iter().any(|p| v.contains(p)) { self.onto = Some(Onto::Object(id)); let c = ui.theme.name; ui.draw.border(ground, 2.0, 1.5, c); } else { self.onto = None; self.nowhere = true; }
+            return;
+        }
+        self.onto = Some(Onto::Folder(folder));
         if folder != 0 && self.carries_well(folder) { let c = ui.theme.name; ui.draw.border(ground, 2.0, 1.5, c); }
     }
     fn carries_well(&self, to: u32) -> bool { match &self.load { Some(Load::Folder(f)) => *f != to && !is_within(self.model.scene().folders(), to, *f), Some(Load::Objects(_)) => true, None => false } }
@@ -130,7 +160,7 @@ impl BeeModel {
         if ui.paint_in(Rect::new(x + 15.0, r.y, 18.0, r.h), &format!("Colour of {}", f.name), if open { Icon::FolderOpen } else { Icon::Folder }, c) { self.model.order(&format!("folder.set name={} color={}", quoted(&f.name), COLORS[(f.color as usize + 1) % COLORS.len()])); }
         ui.tip("Click: the next colour");
         self.marks(ui, r, &f.name, &parts);
-        self.over_row(ui, ground, id);
+        self.over_row(ui, ground, id, None);
     }
     fn group_line(&mut self, ui: &mut Ui, area: u32, name: &str, parts: &[ObjectId], deep: usize) {
         ui.about(ALL - 1);
@@ -165,38 +195,49 @@ impl BeeModel {
         let c = ui.theme.name;
         ui.icon_of(Rect::new(x + 15.0, r.y, 18.0, r.h), Icon::Group, 15.0, c);
         self.marks(ui, r, name, parts);
-        self.over_row(ui, ground, folder);
+        self.over_row(ui, ground, folder, None);
     }
-    fn object_line(&mut self, ui: &mut Ui, area: u32, id: ObjectId, deep: usize, order: &[ObjectId]) {
+    fn object_line(&mut self, ui: &mut Ui, area: u32, id: ObjectId, deep: usize, open: Option<bool>, away: bool, order: &[ObjectId]) {
         let s = self.model.scene();
-        let (name, visible, folder, tint, icon) = match s.get(id) { Some(o) => (o.name.clone(), o.visible, o.folder, if o.light().is_some() { Color::hex(LAMP) } else if o.lens().is_some() { Color::hex(CAMERA) } else { let [r, g, b] = o.color; Color { r, g, b, a: 1.0 } }, if o.light().is_some() { Icon::Light } else if o.lens().is_some() { Icon::Camera } else { Icon::Cube }), None => return };
+        let (name, visible, folder, tint, icon) = match s.get(id) { Some(o) => (o.name.clone(), o.visible, o.folder, if o.light().is_some() { Color::hex(LAMP) } else if o.lens().is_some() { Color::hex(CAMERA) } else { let [r, g, b] = o.color; Color { r, g, b, a: 1.0 } }, if o.light().is_some() { Icon::Light } else if o.lens().is_some() { Icon::Camera } else if o.is_empty() { Icon::Empty } else { Icon::Cube }), None => return };
         let (selected, active) = (s.is_selected(id), s.active() == Some(id));
+        let on = if away { s.get(id).and_then(|o| o.parent()).and_then(|p| s.get(p)).map(|p| p.name.clone()) } else { None };
         ui.about(id.number());
         let r = ui.row(ROW);
         let x = r.x + (deep as f32 * STEP).min(r.w * 0.4);
-        let (place, ground) = self.place_of(r, x + 1.0);
+        // A parent has its arrow where others have their colour; its picture is of that then.
+        let (place, ground) = self.place_of(r, x + if open.is_some() { 17.0 } else { 1.0 });
+        let left = (place.x + place.w - x - 34.0).max(0.0);
+        // Some that are folded away are selected: Delete would take those.
+        if open == Some(false) && !selected { let s = self.model.scene(); if s.with_children(&[id]).iter().any(|i| s.is_selected(*i)) { let c = ui.theme.picked.fade(0.55); ui.draw.rect(ground, 0.0, c); } }
         let swatch = Rect::new(x + 5.0, r.y + r.h * 0.5 - 4.0, 8.0, 8.0);
         // In its place in the list, unless it is asked for in a window of its own.
-        if !self.name_field(ui, id, area, Rect::new(x + 34.0, r.y - 1.0, (place.w - 33.0).max(0.0), r.h + 2.0)) {
+        if !self.name_field(ui, id, area, Rect::new(x + 34.0, r.y - 1.0, left, r.h + 2.0)) {
             let (clicked, _) = ui.line_in(place, ground, &format!("{}##row", name), selected);
             if ui.carries() && self.load.is_none() { self.load = Some(Load::Objects(if selected { self.model.scene().selected() } else { vec![id] })); }
             if clicked && self.load.is_none() { self.folder = None; if ui.input.shift { self.model.choose_to(id, order); } else { self.model.choose(id, ui.input.ctrl); } }
             if ui.twice() && !ui.input.shift && !ui.input.ctrl { self.renaming = Some((id, name.clone(), true)); self.renaming_in = area; ui.again = true; }
             if ui.second() { if !selected { self.model.choose(id, false); } if self.model.scene().is_selected(id) { ui.open_popup("object"); } }
             let t = ui.theme;
-            ui.text_fit(Rect::new(x + 38.0, place.y, (place.w - 40.0).max(0.0), place.h), &name, if active { t.gold } else if visible { t.text } else { t.dim.fade(0.75) });
+            // One that isn't under its parent here says what that is.
+            if let Some(p) = &on { let w = ui.text_width(&name) + 10.0; let r = Rect::new(x + 38.0 + w, place.y, (left - 6.0 - w).max(0.0), place.h); if r.w > 24.0 { ui.text_fit(r, &format!("on {}", p), t.dim.fade(0.8)); } }
+            ui.text_fit(Rect::new(x + 38.0, place.y, (left - 6.0).max(0.0), place.h), &name, if active { t.gold } else if visible { t.text } else { t.dim.fade(0.75) });
         }
         let t = ui.theme;
-        ui.draw.rect(swatch, 1.0, tint.fade(if visible { 1.0 } else { 0.4 }));
-        ui.draw.border(swatch, 1.0, 1.0, t.outline.fade(0.5));
-        ui.icon_of(Rect::new(x + 17.0, r.y, 18.0, r.h), icon, 15.0, if visible { t.text.fade(0.8) } else { t.dim.fade(0.6) });
+        if let Some(open) = open {
+            if ui.fold_in(Rect::new(x - 1.0, r.y, 18.0, r.h), &format!("Children of {}", name), open) { if open { self.closed.insert(id.number()); } else { self.closed.remove(&id.number()); } ui.again = true; }
+        } else {
+            ui.draw.rect(swatch, 1.0, tint.fade(if visible { 1.0 } else { 0.4 }));
+            ui.draw.border(swatch, 1.0, 1.0, t.outline.fade(0.5));
+        }
+        ui.icon_of(Rect::new(x + 17.0, r.y, 18.0, r.h), icon, 15.0, if open.is_some() { tint.mix(t.text, 0.25).fade(if visible { 1.0 } else { 0.5 }) } else if visible { t.text.fade(0.8) } else { t.dim.fade(0.6) });
         self.marks(ui, r, &name, &[id]);
-        self.over_row(ui, ground, folder);
+        self.over_row(ui, ground, folder, Some(id));
     }
 
     pub fn outliner(&mut self, ui: &mut Ui, a: &Area) {
         // Another scene has folders of its own.
-        if self.sorted != self.model.opened() { self.sorted = self.model.opened(); self.shut.clear(); self.folder = None; self.renaming_folder = None; }
+        if self.sorted != self.model.opened() { self.sorted = self.model.opened(); self.shut.clear(); self.closed.clear(); self.folder = None; self.renaming_folder = None; }
         let b = Rect::new(a.rect.x, a.rect.y + HEAD, a.rect.w, (a.rect.h - HEAD).max(0.0));
         let low = if b.h > 90.0 { LOW } else { 0.0 };
         let list = Rect::new(b.x, b.y, b.w, b.h - low);
@@ -211,16 +252,29 @@ impl BeeModel {
             let dim = ui.theme.dim; let r = ui.row(16.0); ui.text_fit(r, &text, dim); }
         let flat = some.is_some();
         let ids: Vec<ObjectId> = match some { Some(f) => f, None => self.model.scene().ids().to_vec() };
-        let (rows, ids) = self.lines(&ids, flat);
+        // Made again only if something is different.
+        let kept = if flat { Rc::new(self.lines(&ids, true)) } else {
+            let mut h = DefaultHasher::new();
+            (self.model.opened(), self.model.scene().version(), self.shut.len(), self.closed.len(), self.opened.len()).hash(&mut h);
+            // In any order.
+            let mut sum = 0u64;
+            for v in self.shut.iter().map(|v| (0u8, *v as u64)).chain(self.closed.iter().map(|v| (1u8, *v))) { let mut k = DefaultHasher::new(); v.hash(&mut k); sum = sum.wrapping_add(k.finish()); }
+            for v in self.opened.iter() { let mut k = DefaultHasher::new(); v.hash(&mut k); sum = sum.wrapping_add(k.finish()); }
+            sum.hash(&mut h);
+            let key = h.finish();
+            match &self.lines { Some((k, l)) if *k == key => l.clone(), _ => { let l = Rc::new(self.lines(&ids, false)); self.lines = Some((key, l.clone())); l } }
+        };
+        let (rows, ids) = (&kept.0, &kept.1);
         let n = rows.len();
-        let mine = list.has(ui.input.x, ui.input.y);
-        if mine { self.onto = None; }
+        // Under the list is as good as below all rows, when it is full.
+        let mine = b.has(ui.input.x, ui.input.y);
+        if mine { self.onto = None; self.nowhere = false; }
         let seen = ui.rows(n, ROW);
         for i in seen.0..seen.1 {
             match rows.get(i) {
                 Some(Line::Folder(id, deep)) => self.folder_line(ui, a.id, *id, *deep),
                 Some(Line::Group(name, parts, deep)) => self.group_line(ui, a.id, name, parts, *deep),
-                Some(Line::One(id, deep)) => self.object_line(ui, a.id, *id, *deep, &ids),
+                Some(Line::One(id, deep, open, away)) => self.object_line(ui, a.id, *id, *deep, *open, *away, ids),
                 None => break,
             }
         }
@@ -234,9 +288,11 @@ impl BeeModel {
     fn dropped(&mut self, ui: &mut Ui, list: Rect) {
         let load = match &self.load { Some(l) => l.clone(), None => return };
         ui.cursor = 4;
-        let to = self.onto.unwrap_or(0);
+        let (to, on) = match self.onto { Some(Onto::Object(i)) => (0, Some(i)), Some(Onto::Folder(f)) => (f, None), None => (0, None) };
+        // Off its parent: below all rows, or on the folder that it is in already.
+        let off = match &load { Load::Objects(v) => on.is_none() && !self.nowhere && { let s = self.model.scene(); v.iter().all(|i| s.get(*i).map(|o| o.folder == to || self.onto.is_none()) == Some(true)) && { let had: HashSet<u64> = v.iter().map(|i| i.number()).collect(); v.iter().any(|i| s.get(*i).and_then(|o| o.parent()).map(|p| !had.contains(&p.number())) == Some(true)) } }, _ => false };
         let text = match &load { Load::Objects(v) if v.len() != 1 => format!("{} objects", v.len()), Load::Objects(v) => v.first().and_then(|i| self.model.scene().get(*i)).map(|o| o.name.clone()).unwrap_or(String::new()), Load::Folder(f) => self.model.scene().folder(*f).map(|f| f.name.clone()).unwrap_or(String::new()) };
-        let text = format!("{}  →  {}", text, match self.model.scene().folder(to) { Some(f) => f.name.as_str(), None => "no folder" });
+        let text = format!("{}  →  {}", text, if self.nowhere { "not here" } else if off { "no parent" } else if let Some(p) = on.and_then(|p| self.model.scene().get(p)) { p.name.as_str() } else { match self.model.scene().folder(to) { Some(f) => f.name.as_str(), None => "no folder" } });
         let t = ui.theme;
         let wide = ui.text_width(&text) + 16.0;
         ui.draw.push_clip(list);
@@ -249,7 +305,8 @@ impl BeeModel {
         self.load = None;
         ui.again = true;
         match load {
-            Load::Objects(v) => self.model.drop_in_folder(&v, to),
+            Load::Objects(_) if self.nowhere => {}
+            Load::Objects(v) => if let Some(p) = on { self.model.drop_on(&v, Some(p)); self.closed.remove(&p.number()); } else if off { self.model.drop_on(&v, None); } else { self.model.drop_in_folder(&v, to); },
             Load::Folder(f) => if f != to {
                 let s = self.model.scene();
                 if let (Some(f), to) = (s.folder(f), s.folder(to).map(|f| f.name.clone()).unwrap_or(String::new())) { let o = format!("folder.set name={} inside={}", quoted(&f.name), quoted(&to)); self.model.order(&o); }
@@ -266,7 +323,7 @@ impl BeeModel {
         if self.filter_in == Some(a.id) { self.filter_in = None; ui.type_into("Find"); }
         let f = self.filters.entry(a.id).or_insert_with(|| crate::Filter { text: String::new(), of: (u64::MAX, String::new()), ids: Vec::new() });
         let any = !f.text.is_empty();
-        let left = (r.w - 8.0 - if r.w > 230.0 { 116.0 } else { 0.0 } - if any { 26.0 } else { 0.0 }).max(40.0);
+        let left = (r.w - 8.0 - if r.w > 230.0 { 122.0 } else { 0.0 } - if any { 26.0 } else { 0.0 }).max(40.0);
         let at = ui.slot(left);
         ui.field_in(at, "Find", &mut f.text, "Filter by name", true);
         ui.tip("Shows only the objects with this in their names, or that of their folder");

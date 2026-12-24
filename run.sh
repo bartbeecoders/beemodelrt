@@ -9,6 +9,7 @@
 #   ./run.sh modifiers       the same with a mug, a bridge and more by the modifiers of step 8 (BeeModel/app/modifiers.txt)
 #   ./run.sh render          BeeModel, with a table, a camera and lights: F12 makes a picture (BeeModel/app/render.txt)
 #   ./run.sh materials       the same with a chair, a lamp and a cheese that each have several materials (BeeModel/app/materials.txt)
+#   ./run.sh parents         the same with a lamp that bends at its joints and a cabinet with drawers (BeeModel/app/parents.txt)
 #   ./run.sh large           the same with 16,384 objects, for how fast it draws (BeeModel/app/large.txt)
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
 #   ./run.sh notes           a small app on BeeUi alone: search, keys, files and recovery
@@ -33,7 +34,7 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         "$bin" --size 1560x923 --do "$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ') run file.save_as path=\"$tmp/$what.bee\"" "$@"
         "$bin" "$tmp/$what.bee" ;;
