@@ -2,8 +2,9 @@
 //! in Blender, so everything is turned: (x, y, z) becomes (x, -z, y).
 use crate::bytes::{part, real, three, word};
 use crate::new::{color, mesh};
-use crate::{far, FAR, lose, name, sound, File, Thing, View};
+use crate::{far, FAR, Folder, lose, name, sound, File, Thing, View};
 
+const UIDS: u32 = 0x53444955;
 const FOLD: u32 = 0x444c4f46;
 const IMGS: u32 = 0x53474d49;
 const MSHK: u32 = 0x4b48534d;
@@ -14,8 +15,8 @@ const TEXT: u32 = 0x54584554;
 const CADD: u32 = 0x44444143;
 const PSYS: u32 = 0x53595350;
 const WRLP: u32 = 0x504c5257;
-/// Not told of: the ones with names of their own below only if they are empty. UIDS, LCAM, NTRE, MGRF, RNDR, WRLD, ZCHK, IMGD, ILAY, SIMC, MPIN, PRBE, LMAP, VGEO, WSPC, THMB, ARMT, FLDS.
-const QUIET: [u32; 35] = [0x53444955, 0x4d41434c, 0x4552544e, 0x4652474d, 0x52444e52, 0x444c5257, 0x4b48435a, 0x44474d49, 0x59414c49, 0x434d4953, 0x4e49504d, 0x45425250, 0x50414d4c, 0x4f454756, 0x43505357, 0x424d4854, 0x544d5241, 0x53444c46, MODS, PRNT, FOLD, CADD, MUVS, MVCL, ANIM, LAND, SKCH, IMGS, MSHK, MWGT, MRES, CURV, TEXT, PSYS, WRLP];
+/// Not told of: the ones with names of their own below only if they are empty. LCAM, NTRE, MGRF, RNDR, WRLD, ZCHK, IMGD, ILAY, SIMC, MPIN, PRBE, LMAP, VGEO, WSPC, THMB, ARMT, FLDS.
+const QUIET: [u32; 33] = [0x4d41434c, 0x4552544e, 0x4652474d, 0x52444e52, 0x444c5257, 0x4b48435a, 0x44474d49, 0x59414c49, 0x434d4953, 0x4e49504d, 0x45425250, 0x50414d4c, 0x4f454756, 0x43505357, 0x424d4854, 0x544d5241, 0x53444c46, MODS, PRNT, CADD, MUVS, MVCL, ANIM, LAND, SKCH, IMGS, MSHK, MWGT, MRES, CURV, TEXT, PSYS, WRLP];
 const fn tag(a: u8, b: u8, c: u8, d: u8) -> u32 { a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24 }
 const MESH: u32 = tag(b'M', b'E', b'S', b'H');
 const OBJS: u32 = tag(b'O', b'B', b'J', b'S');
@@ -48,15 +49,35 @@ fn turned([x, y, z]: [f32; 3]) -> [f32; 3] {
 /// Whether an object has something in this list, which begins with how many there are.
 fn any(c: &[u8]) -> bool { match c.get(4..) { Some(c) => c.iter().any(|b| *b != 0), None => false } }
 
+/// How many folders, and each of them: 48 bytes.
+fn folders_of(c: &[u8]) -> Vec<Folder> {
+    let mut out: Vec<Folder> = Vec::new();
+    let n = word(c, 0).unwrap_or(0) as usize;
+    for r in c.get(4..).unwrap_or(&[]).chunks_exact(48).take(n) {
+        let called = r.get(16..48).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
+        out.push(Folder { id: word(r, 0).unwrap_or(0), inside: word(r, 4).unwrap_or(0), color: word(r, 12).unwrap_or(0), name: name(called) });
+    }
+    out
+}
+/// After the folders: pairs of an object's own number, which `uids` has, and its folder's.
+fn folder_of(uids: &[u8], c: &[u8], i: u32) -> u32 {
+    let n = word(c, 0).unwrap_or(0) as usize;
+    if n == 0 { return 0; }
+    let me = match word(uids, (i as usize).saturating_mul(4).saturating_add(4)) { Some(u) => u, None => return 0 };
+    for p in c.get(n.saturating_mul(48).saturating_add(8)..).unwrap_or(&[]).chunks_exact(8) { if word(p, 0) == Some(me) { return word(p, 4).unwrap_or(0); } }
+    0
+}
+
 /// Light, as the screen shows it.
 fn shown([r, g, b]: [f32; 3]) -> [f32; 3] { let one = |v: f32| if v > 0.0 { v.powf(0.4545) } else { 0.0 }; color([one(r), one(g), one(b)]) }
 
 pub fn read(d: &[u8]) -> Option<File> {
-    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), of: String::new(), old: true, lost: Vec::new() };
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), of: String::new(), old: true, lost: Vec::new() };
     // Which shapes have all their faces.
     let mut sound_ones: Vec<bool> = Vec::new();
     let mut at = 8usize;
     let (mut objects, mut of, mut materials, mut view): (Option<&[u8]>, &[u8], &[u8], &[u8]) = (None, &[], &[], &[]);
+    let (mut folders, mut uids): (&[u8], &[u8]) = (&[], &[]);
     while at < d.len() {
         let (kind, size) = (word(d, at)?, word(d, at.checked_add(4)?)? as usize);
         let from = at.checked_add(8)?;
@@ -81,7 +102,8 @@ pub fn read(d: &[u8]) -> Option<File> {
             SKCH if size > 8 => lose(&mut f.lost, "sketches"),
             MODS if any(c) => lose(&mut f.lost, "modifiers"),
             PRNT if any(c) => lose(&mut f.lost, "parents (everything stays in its place)"),
-            FOLD if any(c) => lose(&mut f.lost, "folders"),
+            FOLD => folders = c,
+            UIDS => uids = c,
             IMGS if size > 8 => lose(&mut f.lost, "images"),
             MSHK if size > 8 => lose(&mut f.lost, "shape keys"),
             MWGT if size > 8 => lose(&mut f.lost, "bones"),
@@ -99,6 +121,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let c = objects?;
     let n = word(c, 0)?;
     let active = word(view, 0);
+    f.folders = folders_of(folders);
     let mut at = 4usize;
     for i in 0..n {
         let r = part(c, at, 84)?;
@@ -117,7 +140,7 @@ pub fn read(d: &[u8]) -> Option<File> {
         let called = r.get(..32)?.split(|b| *b == 0).next().unwrap_or(&[]);
         let [sx, sy, sz] = sound(three(r, 56)?, 1.0);
         if active == Some(i) { f.active = Some(f.things.len() as u32); }
-        f.things.push(Thing { name: name(called), shape, at: up(sound(three(r, 32)?, 0.0)), turn: turned(sound(three(r, 44)?, 0.0)), scale: [sx, sz, sy], color, surface: crate::PLAIN, selected: marks & 1 != 0, smooth: false, visible: marks & 0x200 == 0, unseen: false, shadowless: false, group: None, modifiers: Vec::new(), lamp: None, paint: None });
+        f.things.push(Thing { name: name(called), shape, at: up(sound(three(r, 32)?, 0.0)), turn: turned(sound(three(r, 44)?, 0.0)), scale: [sx, sz, sy], color, surface: crate::PLAIN, selected: marks & 1 != 0, smooth: false, visible: marks & 0x200 == 0, unseen: false, shadowless: false, locked: marks & 0x400 != 0, absent: marks & 0x800 != 0, folder: folder_of(uids, folders, i), group: None, modifiers: Vec::new(), lamp: None, paint: None });
     }
     if let (Some(yaw), Some(pitch), Some(distance), Some(target)) = (real(view, 12), real(view, 16), real(view, 20), three(view, 24)) {
         f.view = View { target: up(sound(target, 0.0)), distance, yaw: (yaw * 57.29578 - 90.0) % 360.0, pitch: pitch * 57.29578, fov: 40.0, flat: false }.checked();

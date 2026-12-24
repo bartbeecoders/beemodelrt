@@ -34,7 +34,7 @@ case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
     chair|tools|large|modifiers|render) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-        "$bin" --size 1300x900 --do "$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ') run file.save_as path=\"$tmp/$what.bee\"" "$@"
+        "$bin" --size 1560x923 --do "$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ') run file.save_as path=\"$tmp/$what.bee\"" "$@"
         "$bin" "$tmp/$what.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;

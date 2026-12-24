@@ -1,0 +1,94 @@
+//! The commands for folders.
+use crate::model::{Doc, Eye};
+use crate::table::{good_name, many, some};
+use bee_commands::Given;
+use bee_scene::{is_within, ObjectId, COLORS};
+use std::collections::HashMap;
+
+fn known(d: &Doc, name: &str) -> Result<u32, String> { match d.scene.folder_named(name.trim()) { Some(i) => Ok(i), None => Err(format!("no folder \"{}\"", name.trim())) } }
+fn colored(g: &Given) -> Option<u8> { g.text("color").and_then(|c| COLORS.iter().position(|n| *n == c)).map(|i| i as u8) }
+fn paint(d: &mut Doc, id: u32, color: u8) { d.scene.edit_folders(|all| if let Some(f) = all.iter_mut().find(|f| f.id == id) { f.color = color; }); }
+
+pub fn new(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let inside = match g.text("inside") { Some(n) if !n.trim().is_empty() => known(d, n)?, _ => 0 };
+    let wanted = g.text("name").unwrap_or("Folder");
+    good_name(wanted)?;
+    let name = d.free_folder(wanted);
+    let id = d.folder(&name, inside)?;
+    if let Some(c) = colored(g) { paint(d, id, c); }
+    if g.flag("empty") != Some(true) { let ids = d.scene.selected(); d.into_folder(&ids, id); }
+    Ok(name)
+}
+pub fn put(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = some(&d.scene)?;
+    let name = g.text("name").unwrap_or("").trim().to_string();
+    let id = d.folder(&name, 0)?;
+    d.into_folder(&ids, id);
+    Ok(if id == 0 { format!("{} in no folder now", many(ids.len())) } else { format!("{} in {}", many(ids.len()), name) })
+}
+pub fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = known(d, g.text("name").unwrap_or(""))?;
+    if let Some(n) = g.text("rename") {
+        good_name(n)?;
+        let n = n.trim().to_string();
+        if d.scene.folder_named(&n).map(|i| i != id) == Some(true) { return Err(format!("there is a folder {} already", n)); }
+        d.scene.edit_folders(|all| if let Some(f) = all.iter_mut().find(|f| f.id == id) { f.name = n; });
+    }
+    if let Some(c) = colored(g) { paint(d, id, c); }
+    if let Some(n) = g.text("inside") {
+        let to = if n.trim().is_empty() { 0 } else { known(d, n)? };
+        if to != 0 && is_within(d.scene.folders(), to, id) { return Err("a folder can't be in itself".to_string()); }
+        d.scene.edit_folders(|all| if let Some(f) = all.iter_mut().find(|f| f.id == id) { f.inside = to; });
+    }
+    Ok(String::new())
+}
+pub fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let id = known(d, g.text("name").unwrap_or(""))?; d.remove_folder(id); Ok("The folder is gone; what was in it stays".to_string()) }
+pub fn select(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = known(d, g.text("name").unwrap_or(""))?;
+    let ids: Vec<ObjectId> = d.scene.in_folder(id).into_iter().filter(|i| d.scene.get(*i).map(|o| o.visible) == Some(true)).collect();
+    if ids.is_empty() { return Err("nothing in it is shown".to_string()); }
+    if g.flag("extend") == Some(true) { for i in ids.iter() { d.scene.select(*i, true); } d.scene.set_active(ids.last().map(|i| *i)); } else { d.scene.select_only(&ids); }
+    Ok(String::new())
+}
+
+/// Its name without a number at its end: what "Leg.001" and "Leg 2" have in common.
+fn stem(name: &str) -> &str {
+    let s = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(|c: char| c == '.' || c == '_' || c == '-' || c == ' ');
+    if s.is_empty() { name } else { s }
+}
+pub fn tidy(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let mut order: Vec<(String, u8)> = Vec::new();
+    let mut sets: HashMap<String, Vec<ObjectId>> = HashMap::new();
+    for id in d.scene.ids().to_vec().iter() {
+        let o = match d.scene.get(*id) { Some(o) if o.folder == 0 => o, _ => continue };
+        // Parts of a group belong together.
+        let (name, color) = if o.light().is_some() { ("Lights".to_string(), 3) } else if o.lens().is_some() { ("Cameras".to_string(), 8) } else if !o.group.is_empty() { (stem(&o.group).to_string(), 0) } else { (stem(&o.name).to_string(), 0) };
+        if !sets.contains_key(&name) { order.push((name.clone(), color)); }
+        sets.entry(name).or_insert_with(Vec::new).push(*id);
+    }
+    let (mut made, mut moved, mut next) = (0usize, 0usize, d.scene.folders().len());
+    for (name, color) in order.iter() {
+        let ids = match sets.get(name) { Some(i) => i, None => continue };
+        let there = d.scene.folder_named(name);
+        // One alone needs no folder, but for a light or a camera, or if there is one for it.
+        if ids.len() < 2 && *color == 0 && there.is_none() { continue; }
+        let id = match there { Some(i) => i, None => {
+            let id = d.folder(name, 0)?;
+            paint(d, id, if *color > 0 { *color } else { [6u8, 4, 2, 7, 5, 1, 3, 8][next % 8] });
+            if *color == 0 { next += 1; }
+            made += 1;
+            id
+        } };
+        d.into_folder(ids, id);
+        moved += ids.len();
+    }
+    let mut gone = 0;
+    loop {
+        // One with nothing in it, not even a folder.
+        let empty = match d.scene.folders().iter().find(|f| !d.scene.folders().iter().any(|g| g.inside == f.id) && !d.scene.ids().iter().any(|i| d.scene.get(*i).map(|o| o.folder) == Some(f.id))) { Some(f) => f.id, None => break };
+        d.remove_folder(empty);
+        gone += 1;
+    }
+    if made + moved + gone == 0 { return Err("everything is tidy already".to_string()); }
+    Ok(format!("{} sorted, {} new folder{}{}", many(moved), made, if made == 1 { "" } else { "s" }, if gone > 0 { format!(", {} empty one{} gone", gone, if gone == 1 { "" } else { "s" }) } else { String::new() }))
+}

@@ -1,0 +1,351 @@
+//! The Outliner: every object, in folders of their own colours, with what can be done to each at its right.
+use crate::{BeeModel, HEAD};
+use bee_scene::{is_within, Folder, ObjectId, COLORS, SHOWN_AS};
+use bee_shell::{quoted, Area, Color, Icon, Rect, Ui};
+use std::collections::HashMap;
+
+/// A line of the list, and how deep it is: a folder with all that is in it, a group with its parts, or an object.
+enum Line { Folder(u32, usize), Group(String, Vec<ObjectId>, usize), One(ObjectId, usize) }
+
+/// What is dragged through the list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Load { Objects(Vec<ObjectId>), Folder(u32) }
+
+/// What a panel's widgets belong to that are about no object.
+const ALL: u64 = u64::MAX;
+/// How high a row is without the gap, and how far each level is to the right.
+const ROW: f32 = 17.0;
+const STEP: f32 = 14.0;
+const MARK: f32 = 21.0;
+const LOW: f32 = 28.0;
+const CAMERA: u32 = 0x61afef;
+const LAMP: u32 = 0xe5c07b;
+
+/// What the button for it asks the assistant.
+const SORT: &str = "Sort the objects of this scene into folders that a person would find things in, by what they are or belong to. Use folder.new with \"empty\", folder.put and folder.set. Give each folder a short name and a colour, put folders in folders only where that helps, and move, change or delete nothing else.";
+
+impl BeeModel {
+    /// The lines of the list, and the objects in that order.
+    fn lines(&self, ids: &[ObjectId], flat: bool) -> (Vec<Line>, Vec<ObjectId>) {
+        let s = self.model.scene();
+        if flat { return (ids.iter().map(|i| Line::One(*i, 0)).collect(), ids.to_vec()); }
+        let mut own: HashMap<u32, Vec<ObjectId>> = HashMap::new();
+        for id in ids.iter() { if let Some(o) = s.get(*id) { own.entry(if s.folder(o.folder).is_some() { o.folder } else { 0 }).or_insert_with(Vec::new).push(*id); } }
+        let (mut out, mut order) = (Vec::new(), Vec::with_capacity(ids.len()));
+        // What is still to come, the next one last: a folder, or what is right in one.
+        let mut todo: Vec<(u32, usize, bool)> = vec![(0, 0, true)];
+        let inner = |todo: &mut Vec<(u32, usize, bool)>, of: u32, deep: usize| for f in s.folders().iter().rev() { if f.inside == of && f.id != of { todo.push((f.id, deep, false)); } };
+        inner(&mut todo, 0, 0);
+        while let Some((id, deep, things)) = todo.pop() {
+            if !things {
+                out.push(Line::Folder(id, deep));
+                if self.shut.contains(&id) { continue; }
+                todo.push((id, deep + 1, true));
+                inner(&mut todo, id, deep + 1);
+                continue;
+            }
+            // A group stands where its first part would.
+            let mut groups: Vec<Line> = Vec::new();
+            let mut at: HashMap<&str, usize> = HashMap::new();
+            for i in own.get(&id).map(|v| v.as_slice()).unwrap_or(&[]).iter() {
+                let g = match s.get(*i) { Some(o) => o.group.as_str(), None => continue };
+                if g.is_empty() { groups.push(Line::One(*i, deep)); continue; }
+                match at.get(g) { Some(k) => if let Line::Group(_, parts, _) = &mut groups[*k] { parts.push(*i); }, None => { at.insert(g, groups.len()); groups.push(Line::Group(g.to_string(), vec![*i], deep)); } }
+            }
+            for l in groups.into_iter() {
+                match l {
+                    Line::Group(g, parts, d) => {
+                        order.extend(parts.iter().map(|i| *i));
+                        let open: Vec<ObjectId> = if self.opened.contains(&g) { parts.clone() } else { Vec::new() };
+                        out.push(Line::Group(g, parts, d));
+                        for i in open.iter() { out.push(Line::One(*i, d + 1)); }
+                    }
+                    Line::One(i, d) => { order.push(i); out.push(Line::One(i, d)); }
+                    _ => {}
+                }
+            }
+        }
+        (out, order)
+    }
+    /// The lock, the camera and the eye at the right of a row, for all of these.
+    fn marks(&mut self, ui: &mut Ui, r: Rect, name: &str, ids: &[ObjectId]) {
+        if ids.is_empty() { return; }
+        let (mut locked, mut absent, mut visible) = (true, true, false);
+        { let s = self.model.scene(); for i in ids.iter() { if let Some(o) = s.get(*i) { locked &= o.locked; absent &= o.absent; visible |= o.visible; } } }
+        let at = |k: f32| Rect::new(r.x + r.w - MARK * k, r.y, MARK, r.h);
+        if r.w > 190.0 {
+            let c = if locked { ui.theme.text } else { ui.theme.dim.fade(0.8) };
+            if ui.paint_in(at(3.0), &format!("Lock {}", name), if locked { Icon::Lock } else { Icon::Unlock }, c) { self.model.set_locked(ids, !locked); }
+            ui.tip("Locked: a click in the view doesn't select it");
+            if ui.mark_in(at(2.0), &format!("Picture {}", name), Icon::RenderOn, !absent) { self.model.set_absent(ids, !absent); }
+            ui.tip("Whether pictures have it");
+        }
+        if ui.eye_in(at(1.0), &format!("Show {}", name), visible) { self.model.set_visible(ids, !visible); }
+        ui.tip("Whether it is shown");
+    }
+    /// Where a row's name goes, and its ground.
+    fn place_of(&self, r: Rect, x: f32) -> (Rect, Rect) {
+        let room = if r.w > 190.0 { MARK * 3.0 } else { MARK };
+        (Rect::new(x, r.y - 1.5, (r.x + r.w - room - x).max(0.0), r.h + 3.0), Rect::new(r.x - 8.0, r.y - 1.5, r.w + 16.0, r.h + 3.0))
+    }
+    /// The left button is let go over a row while something is dragged: that goes into the folder of the row.
+    fn over_row(&mut self, ui: &mut Ui, ground: Rect, folder: u32) {
+        if self.load.is_none() || !ground.has(ui.input.x, ui.input.y) { return; }
+        self.onto = Some(folder);
+        if folder != 0 && self.carries_well(folder) { let c = ui.theme.name; ui.draw.border(ground, 2.0, 1.5, c); }
+    }
+    fn carries_well(&self, to: u32) -> bool { match &self.load { Some(Load::Folder(f)) => *f != to && !is_within(self.model.scene().folders(), to, *f), Some(Load::Objects(_)) => true, None => false } }
+
+    fn folder_line(&mut self, ui: &mut Ui, area: u32, id: u32, deep: usize) {
+        let f = match self.model.scene().folder(id) { Some(f) => f.clone(), None => return };
+        ui.about(ALL - 2 - id as u64);
+        let r = ui.row(ROW);
+        let x = r.x + (deep as f32 * STEP).min(r.w * 0.4);
+        let open = !self.shut.contains(&id);
+        let parts = self.model.scene().in_folder(id);
+        let (all, any) = { let s = self.model.scene(); let n = parts.iter().filter(|i| s.is_selected(**i)).count(); (n > 0 && n == parts.len(), n > 0) };
+        let (place, ground) = self.place_of(r, x + 34.0);
+        let typed = match &self.renaming_folder { Some((i, n, fresh)) if *i == id && self.renaming_in == area => Some((n.clone(), *fresh)), _ => None };
+        if any && !all { let c = ui.theme.picked.fade(0.55); ui.draw.rect(ground, 0.0, c); }
+        if let Some((mut new, fresh)) = typed {
+            if fresh { ui.type_into("New name"); }
+            if ui.field_in(Rect::new(place.x, r.y - 1.0, place.w, r.h + 2.0), "New name", &mut new, "", false) { self.model.order(&format!("folder.set name={} rename={}", quoted(&f.name), quoted(new.trim()))); }
+            self.renaming_folder = if ui.types() { Some((id, new, false)) } else { None };
+        } else {
+            let (clicked, _) = ui.line_in(place, ground, &format!("{}##folder", f.name), all || self.folder == Some(id));
+            if ui.carries() { self.load = Some(Load::Folder(id)); }
+            if clicked && self.load.is_none() {
+                self.folder = Some(id);
+                if let Some(first) = parts.first() { let a = self.model.scene().active().filter(|a| parts.contains(a)).unwrap_or(*first); self.model.choose_all(a, &parts, ui.input.ctrl || ui.input.shift); } else if !ui.input.ctrl && !ui.input.shift { self.model.order("select.none"); }
+            }
+            if ui.twice() && !ui.input.shift && !ui.input.ctrl { self.renaming_folder = Some((id, f.name.clone(), true)); self.renaming_in = area; ui.again = true; }
+            if ui.second() { self.folder = Some(id); ui.open_popup("folder"); }
+            let (t, count) = (ui.theme, parts.len().to_string());
+            let wide = ui.text_width(&count);
+            ui.text_fit(Rect::new(place.x + 4.0, place.y, (place.w - wide - 14.0).max(0.0), place.h), &f.name, t.text);
+            ui.text_fit(Rect::new(place.x + place.w - wide - 6.0, place.y, wide + 1.0, place.h), &count, t.dim);
+        }
+        if ui.fold_in(Rect::new(x - 3.0, r.y, 18.0, r.h), &format!("Open {}", f.name), open) { if open { self.shut.insert(id); } else { self.shut.remove(&id); } ui.again = true; }
+        let c = Color::hex(SHOWN_AS[(f.color as usize).min(8)]);
+        if ui.paint_in(Rect::new(x + 15.0, r.y, 18.0, r.h), &format!("Colour of {}", f.name), if open { Icon::FolderOpen } else { Icon::Folder }, c) { self.model.order(&format!("folder.set name={} color={}", quoted(&f.name), COLORS[(f.color as usize + 1) % COLORS.len()])); }
+        ui.tip("Click: the next colour");
+        self.marks(ui, r, &f.name, &parts);
+        self.over_row(ui, ground, id);
+    }
+    fn group_line(&mut self, ui: &mut Ui, area: u32, name: &str, parts: &[ObjectId], deep: usize) {
+        ui.about(ALL - 1);
+        let r = ui.row(ROW);
+        let x = r.x + (deep as f32 * STEP).min(r.w * 0.4);
+        let open = self.opened.contains(name);
+        let (place, ground) = self.place_of(r, x + 34.0);
+        let s = self.model.scene();
+        let (mut all, mut any, mut visible) = (true, false, false);
+        for i in parts.iter() { if let Some(o) = s.get(*i) { if o.visible { visible = true; if s.is_selected(*i) { any = true; } else { all = false; } } } }
+        let (all, first) = (all && any, match s.active() { Some(a) if parts.contains(&a) => a, _ => parts[0] });
+        let (gold, folder) = (all && s.active() == Some(first), s.get(parts[0]).map(|o| o.folder).unwrap_or(0));
+        // Some of its parts are selected, unseen: Delete would take those.
+        if any && !all { let c = ui.theme.picked.fade(0.55); ui.draw.rect(ground, 0.0, c); }
+        let typed = match &self.renaming_group { Some((g, n, fresh)) if g.as_str() == name && self.renaming_in == area => Some((n.clone(), *fresh)), _ => None };
+        if let Some((mut new, fresh)) = typed {
+            if fresh { ui.type_into("New name"); }
+            if ui.field_in(Rect::new(place.x, r.y - 1.0, place.w, r.h + 2.0), "New name", &mut new, "", false) { let was = self.opened.remove(name); self.model.rename_group(name, new.trim()); if was { self.opened.insert(if self.model.said.1 { name.to_string() } else { new.trim().to_string() }); } }
+            self.renaming_group = if ui.types() { Some((name.to_string(), new, false)) } else { None };
+        } else {
+            let (clicked, _) = ui.line_in(place, ground, &format!("{}##group", name), all);
+            if ui.carries() { self.load = Some(Load::Objects(parts.to_vec())); }
+            if clicked && self.load.is_none() { self.folder = None; self.model.choose_all(first, parts, ui.input.ctrl || ui.input.shift); }
+            if ui.twice() && !ui.input.shift && !ui.input.ctrl { self.renaming_group = Some((name.to_string(), name.to_string(), true)); self.renaming_in = area; ui.again = true; }
+            if ui.second() { if !all { self.model.choose_all(first, parts, false); } if visible { ui.open_popup("object"); } }
+            let (t, count) = (ui.theme, parts.len().to_string());
+            let wide = ui.text_width(&count);
+            ui.text_fit(Rect::new(place.x + 4.0, place.y, (place.w - wide - 14.0).max(0.0), place.h), name, if gold { t.gold } else { t.text });
+            ui.text_fit(Rect::new(place.x + place.w - wide - 6.0, place.y, wide + 1.0, place.h), &count, t.dim);
+        }
+        if ui.fold_in(Rect::new(x - 3.0, r.y, 18.0, r.h), &format!("Open {}", name), open) { if open { self.opened.remove(name); } else { self.opened.insert(name.to_string()); } ui.again = true; }
+        let c = ui.theme.name;
+        ui.icon_of(Rect::new(x + 15.0, r.y, 18.0, r.h), Icon::Group, 15.0, c);
+        self.marks(ui, r, name, parts);
+        self.over_row(ui, ground, folder);
+    }
+    fn object_line(&mut self, ui: &mut Ui, area: u32, id: ObjectId, deep: usize, order: &[ObjectId]) {
+        let s = self.model.scene();
+        let (name, visible, folder, tint, icon) = match s.get(id) { Some(o) => (o.name.clone(), o.visible, o.folder, if o.light().is_some() { Color::hex(LAMP) } else if o.lens().is_some() { Color::hex(CAMERA) } else { let [r, g, b] = o.color; Color { r, g, b, a: 1.0 } }, if o.light().is_some() { Icon::Light } else if o.lens().is_some() { Icon::Camera } else { Icon::Cube }), None => return };
+        let (selected, active) = (s.is_selected(id), s.active() == Some(id));
+        ui.about(id.number());
+        let r = ui.row(ROW);
+        let x = r.x + (deep as f32 * STEP).min(r.w * 0.4);
+        let (place, ground) = self.place_of(r, x + 1.0);
+        let swatch = Rect::new(x + 5.0, r.y + r.h * 0.5 - 4.0, 8.0, 8.0);
+        // In its place in the list, unless it is asked for in a window of its own.
+        if !self.name_field(ui, id, area, Rect::new(x + 34.0, r.y - 1.0, (place.w - 33.0).max(0.0), r.h + 2.0)) {
+            let (clicked, _) = ui.line_in(place, ground, &format!("{}##row", name), selected);
+            if ui.carries() && self.load.is_none() { self.load = Some(Load::Objects(if selected { self.model.scene().selected() } else { vec![id] })); }
+            if clicked && self.load.is_none() { self.folder = None; if ui.input.shift { self.model.choose_to(id, order); } else { self.model.choose(id, ui.input.ctrl); } }
+            if ui.twice() && !ui.input.shift && !ui.input.ctrl { self.renaming = Some((id, name.clone(), true)); self.renaming_in = area; ui.again = true; }
+            if ui.second() { if !selected { self.model.choose(id, false); } if self.model.scene().is_selected(id) { ui.open_popup("object"); } }
+            let t = ui.theme;
+            ui.text_fit(Rect::new(x + 38.0, place.y, (place.w - 40.0).max(0.0), place.h), &name, if active { t.gold } else if visible { t.text } else { t.dim.fade(0.75) });
+        }
+        let t = ui.theme;
+        ui.draw.rect(swatch, 1.0, tint.fade(if visible { 1.0 } else { 0.4 }));
+        ui.draw.border(swatch, 1.0, 1.0, t.outline.fade(0.5));
+        ui.icon_of(Rect::new(x + 17.0, r.y, 18.0, r.h), icon, 15.0, if visible { t.text.fade(0.8) } else { t.dim.fade(0.6) });
+        self.marks(ui, r, &name, &[id]);
+        self.over_row(ui, ground, folder);
+    }
+
+    pub fn outliner(&mut self, ui: &mut Ui, a: &Area) {
+        // Another scene has folders of its own.
+        if self.sorted != self.model.opened() { self.sorted = self.model.opened(); self.shut.clear(); self.folder = None; self.renaming_folder = None; }
+        let b = Rect::new(a.rect.x, a.rect.y + HEAD, a.rect.w, (a.rect.h - HEAD).max(0.0));
+        let low = if b.h > 90.0 { LOW } else { 0.0 };
+        let list = Rect::new(b.x, b.y, b.w, b.h - low);
+        ui.panel(&format!("outliner{}", a.id), list);
+        let every = self.model.scene().ids().len();
+        let some = self.found(a.id).map(|f| f.to_vec());
+        if let Some(f) = &some {
+            // X would take those too.
+            let s = self.model.scene();
+            let unseen = s.selected().len() - f.iter().filter(|i| s.is_selected(**i)).count();
+            let text = if unseen > 0 { format!("{} of {} objects; {} selected out of sight", f.len(), every, unseen) } else { format!("{} of {} objects", f.len(), every) };
+            let dim = ui.theme.dim; let r = ui.row(16.0); ui.text_fit(r, &text, dim); }
+        let flat = some.is_some();
+        let ids: Vec<ObjectId> = match some { Some(f) => f, None => self.model.scene().ids().to_vec() };
+        let (rows, ids) = self.lines(&ids, flat);
+        let n = rows.len();
+        let mine = list.has(ui.input.x, ui.input.y);
+        if mine { self.onto = None; }
+        let seen = ui.rows(n, ROW);
+        for i in seen.0..seen.1 {
+            match rows.get(i) {
+                Some(Line::Folder(id, deep)) => self.folder_line(ui, a.id, *id, *deep),
+                Some(Line::Group(name, parts, deep)) => self.group_line(ui, a.id, name, parts, *deep),
+                Some(Line::One(id, deep)) => self.object_line(ui, a.id, *id, *deep, &ids),
+                None => break,
+            }
+        }
+        ui.about(ALL);
+        ui.end_rows(n, ROW, seen);
+        ui.end_panel();
+        if mine { self.dropped(ui, list); }
+        if low > 0.0 { self.outliner_foot(ui, a, Rect::new(b.x, b.y + b.h - low, b.w, low)); }
+    }
+    /// What is dragged is let go, here or below all rows.
+    fn dropped(&mut self, ui: &mut Ui, list: Rect) {
+        let load = match &self.load { Some(l) => l.clone(), None => return };
+        ui.cursor = 4;
+        let to = self.onto.unwrap_or(0);
+        let text = match &load { Load::Objects(v) if v.len() != 1 => format!("{} objects", v.len()), Load::Objects(v) => v.first().and_then(|i| self.model.scene().get(*i)).map(|o| o.name.clone()).unwrap_or(String::new()), Load::Folder(f) => self.model.scene().folder(*f).map(|f| f.name.clone()).unwrap_or(String::new()) };
+        let text = format!("{}  →  {}", text, match self.model.scene().folder(to) { Some(f) => f.name.as_str(), None => "no folder" });
+        let t = ui.theme;
+        let wide = ui.text_width(&text) + 16.0;
+        ui.draw.push_clip(list);
+        let r = Rect::new((ui.input.x + 12.0).min(list.x + list.w - wide).max(list.x), ui.input.y + 8.0, wide, 20.0);
+        ui.draw.rect(r, 4.0, t.menu);
+        ui.draw.border(r, 4.0, 1.0, t.accent);
+        ui.text_fit(Rect::new(r.x + 8.0, r.y, r.w - 14.0, r.h), &text, t.text);
+        ui.draw.pop_clip();
+        if !ui.lets_go() { return; }
+        self.load = None;
+        ui.again = true;
+        match load {
+            Load::Objects(v) => self.model.drop_in_folder(&v, to),
+            Load::Folder(f) => if f != to {
+                let s = self.model.scene();
+                if let (Some(f), to) = (s.folder(f), s.folder(to).map(|f| f.name.clone()).unwrap_or(String::new())) { let o = format!("folder.set name={} inside={}", quoted(&f.name), quoted(&to)); self.model.order(&o); }
+            },
+        }
+        if to != 0 && self.model.scene().folder(to).is_some() { self.shut.remove(&to); }
+    }
+    /// The filter, and the buttons for folders.
+    fn outliner_foot(&mut self, ui: &mut Ui, a: &Area, r: Rect) {
+        let t = ui.theme;
+        ui.draw.rect(r, 0.0, t.panel);
+        ui.cover(r);
+        ui.bar(&format!("foot{}", a.id), r);
+        if self.filter_in == Some(a.id) { self.filter_in = None; ui.type_into("Find"); }
+        let f = self.filters.entry(a.id).or_insert_with(|| crate::Filter { text: String::new(), of: (u64::MAX, String::new()), ids: Vec::new() });
+        let any = !f.text.is_empty();
+        let left = (r.w - 8.0 - if r.w > 230.0 { 116.0 } else { 0.0 } - if any { 26.0 } else { 0.0 }).max(40.0);
+        let at = ui.slot(left);
+        ui.field_in(at, "Find", &mut f.text, "Filter by name", true);
+        ui.tip("Shows only the objects with this in their names, or that of their folder");
+        if any { let r = ui.slot(22.0); if ui.button_in(r, "×") { f.text.clear(); } ui.tip("Shows every object again"); }
+        if r.w > 230.0 {
+            let at = ui.slot(42.0);
+            if ui.button_in(at, "Tidy") { self.order(ui, "folder.tidy"); }
+            ui.tip("Sorts what is in no folder: lights, cameras, and what has the same name but for its number");
+            let at = ui.slot(32.0);
+            if ui.button_as(at, "Sort with AI", "AI") { self.ask_to_sort(ui); }
+            ui.tip("Asks the assistant to sort the objects into folders. What it would change you see first");
+            let at = ui.slot(26.0);
+            if ui.button_as(at, "New folder", "+") { self.new_folder(ui, a.id); }
+            ui.tip("A new folder, with what is selected in it; or in the folder that was clicked last");
+        }
+        ui.end_panel();
+    }
+    fn ask_to_sort(&mut self, ui: &mut Ui) {
+        if self.model.scene().ids().is_empty() { self.model.said = ("there is nothing to sort".to_string(), true); return; }
+        self.order(ui, "app.assistant");
+        self.order(ui, &format!("assistant.say text={}", quoted(SORT)));
+    }
+    /// It is named right away.
+    fn new_folder(&mut self, ui: &mut Ui, area: u32) {
+        let inside = self.folder.and_then(|f| self.model.scene().folder(f)).map(|f| f.name.clone());
+        let next = self.model.scene().folders().len() % 8 + 1;
+        // With a folder picked the new one is for that: what is in it stays there.
+        let o = match &inside { Some(n) => format!("folder.new empty=true inside={} color={}", quoted(n), COLORS[next]), None => format!("folder.new color={}", COLORS[next]) };
+        self.order(ui, &o);
+        if self.model.said.1 { return; }
+        if let Some(f) = self.model.scene().folders().last() { let (id, name) = (f.id, f.name.clone()); self.renaming_folder = Some((id, name, true)); self.renaming_in = area; if let Some(p) = self.folder { self.shut.remove(&p); } self.folder = Some(id); }
+        ui.again = true;
+    }
+    /// All folders as the Outliner has them, each with how deep it is.
+    pub fn folder_tree(&self) -> Vec<(Folder, usize)> {
+        let all = self.model.scene().folders();
+        let (mut out, mut todo): (Vec<(Folder, usize)>, Vec<(u32, usize)>) = (Vec::new(), vec![(0, 0)]);
+        while let Some((id, deep)) = todo.pop() {
+            if let Some(f) = all.iter().find(|f| f.id == id) { out.push((f.clone(), deep - 1)); }
+            for f in all.iter().rev() { if f.inside == id && f.id != id && out.len() + todo.len() <= all.len() { todo.push((f.id, deep + 1)); } }
+        }
+        out
+    }
+    /// The menu of a folder, and that of the folders to go to.
+    pub fn folder_menus(&mut self, ui: &mut Ui) {
+        if ui.popup("folder") {
+            let f = self.folder.and_then(|f| self.model.scene().folder(f)).cloned();
+            if let Some(f) = f {
+                let name = quoted(&f.name);
+                let mut order = None;
+                ui.group(&f.name);
+                ui.picture(Icon::Edit);
+                if ui.item("Rename##folder", "") { self.renaming_folder = Some((f.id, f.name.clone(), true)); self.renaming_in = self.at.unwrap_or(2); }
+                ui.picture(Icon::Select);
+                if ui.item("Select what is in it", "") { order = Some(format!("select.folder name={}", name)); }
+                ui.picture(Icon::Plus);
+                if ui.item("New folder in it", "") { let a = self.at.unwrap_or(2); self.new_folder(ui, a); }
+                if f.inside != 0 && ui.item("Out of its folder", "") { order = Some(format!("folder.set name={} inside=\"\"", name)); }
+                ui.group("Colour");
+                for (i, c) in COLORS.iter().enumerate() { if ui.paint_item(c, Icon::Folder, Color::hex(SHOWN_AS[i]), f.color as usize == i) { order = Some(format!("folder.set name={} color={}", name, c)); } }
+                ui.group("");
+                ui.picture(Icon::Trash);
+                if ui.item("Remove folder", "") { order = Some(format!("folder.remove name={}", name)); }
+                ui.tip("What is in it stays, one folder up");
+                if let Some(o) = order { self.order(ui, &o); }
+            }
+            ui.end_menu();
+        }
+        if ui.popup("folders") {
+            ui.group("Move to folder");
+            let mut order = None;
+            let all = self.model.scene().folders().to_vec();
+            for (f, deep) in self.folder_tree().iter() { if ui.paint_item(&format!("{}{}##to{}", "    ".repeat(*deep), f.name, f.id), Icon::Folder, Color::hex(SHOWN_AS[(f.color as usize).min(8)]), false) { order = Some(format!("folder.put name={}", quoted(&f.name))); } }
+            if !all.is_empty() { ui.group(""); }
+            ui.picture(Icon::Plus);
+            if ui.item("New folder##to", "") { order = Some(format!("folder.new color={}", COLORS[all.len() % 8 + 1])); }
+            if ui.item("None##to", "") { order = Some("folder.put name=\"\"".to_string()); }
+            if let Some(o) = order { self.order(ui, &o); }
+            ui.end_menu();
+        }
+    }
+}

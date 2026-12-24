@@ -1,0 +1,98 @@
+//! Choosing a colour: a patch that shows it, which opens a field of tones, a bar of hues, and its numbers.
+use crate::draw::{Color, Rect};
+use crate::ui::{hash, shown, Ui};
+
+/// Hue, how much there is of it, and how bright: each from 0 to 1.
+pub(crate) fn to_tone(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c;
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let d = most - least;
+    if d <= 0.0 { return [0.0, 0.0, most]; }
+    let h = if most == r { (g - b) / d } else if most == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    let h = h / 6.0;
+    [if h < 0.0 { h + 1.0 } else { h }, d / most, most]
+}
+pub(crate) fn from_tone(t: [f32; 3]) -> [f32; 3] {
+    let [h, s, v] = t;
+    let one = |k: f32| { let x = (h * 6.0 + k) % 6.0; let w = ((x - 3.0).abs() - 1.0).max(0.0).min(1.0); v * (1.0 - s * (1.0 - w)) };
+    [one(0.0), one(4.0), one(2.0)]
+}
+fn hex_of(c: [f32; 3]) -> String { let mut s = String::from("#"); for v in c.iter() { s.push_str(&format!("{:02x}", (v.max(0.0).min(1.0) * 255.0 + 0.5) as u32)); } s }
+fn read_hex(s: &str) -> Option<[f32; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.bytes().all(|b| (b as char).is_ascii_hexdigit()) { return None; }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    let c = Color::hex(v);
+    Some([c.r, c.g, c.b])
+}
+
+impl Ui {
+    /// A row with a name and a patch of the colour. A click on it opens what changes it.
+    pub fn color(&mut self, label: &str, c: &mut [f32; 3]) -> bool {
+        let r = self.row(self.theme.row);
+        let id = self.id(label);
+        let (hot, _, clicked) = self.touch(id, r);
+        let t = self.theme;
+        self.note("color", label, hex_of(*c), r);
+        self.ground(r, t.radius, if hot { t.field.mix(t.widget, 0.5) } else { t.field });
+        let left = (r.w * 0.5).min(172.0);
+        self.text_fit(Rect::new(r.x + 8.0, r.y, left - 12.0, r.h), shown(label), t.dim);
+        let [red, green, blue] = *c;
+        let patch = Rect::new(r.x + left, r.y + 3.0, (r.w - left - 3.0).max(0.0), r.h - 6.0);
+        self.draw.rect(patch, 3.0, Color { r: red, g: green, b: blue, a: 1.0 });
+        self.draw.border(patch, 3.0, 1.0, t.outline.fade(0.5));
+        let name = format!("color {}", id);
+        if clicked { self.open_popup(&name); }
+        if !self.popup(&name) { return false; }
+        self.wide_menu(232.0);
+        let changed = self.tones(c, hash(id, "tones"));
+        self.end_menu();
+        changed
+    }
+    fn tones(&mut self, c: &mut [f32; 3], id: u64) -> bool {
+        let was = *c;
+        if self.tone.1 != *c { self.tone = (to_tone(*c), *c); }
+        let [mut h, mut s, mut v] = self.tone.0;
+        let part = |p: f32, from: f32, long: f32| ((p - from) / long.max(1.0)).max(0.0).min(1.0);
+        let r = self.row(132.0);
+        let (_, held, _) = self.touch(id, r);
+        self.note("tones", "Tone", hex_of(*c), r);
+        let (x, y) = (self.input.x, self.input.y);
+        let here = x == x && y == y;
+        let mut turned = false;
+        if held && here { s = part(x, r.x, r.w); v = 1.0 - part(y, r.y, r.h); turned = true; }
+        self.draw.tones(r, h);
+        let ring = Rect::new(r.x + s * r.w - 5.0, r.y + (1.0 - v) * r.h - 5.0, 10.0, 10.0);
+        self.draw.border(ring, 5.0, 3.0, Color::hex(0).fade(0.7));
+        self.draw.border(ring.inset(0.7), 4.3, 1.5, Color::hex(0xffffff));
+        let b = self.row(16.0);
+        let (_, held, _) = self.touch(hash(id, "hue"), b);
+        self.note("tones", "Hue", format!("{:.3}", h), b);
+        if held && here { h = part(x, b.x, b.w); turned = true; }
+        self.draw.hues(b);
+        let at = Rect::new(b.x + h * b.w - 2.0, b.y - 1.0, 4.0, b.h + 2.0);
+        self.draw.rect(at, 1.0, Color::hex(0xffffff));
+        self.draw.border(at, 1.0, 1.0, Color::hex(0).fade(0.7));
+        if turned { let to = from_tone([h, s, v]); if to != *c || self.tone.0 != [h, s, v] { *c = to; self.tone = ([h, s, v], to); } }
+        for (i, n) in ["Red", "Green", "Blue"].iter().enumerate() { self.slider(n, &mut c[i], 0.0, 1.0); }
+        let mut text = hex_of(*c);
+        if self.field("Hex", &mut text, "#rrggbb", false) { if let Some(new) = read_hex(&text) { *c = new; } }
+        *c != was
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn colours_come_back() {
+        for i in 0..512u32 {
+            let c = [(i & 7) as f32 / 7.0, (i >> 3 & 7) as f32 / 7.0, (i >> 6) as f32 / 7.0];
+            let back = from_tone(to_tone(c));
+            for k in 0..3 { assert!((c[k] - back[k]).abs() < 1.0e-5, "{:?} {:?}", c, back); }
+        }
+        assert_eq!(read_hex(" #ff8000"), Some([1.0, 128.0 / 255.0, 0.0]));
+        assert!(read_hex("+12345").is_none() && read_hex("fff").is_none() && read_hex("é2345").is_none());
+        assert_eq!(hex_of([1.0, 0.5, 0.0]).as_str(), "#ff8000");
+    }
+}

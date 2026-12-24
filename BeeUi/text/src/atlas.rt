@@ -1,5 +1,6 @@
 //! Glyphs packed in rows into one image, each drawn the first time that it is asked for.
 use crate::font::Font;
+use crate::raster::Bitmap;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +65,17 @@ impl Atlas {
         let key = (px4 as u64) << 32 | glyph as u64;
         if let Some(s) = self.slots.get(&key) { return if s.w == 0 { None } else { Some(*s) }; }
         let b = match self.fonts.get((glyph >> FONT) as usize) { Some(f) => f.raster(glyph & 0xffffff, px4 as f32 / 4.0), None => return None };
+        self.keep(key, &b)
+    }
+    /// A small picture of 16 by 16 as a glyph, `side` pixels large; `number` is the caller's own for it. Each row is a
+    /// number, with four bits for a pixel, the lowest ones at the left.
+    pub fn stamp(&mut self, number: u32, side: u32, rows: &[u64; 16]) -> Option<Slot> {
+        let side = side.max(1).min(256);
+        let key = (side as u64) << 32 | 0xff000000 | (number & 0xffffff) as u64;
+        if let Some(s) = self.slots.get(&key) { return if s.w == 0 { None } else { Some(*s) }; }
+        self.keep(key, &enlarged(rows, side as usize))
+    }
+    fn keep(&mut self, key: u64, b: &Bitmap) -> Option<Slot> {
         let (w, h) = (b.w as u32, b.h as u32);
         if self.x + w + 1 > self.side { self.x = 1; self.y += self.row + 1; self.row = 0; }
         let fits = w > 0 && w + 2 <= self.side && self.y + h + 1 <= self.side;
@@ -82,6 +94,22 @@ impl Atlas {
         self.slots.insert(key, s);
         if fits { Some(s) } else { None }
     }
+}
+
+/// Between its pixels it goes evenly, and larger ones get their sharp edge back.
+fn enlarged(rows: &[u64; 16], side: usize) -> Bitmap {
+    let at = |x: i32, y: i32| if x < 0 || y < 0 || x > 15 || y > 15 { 0.0 } else { (rows[y as usize] >> (4 * x as u32) & 15) as f32 / 15.0 };
+    let k = side as f32 / 16.0;
+    let steep = 1.0 + (k - 1.0).max(0.0) * 0.8;
+    let mut pixels = Vec::with_capacity(side * side);
+    for j in 0..side { for i in 0..side {
+        let (x, y) = ((i as f32 + 0.5) / k - 0.5, (j as f32 + 0.5) / k - 0.5);
+        let (l, t) = (x.floor(), y.floor());
+        let (fx, fy, l, t) = (x - l, y - t, l as i32, t as i32);
+        let v = (at(l, t) * (1.0 - fx) + at(l + 1, t) * fx) * (1.0 - fy) + (at(l, t + 1) * (1.0 - fx) + at(l + 1, t + 1) * fx) * fy;
+        pixels.push((((v - 0.5) * steep + 0.5).max(0.0).min(1.0) * 255.0 + 0.5) as u8);
+    } }
+    Bitmap { w: side, h: side, left: 0, top: 0, pixels }
 }
 
 #[cfg(test)]
@@ -107,6 +135,17 @@ mod tests {
         o.line((0.0, 0.0), (16.0, 0.0)); o.line((16.0, 0.0), (0.0, 7.0)); o.line((0.0, 7.0), (0.0, 0.0));
         let total: u32 = o.fill().pixels.iter().map(|x| *x as u32).sum();
         assert!((total as f32 / 255.0 - 56.0).abs() < 0.6);
+    }
+    #[test]
+    fn a_small_picture_is_the_same_at_its_own_size() {
+        let mut rows = [0u64; 16];
+        rows[3] = 0xf << 8; rows[4] = 0x7 << 60;
+        let b = super::enlarged(&rows, 16);
+        assert!(b.pixels[3 * 16 + 2] == 255 && b.pixels[4 * 16 + 15] == 119 && b.pixels.iter().filter(|p| **p > 0).count() == 2);
+        assert_eq!(super::enlarged(&rows, 1).pixels.len(), 1);
+        // Whole areas stay whole when they are enlarged.
+        let b = super::enlarged(&[u64::MAX; 16], 40);
+        assert!(b.pixels[20 * 40 + 20] == 255 && b.pixels[40 + 20] == 255);
     }
     #[test]
     fn junk_is_no_font() {

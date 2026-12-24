@@ -7,6 +7,7 @@ use crate::modify::{From, Modifier, Shown, Work};
 use crate::table::{Id, Part, Table};
 use crate::topo::Chosen;
 use std::collections::{HashMap, HashSet};
+use crate::folder::{is_within, Folder};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +47,11 @@ pub struct Object {
     pub shadowless: bool,
     /// The group that it is a part of, or "". A group is there as long as something is in it.
     pub group: String,
+    /// The folder that it is in, or 0; and a click in the view doesn't select it.
+    pub folder: u32,
+    pub locked: bool,
+    /// It isn't in pictures at all.
+    pub absent: bool,
     /// What its mesh goes through before it is shown, the first one first.
     pub modifiers: Arc<Vec<Modifier>>,
     /// A shape, a light or a camera.
@@ -54,7 +60,7 @@ pub struct Object {
 
 impl Object {
     pub fn new(name: &str, mesh: MeshId) -> Object {
-        Object { name: name.to_string(), mesh, selected: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), what: What::Mesh }
+        Object { name: name.to_string(), mesh, selected: false, folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), what: What::Mesh }
     }
     pub fn mesh(&self) -> MeshId { self.mesh }
     /// A copy that is added has this mesh instead.
@@ -77,14 +83,14 @@ impl Object {
 struct Shared { mesh: Mesh, users: u32, ball: (Vec3, f32) }
 
 /// What a transaction replaced. Applying it swaps that with what is there, so it undoes and redoes.
-pub struct Change { pub name: String, active: Option<ObjectId>, editing: Option<ObjectId>, setup: Setup, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64, /** What is selected, and nothing else. */ selects: bool }
+pub struct Change { pub name: String, active: Option<ObjectId>, editing: Option<ObjectId>, setup: Setup, folders: Arc<Vec<Folder>>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64, /** What is selected, and nothing else. */ selects: bool }
 impl Change {
     /// No other change has it.
     pub fn number(&self) -> u64 { self.number }
 }
 impl Object {
     /// The same, but for whether it is selected.
-    pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.group == o.group && self.modifiers == o.modifiers && self.what == o.what }
+    pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.group == o.group && self.folder == o.folder && self.locked == o.locked && self.absent == o.absent && self.modifiers == o.modifiers && self.what == o.what }
 }
 
 #[derive(Clone)]
@@ -97,6 +103,7 @@ pub struct Scene {
     /// The same as in `objects`, by their own kind of handle.
     ids: Vec<ObjectId>,
     setup: Setup,
+    folders: Arc<Vec<Folder>>,
     /// Differs after any change, so what is worked out from the scene knows when it is old.
     version: u64,
     /// The last that a mesh got.
@@ -104,16 +111,16 @@ pub struct Scene {
     /// The last that one had when a transaction ended: up to here all were looked at.
     sound: u64,
     /// What was active, and in edit mode, when the open transaction began.
-    open: Option<(Option<ObjectId>, Option<ObjectId>, Setup)>,
+    open: Option<(Option<ObjectId>, Option<ObjectId>, Setup, Arc<Vec<Folder>>)>,
     /// What objects with modifiers show, by `ObjectId::number`. It is no part of the document: it can be made again.
     results: HashMap<u64, Arc<Shown>>,
 }
 impl PartialEq for Scene {
-    fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.editing == o.editing && self.setup == o.setup && self.objects == o.objects && self.meshes == o.meshes }
+    fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.editing == o.editing && self.setup == o.setup && self.folders == o.folders && self.objects == o.objects && self.meshes == o.meshes }
 }
 
 impl Scene {
-    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), active: None, editing: None, setup: Setup::new(), ids: Vec::new(), version: 0, stamp: 0, sound: 0, open: None, results: HashMap::new() } }
+    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), active: None, editing: None, setup: Setup::new(), folders: Arc::new(Vec::new()), ids: Vec::new(), version: 0, stamp: 0, sound: 0, open: None, results: HashMap::new() } }
     pub fn version(&self) -> u64 { self.version }
     /// In the order they were made.
     pub fn ids(&self) -> &[ObjectId] { &self.ids }
@@ -265,6 +272,18 @@ impl Scene {
 
     /// How a picture is made of it.
     pub fn setup(&self) -> &Setup { &self.setup }
+    /// Each after the one before it, in the order in which a list has them.
+    pub fn folders(&self) -> &[Folder] { &self.folders }
+    pub fn folder(&self, id: u32) -> Option<&Folder> { if id == 0 { None } else { self.folders.iter().find(|f| f.id == id) } }
+    pub fn folder_named(&self, name: &str) -> Option<u32> { self.folders.iter().find(|f| f.name.as_str() == name).map(|f| f.id) }
+    /// Whoever takes one away sees to what was in it.
+    pub fn edit_folders<F: FnOnce(&mut Vec<Folder>)>(&mut self, f: F) { self.touch(); f(Arc::make_mut(&mut self.folders)); }
+    /// All that is in a folder, and in those that are in it.
+    pub fn in_folder(&self, id: u32) -> Vec<ObjectId> {
+        if id == 0 { return Vec::new(); }
+        let these: HashSet<u32> = self.folders.iter().filter(|f| is_within(&self.folders, f.id, id)).map(|f| f.id).collect();
+        self.ids.iter().filter(|i| match self.get(**i) { Some(o) => these.contains(&o.folder), None => false }).map(|i| *i).collect()
+    }
     pub fn edit_setup<F: FnOnce(&mut Setup)>(&mut self, f: F) { self.touch(); f(&mut self.setup); }
 
     /// The object in edit mode.
@@ -300,7 +319,7 @@ impl Scene {
     pub fn is_open(&self) -> bool { self.open.is_some() }
     fn touch(&mut self) {
         self.version += 1;
-        if self.open.is_none() { self.open = Some((self.active, self.editing, self.setup.clone())); }
+        if self.open.is_none() { self.open = Some((self.active, self.editing, self.setup.clone(), self.folders.clone())); }
     }
     /// Every object that the transaction changed is sound.
     pub fn is_sound(&self) -> bool { self.setup.is_sound() && self.objects.changed().iter().all(|o| o.is_sound()) && self.meshes.changed().iter().all(|m| m.mesh.stamp <= self.sound || m.mesh.points().iter().all(|p| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) }
@@ -308,13 +327,13 @@ impl Scene {
     pub fn commit(&mut self, name: &str) -> Option<Change> {
         // What is gone or hidden isn't edited any more.
         if let Some(e) = self.editing { if self.get(e).map(|o| o.visible) != Some(true) { self.editing = None; } }
-        let (active, editing, setup) = self.open.take()?;
+        let (active, editing, setup, folders) = self.open.take()?;
         self.sound = self.stamp;
         let objects = self.objects.commit(|a, b| a == b);
         let meshes = self.meshes.commit(|a, b| a.users == b.users && a.mesh.is_same(&b.mesh));
-        if objects.is_none() && meshes.is_none() && active == self.active && editing == self.editing && setup == self.setup { return None; }
-        let selects = setup == self.setup && match &meshes { Some(p) => self.meshes.only(p, |a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp), None => true } && match &objects { Some(p) => self.objects.only(p, |a, b| a.is_like(b)), None => true };
-        let mut c = Change { name: name.to_string(), active, editing, setup, objects, meshes, bytes: 0, number: 0, selects };
+        if objects.is_none() && meshes.is_none() && active == self.active && editing == self.editing && setup == self.setup && folders == self.folders { return None; }
+        let selects = setup == self.setup && folders == self.folders && match &meshes { Some(p) => self.meshes.only(p, |a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp), None => true } && match &objects { Some(p) => self.objects.only(p, |a, b| a.is_like(b)), None => true };
+        let mut c = Change { name: name.to_string(), active, editing, setup, folders, objects, meshes, bytes: 0, number: 0, selects };
         c.bytes = self.cost(&c);
         Some(c)
     }
@@ -351,7 +370,7 @@ impl Scene {
     /// Ends the transaction, and everything is as it was before it.
     pub fn roll_back(&mut self) {
         if let Some(a) = self.open.take() {
-            (self.active, self.editing, self.setup) = a;
+            (self.active, self.editing, self.setup, self.folders) = a;
             self.objects.roll_back();
             self.meshes.roll_back();
             self.version += 1;
@@ -360,8 +379,8 @@ impl Scene {
     }
     /// A copy, as it was before the open transaction.
     pub fn before(&self) -> Scene {
-        let (active, editing, setup) = match &self.open { Some(a) => a.clone(), None => (self.active, self.editing, self.setup.clone()) };
-        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), active, editing, setup, ids: Vec::new(), version: self.version, stamp: self.stamp, sound: self.sound, open: None, results: self.results.clone() };
+        let (active, editing, setup, folders) = match &self.open { Some(a) => a.clone(), None => (self.active, self.editing, self.setup.clone(), self.folders.clone()) };
+        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), active, editing, setup, folders, ids: Vec::new(), version: self.version, stamp: self.stamp, sound: self.sound, open: None, results: self.results.clone() };
         s.list();
         s
     }
@@ -371,6 +390,7 @@ impl Scene {
         std::mem::swap(&mut self.active, &mut c.active);
         std::mem::swap(&mut self.editing, &mut c.editing);
         std::mem::swap(&mut self.setup, &mut c.setup);
+        std::mem::swap(&mut self.folders, &mut c.folders);
         if let Some(p) = &mut c.objects { self.objects.swap(p); self.list(); }
         if let Some(p) = &mut c.meshes { self.meshes.swap(p); }
         self.version += 1;
