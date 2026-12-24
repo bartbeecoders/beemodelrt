@@ -6,7 +6,7 @@ use bee_commands::{parted, Given};
 use crate::table::{good_name, COMMANDS};
 use crate::transform::{Transform, Way};
 use crate::mesh::{Last, AGAIN};
-use bee_scene::{pick, pick_lamp, pick_cutter, Setup, pick_line, within, Camera, Folder, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3};
+use bee_scene::{pick, pick_lamp, pick_cutter, Setup, pick_line, within, Camera, Folder, History, Level, Mesh, MeshId, Names, Object, ObjectId, Scene, Topo, Vec3, What};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -72,6 +72,7 @@ impl Doc {
             let mods = match self.scene.get(*n) { Some(o) if o.modifiers.iter().any(|m| match m.object { Some(i) => copies.contains_key(&i.number()), None => false }) => o.modifiers.iter().map(|m| { let mut m = *m; if let Some(i) = m.object { if let Some(c) = copies.get(&i.number()) { m.object = Some(*c); } } m }).collect::<Vec<bee_scene::Modifier>>(), _ => continue };
             if let Some(o) = self.scene.edit(*n) { *o.modify() = mods; }
         }
+        for n in new.iter() { if let Some(c) = self.scene.get(*n).and_then(|o| o.parent()).and_then(|p| copies.get(&p.number())) { self.scene.hang_on_copy(*n, *c); } }
         self.scene.select_only(&new);
         if active.is_some() { self.scene.set_active(active); }
         new.len()
@@ -104,6 +105,26 @@ impl Doc {
         for f in self.scene.folders().iter() { names.hold(&f.name); }
         names.take(if wanted.trim().is_empty() { "Folder" } else { wanted.trim() })
     }
+    /// Hangs these on another one, and puts them in its folder: the Outliner shows them under it then.
+    pub fn hang(&mut self, ids: &[ObjectId], to: ObjectId) -> Result<String, String> {
+        let (name, folder) = match self.scene.get(to) { Some(p) => (p.name.clone(), p.folder), None => return Err("it is gone".to_string()) };
+        // What hangs on another one of them stays there.
+        let ids = self.scene.tops(ids);
+        for id in ids.iter() { if self.scene.get(*id).and_then(|o| o.parent()) != Some(to) { self.scene.hang(*id, to)?; } }
+        if self.scene.is_too_deep(&ids) { return Err(format!("at most {} objects can hang below each other", bee_scene::DEEP)); }
+        self.with_nested(&ids, folder);
+        Ok(format!("{} on {} now", if let [one] = ids[..] { self.scene.get(one).map(|o| o.name.clone()).unwrap_or(String::new()) } else { format!("{} objects", ids.len()) }, name))
+    }
+    /// Into a folder, with what hangs on them in the folder where they are now.
+    pub fn with_nested(&mut self, ids: &[ObjectId], folder: u32) {
+        let mut all = ids.to_vec();
+        for id in self.scene.with_children(ids).iter().skip(ids.len()) {
+            let mine = self.scene.get(*id).map(|o| o.folder);
+            // As far as every one between is in it too.
+            for p in self.scene.above(*id).iter() { if self.scene.get(*p).map(|o| o.folder) != mine { break; } if ids.contains(p) { all.push(*id); break; } }
+        }
+        self.into_folder(&all, folder);
+    }
     pub fn into_folder(&mut self, ids: &[ObjectId], folder: u32) { for id in ids.iter() { if self.scene.get(*id).map(|o| o.folder) != Some(folder) { if let Some(o) = self.scene.edit(*id) { o.folder = folder; } } } }
     /// It goes, and what is in it moves up into the one around it.
     pub fn remove_folder(&mut self, id: u32) {
@@ -135,7 +156,7 @@ impl Doc {
     /// Of the objects' locations.
     pub fn middle(&self, ids: &[ObjectId]) -> Vec3 {
         let (mut sum, mut n) = (Vec3::zero(), 0.0f32);
-        for id in ids.iter() { if let Some(o) = self.scene.get(*id) { sum = sum.plus(o.at); n += 1.0; } }
+        for id in self.scene.tops(ids).iter() { if let Some(o) = self.scene.get(*id) { sum = sum.plus(self.scene.flat(o).at); n += 1.0; } }
         if n > 0.0 { sum.times(1.0 / n) } else { sum }
     }
 }
@@ -462,7 +483,12 @@ impl Model {
     pub fn set_locked(&mut self, ids: &[ObjectId], on: bool) { let r = self.edit(if on { "Lock" } else { "Unlock" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.locked = on; } } Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
     pub fn set_absent(&mut self, ids: &[ObjectId], on: bool) { let r = self.edit(if on { "Not in pictures" } else { "In pictures" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.absent = on; } } Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
     /// Objects, or another folder, are dropped on a folder; 0: on none.
-    pub fn drop_in_folder(&mut self, ids: &[ObjectId], folder: u32) { let r = self.edit("Move to folder", |d, _| { d.into_folder(ids, folder); Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
+    pub fn drop_in_folder(&mut self, ids: &[ObjectId], folder: u32) { let r = self.edit("Move to folder", |d, _| { d.with_nested(ids, folder); Ok(String::new()) }); if let Err(e) = r { self.said = (e, true); } }
+    /// Objects are dropped on another one, or with `None` beside all.
+    pub fn drop_on(&mut self, ids: &[ObjectId], to: Option<ObjectId>) {
+        let r = self.edit(if to.is_some() { "Parent" } else { "Clear parent" }, |d, _| match to { Some(p) => { let ids: Vec<ObjectId> = ids.iter().filter(|i| **i != p).map(|i| *i).collect(); d.hang(&ids, p) } None => { let ids = d.scene.tops(ids); d.scene.let_all_go(&ids); Ok(String::new()) } });
+        self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) };
+    }
     /// The eye in a list. What is hidden isn't selected.
     pub fn set_visible(&mut self, ids: &[ObjectId], on: bool) {
         let r = self.edit(if on { "Show" } else { "Hide" }, |d, _| { for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.visible = on; } if !on { d.scene.select(*id, false); } } Ok(String::new()) });
@@ -568,11 +594,14 @@ impl Model {
 /// A ball around what it shows. That of its mesh gets far too large if it is stretched, as a table top with legs is.
 fn tight(scene: &Scene, id: ObjectId, o: &Object) -> (Vec3, f32) {
     let loose = scene.ball(id);
-    let s = [o.scale.x.abs(), o.scale.y.abs(), o.scale.z.abs()];
+    let m = scene.place(o);
+    let s = m.lengths();
+    // An empty is as large as its axes.
+    if let What::Empty(l) = &o.what { return (m.point(Vec3::zero()), l * s.x.max(s.y).max(s.z)); }
+    let s = [s.x, s.y, s.z];
     let (most, least) = (s[0].max(s[1]).max(s[2]), s[0].min(s[1]).min(s[2]));
     let mesh = scene.shown(id);
     if !o.is_mesh() || most <= least * 1.5 || mesh.points().is_empty() { return loose; }
-    let m = o.matrix();
     let first = m.point(mesh.points()[0]);
     let (mut low, mut high) = (first, first);
     for p in mesh.points().iter() { let p = m.point(*p); low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
@@ -616,7 +645,7 @@ impl Eye {
         self.leave();
         if let (false, Some(o)) = (all, scene.editing().and_then(|i| scene.get(i))) {
             let m = scene.mesh(o);
-            return match m.chosen().and_then(|c| c.ball(m, &o.matrix())) { Some((c, r)) => { self.camera.frame(c, r.max(0.05), self.aspect); Ok(String::new()) } None => Err("nothing is selected".to_string()) };
+            return match m.chosen().and_then(|c| c.ball(m, &scene.place(o))) { Some((c, r)) => { self.camera.frame(c, r.max(0.05), self.aspect); Ok(String::new()) } None => Err("nothing is selected".to_string()) };
         }
         let ids: Vec<ObjectId> = scene.ids().iter().filter(|i| all || scene.is_selected(**i)).map(|i| *i).collect();
         self.frame_these(scene, &ids).map_err(|e| if all { e } else { "nothing is selected".to_string() })

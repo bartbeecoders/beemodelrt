@@ -1,0 +1,255 @@
+//! Objects that hang on others. A child has a place, turn and scale of its own, as Blender has them: they are
+//! seen from its parent, by way of what was fixed when it was hung there. What is in the scene follows from that.
+use crate::math::{Mat4, Vec3};
+use crate::scene::{Object, ObjectId, Scene, LIMIT};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// So many parents above each other can be.
+pub const DEEP: usize = 200;
+
+/// On which one, and what is between that one's place and its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hang { to: ObjectId, fix: Mat4 }
+
+impl Object {
+    pub fn parent(&self) -> Option<ObjectId> { self.hung.as_ref().map(|h| h.to) }
+    pub fn fix(&self) -> Option<&Mat4> { match &self.hung { Some(h) => Some(&h.fix), None => None } }
+    pub(crate) fn is_hung_well(&self) -> bool { match &self.hung { Some(h) => h.fix.m.iter().all(|v| v.abs() <= 1.0e12), None => true } }
+}
+
+impl Mat4 {
+    fn column(&self, i: usize) -> Vec3 { Vec3::new(self.m[i * 4], self.m[i * 4 + 1], self.m[i * 4 + 2]) }
+    /// How long a step along each of its axes becomes.
+    pub fn lengths(&self) -> Vec3 { Vec3::new(self.column(0).length(), self.column(1).length(), self.column(2).length()) }
+    /// How many times larger a volume becomes; below 0 if it is mirrored.
+    pub fn volume(&self) -> f32 { self.column(0).cross(self.column(1)).dot(self.column(2)) }
+    /// The most that a length can grow. Where its axes are at right angles that is the longest of them.
+    pub fn stretch(&self) -> f32 {
+        let c = [self.column(0), self.column(1), self.column(2)];
+        let mut most = 0.0f32;
+        for a in c.iter() { let mut sum = 0.0; for b in c.iter() { sum += a.dot(*b).abs(); } most = most.max(sum); }
+        // What is left of right angles by rounding isn't meant.
+        let long = self.lengths();
+        let longest = long.x.max(long.y).max(long.z);
+        let all = most.sqrt();
+        if all < longest * 1.0001 { longest } else { all }
+    }
+    /// Its place, turn and scale, the turn closest to `old`; a slant is left out: X stays, and Y as near as it can.
+    pub fn parted(&self, old: Vec3) -> (Vec3, Vec3, Vec3) {
+        let (a, b, c) = (self.column(0), self.column(1), self.column(2));
+        let long = |v: Vec3| v.length() > 1.0e-20;
+        let any = |v: Vec3| if v.x.abs() < 0.8 { v.cross(Vec3::axis(0)).unit() } else { v.cross(Vec3::axis(1)).unit() };
+        let x = if long(a) { a.unit() } else { let n = b.unit().cross(c.unit()); if long(n) { n.unit() } else if long(b) { any(b.unit()) } else if long(c) { any(c.unit()) } else { Vec3::axis(0) } };
+        let less = b.minus(x.times(x.dot(b)));
+        let y = if less.length() > b.length() * 1.0e-5 && long(less) { less.unit() } else { let n = c.cross(x); if n.length() > c.length() * 1.0e-5 && long(n) { n.unit() } else { any(x) } };
+        let z = x.cross(y);
+        // Mirrored, it is so along X.
+        let sign = if self.volume() < 0.0 { -1.0 } else { 1.0 };
+        let (x, z) = (x.times(sign), z.times(sign));
+        let turn = Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0] }.euler(old);
+        (Vec3::new(self.m[12], self.m[13], self.m[14]), turn, Vec3::new(a.length() * sign, b.length(), c.length()))
+    }
+}
+/// Ten-thousandths of a degree are only noise from the way there.
+fn tidy(t: Vec3) -> Vec3 { let round = |v: f32| if v.abs() < 1000.0 { (v * 10000.0).round() / 10000.0 } else { v }; Vec3::new(round(t.x), round(t.y), round(t.z)) }
+fn turned(turn: Vec3) -> Mat4 { Mat4::placed(Vec3::zero(), turn, Vec3::new(1.0, 1.0, 1.0)) }
+
+impl Scene {
+    /// What its own place is seen from: `None` for one that hangs on nothing.
+    pub fn base(&self, o: &Object) -> Option<Mat4> {
+        let h = o.hung.as_ref()?;
+        let mut m = h.fix.clone();
+        let mut next = self.get(h.to);
+        while let Some(p) = next {
+            m = p.own().times(&m);
+            next = match &p.hung { Some(h) => { m = h.fix.times(&m); self.get(h.to) } None => None };
+        }
+        Some(m)
+    }
+    /// From an object's own space to the scene.
+    pub fn place(&self, o: &Object) -> Mat4 { match self.base(o) { Some(b) => b.times(&o.own()), None => o.own() } }
+    /// The object as it is in the scene, hanging on nothing. What its parents make slanted isn't told of.
+    pub fn flat<'a>(&self, o: &'a Object) -> Cow<'a, Object> {
+        if o.hung.is_none() { return Cow::Borrowed(o); }
+        let mut f = o.clone();
+        (f.at, f.turn, f.scale) = self.place(o).parted(o.turn);
+        f.hung = None;
+        Cow::Owned(f)
+    }
+    /// Those that hang right on it, in the order they were made.
+    pub fn children(&self, id: ObjectId) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).and_then(|o| o.parent()) == Some(id)).map(|i| *i).collect() }
+    /// These, and all that hangs on them however far down.
+    pub fn with_children(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
+        let mut out = ids.to_vec();
+        let had: std::collections::HashSet<u64> = ids.iter().map(|i| i.number()).collect();
+        for id in self.ids().iter() { if !had.contains(&id.number()) && self.is_under(*id, &had) { out.push(*id); } }
+        out
+    }
+    /// Whether it hangs on one of these, however far down.
+    fn is_under(&self, id: ObjectId, had: &std::collections::HashSet<u64>) -> bool {
+        let mut next = self.get(id).and_then(|o| o.parent());
+        while let Some(p) = next { if had.contains(&p.number()) { return true; } next = self.get(p).and_then(|o| o.parent()); }
+        false
+    }
+    /// Its parent, that one's parent and so on.
+    pub fn above(&self, id: ObjectId) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut next = self.get(id).and_then(|o| o.parent());
+        while let Some(p) = next { out.push(p); next = self.get(p).and_then(|o| o.parent()); }
+        out
+    }
+    /// Of these, those that don't go along with another one of them.
+    pub fn tops(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
+        let had: std::collections::HashSet<u64> = ids.iter().map(|i| i.number()).collect();
+        ids.iter().filter(|i| !self.is_under(**i, &had)).map(|i| *i).collect()
+    }
+    /// These, parents before what hangs on them.
+    pub fn from_the_top(&self, ids: &[ObjectId]) -> Vec<ObjectId> { let mut out: Vec<(usize, ObjectId)> = ids.iter().map(|i| (self.above(*i).len(), *i)).collect(); out.sort_by_key(|o| o.0); out.iter().map(|o| o.1).collect() }
+
+    fn may_hang(&self, id: ObjectId, to: ObjectId) -> Result<(), String> {
+        let (o, p) = match (self.get(id), self.get(to)) { (Some(o), Some(p)) => (o, p), _ => return Err("it is gone".to_string()) };
+        let above = self.above(to);
+        if id == to || above.contains(&id) { return Err(format!("{} can't hang on {}: that hangs on it", o.name, if id == to { "itself" } else { p.name.as_str() })); }
+        if above.len() + 1 >= DEEP { return Err(format!("at most {} objects can hang below each other", DEEP)); }
+        Ok(())
+    }
+    /// It goes along with `to` from now on, and stays where it is.
+    pub fn hang(&mut self, id: ObjectId, to: ObjectId) -> Result<(), String> {
+        self.may_hang(id, to)?;
+        let back = match self.get(to).and_then(|p| self.place(p).inverse()) { Some(b) => b, None => return Err(format!("{} is scaled to 0: nothing can hang on it", self.get(to).map(|p| p.name.as_str()).unwrap_or("it"))) };
+        self.let_go(id);
+        self.hang_by(id, to, back)
+    }
+    /// The same with what is between them, for one that has its own place already.
+    pub fn hang_by(&mut self, id: ObjectId, to: ObjectId, fix: Mat4) -> Result<(), String> {
+        self.may_hang(id, to)?;
+        let h = Hang { to, fix };
+        if !h.fix.m.iter().all(|v| v.abs() <= 1.0e12) { return Err("it is too far away from its parent".to_string()); }
+        if let Some(o) = self.edit(id) { o.hung = Some(Arc::new(h)); }
+        Ok(())
+    }
+    /// A copy hangs on the copy of its parent.
+    pub fn hang_on_copy(&mut self, id: ObjectId, to: ObjectId) { if let Some(f) = self.get(id).and_then(|o| o.fix()).cloned() { let _ = self.hang_by(id, to, f); } }
+    /// It hangs on nothing any more, and stays where it is; but a slant that came from above goes.
+    pub fn let_go(&mut self, id: ObjectId) { self.let_all_go(&[id]); }
+    /// The same for several. Where each is, is found before the first one goes; and what hangs on them stays in its place too.
+    pub fn let_all_go(&mut self, ids: &[ObjectId]) {
+        let mut all: Vec<(ObjectId, Mat4, Object)> = Vec::new();
+        for id in ids.iter() { if let Some(o) = self.get(*id) { if o.hung.is_some() { let m = self.place(o); all.push((*id, m, self.flat(o).into_owned())); } } }
+        // Those that lost a slant, with what brings their children back to where they were.
+        let mut lost: std::collections::HashMap<u64, Mat4> = std::collections::HashMap::new();
+        for (id, was, f) in all.iter() {
+            let now = match self.edit(*id) { Some(o) => { (o.at, o.turn, o.scale) = (f.at, tidy(f.turn), f.scale); o.hung = None; o.own() } None => continue };
+            let far = was.lengths();
+            let most = far.x.max(far.y).max(far.z);
+            if (0..12).any(|k| (now.m[k] - was.m[k]).abs() > most * 1.0e-5) { if let Some(b) = now.inverse() { lost.insert(id.number(), b.times(was)); } }
+        }
+        if lost.is_empty() { return; }
+        let mut kids: Vec<(ObjectId, ObjectId, Mat4)> = Vec::new();
+        for i in self.ids().iter() { if let Some(h) = self.get(*i).and_then(|o| o.hung.as_ref()) { if let Some(b) = lost.get(&h.to.number()) { kids.push((*i, h.to, b.times(&h.fix))); } } }
+        for (id, to, fix) in kids.into_iter() { if let Some(o) = self.edit(id) { o.hung = Some(Arc::new(Hang { to, fix })); } }
+    }
+    /// Whether more hang below each other than may, at these or below them.
+    pub fn is_too_deep(&self, ids: &[ObjectId]) -> bool { self.with_children(ids).iter().any(|i| self.above(*i).len() >= DEEP) }
+    /// Changes its place, turn and scale as they are in the scene, whatever it hangs on. What isn't changed there isn't here.
+    pub fn moving<F: FnOnce(&mut Object)>(&mut self, id: ObjectId, f: F) {
+        let (was, base) = match self.get(id) { Some(o) => match self.base(o) { Some(b) => (self.flat(o).into_owned(), b), None => { if let Some(o) = self.edit(id) { f(o); } return; } }, None => return };
+        let mut now = was.clone();
+        f(&mut now);
+        let back = base.inverse();
+        let o = match self.edit(id) { Some(o) => o, None => return };
+        if let (true, Some(b)) = (now.at != was.at, &back) { o.at = b.point(now.at); }
+        // How it was turned in the scene, seen from its parent.
+        if let (true, Some(b)) = (now.turn != was.turn, &back) {
+            let old = turned(was.turn);
+            let mut flip = old.clone();
+            for i in 0..3 { for k in 0..3 { flip.m[i * 4 + k] = old.m[k * 4 + i]; } }
+            let turn = b.times(&turned(now.turn)).times(&flip).times(&base).times(&turned(o.turn)).parted(o.turn).1;
+            o.turn = tidy(turn);
+        }
+        for i in 0..3 {
+            let (a, b) = (was.scale.get(i), now.scale.get(i));
+            if a == b { continue; }
+            let grown = base.direction(turned(o.turn).direction(Vec3::axis(i))).length();
+            let k = if a != 0.0 && o.scale.get(i) != 0.0 { o.scale.get(i) * (b / a) } else if grown > 0.0 { b / grown } else { b };
+            o.scale = o.scale.with(i, k);
+        }
+    }
+    fn is_low(&self, o: &Object) -> bool { let (mut n, mut next) = (0, o.parent()); while let Some(p) = next { n += 1; if n >= DEEP { return false; } next = self.get(p).and_then(|o| o.parent()); } true }
+    /// What was read hangs nowhere that can't be drawn: the rest is on its own. `false` if there was such a one.
+    pub fn mend_hangs(&mut self) -> bool {
+        if self.hangs_well() { return true; }
+        for id in self.from_the_top(&self.ids().to_vec()).iter() {
+            let bad = match self.get(*id) { Some(o) => o.hung.is_some() && !(o.is_hung_well() && self.is_low(o) && self.place(o).m.iter().all(|v| v.abs() <= LIMIT)), None => false };
+            if bad { if let Some(o) = self.edit(*id) { o.hung = None; } }
+        }
+        false
+    }
+    /// What hangs on others is where it can be drawn.
+    pub(crate) fn hangs_well(&self) -> bool { self.ids().iter().filter_map(|i| self.get(*i)).filter(|o| o.hung.is_some()).all(|o| o.is_hung_well() && self.is_low(o) && self.place(o).m.iter().all(|v| v.abs() <= LIMIT)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Mesh;
+    fn put(s: &mut Scene, name: &str, at: Vec3, turn: Vec3, scale: Vec3) -> ObjectId { let m = s.add_mesh(Mesh::cube(1.0)); let mut o = Object::new(name, m); o.at = at; o.turn = turn; o.scale = scale; s.add(o) }
+    fn near(a: &Mat4, b: &Mat4) -> bool { a.m.iter().zip(b.m.iter()).all(|(a, b)| (a - b).abs() < 2.0e-4) }
+    fn at(s: &Scene, id: ObjectId) -> Mat4 { s.place(s.get(id).unwrap()) }
+    #[test]
+    fn a_child_goes_along() {
+        let mut s = Scene::new();
+        let one = Vec3::new(1.0, 1.0, 1.0);
+        let a = put(&mut s, "A", Vec3::new(1.0, 2.0, 3.0), Vec3::new(10.0, 20.0, 30.0), Vec3::new(1.0, 2.0, 0.5));
+        let b = put(&mut s, "B", Vec3::new(3.0, 2.0, 1.0), Vec3::new(0.0, 0.0, 45.0), one);
+        let c = put(&mut s, "C", Vec3::new(-3.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(2.0, -1.0, 1.0));
+        s.commit("");
+        let (wb, wc) = (at(&s, b), at(&s, c));
+        s.hang(b, a).unwrap(); s.hang(c, b).unwrap();
+        // Hanging it there moves nothing, and its own numbers stay.
+        assert!(near(&at(&s, b), &wb) && near(&at(&s, c), &wc) && s.get(b).unwrap().at == Vec3::new(3.0, 2.0, 1.0));
+        assert!(s.hang(a, c).is_err() && s.hang(a, a).is_err());
+        assert!(s.above(c) == vec![b, a] && s.children(a) == vec![b] && s.with_children(&[a]) == vec![a, b, c] && s.tops(&[c, a]) == vec![a] && s.from_the_top(&[c, a, b]) == vec![a, b, c]);
+        let mut hung = s.commit("").unwrap();
+        // What the parent does, the children do.
+        let was = at(&s, a);
+        s.edit(a).unwrap().at.x += 5.0; s.edit(a).unwrap().turn.z += 90.0;
+        let step = at(&s, a).times(&was.inverse().unwrap());
+        assert!(near(&at(&s, c), &step.times(&wc)) && near(&at(&s, b), &step.times(&wb)));
+        s.roll_back();
+        assert!(near(&at(&s, c), &wc));
+        // In the scene it goes where it is told, however its parents are.
+        s.moving(c, |o| o.at = Vec3::new(7.0, 8.0, 9.0));
+        assert!(s.flat(s.get(c).unwrap()).at.minus(Vec3::new(7.0, 8.0, 9.0)).length() < 1.0e-4 && s.get(c).unwrap().turn == Vec3::new(5.0, 0.0, 0.0));
+        let was = s.get(c).unwrap().clone();
+        s.moving(c, |_| {});
+        assert!(*s.get(c).unwrap() == was);
+        // Undone, and gone with its parent.
+        s.commit("");
+        s.remove(&[b]);
+        assert!(s.get(c).unwrap().parent().is_none() && s.flat(s.get(c).unwrap()).at.minus(Vec3::new(7.0, 8.0, 9.0)).length() < 1.0e-4);
+        s.roll_back();
+        assert!(s.get(c).unwrap().parent() == Some(b));
+        s.let_go(c);
+        assert!(s.get(c).unwrap().parent().is_none());
+        s.roll_back();
+        let _ = &mut hung;
+    }
+    #[test]
+    fn a_turn_and_a_scale_go_through_parents() {
+        let mut s = Scene::new();
+        let a = put(&mut s, "A", Vec3::new(1.0, 2.0, 3.0), Vec3::new(10.0, 20.0, 30.0), Vec3::new(2.0, 2.0, 2.0));
+        let b = put(&mut s, "B", Vec3::new(3.0, 2.0, 1.0), Vec3::new(0.0, 0.0, 45.0), Vec3::new(1.0, 2.0, 1.0));
+        s.hang(b, a).unwrap();
+        s.edit(a).unwrap().turn = Vec3::new(70.0, -20.0, 5.0);
+        s.edit(a).unwrap().scale = Vec3::new(3.0, 3.0, 3.0);
+        let want = Mat4::placed(Vec3::new(4.0, 5.0, 6.0), Vec3::new(15.0, 25.0, 35.0), Vec3::new(1.0, 3.0, 0.5));
+        s.moving(b, |o| { o.at = Vec3::new(4.0, 5.0, 6.0); o.turn = Vec3::new(15.0, 25.0, 35.0); o.scale = Vec3::new(1.0, 3.0, 0.5); });
+        assert!(near(&at(&s, b), &want));
+        // A slant grows by more than its longest axis says, never by more than this.
+        let m = Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] };
+        assert!(m.stretch() >= m.direction(Vec3::new(1.0, 1.0, 0.0).unit()).length() && Mat4::placed(Vec3::zero(), Vec3::new(9.0, 8.0, 7.0), Vec3::new(1.0, 4.0, 2.0)).stretch() < 4.001);
+        for m in [Mat4::placed(Vec3::zero(), Vec3::new(40.0, 50.0, 60.0), Vec3::new(-1.0, 4.0, 2.0)), Mat4::placed(Vec3::zero(), Vec3::new(40.0, 50.0, 60.0), Vec3::new(1.0, 0.0, 2.0)), Mat4::placed(Vec3::zero(), Vec3::new(40.0, 50.0, 60.0), Vec3::new(1.0, 1.0, -2.0))].iter() { let (p, t, k) = m.parted(Vec3::zero()); assert!(near(&Mat4::placed(p, t, k), m)); }
+    }
+}

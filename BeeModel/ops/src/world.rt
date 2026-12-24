@@ -109,7 +109,7 @@ fn looks(m: &[f64; 16]) -> Vec3 {
     turn_of(cross(y, z), y, z)
 }
 /// Its place, turn and scale; and what is to be done to the points themselves before that, for one that is skewed or flat.
-fn parts(m: &[f64; 16], scale: f64) -> (Vec3, Vec3, Vec3, Option<[f64; 16]>) {
+pub(crate) fn parts(m: &[f64; 16], scale: f64) -> (Vec3, Vec3, Vec3, Option<[f64; 16]>) {
     let col = |i: usize| [m[i] * scale, m[i + 1] * scale, m[i + 2] * scale];
     let (a, b, c) = (col(0), col(4), col(8));
     let at = Vec3::new((m[12] * scale) as f32, (m[13] * scale) as f32, (m[14] * scale) as f32);
@@ -216,6 +216,28 @@ fn wide(s: &Shape, t: &Thing) -> f32 {
     if k >= 1.0e-3 && k <= 1.0e5 { k } else { 1.0 }
 }
 
+/// Of which things their own numbers, with those that they hang on, say exactly where they are here.
+fn exact(w: &bee_exchange::World) -> Vec<bool> {
+    let mut known: Vec<Option<bool>> = vec![None; w.things.len()];
+    for i in 0..w.things.len() {
+        let (mut line, mut at) = (vec![i], i);
+        let mut is = loop {
+            if let Some(k) = known[at] { break k; }
+            let t = &w.things[at];
+            // Lights and cameras have no scale of their own here.
+            if !matches!(t.kind, Kind::Shape(_) | Kind::Empty(_)) { break false; }
+            match (t.parent, &t.own) {
+                (None, _) => break parts(&t.matrix, 1.0).3.is_none(),
+                (Some(p), Some(o)) if p < w.things.len() && line.len() < bee_scene::DEEP && parts(&o.1, 1.0).3.is_none() => { line.push(p); at = p; }
+                _ => break false,
+            }
+        };
+        // An object that becomes several has its place in each of them, but what hangs there hangs on the first: that is as good.
+        while let Some(j) = line.pop() { if let Some(k) = known[j] { is = k; } else { known[j] = Some(is); } }
+    }
+    known.into_iter().map(|k| k == Some(true)).collect()
+}
+
 impl Model {
     /// Adds all of it, selected, as one step to undo. `split`: an object of several materials becomes several objects.
     pub fn welcome(&mut self, g: Guest, scale: f32, split: bool, what: &str) -> Result<(String, Vec<String>), String> {
@@ -253,15 +275,19 @@ impl Model {
             let mut new: Vec<ObjectId> = Vec::new();
             // Of each thing the object that it is here, or the first of them.
             let mut of: Vec<Option<ObjectId>> = Vec::new();
+            // The others, of a thing that became several.
+            let mut also: Vec<(usize, ObjectId)> = Vec::new();
             let mut slants: Vec<Option<[f64; 16]>> = Vec::new();
             let mut groups = Names::of(&Scene::new());
             for i in d.scene.ids().to_vec().iter() { if let Some(o) = d.scene.get(*i) { groups.hold(&o.group); } }
             for t in world.things.iter() { groups.hold(&t.group); }
             let folders = d.take_folders(&world);
             let cutters: std::collections::HashSet<usize> = world.things.iter().flat_map(|t| t.changes.iter()).filter_map(|c| c.thing).collect();
+            let exact = exact(&world);
             for (nth_thing, t) in world.things.iter().enumerate() {
                 lost.now = t.name.clone();
-                let (at, turn, size, bent) = parts(&t.matrix, scale as f64);
+                // By its own numbers if what it hangs on is all as it was: then nothing has to be made of a slant.
+                let (at, turn, size, bent) = match (&t.own, exact.get(nth_thing)) { (Some((_, own)), Some(true)) => parts(own, 1.0), _ => parts(&t.matrix, scale as f64) };
                 slants.push(bent);
                 if !(at.x.abs() <= LIMIT && at.y.abs() <= LIMIT && at.z.abs() <= LIMIT) || !(size.x.abs() <= LIMIT && size.y.abs() <= LIMIT && size.z.abs() <= LIMIT) { return Err("it reaches farther than a million metres: import it smaller".to_string()); }
                 let put = |o: &mut Object| { o.at = at; o.turn = turn; o.scale = size; o.visible = t.shown; o.unseen = t.unseen; o.shadowless = t.shadowless; o.locked = t.locked; o.folder = t.folder.and_then(|i| folders.get(i)).map(|f| *f).unwrap_or(0); o.group = t.group.clone(); };
@@ -346,11 +372,17 @@ impl Model {
                             o.smooth = s.smooth;
                             o.put_look(0, worn(stuff));
                             let id = d.scene.add(o);
-                            if mine.is_none() { mine = Some(id); }
+                            if mine.is_none() { mine = Some(id); } else { also.push((nth_thing, id)); }
                             new.push(id);
                         }
                         of.push(mine);
                         continue;
+                    }
+                    Kind::Empty(l) => {
+                        let mut o = Object::new(&names.take(&t.name), d.scene.add_mesh(Mesh::empty()));
+                        put(&mut o);
+                        o.what = What::Empty(l.max(0.001).min(1.0e4));
+                        of.push(Some(d.scene.add(o)));
                     }
                     Kind::Light { lamp, color, power, size: wide, height, cone, soft } => {
                         let turn = looks(&t.matrix);
@@ -389,6 +421,16 @@ impl Model {
                     }
                 }
                 if let Some(Some(i)) = of.last() { new.push(*i); }
+            }
+            // Parents first: where they are has to be known.
+            let mut order: Vec<(usize, usize)> = (0..world.things.len()).map(|i| { let (mut n, mut at) = (0, i); while let Some(p) = world.things[at].parent { n += 1; at = p; if n > world.things.len().min(1000) || p >= world.things.len() { break; } } (n, i) }).collect();
+            order.sort_unstable();
+            for (_, i) in order.iter() {
+                let t = &world.things[*i];
+                let (id, to) = match (of[*i], t.parent.and_then(|p| of.get(p).copied().flatten())) { (Some(a), Some(b)) => (a, b), (Some(_), None) if t.parent.is_some() => { lost.now = t.name.clone(); lose(&mut lost, "what they hang on"); continue; } _ => continue };
+                let done = match (&t.own, exact[*i]) { (Some((fix, _)), true) => d.scene.hang_by(id, to, Mat4 { m: fix.map(|v| v as f32) }), _ => d.scene.hang(id, to) };
+                if done.is_err() { lost.now = t.name.clone(); lose(&mut lost, "what they hang on"); }
+                for (_, id) in also[also.partition_point(|a| a.0 < *i)..].iter().take_while(|a| a.0 == *i) { let _ = match (&t.own, exact[*i]) { (Some((fix, _)), true) => d.scene.hang_by(*id, to, Mat4 { m: fix.map(|v| v as f32) }), _ => d.scene.hang(*id, to) }; }
             }
             for (me, (t, id)) in world.things.iter().zip(of.iter()).enumerate() {
                 let id = match id { Some(i) if !t.changes.is_empty() => *i, _ => continue };

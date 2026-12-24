@@ -228,7 +228,11 @@ fn bend(c: &At, d: &At, m: &[f64; 16], to: Option<&[f64; 16]>) -> Option<[f64; 1
             Some(matrix(x, y, z, [one(i, a, 1), one(j, b, 2), one(l, e, 4)]))
         }
         // Only a whole turn, that takes the place of its own.
-        "bRotateLikeConstraint" => if dot(cross(tx, ty), tz) > 0.0 && dot(unit(tx), unit(ty)).abs() < 1.0e-4 && dot(unit(ty), unit(tz)).abs() < 1.0e-4 && dot(unit(tx), unit(tz)).abs() < 1.0e-4 && f & 0x77 == 7 && d.int("mix_mode") == 0 && k > 0.999 { Some(matrix(by(unit(tx), size(x)), by(unit(ty), size(y)), by(unit(tz), size(z)), at)) } else { None },
+        "bRotateLikeConstraint" => if dot(cross(tx, ty), tz) > 0.0 && dot(unit(tx), unit(ty)).abs() < 1.0e-4 && dot(unit(ty), unit(tz)).abs() < 1.0e-4 && dot(unit(tx), unit(tz)).abs() < 1.0e-4 && f & 0x77 == 7 && d.int("mix_mode") == 0 && k > 0.999 {
+            // One that is mirrored is so in all three ways after it.
+            let s = if dot(cross(x, y), z) < 0.0 { -1.0 } else { 1.0 };
+            Some(matrix(by(unit(tx), size(x) * s), by(unit(ty), size(y) * s), by(unit(tz), size(z) * s), at))
+        } else { None },
         "bSizeLikeConstraint" => if f & 7 == 7 && f & 24 == 0 && k > 0.999 { Some(matrix(by(unit(x), size(tx)), by(unit(y), size(ty)), by(unit(z), size(tz)), at)) } else { None },
         "bTransLikeConstraint" => if d.int("mix_mode") == 0 && k > 0.999 { Some(*to) } else { None },
         "bChildOfConstraint" => if f & 511 == 511 && k > 0.999 { Some(times(&times(to, &d.matrix("invmat")), m)) } else { None },
@@ -270,7 +274,7 @@ type Which = (usize, u64);
 type InCopy = (usize, Which);
 /// Something that another is cut with: whose change that is, and where that copy is.
 struct Waits<'a> { thing: usize, change: usize, other: At<'a>, copy: usize, by: [f64; 16] }
-struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places, waits: Vec<Waits<'a>>, nodes: bool, size: (f32, f32) }
+struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
 /// By where they were, sorted, their numbers here.
 fn place_of(list: &[(Which, usize)], old: Which) -> Option<usize> { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(i) => match list.get(i) { Some(o) => Some(o.1), None => None }, Err(_) => None } }
 /// `false` if it is there already.
@@ -368,6 +372,7 @@ impl<'a> Reader<'a> {
                 }
                 Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus }
             }
+            (0, _) => Kind::Empty(o.float("empty_drawsize").max(0.001).min(1.0e4)),
             _ => { lose(&mut self.world.lost, OTHER); return None; }
         };
         if o.int("transflag") & 0xf0 != 0 || !o.chain("particlesystem").is_empty() { lose(&mut self.world.lost, "particles, and copies on faces or vertices"); }
@@ -389,8 +394,52 @@ impl<'a> Reader<'a> {
             for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m, creased) { if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
-        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes });
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, parent: None, own: None });
+        self.olds.push((copy, *o));
         Some(me)
+    }
+    /// What hangs on what; and an empty that nothing hangs on is of no use here.
+    fn hang(&mut self) {
+        let mut found: Vec<(Option<usize>, Option<([f64; 16], [f64; 16])>)> = Vec::new();
+        for (i, (copy, o)) in self.olds.iter().enumerate() {
+            let (mut up, mut to, mut direct) = (o.go("parent"), None, true);
+            for _ in 0..1000 {
+                let p = match up { Some(p) if !p.is_elsewhere() => p, _ => break };
+                match among(&self.things, (*copy, p.me())) { Some(k) if k != i => { to = Some(k); break; } _ => {} }
+                direct = false;
+                up = p.go("parent");
+            }
+            let own = match (to.and_then(|k| self.world.things.get(k)), self.world.things.get(i)) {
+                (Some(p), Some(t)) if direct && o.int("partype") & 15 == 0 => {
+                    let (fix, own) = (o.matrix("parentinv"), local(o));
+                    let is = times(&times(&p.matrix, &fix), &own);
+                    // Not if constraints, or something else, had a hand in it.
+                    let most = t.matrix.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                    if is.iter().zip(t.matrix.iter()).all(|(a, b)| (a - b).abs() <= most * 1.0e-6) { Some((fix, own)) } else { None }
+                }
+                _ => None,
+            };
+            found.push((to, own));
+        }
+        for (t, (to, own)) in self.world.things.iter_mut().zip(found.into_iter()) { t.parent = to; t.own = own; }
+        let all = &mut self.world.things;
+        let mut used: Vec<bool> = all.iter().map(|t| !matches!(t.kind, Kind::Empty(_))).collect();
+        for i in 0..all.len() {
+            if !matches!(all.get(i), Some(t) if !matches!(t.kind, Kind::Empty(_))) { continue; }
+            let mut up = match all.get(i) { Some(t) => t.parent, None => None };
+            while let Some(p) = up { match used.get_mut(p) { Some(u) if !*u => *u = true, _ => break } up = match all.get(p) { Some(t) => t.parent, None => None }; }
+        }
+        let mut n = 0usize;
+        let new: Vec<Option<usize>> = used.iter().map(|u| if *u { n = n.saturating_add(1); Some(n.saturating_sub(1)) } else { None }).collect();
+        let of = |i: Option<usize>| match i { Some(i) => match new.get(i) { Some(n) => *n, None => None }, None => None };
+        let old = std::mem::take(all);
+        for (mut t, u) in old.into_iter().zip(used.iter()) {
+            if !*u { continue; }
+            t.parent = of(t.parent);
+            for c in t.changes.iter_mut() { c.thing = of(c.thing); }
+            all.push(t);
+        }
+        self.world.camera = of(self.world.camera);
     }
     fn change(&mut self, m: &At<'a>, creased: bool) -> Option<(Change, Option<At<'a>>)> {
         let base = m.sub("modifier")?;
@@ -501,7 +550,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
     let now = match At::all(&all, 0, b"GLOB").first() { Some(g) => g.pointer("curscene"), None => 0 };
     let mut scene = match scenes.first() { Some(s) => *s, None => return Err("there is no scene in it") };
     for s in scenes.iter() { if s.old == now { scene = *s; } }
-    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new() }, waits: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
+    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new() }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
     r.world.lost = lost;
     if scenes.len() > 1 { lose(&mut r.world.lost, "other scenes"); }
     if f.version > 503 { lose(&mut r.world.lost, "things that only newer versions of Blender know"); }
@@ -559,8 +608,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                     let [x, y, z] = c.three("dupli_ofs");
                     copies = copies.saturating_add(1);
                     inner.push(Todo { from: c, group: o.name(), folder: t.folder, by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
-                } }
-                continue;
+                } continue; }
             }
             if let Some(me) = r.bring(&o, &t.group, t.folder, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
         }
@@ -625,6 +673,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
             }
         } }
     } else { r.world.sky = Some([0.0; 3]); }
+    r.hang();
     if r.world.things.is_empty() { return Err(nothing(&r.world.lost)); }
     Ok(r.world)
 }

@@ -58,11 +58,13 @@ pub struct Object {
     pub more: Arc<Vec<crate::parts::Stuff>>,
     /// A shape, a light or a camera.
     pub what: What,
+    /// What it hangs on: see `hang`.
+    pub(crate) hung: Option<Arc<crate::hang::Hang>>,
 }
 
 impl Object {
     pub fn new(name: &str, mesh: MeshId) -> Object {
-        Object { name: name.to_string(), mesh, selected: false, folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), more: Arc::new(Vec::new()), what: What::Mesh }
+        Object { name: name.to_string(), mesh, selected: false, hung: None, folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), more: Arc::new(Vec::new()), what: What::Mesh }
     }
     pub fn mesh(&self) -> MeshId { self.mesh }
     /// A copy that is added has this mesh instead.
@@ -71,11 +73,12 @@ impl Object {
     pub fn modify(&mut self) -> &mut Vec<Modifier> { Arc::make_mut(&mut self.modifiers) }
     /// A mesh is all that is shown of it.
     pub fn is_plain(&self) -> bool { self.modifiers.iter().all(|m| !m.on) }
-    pub fn matrix(&self) -> Mat4 { Mat4::placed(self.at, self.turn, self.scale) }
+    /// By its own numbers alone. `Scene::place` is where it is.
+    pub(crate) fn own(&self) -> Mat4 { Mat4::placed(self.at, self.turn, self.scale) }
     /// Every number is one that can be drawn and edited.
     pub fn is_sound(&self) -> bool {
         for v in [self.at, self.turn, self.scale].iter() { for i in 0..3 { if !(v.get(i).abs() <= LIMIT) { return false; } } }
-        if !match &self.what { What::Mesh => true, What::Light(l) => l.is_sound(), What::Camera(l) => l.is_sound() } { return false; }
+        if !match &self.what { What::Mesh => true, What::Empty(l) => *l > 0.0 && *l <= 1.0e4, What::Light(l) => l.is_sound(), What::Camera(l) => l.is_sound() } { return false; }
         [self.metallic, self.roughness].iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.paint.is_sound() && self.color.iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.more.len() < crate::parts::SLOTS && self.more.iter().all(|s| s.is_sound())
     }
 }
@@ -85,14 +88,16 @@ impl Object {
 struct Shared { mesh: Mesh, users: u32, ball: (Vec3, f32) }
 
 /// What a transaction replaced. Applying it swaps that with what is there, so it undoes and redoes.
-pub struct Change { pub name: String, active: Option<ObjectId>, editing: Option<ObjectId>, setup: Setup, folders: Arc<Vec<Folder>>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64, /** What is selected, and nothing else. */ selects: bool }
+pub struct Change { pub name: String, /** What it was about: a name, or how many. */ about: String, active: Option<ObjectId>, editing: Option<ObjectId>, setup: Setup, folders: Arc<Vec<Folder>>, objects: Option<Part<Object>>, meshes: Option<Part<Shared>>, pub bytes: usize, /** No other change has it. */ number: u64, /** What is selected, and nothing else. */ selects: bool }
 impl Change {
+    /// Its name, with what it was about.
+    pub fn told(&self) -> String { if self.about.is_empty() { self.name.clone() } else { format!("{}: {}", self.name, self.about) } }
     /// No other change has it.
     pub fn number(&self) -> u64 { self.number }
 }
 impl Object {
     /// The same, but for whether it is selected.
-    pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.group == o.group && self.folder == o.folder && self.locked == o.locked && self.absent == o.absent && self.modifiers == o.modifiers && self.what == o.what }
+    pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.hung == o.hung && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.group == o.group && self.folder == o.folder && self.locked == o.locked && self.absent == o.absent && self.modifiers == o.modifiers && self.what == o.what }
 }
 
 #[derive(Clone)]
@@ -138,7 +143,8 @@ impl Scene {
     pub fn ball(&self, id: ObjectId) -> (Vec3, f32) {
         let o = match self.get(id) { Some(o) => o, None => return (Vec3::zero(), 0.0) };
         let b = self.shown_ball(id);
-        (o.matrix().point(b.0), b.1 * o.scale.x.abs().max(o.scale.y.abs()).max(o.scale.z.abs()))
+        let m = self.place(o);
+        (m.point(b.0), b.1 * m.stretch())
     }
 
     // ---- modifiers
@@ -157,12 +163,12 @@ impl Scene {
     /// What its result has to be made from now. `None` while another object has to have its own first.
     fn from(&self, id: ObjectId, deep: usize) -> Option<From> {
         let o = self.get(id)?;
-        let back = o.matrix().inverse();
+        let back = self.place(o).inverse();
         let mut others = Vec::new();
         for m in o.modifiers.iter() {
             others.push(match m.object {
                 Some(i) if m.on && i != id && deep < 16 => match (self.get(i), &back) {
-                    (Some(other), Some(back)) => { if !self.has_fresh(i, deep + 1) { return None; } Some((self.shown(i).stamp, back.times(&other.matrix()), o.slots_for(other))) }
+                    (Some(other), Some(back)) => { if !self.has_fresh(i, deep + 1) { return None; } Some((self.shown(i).stamp, back.times(&self.place(other)), o.slots_for(other))) }
                     _ => None,
                 },
                 _ => None,
@@ -324,7 +330,7 @@ impl Scene {
         if self.open.is_none() { self.open = Some((self.active, self.editing, self.setup.clone(), self.folders.clone())); }
     }
     /// Every object that the transaction changed is sound.
-    pub fn is_sound(&self) -> bool { self.setup.is_sound() && self.objects.changed().iter().all(|o| o.is_sound()) && self.meshes.changed().iter().all(|m| m.mesh.stamp <= self.sound || m.mesh.points().iter().all(|p| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) }
+    pub fn is_sound(&self) -> bool { self.setup.is_sound() && self.hangs_well() && self.objects.changed().iter().all(|o| o.is_sound()) && self.meshes.changed().iter().all(|m| m.mesh.stamp <= self.sound || m.mesh.points().iter().all(|p| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) }
     /// Ends the transaction. `None` if nothing is different from before it.
     pub fn commit(&mut self, name: &str) -> Option<Change> {
         // What is gone or hidden isn't edited any more.
@@ -335,9 +341,25 @@ impl Scene {
         let meshes = self.meshes.commit(|a, b| a.users == b.users && a.mesh.is_same(&b.mesh));
         if objects.is_none() && meshes.is_none() && active == self.active && editing == self.editing && setup == self.setup && folders == self.folders { return None; }
         let selects = setup == self.setup && folders == self.folders && match &meshes { Some(p) => self.meshes.only(p, |a, b| a.users == b.users && a.mesh.stamp == b.mesh.stamp), None => true } && match &objects { Some(p) => self.objects.only(p, |a, b| a.is_like(b)), None => true };
-        let mut c = Change { name: name.to_string(), active, editing, setup, folders, objects, meshes, bytes: 0, number: 0, selects };
+        let about = self.about(&objects, meshes.is_some(), selects);
+        let mut c = Change { name: name.to_string(), about, active, editing, setup, folders, objects, meshes, bytes: 0, number: 0, selects };
         c.bytes = self.cost(&c);
         Some(c)
+    }
+    /// Which objects a change is about: the name of the one, or how many.
+    fn about(&self, objects: &Option<Part<Object>>, meshes: bool, selects: bool) -> String {
+        if selects { return String::new(); }
+        let (mut n, mut name) = (0usize, None);
+        if let Some(p) = objects {
+            for (was, now) in self.objects.both(p).into_iter() {
+                if match (was, now) { (Some(a), Some(b)) => a.is_like(b), (None, None) => true, _ => false } { continue; }
+                n += 1;
+                name = match now { Some(o) => Some(&o.name), None => was.map(|o| &o.name) };
+            }
+        }
+        // Only a mesh: that of the object in edit mode, or of the active one.
+        if n == 0 && meshes { if let Some(o) = self.editing.or(self.active).and_then(|i| self.get(i)) { n = 1; name = Some(&o.name); } }
+        match (n, name) { (0, _) => String::new(), (1, Some(s)) => s.clone(), _ => format!("{} objects", n) }
     }
     /// Those that it shows somewhere, each once.
     pub fn pictures(&self) -> Vec<std::sync::Arc<crate::picture::Picture>> {
@@ -423,6 +445,8 @@ impl Scene {
     }
     pub fn add(&mut self, object: Object) -> ObjectId {
         self.touch();
+        let mut object = object;
+        if object.parent().map(|p| self.get(p).is_none()) == Some(true) { object.hung = None; }
         match self.meshes.edit(object.mesh.0) { Some(m) => m.users += 1, None => panic!("an object without a mesh") }
         let id = ObjectId(self.objects.add(object));
         self.ids.push(id);
@@ -445,9 +469,12 @@ impl Scene {
         if let Some(o) = self.objects.edit(id.0) { o.mesh = mesh; }
         true
     }
-    /// And the meshes that nothing has any more.
+    /// And the meshes that nothing has any more. What hangs on them stays where it is.
     pub fn remove(&mut self, ids: &[ObjectId]) -> usize {
         self.touch();
+        let going: HashSet<u64> = ids.iter().filter(|i| self.get(**i).is_some()).map(|i| i.number()).collect();
+        let left: Vec<ObjectId> = self.ids.iter().filter(|i| !going.contains(&i.number()) && self.get(**i).and_then(|o| o.parent()).map(|p| going.contains(&p.number())) == Some(true)).map(|i| *i).collect();
+        self.let_all_go(&left);
         let (mut list, mut unused): (Vec<Id>, Vec<Id>) = (Vec::new(), Vec::new());
         let mut seen = HashSet::new();
         for id in ids.iter() {
