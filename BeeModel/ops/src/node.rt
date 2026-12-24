@@ -3,7 +3,7 @@
 use crate::material::slot;
 use crate::model::{Doc, Eye};
 use bee_commands::{Arg, Given, Kind as Sort};
-use bee_scene::{dark, light, ready, Flows, Kind, Net, Object, ObjectId, READY, STOPS};
+use bee_scene::{dark, light, ready, Flows, Kind, Net, Object, ObjectId, Picture, READY, STOPS};
 use std::sync::Arc;
 
 const fn arg(name: &'static str, kind: Sort, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
@@ -11,17 +11,18 @@ const fn need(name: &'static str, kind: Sort, about: &'static str) -> Arg { Arg 
 const SLOT: Arg = arg("slot", Sort::Whole, "which of the object's slots for materials, counted from 1; the first if not given");
 const ID: Arg = need("id", Sort::Whole, "the node's number, as node.list tells it");
 const IDS: Arg = need("ids", Sort::Text, "their numbers, as in \"3,4\"");
-pub const NAMES: &[&str] = &["Value", "Color", "Place", "Mapping", "Noise", "Voronoi", "Wave", "Checker", "Gradient", "Brick", "Magic", "Ramp", "Mix", "Math", "Range", "Hue", "Bright", "Invert", "Gamma", "Split", "Join"];
+pub const NAMES: &[&str] = &["Value", "Color", "Place", "Mapping", "Noise", "Voronoi", "Wave", "Checker", "Gradient", "Brick", "Magic", "Ramp", "Mix", "Math", "Range", "Hue", "Bright", "Invert", "Gamma", "Split", "Join", "Picture", "Bump", "Normal Map"];
 pub const USE_ARGS: &[Arg] = &[arg("like", Sort::OneOf(READY), "one that is ready; without it, only the surface"), SLOT];
 pub const SLOT_ARGS: &[Arg] = &[SLOT];
-pub const ADD_ARGS: &[Arg] = &[need("kind", Sort::OneOf(NAMES), "patterns: Noise, Voronoi, Wave, Checker, Gradient, Brick, Magic; where on the object: Place, Mapping; colours: Ramp, Mix, Hue, Bright, Invert, Gamma; numbers: Value, Math, Range, Split, Join"),
+pub const ADD_ARGS: &[Arg] = &[need("kind", Sort::OneOf(NAMES), "patterns: Noise, Voronoi, Wave, Checker, Gradient, Brick, Magic; where on the object: Place, Mapping; colours: Ramp, Mix, Hue, Bright, Invert, Gamma; numbers: Value, Math, Range, Split, Join; Picture is one from a file; Bump and Normal Map bend the surface: they go to its Normal"),
     arg("way", Sort::Text, "which of its ways, as in Multiply for Mix or \"Rings Z\" for Wave"), arg("x", Sort::Number, "where it is drawn"), arg("y", Sort::Number, "where it is drawn"),
     arg("to", Sort::Whole, "links its first output to this node; 0 is the surface"), arg("input", Sort::Text, "to this input of it; the first that fits if not given"), SLOT];
 pub const IDS_ARGS: &[Arg] = &[IDS, SLOT];
 pub const COPY_ARGS: &[Arg] = &[IDS, arg("lines", Sort::Flag, "also with the lines that come from other nodes"), SLOT];
-pub const LINK_ARGS: &[Arg] = &[need("from", Sort::Whole, "the node that gives"), arg("output", Sort::Text, "which output; the first if not given"), need("to", Sort::Whole, "the node that takes; 0 is the surface"), need("input", Sort::Text, "which input, as in Color or Roughness"), SLOT];
+pub const LINK_ARGS: &[Arg] = &[need("from", Sort::Whole, "the node that gives"), arg("output", Sort::Text, "which output; the first if not given"), need("to", Sort::Whole, "the node that takes; 0 is the surface"), need("input", Sort::Text, "which input, as in Color, Roughness or Normal"), SLOT];
 pub const UNLINK_ARGS: &[Arg] = &[ID, need("input", Sort::Text, "which input"), SLOT];
 pub const SET_ARGS: &[Arg] = &[ID, arg("input", Sort::Text, "which input"), arg("value", Sort::Number, "for a number"), arg("vector", Sort::Vector, "for a colour (red, green and blue from 0 to 1) or a vector (turns in degrees)"), arg("way", Sort::Text, "which of its ways it works in"),
+    arg("picture", Sort::Text, "of a Picture: the name of one that the document has already; empty for none. file.texture node=… opens one from a file"),
     arg("stops", Sort::Text, "of a Ramp: where and which colour, as in \"0:0,0,0 0.5:1,0.4,0 1:1,1,1\""), SLOT];
 pub const MOVE_ARGS: &[Arg] = &[IDS, need("x", Sort::Number, "to the right"), need("y", Sort::Number, "down"), SLOT];
 
@@ -34,6 +35,25 @@ pub fn kept(kind: Kind, input: usize, v: [f32; 3]) -> [f32; 3] {
     let about = &kind.about().ins[input];
     if about.sort == Flows::Color { v.map(|c| light(c)) } else if about.name == "Rotation" { v.map(|c| c * 0.017453292) } else { v }
 }
+/// A line, as someone draws it. Only what bends goes to a normal; and a picture that nothing takes for its colour is one of
+/// numbers from then on, if it goes to where those are asked for.
+pub fn join(n: &mut Net, from: u32, out: u8, to: u32, input: usize) -> Result<(), String> {
+    let (a, b) = (kind(n, from)?, kind(n, to)?);
+    let sort = |l: Option<&bee_scene::In>| l.map(|i| i.sort == Flows::Normal) == Some(true);
+    if sort(b.about().ins.get(input)) && a.about().outs.get(out as usize).map(|o| o.1) != Some(Flows::Normal) { return Err("a normal comes from a Bump or a Normal Map: link it to one of those".to_string()); }
+    n.link(from, out, to, input)?;
+    let numbers = |k: Kind, i: usize| k == Kind::Relief || k == Kind::Bump && i == 2 || k == Kind::Surface && (i == 1 || i == 2);
+    if a != Kind::Picture || out != 0 || !numbers(b, input) { return Ok(()); }
+    let only = n.nodes.iter().all(|m| m.ins.iter().enumerate().all(|(i, k)| k.from != Some((from, 0)) || numbers(m.kind, i)));
+    if let Some(m) = n.nodes.iter_mut().find(|m| m.id == from) {
+        if only { m.way |= 1; }
+        // A map of normals is made for the mesh's own map.
+        if only && b == Kind::Relief && m.ins[0].from.is_none() { m.way = 1; }
+    }
+    Ok(())
+}
+/// How a new Picture lies best: by the mesh's own map, or else from the sides of a box.
+pub fn lies(map: bool) -> u8 { if map { 0 } else { 2 } }
 /// The net on a slot of an object is changed; without one it gets one if `makes`. `Err` leaves all as it was.
 pub fn change<T>(o: &mut Object, slot: usize, makes: bool, f: impl FnOnce(&mut Net) -> Result<T, String>) -> Result<T, String> {
     let mut s = o.look(slot).kept();
@@ -51,13 +71,24 @@ fn active(d: &Doc) -> Result<ObjectId, String> {
 /// The same for the active object of the scene, and for all that is made of that material.
 fn on(d: &mut Doc, g: &Given, makes: bool, f: impl FnOnce(&mut Net) -> Result<String, String>) -> Result<String, String> {
     let id = active(d)?;
-    let mut o = match d.scene.get(id) { Some(o) => o.clone(), None => return Err("it is gone".to_string()) };
-    let k = slot(g, &o)?;
+    let k = match d.scene.get(id) { Some(o) => slot(g, o)?, None => return Err("it is gone".to_string()) };
+    on_slot(d, id, k, makes, f)
+}
+fn on_slot(d: &mut Doc, id: ObjectId, k: usize, makes: bool, f: impl FnOnce(&mut Net) -> Result<String, String>) -> Result<String, String> {
+    let mut o = match d.scene.get(id) { Some(o) if k < o.slots() => o.clone(), _ => return Err("it is gone".to_string()) };
     let says = change(&mut o, k, makes, f)?;
     let new = o.look(k).kept();
     if let Some(o) = d.scene.edit(id) { o.put_look(k, new); }
     d.scene.spread(id, k);
     Ok(says)
+}
+/// Gives a Picture of an object the picture that it shows, or none.
+pub(crate) fn show(d: &mut Doc, id: ObjectId, k: usize, node: u32, p: Option<Arc<Picture>>) -> Result<String, String> {
+    on_slot(d, id, k, false, |n| match n.nodes.iter_mut().find(|k| k.id == node) {
+        Some(k) if k.kind == Kind::Picture => { let says = match &p { Some(p) => format!("{} is in the node now", p.name), None => "The node has no picture now".to_string() }; k.picture = p; Ok(says) }
+        Some(_) => Err(format!("node {} is no Picture", node)),
+        None => Err(format!("there is no node {}", node)),
+    })
 }
 fn number(g: &Given, name: &str) -> Result<u32, String> { match g.whole(name) { Some(v) if v >= 0 => Ok(v as u32), _ => Err("nodes are counted from 0".to_string()) } }
 fn kind(n: &Net, id: u32) -> Result<Kind, String> { match n.get(id) { Some(k) => Ok(k.kind), None => Err(format!("there is no node {}", id)) } }
@@ -78,7 +109,9 @@ fn ids(g: &Given) -> Result<Vec<u32>, String> {
 pub fn fits(n: &Net, to: u32, flows: Flows) -> Option<usize> {
     let k = n.get(to)?;
     let a = k.kind.about();
-    let bare = |i: usize| k.ins[i].from.is_none() && k.uses(i);
+    // Only what bends goes to a normal, and nowhere else; and a bump is asked for its height first.
+    let bare = |i: usize| k.ins[i].from.is_none() && k.uses(i) && (a.ins[i].sort == Flows::Normal) == (flows == Flows::Normal);
+    if k.kind == Kind::Bump && bare(2) { return Some(2); }
     (0..a.ins.len()).find(|i| bare(*i) && a.ins[*i].sort == flows).or_else(|| (0..a.ins.len()).find(|i| bare(*i)))
 }
 
@@ -119,16 +152,19 @@ pub(crate) fn clear(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
 }
 pub(crate) fn add(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let k = match g.text("kind").and_then(|k| Kind::of(k)) { Some(k) => k, None => return Err("there is no such node".to_string()) };
+    let map = d.scene.active().map(|id| d.scene.shown(id).map().is_some()) == Some(true);
     on(d, g, true, |n| {
         let at = n.free(k);
         let id = n.add(k)?;
-        let w = match g.text("way") { Some(w) => way(k, w)?, None => 0 };
+        let w = match g.text("way") { Some(w) => way(k, w)?, None => if k == Kind::Picture { lies(map) } else { 0 } };
         if let Some(m) = n.nodes.last_mut() { m.way = w; m.at = (g.number("x").unwrap_or(at.0), g.number("y").unwrap_or(at.1)); }
         if g.whole("to").is_some() {
             let to = number(g, "to")?;
             let t = kind(n, to)?;
-            let i = match g.text("input") { Some(i) => input(t, i)?, None => match fits(n, to, k.about().outs[0].1) { Some(i) => i, None => return Err(format!("node {} has no free input", to)) } };
-            n.link(id, 0, to, i)?;
+            let i = match g.text("input") { Some(i) => input(t, i)?, None => match fits(n, to, k.about().outs.first().map(|o| o.1).unwrap_or(Flows::Number)) { Some(i) => i, None => return Err(format!("node {} has no free input", to)) } };
+            join(n, id, 0, to, i)?;
+            // What was asked for stays.
+            if g.text("way").is_some() { if let Some(m) = n.nodes.last_mut() { m.way = w; } }
         }
         Ok(format!("{} is node {}", k.about().id, id))
     })
@@ -159,7 +195,7 @@ pub(crate) fn copy(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
 }
 pub(crate) fn link(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let (from, to) = (number(g, "from")?, number(g, "to")?);
-    on(d, g, false, |n| { let (a, b) = (kind(n, from)?, kind(n, to)?); let (o, i) = (output(a, g.text("output"))?, input(b, g.text("input").unwrap_or(""))?); n.link(from, o as u8, to, i)?; Ok(String::new()) })
+    on(d, g, false, |n| { let (a, b) = (kind(n, from)?, kind(n, to)?); let (o, i) = (output(a, g.text("output"))?, input(b, g.text("input").unwrap_or(""))?); join(n, from, o as u8, to, i)?; Ok(String::new()) })
 }
 pub(crate) fn unlink(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let id = number(g, "id")?;
@@ -190,6 +226,7 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     // Where the surface has no line it is as the material's own colour, metallic and roughness say.
     if id == 0 {
         if g.text("way").is_some() || g.text("stops").is_some() { return Err("the surface has only inputs to set".to_string()); }
+        if g.text("input").map(|i| i.trim().eq_ignore_ascii_case("Normal")) == Some(true) { return Err("only a line goes there, from a Bump or a Normal Map: node.link".to_string()); }
         let (i, v) = match (g.text("input"), value) { (Some(i), Some(v)) => (input(Kind::Surface, i)?, v), _ => return Err("the surface has only inputs to set".to_string()) };
         if !v.iter().all(|c| *c >= 0.0 && *c <= 1.0) { return Err("from 0 to 1".to_string()); }
         if i > 0 && g.number("value").is_none() { return Err("that is one number: value=…".to_string()); }
@@ -199,20 +236,28 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
         d.scene.spread(at, k);
         return Ok(String::new());
     }
+    let new = match g.text("picture") {
+        Some(t) if t.trim().is_empty() => Some(None),
+        Some(t) => match d.scene.pictures().into_iter().find(|p| p.name == t && !p.light).or_else(|| d.scene.pictures().into_iter().find(|p| p.name == t)) { Some(p) => Some(Some(p)), None => return Err(format!("the document has no picture {:?}: file.texture path=… node={} opens one", t, id)) },
+        None => None,
+    };
     on(d, g, false, |n| {
         let k = kind(n, id)?;
+        if new.is_some() && k != Kind::Picture { return Err("only a Picture has one".to_string()); }
         let i = match g.text("input") { Some(i) => Some(input(k, i)?), None => None };
         let w = match g.text("way") { Some(w) => Some(way(k, w)?), None => None };
         let s = match g.text("stops") { Some(_) if k != Kind::Ramp => return Err("only a Ramp has those".to_string()), Some(t) => Some(stops(t)?), None => None };
-        if i.is_none() && w.is_none() && s.is_none() { return Err("say what to set: input, way or stops".to_string()); }
+        if i.is_none() && w.is_none() && s.is_none() && new.is_none() { return Err("say what to set: input, way, picture or stops".to_string()); }
         if let Some(m) = n.nodes.iter_mut().find(|m| m.id == id) {
             if let (Some(i), Some(v)) = (i, value) {
                 if k.about().ins[i].sort == Flows::Number && g.number("value").is_none() { return Err(format!("{} is one number: value=…", k.about().ins[i].name)); }
+                if k.about().ins[i].sort == Flows::Normal { return Err("only a line goes there, from a Bump or a Normal Map: node.link".to_string()); }
                 if k.about().ins[i].sort == Flows::Color && !v.iter().all(|c| *c >= 0.0 && *c <= 1.0) { return Err("colours go from 0 to 1".to_string()); }
                 m.ins[i].value = kept(k, i, v);
             }
             if let Some(w) = w { m.way = w; }
             if let Some(s) = s { m.stops = s; }
+            if let Some(p) = new { m.picture = p; }
         }
         Ok(String::new())
     })
@@ -238,9 +283,10 @@ pub(crate) fn list(m: &crate::model::Model, g: &Given) -> Result<String, String>
         if !a.ways.is_empty() { s.push_str(&format!(" way={:?}", a.ways[k.way as usize])); }
         for (j, (i, ia)) in k.ins.iter().zip(a.ins.iter()).enumerate() {
             let own = if k.kind == Kind::Surface { match j { 0 => l.color, 1 => [l.metallic; 3], _ => [l.roughness; 3] } } else { told(k.kind, j, i.value) };
-            let v = match i.from { Some((f, o)) => format!("<{}.{}", f, n.get(f).map(|m| m.kind.about().outs[o as usize].0).unwrap_or("")), None if ia.place => "<place".to_string(), None if ia.sort == Flows::Number => format!("{}", own[0]), None => v3(own) };
+            let v = match i.from { Some((f, o)) => format!("<{}.{}", f, n.get(f).map(|m| m.kind.about().outs[o as usize].0).unwrap_or("")), None if ia.sort == Flows::Normal => "<shape".to_string(), None if ia.place => if k.kind == Kind::Picture && k.way < 2 { "<map".to_string() } else { "<place".to_string() }, None if ia.sort == Flows::Number => format!("{}", own[0]), None => v3(own) };
             s.push_str(&format!(" {:?}={}", ia.name, v));
         }
+        if k.kind == Kind::Picture { s.push_str(&match &k.picture { Some(p) => format!(" picture={:?} {}x{}", p.name, p.w, p.h), None => " picture=none".to_string() }); }
         if !k.stops.is_empty() { let t: Vec<String> = k.stops.iter().map(|s| format!("{}:{}", s.0, v3(s.1.map(|c| dark(c))))).collect(); s.push_str(&format!(" stops={:?}", t.join(" "))); }
         out.push(s);
     }

@@ -39,7 +39,8 @@ case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
     chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-        "$bin" --size 1560x923 --do "$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ') run file.save_as path=\"$tmp/$what.bee\"" "$@"
+        script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
+        "$bin" --size 1560x923 --do "${script//PICTURES/$PWD/BeeModel/app/pictures} run file.save_as path=\"$tmp/$what.bee\"" "$@"
         # The brush is ready then.
         first=(); [[ $what != paint ]] || first=(--first "app.page name=Painting")
         [[ $what != nodes ]] || first=(--first "app.page name=Shading")

@@ -1,7 +1,7 @@
 //! The node editor: the nodes of the active object's material, with their values in them and the lines between them.
 use crate::{BeeModel, HEAD};
 use crate::view_3d::SLACK;
-use bee_ops::{fits, net_change, node_copied, node_kept, node_told};
+use bee_ops::{fits, net_change, node_copied, node_join, node_kept, node_lies, node_told};
 use bee_scene::{ready, shown, Flows, Kind, Net, Node, ObjectId, LINE, READY, STOPS, TITLE, WIDE};
 use bee_shell::{chord, Area, Color, Event, Icon, Rect, Ui, CTRL, SHIFT};
 use std::collections::HashMap;
@@ -49,28 +49,31 @@ pub struct Nodes {
     copies: Option<(Vec<u32>, bool)>,
     /// What is typed to find a node to add.
     seek: String,
+    /// The Picture that one is opened for.
+    opens: Option<u32>,
     /// The menu to add one was just opened: the keys go to its search.
     fresh: bool,
 }
 impl Nodes {
-    pub fn new() -> Nodes { Nodes { sights: HashMap::new(), of: (0, 0), chosen: Vec::new(), pull: Pull::None, on: 0, next: (None, None), stop: (0, 0), copies: None, seek: String::new(), fresh: false } }
+    pub fn new() -> Nodes { Nodes { sights: HashMap::new(), of: (0, 0), chosen: Vec::new(), pull: Pull::None, on: 0, next: (None, None), stop: (0, 0), copies: None, seek: String::new(), opens: None, fresh: false } }
     pub fn pulls(&self) -> bool { self.pull != Pull::None }
     pub fn pans(&self) -> bool { self.pull == Pull::Pan }
     /// Whatever is dragged is as it was.
     fn leave(&mut self) { self.pull = Pull::None; if let Some((old, _)) = self.copies.take() { self.chosen = old; } }
     fn list(&self) -> String { let l: Vec<String> = self.chosen.iter().map(|i| i.to_string()).collect(); l.join(",") }
 }
-fn flow_color(f: Flows) -> Color { Color::hex(match f { Flows::Number => 0xa1a1a1, Flows::Color => 0xc7c729, Flows::Vector => 0x7070d8 }) }
+fn flow_color(f: Flows) -> Color { Color::hex(match f { Flows::Number => 0xa1a1a1, Flows::Color => 0xc7c729, Flows::Vector => 0x7070d8, Flows::Normal => 0xb27be0 }) }
 fn title_color(k: Kind) -> Color {
     Color::hex(match k {
         Kind::Surface => 0x2b652b, Kind::Value | Kind::Color | Kind::Place => 0x83314a,
-        Kind::Noise | Kind::Voronoi | Kind::Wave | Kind::Checker | Kind::Gradient | Kind::Brick | Kind::Magic => 0x79461d,
-        Kind::Hue | Kind::Bright | Kind::Invert | Kind::Gamma | Kind::Mix => 0x6e6e1d, Kind::Mapping => 0x3c3c83, _ => 0x246283,
+        Kind::Noise | Kind::Voronoi | Kind::Wave | Kind::Checker | Kind::Gradient | Kind::Brick | Kind::Magic | Kind::Picture => 0x79461d,
+        Kind::Hue | Kind::Bright | Kind::Invert | Kind::Gamma | Kind::Mix => 0x6e6e1d, Kind::Mapping | Kind::Bump | Kind::Relief => 0x3c3c83, _ => 0x246283,
     })
 }
 /// What the menu to add one offers.
 const GROUPS: &[(&str, &[(Kind, &str)])] = &[
-    ("Patterns", &[(Kind::Noise, "clouds, dirt, wear"), (Kind::Voronoi, "cells"), (Kind::Wave, "bands, rings"), (Kind::Checker, "squares"), (Kind::Brick, "walls, tiles"), (Kind::Gradient, "from one side"), (Kind::Magic, "swirls")]),
+    ("Patterns", &[(Kind::Noise, "clouds, dirt, wear"), (Kind::Voronoi, "cells"), (Kind::Wave, "bands, rings"), (Kind::Checker, "squares"), (Kind::Brick, "walls, tiles"), (Kind::Gradient, "from one side"), (Kind::Magic, "swirls"), (Kind::Picture, "from a file")]),
+    ("Relief", &[(Kind::Bump, "from heights"), (Kind::Relief, "from a picture")]),
     ("Where on the object", &[(Kind::Place, "coordinates"), (Kind::Mapping, "move, turn, size")]),
     ("Colours", &[(Kind::Ramp, "number to colour"), (Kind::Mix, "two into one"), (Kind::Hue, "shift, fade"), (Kind::Bright, "and contrast"), (Kind::Gamma, ""), (Kind::Invert, ""), (Kind::Color, "one colour")]),
     ("Numbers", &[(Kind::Math, "add, power, sine"), (Kind::Range, "from here to there"), (Kind::Value, "one number"), (Kind::Split, "vector to X Y Z"), (Kind::Join, "X Y Z to vector")]),
@@ -195,6 +198,8 @@ impl BeeModel {
             let mut what = o.name.to_string();
             if many || !l.material.is_empty() { what.push_str("  ›  "); what.push_str(if l.material.is_empty() { "Its own" } else { l.material }); }
             if many { what.push_str(&format!("  ›  slot {}", slot + 1)); }
+            // It works on all that the nodes say.
+            if let Some(c) = l.cover { what.push_str(&format!("      × {} (Picture in the Material tab)", c.picture.name)); }
             let c = ui.theme.dim;
             ui.text_fit(Rect::new(r.x + 10.0, r.y + 4.0, r.w - 20.0, 20.0), &what, c);
         }
@@ -257,6 +262,7 @@ impl BeeModel {
             ui.draw.border(b, 0.0, 1.0 / k, c);
         }
         ui.end_lens();
+        if let Some(n) = self.nodes.opens.take() { let o = format!("file.texture node={}{}", n, self.node_slot()); self.order(ui, &o); }
         if let Some(name) = changed {
             // Not while they are carried: they aren't there yet.
             if !free { return; }
@@ -279,6 +285,11 @@ impl BeeModel {
         let white = Color::hex(0xf0f0f0);
         ui.text_fit(Rect::new(b.x + 9.0, b.y, b.w - 18.0, TITLE), about.id, white);
         ui.mark(&format!("{} {}", about.id, n.id), Rect::new(b.x, b.y, b.w, TITLE));
+        let bare = n.kind == Kind::Relief || n.kind == Kind::Picture && n.way < 2 && n.ins[0].from.is_none();
+        if bare && self.model.scene().active().map(|id| self.model.scene().shown(id).map().is_none()) == Some(true) {
+            let gold = ui.theme.gold;
+            ui.text_fit(Rect::new(b.x + 4.0, b.y + b.h + 2.0, b.w - 4.0, 18.0), "Needs a map (U: unwrap)", gold);
+        }
         let line = |i: usize| Rect::new(b.x + 10.0, b.y + TITLE + i as f32 * LINE + 0.5, b.w - 20.0, 20.0);
         let detail = k >= SMALL;
         let place = format!("node{} {}", area, n.id);
@@ -304,6 +315,7 @@ impl BeeModel {
             } else { ui.text_fit(line(at), now, t.text); }
             at += 1;
         }
+        if n.kind == Kind::Picture { self.node_photo(ui, n, line(at), detail, &begin, new, changed); }
         if n.kind == Kind::Ramp { self.node_ramp(ui, n, line(at), line(at + 1), detail, &begin, new, changed); }
         for (i, a) in about.ins.iter().enumerate() {
             if !n.uses(i) { continue; }
@@ -326,6 +338,7 @@ impl BeeModel {
                     v = [v[0]; 3];
                     ui.end_spot();
                 }
+                Flows::Normal => {}
                 Flows::Vector => {
                     ui.text_fit(r, a.name, t.text);
                     let r = line(n.line_of(i) + 1);
@@ -353,6 +366,25 @@ impl BeeModel {
         ui.draw.rect(r, 5.0, Color::hex(0x101010));
         ui.draw.rect(r.inset(1.0), 4.0, flow_color(f));
         ui.mark(name, r);
+    }
+    /// Which picture it shows.
+    fn node_photo(&mut self, ui: &mut Ui, n: &Node, r: Rect, detail: bool, begin: &dyn Fn(&mut Ui, Rect), new: &mut Node, changed: &mut Option<String>) {
+        let name = match &n.picture { Some(p) => p.name.clone(), None => "Choose a picture".to_string() };
+        if !detail { let c = ui.theme.text; ui.text_fit(r, &name, c); return; }
+        begin(ui, r);
+        if ui.chooser_in(r, "Which picture", &name) {
+            if ui.item("Open a picture…", "") { self.nodes.opens = Some(n.id); }
+            let all: Vec<_> = self.model.scene().pictures().into_iter().filter(|p| !p.light).collect();
+            if !all.is_empty() { ui.group("In this document"); }
+            for (i, p) in all.into_iter().enumerate() {
+                let same = n.picture.as_ref().map(|q| **q == *p) == Some(true);
+                if ui.item_if(&format!("{}##{}", p.name, i), &format!("{} × {}", p.w, p.h), true, same) && !same { new.picture = Some(p); *changed = Some("Picture".to_string()); }
+            }
+            ui.group("");
+            if ui.item_if("None", "", true, n.picture.is_none()) && n.picture.is_some() { new.picture = None; *changed = Some("Picture".to_string()); }
+            ui.end_menu();
+        }
+        ui.end_spot();
     }
     /// The colours of a ramp: the strip with its handles, and the one that is worked at.
     fn node_ramp(&mut self, ui: &mut Ui, n: &Node, r: Rect, low: Rect, detail: bool, begin: &dyn Fn(&mut Ui, Rect), new: &mut Node, changed: &mut Option<String>) {
@@ -463,6 +495,7 @@ impl BeeModel {
     }
     fn node_new(&mut self, kind: Kind) {
         let (at, end) = std::mem::replace(&mut self.nodes.next, (None, None));
+        let map = self.model.scene().active().map(|id| self.model.scene().shown(id).map().is_some()) == Some(true);
         let id = self.node_change("Add node", true, |n| {
             let free = n.free(kind);
             let id = n.add(kind)?;
@@ -471,9 +504,10 @@ impl BeeModel {
             let out = about.outs.iter().position(|o| Some(o.1) == wish).unwrap_or(0);
             let into = wish.and_then(|w| fits(n, id, w));
             let new = match n.nodes.last_mut() { Some(k) => k, None => return Err("it is gone".to_string()) };
+            if kind == Kind::Picture { new.way = node_lies(map); }
             // Its dot comes where the line was let go.
             new.at = match (at, end) { (Some(p), Some(End::In(..))) => { let d = dot_out(out); (p.0 - d.0, p.1 - d.1) } (Some(p), Some(End::Out(..))) => { let d = into.map(|i| dot_in(new, i)).unwrap_or((0.0, 0.0)); (p.0 - d.0, p.1 - d.1) } (Some(p), None) => (p.0 - WIDE * 0.5, p.1 - TITLE * 0.5), (None, _) => free };
-            match end { Some(End::In(to, i)) => n.link(id, out as u8, to, i)?, Some(End::Out(f, o)) => if let Some(i) = into { n.link(f, o, id, i)?; }, None => {} }
+            match end { Some(End::In(to, i)) => node_join(n, id, out as u8, to, i)?, Some(End::Out(f, o)) => if let Some(i) = into { node_join(n, f, o, id, i)?; }, None => {} }
             Ok(id)
         });
         if let Some(id) = id { self.nodes.chosen = vec![id]; }
@@ -585,7 +619,7 @@ impl BeeModel {
         let cut = |n: &mut Net| if let Some((id, i)) = taken { if let Some(k) = n.nodes.iter_mut().find(|k| k.id == id) { if let Some(i) = k.ins.get_mut(i) { i.from = None; } } };
         match line {
             Some((_, _, t, i)) if taken == Some((t, i)) => {}
-            Some((f, o, t, i)) => { self.node_change("Link nodes", false, |n| { cut(n); n.link(f, o, t, i) }); }
+            Some((f, o, t, i)) => { self.node_change("Link nodes", false, |n| { cut(n); node_join(n, f, o, t, i) }); }
             None if hit != Hit::None || !moved => {}
             None if taken.is_some() => { self.node_change("Cut a line", false, |n| { cut(n); Ok(()) }); }
             None => {
