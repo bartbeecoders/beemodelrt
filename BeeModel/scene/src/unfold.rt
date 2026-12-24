@@ -1,0 +1,177 @@
+//! Lays out what folds over itself otherwise. It begins with a layout in which no triangle can lie on its back: the longest border on
+//! a circle, and every other point in the middle of those around it (Tutte, 1963). From there each step makes it better and stops
+//! before a triangle would turn over, as its energy then is without end (symmetric Dirichlet; steps by L-BFGS with the
+//! equations of the whole island as a first guess, after Zhu and others, 2018).
+use crate::factor::{Factor, Rows};
+use crate::math::Vec3;
+use std::collections::HashMap;
+
+/// A triangle on its own plane: its corners' numbers, and their places there.
+pub(crate) struct Tri { pub id: [u32; 3], pub at: [[f64; 2]; 3], pub double: f64 }
+fn double(x: &[f64], id: &[u32; 3]) -> f64 {
+    let p = |k: usize| [x[id[k] as usize * 2], x[id[k] as usize * 2 + 1]];
+    let (a, b, c) = (p(0), p(1), p(2));
+    (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+}
+/// Some of it lies on its back.
+pub(crate) fn folds(tri: &[Tri], x: &[f64]) -> bool { tri.iter().any(|t| !(double(x, &t.id) > 0.0)) }
+
+/// The borders of these triangles, each as its points in a row. `None` if they don't hang together as a surface.
+pub(crate) fn borders(all: &[[u32; 3]]) -> Option<Vec<Vec<u32>>> {
+    let mut way: HashMap<(u32, u32), ()> = HashMap::with_capacity(all.len() * 3);
+    for t in all.iter() { for k in 0..3 { if way.insert((t[k], t[(k + 1) % 3]), ()).is_some() { return None; } } }
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut first: Vec<u32> = Vec::new();
+    for t in all.iter() { for k in 0..3 { let (a, b) = (t[k], t[(k + 1) % 3]); if !way.contains_key(&(b, a)) { if next.insert(a, b).is_some() { return None; } first.push(a); } } }
+    let mut out = Vec::new();
+    for a in first.iter() {
+        let mut l = Vec::new();
+        let mut at = *a;
+        while let Some(b) = next.remove(&at) { l.push(at); at = b; }
+        if !l.is_empty() { if at != *a { return None; } out.push(l); }
+    }
+    Some(out)
+}
+/// A layout without folds, about as large as `area`; `None` if there is none, as for what has a handle.
+pub(crate) fn round(all: &[[u32; 3]], borders: &[Vec<u32>], places: &[Vec3], area: f64) -> Option<Vec<f64>> {
+    let n = places.len();
+    let length = |l: &Vec<u32>| (0..l.len()).map(|i| places[l[i] as usize].minus(places[l[(i + 1) % l.len()] as usize]).length() as f64).sum::<f64>();
+    let outer = (0..borders.len()).max_by(|a, b| length(&borders[*a]).total_cmp(&length(&borders[*b])).then(b.cmp(a)))?;
+    let rim = &borders[outer];
+    if rim.len() < 3 { return None; }
+    // Each hole is filled with a point in its middle.
+    let holes: Vec<&Vec<u32>> = (0..borders.len()).filter(|i| *i != outer).map(|i| &borders[i]).collect();
+    let mut points = places.to_vec();
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(all.len() * 6);
+    for t in all.iter() { for k in 0..3 { let (a, b) = (t[k], t[(k + 1) % 3]); pairs.push((a, b)); pairs.push((b, a)); } }
+    let mut faces = all.len();
+    for h in holes.iter() {
+        let i = points.len() as u32;
+        let mut sum = Vec3::zero();
+        for p in h.iter() { sum = sum.plus(places[*p as usize]); pairs.push((i, *p)); pairs.push((*p, i)); }
+        points.push(sum.times(1.0 / h.len() as f32));
+        faces += h.len();
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let used = { let mut u: Vec<u32> = pairs.iter().map(|p| p.0).collect(); u.dedup(); u.len() };
+    // That of a disk, by Euler.
+    if used as i64 - pairs.len() as i64 / 2 + faces as i64 != 1 { return None; }
+    let count = points.len();
+    let mut l = Rows { starts: vec![0; count + 1], to: pairs.iter().map(|p| p.1).collect(), by: vec![1.0; pairs.len()], diagonal: vec![0.0; count] };
+    for p in pairs.iter() { l.starts[p.0 as usize + 1] += 1; l.diagonal[p.0 as usize] += 1.0; }
+    for i in 0..count { l.starts[i + 1] += l.starts[i]; }
+    let mut held = vec![false; count];
+    let mut x = vec![0.0f64; count * 2];
+    let (whole, mut at) = (length(rim).max(1.0e-300), 0.0f64);
+    // A little of each step is the same for all: no two of them in one place.
+    for i in 0..rim.len() {
+        let a = 6.283185307179586 * at;
+        x[rim[i] as usize * 2] = a.cos();
+        x[rim[i] as usize * 2 + 1] = a.sin();
+        held[rim[i] as usize] = true;
+        let step = places[rim[i] as usize].minus(places[rim[(i + 1) % rim.len()] as usize]).length() as f64;
+        at += 0.9 * step / whole + 0.1 / rim.len() as f64;
+    }
+    let mut r = vec![0.0f64; count * 2];
+    for i in 0..count { if !held[i] { for k in l.starts[i] as usize..l.starts[i + 1] as usize { let j = l.to[k] as usize; if held[j] { r[i * 2] += x[j * 2]; r[i * 2 + 1] += x[j * 2 + 1]; } } } }
+    let f = Factor::of(&l, &points, &held);
+    let mut y = vec![0.0f64; count * 2];
+    f.solve(&r, &mut y);
+    for i in 0..count { if !held[i] { x[i * 2] = y[i * 2]; x[i * 2 + 1] = y[i * 2 + 1]; } }
+    let k = (area / 3.14159).sqrt();
+    x.truncate(n * 2);
+    for v in x.iter_mut() { *v *= k; }
+    Some(x)
+}
+
+/// What is made as small as can be.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Aim { /** Angles and sizes. */ Even, /** Angles, and of all that have those right the one with the best sizes. */ Angles }
+/// How far a layout is from the mesh, for all of its surface together: 4 for each part of it that is right. Without end if it folds.
+pub(crate) fn energy(tri: &[Tri], x: &[f64], aim: Aim, mut slope: Option<&mut Vec<f64>>) -> f64 {
+    const SIZES: f64 = 0.03;
+    if let Some(g) = &mut slope { for v in g.iter_mut() { *v = 0.0; } }
+    let mut sum = 0.0;
+    for t in tri.iter() {
+        let p = |k: usize| [x[t.id[k] as usize * 2], x[t.id[k] as usize * 2 + 1]];
+        let (a, b, c) = (p(0), p(1), p(2));
+        let (w, u, h) = (t.at[1][0], t.at[2][0], t.at[2][1]);
+        let j = [(b[0] - a[0]) / w, (b[1] - a[1]) / w];
+        let k = [(c[0] - a[0] - j[0] * u) / h, (c[1] - a[1] - j[1] * u) / h];
+        let d = j[0] * k[1] - j[1] * k[0];
+        if !(d > 0.0) { return f64::INFINITY; }
+        let s = j[0] * j[0] + j[1] * j[1] + k[0] * k[0] + k[1] * k[1];
+        let half = t.double * 0.5;
+        // By how much both change: with J itself, and with its area.
+        let (e, by, turn) = match aim { Aim::Even => (s + s / (d * d), 2.0 + 2.0 / (d * d), -2.0 * s / (d * d * d)), Aim::Angles => (s / d + SIZES * (d + 1.0 / d), 2.0 / d, -s / (d * d) + SIZES * (1.0 - 1.0 / (d * d))) };
+        sum += e * half;
+        if let Some(g) = &mut slope {
+            let (p, q) = ([half * (by * j[0] + turn * k[1]), half * (by * j[1] - turn * k[0])], [half * (by * k[0] - turn * j[1]), half * (by * k[1] + turn * j[0])]);
+            for i in 0..2 {
+                let (gc, gb) = (q[i] / h, (p[i] - q[i] * u / h) / w);
+                g[t.id[2] as usize * 2 + i] += gc;
+                g[t.id[1] as usize * 2 + i] += gb;
+                g[t.id[0] as usize * 2 + i] -= gb + gc;
+            }
+        }
+    }
+    sum
+}
+/// Better and better, from one that has no folds. `first`: the equations of the island, without `held`.
+pub(crate) fn improve(tri: &[Tri], first: &Factor, held: usize, x: &mut Vec<f64>, aim: Aim, most: usize) {
+    let n = x.len();
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b.iter()).map(|(a, b)| a * b).sum::<f64>();
+    let mut g = vec![0.0f64; n];
+    let mut e = energy(tri, x, aim, Some(&mut g));
+    if !e.is_finite() { return; }
+    let hold = |g: &mut Vec<f64>| { g[held * 2] = 0.0; g[held * 2 + 1] = 0.0; };
+    hold(&mut g);
+    // The last steps: how far, and how the slope changed.
+    let mut last: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
+    let (mut p, mut to, mut new) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
+    let mut idle = 0;
+    for _ in 0..most {
+        let mut q = g.clone();
+        let mut by = Vec::with_capacity(last.len());
+        for (s, y, r) in last.iter().rev() { let a = r * dot(s, &q); for i in 0..n { q[i] -= a * y[i]; } by.push(a); }
+        first.solve(&q, &mut p);
+        hold(&mut p);
+        for ((s, y, r), a) in last.iter().zip(by.iter().rev()) { let b = r * dot(y, &p); for i in 0..n { p[i] += (a - b) * s[i]; } }
+        let mut down = dot(&g, &p);
+        if !(down > 0.0) { if last.is_empty() { break; } last.clear(); continue; }
+        // As far as the first triangle that would turn over, or most of the way there.
+        let mut step = 1.0f64;
+        for t in tri.iter() {
+            let v = |x: &[f64], k: usize| [x[t.id[k] as usize * 2] - x[t.id[0] as usize * 2], x[t.id[k] as usize * 2 + 1] - x[t.id[0] as usize * 2 + 1]];
+            let (e1, e2, d1, d2) = (v(x, 1), v(x, 2), v(&p, 1), v(&p, 2));
+            let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+            let (a, b, c) = (cross(d1, d2), -(cross(e1, d2) + cross(d1, e2)), cross(e1, e2));
+            let under = b * b - 4.0 * a * c;
+            if under < 0.0 { continue; }
+            // The nearer one of both, without taking away what is nearly the same.
+            let root = 2.0 * c / (-b + under.sqrt());
+            if root > 0.0 && root * 0.8 < step { step = root * 0.8; }
+        }
+        let mut better = f64::INFINITY;
+        for _ in 0..24 {
+            for i in 0..n { to[i] = x[i] - step * p[i]; }
+            better = energy(tri, &to, aim, None);
+            if better <= e - 1.0e-4 * step * down { break; }
+            better = f64::INFINITY;
+            step *= 0.5;
+        }
+        if !better.is_finite() { if last.is_empty() { break; } last.clear(); continue; }
+        energy(tri, &to, aim, Some(&mut new));
+        hold(&mut new);
+        let (mut s, mut y) = (vec![0.0f64; n], vec![0.0f64; n]);
+        for i in 0..n { s[i] = to[i] - x[i]; y[i] = new[i] - g[i]; }
+        down = dot(&s, &y);
+        if down > 0.0 { if last.len() == 8 { last.remove(0); } last.push((s, y, 1.0 / down)); }
+        std::mem::swap(x, &mut to);
+        std::mem::swap(&mut g, &mut new);
+        idle = if e - better < 2.0e-5 * better { idle + 1 } else { 0 };
+        e = better;
+        if idle >= 3 { break; }
+    }
+}

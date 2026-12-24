@@ -16,7 +16,7 @@ pub enum Lock { None, Axis(usize), Plane(usize) }
 /// As it is in the scene; and by its own numbers, if it hangs on another.
 struct Item { id: ObjectId, at: Vec3, turn: Vec3, scale: Vec3, own: (Vec3, Vec3, Vec3) }
 /// What it moves: objects, or points of a mesh from where they were in it.
-enum Body { Objects(Vec<Item>), Points { mesh: MeshId, to: Mat4, back: Mat4, was: Vec<(u32, Vec3, f32)> }, Slides { mesh: MeshId, back: Mat4, slid: Vec<Slid> } }
+enum Body { Objects(Vec<Item>), Points { mesh: MeshId, to: Mat4, back: Mat4, was: Vec<(u32, Vec3, f32)> }, /** Corners in a picture that is so wide for its height. */ Places { mesh: MeshId, wide: f32, was: Vec<(u32, [f32; 2])> }, Slides { mesh: MeshId, back: Mat4, slid: Vec<Slid> } }
 
 pub struct Transform {
     pub way: Way,
@@ -40,6 +40,8 @@ pub struct Transform {
     line: Option<(Vec3, Vec3)>,
     /// Its own axes, if it isn't the object's: Z is where the faces look.
     frame: Option<[Vec3; 3]>,
+    /// What is moved lies in a picture, which this looks at.
+    flat: Option<(Camera, (f32, f32))>,
     body: Body,
     /// Where the object is whose axes the pointer follows, if they are its own.
     lead: usize,
@@ -85,6 +87,16 @@ impl Transform {
         t.reach = reach;
         Some(t)
     }
+    /// Corners of a map, about `middle`. `camera` sees the picture, which lies at Z = 0 and is 1 high.
+    pub fn places(way: Way, mesh: MeshId, wide: f32, was: Vec<(u32, [f32; 2])>, middle: [f32; 2], camera: Camera, size: (f32, f32), pointer: (f32, f32)) -> Transform {
+        let mut t = Transform::with(way, Body::Places { mesh, wide, was }, 0, "", Vec3::new(middle[0] * wide, middle[1], 0.0), pointer);
+        t.does = Some(match way { Way::Move => "uv.move", Way::Rotate => "uv.rotate", _ => "uv.scale" });
+        t.flat = Some((camera, size));
+        t
+    }
+    pub fn is_flat(&self) -> bool { self.flat.is_some() }
+    /// What the pointer moves in: a view of the scene, unless this is about a picture.
+    pub fn seen_by(&self, camera: Camera, size: (f32, f32)) -> (Camera, (f32, f32)) { self.flat.unwrap_or((camera, size)) }
     /// Points with ways of their own.
     pub fn slides(mesh: MeshId, to: &Mat4, slid: Vec<Slid>, does: &'static str, pointer: (f32, f32)) -> Option<Transform> {
         let back = to.inverse()?;
@@ -140,7 +152,7 @@ impl Transform {
     }
     fn with(way: Way, body: Body, lead: usize, does: &'static str, middle: Vec3, pointer: (f32, f32)) -> Transform {
         Transform {
-            way, lock: Lock::None, own: false, middle, shift: false, ctrl: false, snaps: false, joins: false, name: way.name(), does: Some(does), count: 1, edge: None, reach: None, line: None, frame: None, body, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
+            way, lock: Lock::None, own: false, middle, shift: false, ctrl: false, snaps: false, joins: false, name: way.name(), does: Some(does), count: 1, edge: None, reach: None, line: None, frame: None, flat: None, body, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
             typed: [String::new(), String::new(), String::new()], field: 0, value: rest(way),
         }
     }
@@ -150,10 +162,11 @@ impl Transform {
         match &self.body {
             Body::Objects(items) => for i in items.iter() { if let Some(o) = scene.edit(i.id) { (o.at, o.turn, o.scale) = i.own; } },
             Body::Points { mesh, was, .. } => { scene.edit_mesh(*mesh, |m| { let p = m.points_mut(); for (i, at, _) in was.iter() { p[*i as usize] = *at; } }); }
+            Body::Places { mesh, was, .. } => { scene.edit_mesh(*mesh, |m| if let Some(u) = m.map_mut() { for (i, at) in was.iter() { u[*i as usize] = *at; } }); }
             Body::Slides { .. } => {}
         }
         // What is made of an extrusion that is turned has no numbers of its own.
-        self.does = match self.does { Some("object.move" | "object.rotate" | "object.scale") => Some(match way { Way::Move => "object.move", Way::Rotate => "object.rotate", _ => "object.scale" }), Some("mesh.move" | "mesh.rotate" | "mesh.scale") => Some(match way { Way::Move => "mesh.move", Way::Rotate => "mesh.rotate", _ => "mesh.scale" }), _ => None };
+        self.does = match self.does { Some("uv.move" | "uv.rotate" | "uv.scale") => Some(match way { Way::Move => "uv.move", Way::Rotate => "uv.rotate", _ => "uv.scale" }), Some("object.move" | "object.rotate" | "object.scale") => Some(match way { Way::Move => "object.move", Way::Rotate => "object.rotate", _ => "object.scale" }), Some("mesh.move" | "mesh.rotate" | "mesh.scale") => Some(match way { Way::Move => "mesh.move", Way::Rotate => "mesh.rotate", _ => "mesh.scale" }), _ => None };
         if self.name == self.way.name() { self.name = way.name(); }
         self.frame = None;
         self.way = way;
@@ -172,13 +185,21 @@ impl Transform {
         if self.way == Way::Rotate { return &[0]; }
         if self.way == Way::Inset { return &[0, 1]; }
         if !self.way.is_free() { return &[0]; }
-        match self.lock { Lock::None => &[0, 1, 2], Lock::Axis(0) => &[0], Lock::Axis(1) => &[1], Lock::Axis(_) => &[2], Lock::Plane(0) => &[1, 2], Lock::Plane(1) => &[0, 2], Lock::Plane(_) => &[0, 1] }
+        match self.lock { Lock::None if self.flat.is_some() => &[0, 1], Lock::None => &[0, 1, 2], Lock::Axis(0) => &[0], Lock::Axis(1) => &[1], Lock::Axis(_) => &[2], Lock::Plane(0) => &[1, 2], Lock::Plane(1) => &[0, 2], Lock::Plane(_) => &[0, 1] }
     }
     pub fn key(&mut self, key: &str, shift: bool) {
         if self.way == Way::Ring || self.way == Way::Knife { return; }
         let axis = match key { "X" => Some(0), "Y" => Some(1), "Z" => Some(2), _ => None };
         if let Some(a) = axis {
             if !self.way.is_free() { return; }
+            if self.flat.is_some() {
+                // A picture has only two ways, and is turned about the third.
+                if a == 2 || self.way == Way::Rotate { return; }
+                self.lock = if self.lock == Lock::Axis(a) { Lock::None } else { Lock::Axis(a) };
+                self.field = 0;
+                self.typed[1].clear();
+                return;
+            }
             if self.frame.take().is_some() { self.lock = Lock::None; self.own = false; }
             // Once the scene's axis, twice the object's own, and a third time none.
             let want = if shift && self.way != Way::Rotate { Lock::Plane(a) } else { Lock::Axis(a) };
@@ -221,7 +242,7 @@ impl Transform {
         match &self.body {
             Body::Objects(items) => match items.get(item) { Some(i) => Mat4::placed(Vec3::zero(), i.turn, Vec3::new(1.0, 1.0, 1.0)).direction(Vec3::axis(a)), None => Vec3::axis(a) },
             Body::Points { to, .. } => to.direction(Vec3::axis(a)).unit(),
-            Body::Slides { .. } => Vec3::axis(a),
+            Body::Slides { .. } | Body::Places { .. } => Vec3::axis(a),
         }
     }
     /// The line that it moves along, for the view to show.
@@ -297,7 +318,8 @@ impl Transform {
                 let (from, to) = ((a.0 * a.0 + a.1 * a.1).sqrt(), (b.0 * b.0 + b.1 * b.1).sqrt());
                 // Close to the middle every pixel would be a leap: it counts as this far away, and is 1 at the start.
                 let least = from.max(20.0);
-                let k = if a.0 * b.0 + a.1 * b.1 < 0.0 { -to / least } else { (to + least - from) / least };
+                // Begun right in the middle, no side is the other one.
+                let k = if from >= 20.0 && a.0 * b.0 + a.1 * b.1 < 0.0 { -to / least } else { (to + least - from) / least };
                 let mut out = Vec3::new(1.0, 1.0, 1.0);
                 for i in self.fields().iter() { out = out.with(*i, k); }
                 Some(out)
@@ -317,7 +339,7 @@ impl Transform {
         }
         let v = match self.pointed(camera, size) { Some(v) if v.is_finite() && v.length() < 1.0e6 => v, _ => return self.value };
         if self.ctrl == self.snaps { return v; }
-        let step = match self.way { Way::Move => 1.0, Way::Rotate => 5.0, _ => 0.1 } * if self.shift { if self.way == Way::Rotate { 0.2 } else { 0.1 } } else { 1.0 };
+        let step = match self.way { Way::Move if self.flat.is_some() => 0.125, Way::Move => 1.0, Way::Rotate => 5.0, _ => 0.1 } * if self.shift { if self.way == Way::Rotate { 0.2 } else { 0.1 } } else { 1.0 };
         let snap = |x: f32| (x / step).round() * step;
         Vec3::new(snap(v.x), snap(v.y), snap(v.z))
     }
@@ -356,6 +378,15 @@ impl Transform {
                     }
                 });
             }
+            Body::Places { mesh, wide, was } => {
+                let (by, middle, way, still, wide) = (self.by(0), self.middle, self.way, v == rest(self.way), *wide);
+                let (s, c) = (-v.x * 0.017453292).sin_cos();
+                scene.edit_mesh(*mesh, |m| if let Some(u) = m.map_mut() { for (i, at) in was.iter() {
+                    let (x, y) = (at[0] * wide - middle.x, at[1] - middle.y);
+                    // What doesn't move stays exactly where it was.
+                    u[*i as usize] = if still { *at } else { match way { Way::Move => [at[0] + by.x / wide, at[1] + by.y], Way::Rotate => [(middle.x + c * x - s * y) / wide, middle.y + s * x + c * y], _ => [(middle.x + x * v.x) / wide, middle.y + y * v.y] } };
+                } });
+            }
             Body::Slides { mesh, back, slid } => { scene.edit_mesh(*mesh, |m| if self.way == Way::Slide { across(m.points_mut(), slid, back, v.x) } else { slide(m.points_mut(), slid, back, v.x, v.y) }); }
         }
     }
@@ -363,7 +394,7 @@ impl Transform {
     pub fn is_nothing(&self) -> bool {
         let v = self.value;
         if self.way == Way::Bevel { return !(v.x > 0.0); }
-        match &self.body { Body::Points { .. } => self.name == self.way.name() && v == if self.way == Way::Scale { Vec3::new(1.0, 1.0, 1.0) } else { Vec3::zero() }, _ => false }
+        match &self.body { Body::Points { .. } | Body::Places { .. } => self.name == self.way.name() && v == if self.way == Way::Scale { Vec3::new(1.0, 1.0, 1.0) } else { Vec3::zero() }, _ => false }
     }
     /// How far item `k` goes, in the scene.
     fn by(&self, k: usize) -> Vec3 {
@@ -379,6 +410,7 @@ impl Transform {
         let three = |v: Vec3| format!("{},{},{}", v.x, v.y, v.z);
         // Each along axes of its own can't be said in one.
         if self.own && match &self.body { Body::Objects(i) => i.len() > 1, _ => false } { return None; }
+        if let Body::Places { wide, .. } = &self.body { return match self.way { Way::Move => { let by = self.by(0); Some(format!("{} x={} y={}", does, by.x / wide, by.y)) } Way::Rotate => Some(format!("{} degrees={}", does, -v.x)), _ => Some(format!("{} x={} y={}", does, v.x, v.y)) }; }
         let more = match self.reach { Some(r) => format!(" reach={}", r), None => String::new() };
         match self.way {
             Way::Ring | Way::Knife => None,
@@ -416,6 +448,7 @@ impl Transform {
         if let (Way::Bevel, Body::Slides { slid, .. }) = (self.way, &self.body) { if slid.iter().any(|s| s.most < self.value.x) { out.push_str("   narrower where there is no room"); } }
         if let Some(r) = self.reach { out.push_str(&format!("   reach {:.2}", r)); }
         if self.frame.is_some() { if self.way == Way::Move { out.push_str("   out of the surface; X, Y or Z: another way"); } return out; }
+        if self.flat.is_some() { if let Lock::Axis(a) = self.lock { out.push_str(&format!("   along {}", ["X", "Y", "Z"][a])); } return out; }
         let whose = if self.own { "own" } else { "the scene's" };
         match self.lock {
             Lock::None => {}

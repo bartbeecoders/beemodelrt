@@ -9,4 +9,4 @@ vec4 clip(uint p) {
 }
 // A little toward the eye, so that the mesh itself doesn't hide it.
 vec4 nearer(vec4 c, float k) { if (cam.lens.x > 0.5) c.z += k * cam.lens.z / (2.0 * cam.lens.y); else c.z *= 1.0 + k; return c; }
-const vec3 PLAIN = vec3(0.03), CHOSEN = vec3(1.0, 0.55, 0.05);
+const vec3 PLAIN = vec3(0.03), CHOSEN = vec3(1.0, 0.55, 0.05), SEAM = vec3(0.9, 0.12, 0.1);

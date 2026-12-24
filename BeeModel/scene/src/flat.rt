@@ -1,0 +1,146 @@
+//! What a map looks like, to draw it and to choose from it: its places, the lines between them, and its islands.
+use crate::mesh::{Faces, Mesh};
+use crate::topo::{Sets, Topo};
+use crate::unwrap::{meets, numbered, Uv};
+use std::sync::Arc;
+
+/// What a click takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick { Place, Line, Face, Island }
+pub const PICKS: &[&str] = &["Places", "Lines", "Faces", "Islands"];
+impl Pick {
+    pub fn of(name: &str) -> Option<Pick> { match name { "Places" => Some(Pick::Place), "Lines" => Some(Pick::Line), "Faces" => Some(Pick::Face), "Islands" => Some(Pick::Island), _ => None } }
+    pub fn name(self) -> &'static str { PICKS[self as usize] }
+}
+
+pub struct Flat {
+    faces: Arc<Faces>,
+    /// The faces that it is of.
+    pub on: Vec<bool>,
+    /// The same number for corners of one point that lie in one place: that of the first of them.
+    pub place: Vec<u32>,
+    /// A corner for each place, in order.
+    pub places: Vec<u32>,
+    /// From which corner to which, and whether an island ends there.
+    pub lines: Vec<(u32, u32, bool)>,
+    /// The island of each face, or `u32::MAX`; and how many there are.
+    pub island: Vec<u32>,
+    pub islands: usize,
+}
+
+impl Flat {
+    /// `None` without a map.
+    pub fn of(m: &Mesh, t: &Topo, on: Vec<bool>) -> Option<Flat> {
+        let map = m.map()?;
+        let (mut faces, mut corners) = (Sets::new(m.count()), Sets::new(m.corners()));
+        let mut lines = Vec::new();
+        for e in 0..t.edges.len() as u32 {
+            let mut had: Vec<u32> = Vec::new();
+            for c in t.uses(e).iter() {
+                if !on[t.face[*c as usize] as usize] { continue; }
+                match had.iter().find(|h| meets(t, map, **h, *c)) {
+                    Some(h) => {
+                        let (h, c2, h2) = (*h, t.next(*c), t.next(*h));
+                        faces.join(t.face[h as usize], t.face[*c as usize]);
+                        if t.ends(h).0 == t.ends(*c).0 { corners.join(h, *c); corners.join(h2, c2); } else { corners.join(h, c2); corners.join(h2, *c); }
+                        if let Some(l) = lines.iter_mut().rev().take(had.len()).find(|l: &&mut (u32, u32, bool)| l.0 == h) { l.2 = false; }
+                    }
+                    None => { had.push(*c); lines.push((*c, t.next(*c), true)); }
+                }
+            }
+        }
+        // Those that only touch there are one place too.
+        let mut at: std::collections::HashMap<(u32, u32, u32), u32> = std::collections::HashMap::new();
+        let mut places = Vec::new();
+        for f in 0..m.count() { if on[f] { for c in t.corners(f) {
+            let r = corners.of(c);
+            if r != c { continue; }
+            let u = map[c as usize];
+            match at.entry((m.faces().corners[c as usize], u[0].to_bits(), u[1].to_bits())) { std::collections::hash_map::Entry::Occupied(o) => corners.join(*o.get(), c), std::collections::hash_map::Entry::Vacant(v) => { v.insert(c); places.push(c); } }
+        } } }
+        let place = (0..m.corners() as u32).map(|c| corners.of(c)).collect();
+        let (island, all) = numbered(&mut faces, &on);
+        Some(Flat { faces: m.faces_kept().clone(), on, place, places, lines, island, islands: all.len() })
+    }
+    pub fn fits(&self, m: &Mesh) -> bool { Arc::ptr_eq(&self.faces, m.faces_kept()) && m.map().is_some() }
+    fn corners(&self, f: usize) -> std::ops::Range<usize> { self.faces.starts[f] as usize..self.faces.starts[f + 1] as usize }
+
+    /// The corners that a click at `p` takes, within `near` of it. `k`: how much a step to the right and one up count.
+    pub fn at(&self, map: &[Uv], p: Uv, near: f32, k: [f32; 2], what: Pick) -> Vec<u32> {
+        let far = |a: Uv| { let d = [(a[0] - p[0]) * k[0], (a[1] - p[1]) * k[1]]; (d[0] * d[0] + d[1] * d[1]).sqrt() };
+        let whole = |c: Vec<u32>| -> Vec<u32> {
+            let mut want = std::collections::HashSet::new();
+            for c in c.iter() { want.insert(self.place[*c as usize]); }
+            (0..self.on.len()).filter(|f| self.on[*f]).flat_map(|f| self.corners(f)).filter(|c| want.contains(&self.place[*c])).map(|c| c as u32).collect()
+        };
+        match what {
+            Pick::Place => {
+                let mut best = (near, None);
+                for c in self.places.iter() { let d = far(map[*c as usize]); if d <= best.0 { best = (d, Some(*c)); } }
+                match best.1 { Some(c) => whole(vec![c]), None => Vec::new() }
+            }
+            Pick::Line => {
+                let mut best = (near, None);
+                for (a, b, _) in self.lines.iter() {
+                    let (q, r) = (map[*a as usize], map[*b as usize]);
+                    let d = [(r[0] - q[0]) * k[0], (r[1] - q[1]) * k[1]];
+                    let w = [(p[0] - q[0]) * k[0], (p[1] - q[1]) * k[1]];
+                    let s = ((w[0] * d[0] + w[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1.0e-20)).max(0.0).min(1.0);
+                    let e = [w[0] - d[0] * s, w[1] - d[1] * s];
+                    let d = (e[0] * e[0] + e[1] * e[1]).sqrt();
+                    if d <= best.0 { best = (d, Some((*a, *b))); }
+                }
+                match best.1 { Some((a, b)) => whole(vec![a, b]), None => Vec::new() }
+            }
+            Pick::Face | Pick::Island => {
+                // The last one there is drawn over the others.
+                let hit = (0..self.on.len()).rev().find(|f| self.on[*f] && within(&map[self.corners(*f)], p));
+                match (hit, what) {
+                    (None, _) => Vec::new(),
+                    (Some(f), Pick::Face) => self.corners(f).map(|c| c as u32).collect(),
+                    (Some(f), _) => { let i = self.island[f]; (0..self.on.len()).filter(|g| self.island[*g] == i).flat_map(|g| self.corners(g)).map(|c| c as u32).collect() }
+                }
+            }
+        }
+    }
+    /// The same for all that is in a box: places in it, faces with their middle in it, and islands with any place in it.
+    pub fn inside(&self, map: &[Uv], low: Uv, high: Uv, what: Pick) -> Vec<u32> {
+        let has = |u: Uv| u[0] >= low[0] && u[0] <= high[0] && u[1] >= low[1] && u[1] <= high[1];
+        let all = (0..self.on.len()).filter(|f| self.on[*f]);
+        match what {
+            Pick::Place => all.flat_map(|f| self.corners(f)).filter(|c| has(map[*c])).map(|c| c as u32).collect(),
+            Pick::Line => { let mut want = std::collections::HashSet::new(); for (a, b, _) in self.lines.iter() { if has(map[*a as usize]) && has(map[*b as usize]) { want.insert(self.place[*a as usize]); want.insert(self.place[*b as usize]); } } all.flat_map(|f| self.corners(f)).filter(|c| want.contains(&self.place[*c])).map(|c| c as u32).collect() }
+            Pick::Face => all.filter(|f| { let u = &map[self.corners(*f)]; let n = u.len() as f32; has([u.iter().map(|u| u[0]).sum::<f32>() / n, u.iter().map(|u| u[1]).sum::<f32>() / n]) }).flat_map(|f| self.corners(f)).map(|c| c as u32).collect(),
+            Pick::Island => { let mut want = vec![false; self.islands]; for f in 0..self.on.len() { if self.on[f] && map[self.corners(f)].iter().any(|u| has(*u)) { want[self.island[f] as usize] = true; } } all.filter(|f| want[self.island[*f] as usize]).flat_map(|f| self.corners(f)).map(|c| c as u32).collect() }
+        }
+    }
+    /// All of each island that has any of these.
+    pub fn linked(&self, picked: &[bool]) -> Vec<bool> {
+        let mut want = vec![false; self.islands];
+        for f in 0..self.on.len() { if self.on[f] && self.corners(f).any(|c| picked.get(c) == Some(&true)) { want[self.island[f] as usize] = true; } }
+        let mut out = vec![false; self.place.len()];
+        for f in 0..self.on.len() { if self.on[f] && want[self.island[f] as usize] { for c in self.corners(f) { out[c] = true; } } }
+        out
+    }
+}
+/// By how often a line to the right crosses its border.
+fn within(face: &[Uv], p: Uv) -> bool {
+    let mut odd = false;
+    for i in 0..face.len() {
+        let (a, b) = (face[i], face[(i + 1) % face.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { odd = !odd; }
+    }
+    odd
+}
+
+impl Mesh {
+    /// The corners whose places in the picture are chosen.
+    pub fn picked(&self) -> Option<&[bool]> { match &self.picked { Some(p) => Some(p.as_slice()), None => None } }
+    pub fn picked_kept(&self) -> Option<&Arc<Vec<bool>>> { self.picked.as_ref() }
+    pub fn pick(&mut self, on: Vec<bool>) { self.picked = if on.len() == self.corners() { Some(Arc::new(on)) } else { None }; }
+    /// The same one as long as nothing in it changed.
+    pub fn map_kept(&self) -> Option<&Arc<Vec<Uv>>> { self.map.as_ref() }
+    pub fn seams_kept(&self) -> Option<&Arc<Vec<[u32; 2]>>> { self.seams.as_ref() }
+    /// To change places in the picture. It isn't the mesh that it was.
+    pub fn map_mut(&mut self) -> Option<&mut Vec<Uv>> { self.stamp = 0; self.map.as_mut().map(|m| Arc::make_mut(m)) }
+}

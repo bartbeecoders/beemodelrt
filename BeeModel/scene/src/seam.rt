@@ -1,0 +1,143 @@
+//! Where a mesh is cut open to lay it flat: its seams, as pairs of points. This keeps them where they were when its shape changes.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::topo::Topo;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+impl Mesh {
+    /// The two points of each, the lower number first; in order.
+    pub fn seams(&self) -> &[[u32; 2]] { match &self.seams { Some(s) => s.as_slice(), None => &[] } }
+    /// With these, and no others.
+    pub fn with_seams(mut self, seams: Vec<[u32; 2]>) -> Mesh {
+        let n = self.points.len() as u32;
+        let mut s: Vec<[u32; 2]> = seams.into_iter().filter(|e| e[0] != e[1] && e[0] < n && e[1] < n).map(|e| [e[0].min(e[1]), e[0].max(e[1])]).collect();
+        s.sort_unstable();
+        s.dedup();
+        self.stamp = 0;
+        self.seams = Some(Arc::new(s));
+        self
+    }
+    /// Which of its edges are seams.
+    pub fn seam_edges(&self, t: &Topo) -> Vec<bool> {
+        let mut out = vec![false; t.edges.len()];
+        for s in self.seams().iter() { if let Some(e) = t.between(s[0], s[1]) { out[e as usize] = true; } }
+        out
+    }
+    /// For each edge between two faces: these, and how much they look the same way, from -1 to 1.
+    pub fn bends(&self, t: &Topo) -> Vec<Option<([u32; 2], f32)>> {
+        let n: Vec<Vec3> = (0..self.count()).map(|f| self.normal(f)).collect();
+        (0..t.edges.len() as u32).map(|e| match t.uses(e) { [a, b] => { let (f, g) = (t.face[*a as usize], t.face[*b as usize]); Some(([f, g], n[f as usize].dot(n[g as usize]))) } _ => None }).collect()
+    }
+}
+impl Topo {
+    /// It isn't at the border of an open mesh.
+    pub fn is_inner(&self, e: u32) -> bool { self.uses(e).len() > 1 }
+}
+
+fn key(p: Vec3) -> [u32; 3] { let b = |v: f32| if v == 0.0 { 0 } else { v.to_bits() }; [b(p.x), b(p.y), b(p.z)] }
+
+/// The seams of `new`, which was made of `old`: between the same places, also where an edge has been cut in several.
+pub(crate) fn carried(old: &Mesh, new: &Mesh) -> Vec<[u32; 2]> {
+    let t = Topo::of(new);
+    if Arc::ptr_eq(&old.points, &new.points) { return old.seams().iter().filter(|s| !t.between(s[0], s[1]).is_none()).map(|s| *s).collect(); }
+    let n = new.points().len();
+    let mut starts = vec![0u32; n + 1];
+    for e in t.edges.iter() { for p in e.iter() { starts[*p as usize + 1] += 1; } }
+    for i in 0..n { starts[i + 1] += starts[i]; }
+    let mut next = starts.clone();
+    let mut near = vec![0u32; t.edges.len() * 2];
+    for e in t.edges.iter() { for (a, b) in [(e[0], e[1]), (e[1], e[0])].iter() { near[next[*a as usize] as usize] = *b; next[*a as usize] += 1; } }
+    let around = |p: u32| &near[starts[p as usize] as usize..starts[p as usize + 1] as usize];
+    // Only the places where seams end are looked for.
+    let mut at: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
+    for s in old.seams().iter() { for p in s.iter() { at.entry(key(old.points()[*p as usize])).or_insert_with(Vec::new); } }
+    for i in 0..n { if let Some(l) = at.get_mut(&key(new.points()[i])) { if l.len() < 64 { l.push(i as u32); } } }
+    let mut out = Vec::new();
+    for s in old.seams().iter() {
+        let (a, b) = (old.points()[s[0] as usize], old.points()[s[1] as usize]);
+        let (end, d) = (key(b), b.minus(a));
+        let long = d.dot(d);
+        let mut found = false;
+        for from in at.get(&key(a)).map(|l| l.as_slice()).unwrap_or(&[]).iter() {
+            for q in around(*from).iter() { if key(new.points()[*q as usize]) == end { out.push([*from, *q]); found = true; } }
+            if found || !(long > 0.0) { continue; }
+            // Along the straight line from the one to the other, as long as there are edges on it.
+            let (mut p, mut t0, mut path) = (*from, 0.0f32, Vec::new());
+            loop {
+                let mut best: Option<(f32, u32)> = None;
+                for q in around(p).iter() {
+                    let v = new.points()[*q as usize].minus(a);
+                    let k = v.dot(d) / long;
+                    let off = v.minus(d.times(k));
+                    if k > t0 + 1.0e-6 && k < 1.0 + 1.0e-5 && off.dot(off) <= 1.0e-8 * long && best.map(|b| k < b.0) != Some(false) { best = Some((k, *q)); }
+                }
+                let (k, q) = match best { Some(b) => b, None => break };
+                path.push([p, q]);
+                p = q;
+                t0 = k;
+                if key(new.points()[p as usize]) == end { out.append(&mut path); found = true; break; }
+            }
+        }
+        // Moved, but with the same numbers.
+        if !found && (s[1] as usize) < n && at.get(&key(a)).map(|l| l.is_empty()) == Some(true) && !t.between(s[0], s[1]).is_none() { out.push(*s); }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Mat4;
+    use crate::modify::Modifier;
+    use crate::tools::loop_cut;
+    use crate::topo::{flip, raise};
+    #[test]
+    fn a_seam_stays_where_it_is() {
+        let m = Mesh::cube(2.0).with_seams(vec![[1, 0], [0, 1], [2, 9], [3, 3]]);
+        assert_eq!(m.seams(), &[[0u32, 1]]);
+        let (t, to) = (Topo::of(&m), Mat4::identity());
+        // Cut across: both parts of it.
+        let e = t.between(0, 1).unwrap();
+        let c = loop_cut(&m, &t, &to, e, 2).expect("a cut").mesh.mapped_as(&m);
+        assert_eq!(c.seams().len(), 3);
+        let low = Vec3::new(-1.0, -1.0, -1.0);
+        assert!(c.seams().iter().all(|s| s.iter().all(|p| { let d = c.points()[*p as usize].minus(low); d.y == 0.0 && d.z == 0.0 })));
+        // Turned over, it has the same points.
+        assert_eq!(flip(&m, &[true; 6]).mapped_as(&m).seams(), m.seams());
+        // A face elsewhere rises.
+        let mut top = vec![false; 6];
+        top[1] = true;
+        assert_eq!(raise(&m, &t, &to, &top, false, true).expect("it rises").mesh.mapped_as(&m).seams().len(), 1);
+        assert_eq!(m.seam_edges(&t).iter().filter(|s| **s).count(), 1);
+    }
+    #[test]
+    fn a_seam_is_cut_with_its_faces() {
+        let m = Mesh::cube(2.0).with_seams(vec![[0, 1], [1, 3]]);
+        for simple in [0.0f32, 1.0].iter() {
+            let mut s = Modifier::new("Subdivision").expect("one");
+            let k = s.place("levels").unwrap();
+            s.values[k] = 2.0;
+            let k = s.place("simple").unwrap();
+            s.values[k] = *simple;
+            let r = s.run(&m, None).expect("it works");
+            assert_eq!(r.seams().len(), 8);
+            let t = Topo::of(&r);
+            assert!(r.seams().iter().all(|s| !t.between(s[0], s[1]).is_none()));
+        }
+    }
+    #[test]
+    fn modifiers_take_seams_along() {
+        let mut m = Mesh::cube(2.0).with_seams(vec![[0, 1], [1, 3]]);
+        // Beside the mirror, not in it.
+        for p in m.points_mut().iter_mut() { p.x += 3.0; }
+        for (kind, set, n) in [("Mirror", vec![("merge", 0.0f32)], 4usize), ("Array", vec![("count", 3.0), ("merge", 0.0)], 6), ("Solidify", vec![("thickness", 0.1)], 4), ("Bevel", vec![("width", 0.2), ("segments", 2.0)], 2)].iter() {
+            let mut s = Modifier::new(kind).expect("one");
+            for (name, v) in set.iter() { let k = s.place(name).unwrap(); s.values[k] = *v; }
+            let r = s.run(&m, None).expect("it works");
+            let t = Topo::of(&r);
+            assert!(r.seams().len() >= *n && (*kind == "Bevel" || r.seams().len() == *n), "{}: {:?}", kind, r.seams());
+            assert!(r.seams().iter().all(|s| !t.between(s[0], s[1]).is_none()));
+        }
+    }
+}

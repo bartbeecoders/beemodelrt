@@ -21,6 +21,8 @@ pub struct Doc {
     /// The edges that were asked for last; and what edit mode chooses: vertices, edges or faces.
     pub(crate) topo: Option<Arc<Topo>>,
     pub(crate) level: Level,
+    /// What the map looks like that was asked for last, and of which mesh.
+    pub(crate) flat: Option<(Arc<Vec<[f32; 2]>>, Arc<bee_scene::Flat>)>,
     /// The mesh before its last new faces, which are still to go where they belong.
     pub(crate) was: Option<(bee_scene::MeshId, Mesh)>,
     /// What a command filled in by itself, for doing it again.
@@ -30,7 +32,7 @@ pub struct Doc {
     pub(crate) in_a_row: bool,
 }
 impl Doc {
-    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, level: Level::Vertex, was: None, filled: String::new(), names: None, in_a_row: false } }
+    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, flat: None, level: Level::Vertex, was: None, filled: String::new(), names: None, in_a_row: false } }
     /// `sides`: how round it is, or 0 for the usual.
     pub fn primitive(&mut self, kind: &str, sides: u32) -> MeshId {
         for p in self.primitives.iter() { if p.0.0.as_str() == kind && p.0.1 == sides { return self.scene.add_mesh(p.1.clone()); } }
@@ -398,14 +400,18 @@ impl Model {
     }
     /// Puts a picture on what is selected, or takes it off. White under it, its colours are as they are. `slot`: from 0; those
     /// that haven't so many stay as they are.
-    pub fn cover(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>, slot: usize) -> Result<String, String> {
+    pub fn cover(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>, slot: usize) -> Result<String, String> { self.cover_slots(p, Some(slot)) }
+    /// In one slot; or in all of them.
+    pub(crate) fn cover_slots(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>, only: Option<usize>) -> Result<String, String> {
+        let slot = only.unwrap_or(0);
         let p = p.map(|p| self.known(p));
         self.edit("Picture", |d, _| {
             let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh() && slot < o.slots()) == Some(true)).collect();
             if ids.is_empty() { return Err(if slot == 0 { "select what it is for first".to_string() } else { format!("nothing that is selected has a slot {}", slot + 1) }); }
             for id in ids.iter() {
                 let map = d.scene.get(*id).and_then(|o| d.scene.shared(o.mesh())).map(|m| m.map().is_some()) == Some(true);
-                if let Some(o) = d.scene.edit(*id) {
+                let slots = match only { Some(k) => k..k + 1, None => 0..d.scene.get(*id).map(|o| o.slots()).unwrap_or(0) };
+                for slot in slots { if let Some(o) = d.scene.edit(*id) {
                     o.swap_look(slot);
                     match (&p, &mut o.cover) {
                         (Some(p), Some(c)) => c.picture = p.clone(),
@@ -414,7 +420,7 @@ impl Model {
                     }
                     o.swap_look(slot);
                 }
-                d.scene.spread(*id, slot);
+                d.scene.spread(*id, slot); }
             }
             let n = ids.len();
             Ok(match &p { Some(p) => format!("{} is on {} object{} now", p.name, n, if n == 1 { "" } else { "s" }), None => "The picture is gone".to_string() })
@@ -536,13 +542,13 @@ impl Model {
     pub(crate) fn follow(&mut self) {
         self.behind = false;
         self.seek();
-        if let Some(t) = &mut self.transform { t.snaps = self.snap; t.apply(&mut self.doc.scene, &self.eye.camera, self.size); }
+        if let Some(t) = &mut self.transform { t.snaps = self.snap; let (c, s) = t.seen_by(self.eye.camera, self.size); t.apply(&mut self.doc.scene, &c, s); }
     }
     /// Before the scene is shown: a fast mouse moves many times in a frame, and only the last counts.
     pub fn settle(&mut self) { if self.behind { self.follow(); } }
     pub fn moved(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
-        if let Some(t) = &mut self.transform { t.moved(x, y, &self.eye.camera, self.size); self.behind = true; }
+        if let Some(t) = &mut self.transform { let (c, s) = t.seen_by(self.eye.camera, self.size); t.moved(x, y, &c, s); self.behind = true; }
     }
     /// A key while something follows the pointer. All of them are taken.
     pub fn transform_key(&mut self, chord: &str, sym: u32, down: bool) {
@@ -575,7 +581,7 @@ impl Model {
         self.said = (String::new(), false);
         if !keep || t.is_nothing() { self.doc.scene.roll_back(); return; }
         if matches!(t.way, Way::Inset | Way::Bevel | Way::Slide) { self.doc.lay(); }
-        let order = t.order(&self.eye.camera);
+        let order = t.order(&t.seen_by(self.eye.camera, self.size).0);
         match self.keep(t.name) { Ok(any) => { if any && t.joins { self.history.join(); } if any || t.joins { self.did(order, true); } } Err(e) => self.said = (e, true) }
     }
     pub fn totals(&mut self) -> Totals {

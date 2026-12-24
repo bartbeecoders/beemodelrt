@@ -1,0 +1,159 @@
+//! Puts the islands of a map beside each other in the picture, as large as they can be.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::unwrap::Uv;
+
+/// `wide`: how wide the picture is for its height. `gap`: between two islands, as a part of its height. `even`: all as large as
+/// they are on the mesh, for each other. `turn`: they may be turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Packing { pub wide: f32, pub gap: f32, pub even: bool, pub turn: bool }
+
+struct Piece { corners: Vec<u32>, low: [f64; 2], size: [f64; 2] }
+
+/// The hull of some points, counterclockwise.
+fn hull(mut p: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    p.dedup();
+    if p.len() < 3 { return p; }
+    let turn = |a: &[f64; 2], b: &[f64; 2], c: &[f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for back in [false, true].iter() {
+        let from = out.len();
+        for i in 0..p.len() {
+            let q = if *back { p[p.len() - 1 - i] } else { p[i] };
+            while out.len() >= from + 2 && turn(&out[out.len() - 2], &out[out.len() - 1], &q) <= 0.0 { out.pop(); }
+            out.push(q);
+        }
+        out.pop();
+    }
+    out
+}
+fn bounds(p: &[[f64; 2]], c: f64, s: f64) -> ([f64; 2], [f64; 2]) {
+    let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for q in p.iter() { let r = [c * q[0] - s * q[1], s * q[0] + c * q[1]]; for i in 0..2 { low[i] = low[i].min(r[i]); high[i] = high[i].max(r[i]); } }
+    (low, high)
+}
+
+/// The heights that are taken so far, from left to right: where each begins, and how high it is.
+struct Sky { at: Vec<(f64, f64)>, wide: f64 }
+impl Sky {
+    /// The lowest place for one of this size, and then the leftmost.
+    fn place(&mut self, w: f64, h: f64) -> [f64; 2] {
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..self.at.len() {
+            let x = self.at[i].0;
+            if i > 0 && x + w > self.wide * 1.0000001 { break; }
+            let mut y = 0.0f64;
+            for a in self.at[i..].iter() { if a.0 >= x + w - 1.0e-12 { break; } y = y.max(a.1); }
+            if best.map(|b| y < b.0) != Some(false) { best = Some((y, i)); }
+        }
+        let (y, i) = best.unwrap_or((0.0, 0));
+        let x = self.at[i].0;
+        // What it covers is as high as it now, and what it covers in part begins at its right.
+        let mut end = i;
+        let mut last = 0.0;
+        while end < self.at.len() && self.at[end].0 < x + w - 1.0e-12 { last = self.at[end].1; end += 1; }
+        let more = if end == self.at.len() || self.at[end].0 > x + w + 1.0e-12 { vec![(x, y + h), (x + w, last)] } else { vec![(x, y + h)] };
+        self.at.splice(i..end, more);
+        [x, y]
+    }
+}
+/// Where each goes in a strip that wide, and how high all of them are together. The highest first.
+fn strip(sizes: &[[f64; 2]], order: &[usize], wide: f64, gap: f64) -> (Vec<[f64; 2]>, f64, f64) {
+    let mut sky = Sky { at: vec![(0.0, 0.0)], wide };
+    let mut at = vec![[0.0f64; 2]; sizes.len()];
+    let (mut right, mut high) = (0.0f64, 0.0f64);
+    for i in order.iter() {
+        let (w, h) = (sizes[*i][0] + gap, sizes[*i][1] + gap);
+        at[*i] = sky.place(w, h);
+        right = right.max(at[*i][0] + w);
+        high = high.max(at[*i][1] + h);
+    }
+    (at, right, high)
+}
+
+/// The islands of these faces go beside each other from the lower left corner of the picture, and fill it as far as they can.
+/// `map`: a step to the right is as long as one up in it, before; after, it is a map of that picture. `island`: which one each
+/// face is of; those of `u32::MAX` stay as they are.
+pub fn pack(m: &Mesh, map: &mut Vec<Uv>, island: &[u32], islands: usize, long: Vec3, how: Packing) {
+    let wide = if how.wide.is_finite() && how.wide > 0.0 { how.wide.max(0.01).min(100.0) as f64 } else { 1.0 };
+    let mut all: Vec<Piece> = (0..islands).map(|_| Piece { corners: Vec::new(), low: [0.0; 2], size: [0.0; 2] }).collect();
+    let mut sizes = vec![(0.0f64, 0.0f64); islands];
+    let mut lines = vec![(0.0f64, 0.0f64); islands];
+    for f in 0..m.count() {
+        let i = island[f] as usize;
+        if i >= islands { continue; }
+        let (from, to) = (m.faces().starts[f], m.faces().starts[f + 1]);
+        all[i].corners.extend(from..to);
+        let p = |k: u32| { let p = m.points()[m.faces().corners[k as usize] as usize]; Vec3::new(p.x * long.x, p.y * long.y, p.z * long.z) };
+        let u = |k: u32| [map[k as usize][0] as f64, map[k as usize][1] as f64];
+        for k in from..to { let l = if k + 1 < to { k + 1 } else { from }; lines[i].0 += p(k).minus(p(l)).length() as f64; let (a, b) = (u(k), u(l)); lines[i].1 += ((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])).sqrt(); }
+        let (mut n, mut a) = (Vec3::zero(), 0.0f64);
+        for k in from + 2..to {
+            n = n.plus(p(k - 1).minus(p(from)).cross(p(k).minus(p(from))));
+            a += (u(k - 1)[0] - u(from)[0]) * (u(k)[1] - u(from)[1]) - (u(k)[0] - u(from)[0]) * (u(k - 1)[1] - u(from)[1]);
+        }
+        sizes[i].0 += n.length() as f64;
+        sizes[i].1 += a.abs();
+    }
+    let mut places: Vec<[f64; 2]> = map.iter().map(|u| [u[0] as f64, u[1] as f64]).collect();
+    for (i, p) in all.iter_mut().enumerate() {
+        if p.corners.is_empty() { continue; }
+        let k = if how.even && sizes[i].0 > 0.0 && sizes[i].1 > 0.0 { (sizes[i].0 / sizes[i].1).sqrt().min(2.0 * lines[i].0 / lines[i].1) } else { 1.0 };
+        // One that is folded flat has hardly any area there: its edges say how large it may become.
+        for c in p.corners.iter() { let q = &mut places[*c as usize]; *q = [q[0] * k, q[1] * k]; }
+        let edge = hull(p.corners.iter().map(|c| places[*c as usize]).collect());
+        let (mut best, mut turn) = (bounds(&edge, 1.0, 0.0), (1.0f64, 0.0f64));
+        if how.turn {
+            let area = |b: &([f64; 2], [f64; 2])| (b.1[0] - b.0[0]) * (b.1[1] - b.0[1]);
+            let mut least = area(&best) * 0.98;
+            for k in 0..edge.len() {
+                let (a, b) = (edge[k], edge[(k + 1) % edge.len()]);
+                let (x, y) = (b[0] - a[0], b[1] - a[1]);
+                let l = (x * x + y * y).sqrt();
+                if !(l > 0.0) { continue; }
+                // As little as makes this edge level or upright.
+                let (mut c, mut s) = (x / l, -y / l);
+                for _ in 0..3 { if c < s.abs() - 1.0e-9 || c < 0.0 { (c, s) = (-s, c); } }
+                let b = bounds(&edge, c, s);
+                if area(&b) < least { least = area(&b); best = b; turn = (c, s); }
+            }
+        }
+        for c in p.corners.iter() { let q = &mut places[*c as usize]; *q = [turn.0 * q[0] - turn.1 * q[1], turn.1 * q[0] + turn.0 * q[1]]; }
+        p.low = best.0;
+        p.size = [best.1[0] - best.0[0], best.1[1] - best.0[1]];
+    }
+    let sizes: Vec<[f64; 2]> = all.iter().map(|p| p.size).collect();
+    let mut order: Vec<usize> = (0..islands).filter(|i| !all[*i].corners.is_empty()).collect();
+    order.sort_by(|a, b| sizes[*b][1].total_cmp(&sizes[*a][1]).then(sizes[*b][0].total_cmp(&sizes[*a][0])).then(a.cmp(b)));
+    let total: f64 = sizes.iter().map(|s| s[0] * s[1]).sum();
+    let most = sizes.iter().fold([0.0f64; 2], |m, s| [m[0].max(s[0]), m[1].max(s[1])]);
+    // With no area at all there is still a longest line.
+    let mut side = (total / wide).sqrt().max(most[0] / wide).max(most[1]);
+    if order.is_empty() || !(side > 0.0) || !side.is_finite() { for p in all.iter() { for c in p.corners.iter() { map[*c as usize] = [0.5, 0.5]; } } return; }
+    let tries = if order.len() > 20000 { 3 } else if order.len() > 2000 { 8 } else { 40 };
+    // With very many the gaps alone would fill the picture.
+    let part = (how.gap.max(0.0).min(0.2) as f64).min(0.3 / (order.len() as f64).sqrt());
+    let mut found = (Vec::new(), side, 0.0f64);
+    // How wide the gap is depends on how large all of it becomes.
+    for round in 0..3 {
+        let gap = part * side;
+        let mut best: Option<(f64, Vec<[f64; 2]>)> = None;
+        for k in 0..tries {
+            let w = (total.sqrt() * wide.sqrt() * (0.85 + 0.9 * k as f64 / tries as f64)).max(most[0]) + gap;
+            let (at, right, high) = strip(&sizes, &order, w, gap);
+            let s = (right / wide).max(high);
+            if best.as_ref().map(|b| s < b.0 - 1.0e-9) != Some(false) { best = Some((s, at)); }
+        }
+        if let Some((s, at)) = best { side = s; found = (at, s, gap); }
+        if round > 0 && part == 0.0 { break; }
+    }
+    let (at, s, gap) = found;
+    for (i, p) in all.iter().enumerate() {
+        for c in p.corners.iter() {
+            let q = places[*c as usize];
+            let one = |a: usize| (q[a] - p.low[a] + at[i][a] + gap * 0.5) / s;
+            map[*c as usize] = [(one(0) / wide).max(0.0).min(1.0) as f32, one(1).max(0.0).min(1.0) as f32];
+        }
+    }
+}

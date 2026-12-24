@@ -4,6 +4,7 @@
 layout(location=0) out vec4 o_color;
 void main() {
     uint a = words[push.at + gl_VertexIndex / 6 * 2], b = words[push.at + gl_VertexIndex / 6 * 2 + 1];
+    bool seam = (a & 0x80000000u) != 0u; a &= 0x7fffffffu;
     bool whole = (b & 0x80000000u) != 0u; b &= 0x7fffffffu;
     vec4 p = clip(a), q = clip(b);
     // Without what is nearer than the nearest that is drawn.
@@ -16,7 +17,7 @@ void main() {
     vec2 n = length(d) > 1e-6 ? normalize(vec2(-d.y, d.x)) : vec2(0, 1);
     vec4 c = end ? q : p;
     bool lit = push.level < 0.5 ? on(end ? b : a) : whole;
-    c.xy += n * side * push.size / cam.rect.zw * c.w;
-    o_color = vec4(lit ? CHOSEN : PLAIN, push.alpha);
-    gl_Position = nearer(c, lit ? 0.0015 : 0.001);
+    c.xy += n * side * push.size * (seam && !lit ? 1.8 : 1.0) / cam.rect.zw * c.w;
+    o_color = vec4(lit ? CHOSEN : seam ? SEAM : PLAIN, push.alpha);
+    gl_Position = nearer(c, lit ? 0.0015 : seam ? 0.0012 : 0.001);
 }
