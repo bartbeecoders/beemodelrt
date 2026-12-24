@@ -22,15 +22,236 @@ def put(o, name, value):
     try: setattr(o, name, value)
     except (AttributeError, TypeError, ValueError): missed.add(name)
 
-def picture(i, light=False):
+pictures = {}
+def picture(i, numbers=False):
+    # One that holds colours in one place and numbers in another is there twice: that is a setting of the picture itself.
     p = T["pictures"][i]
-    if len(p) == 2:
+    if p[0].endswith(".hdr"): numbers = False
+    if (i, numbers) not in pictures:
         m = bpy.data.images.load(os.path.join(D, p[0]))
         m.name = p[1]
         m.pack()
         m.filepath = "//" + bpy.path.clean_name(os.path.splitext(p[1])[0]) + os.path.splitext(p[0])[1]
-        p.append(m)
-    return p[2]
+        if numbers: m.colorspace_settings.name = "Non-Color"
+        pictures[i, numbers] = m
+    return pictures[i, numbers]
+"#, r#"
+OF_MATH = {"Square Root": "SQRT", "Fraction": "FRACT", "Inverse Square Root": "INVERSE_SQRT", "To Radians": "RADIANS", "To Degrees": "DEGREES", "Hyperbolic Sine": "SINH", "Hyperbolic Cosine": "COSH", "Hyperbolic Tangent": "TANH", "Truncate": "TRUNC", "Ping-Pong": "PINGPONG", "Smooth Minimum": "SMOOTH_MIN", "Smooth Maximum": "SMOOTH_MAX"}
+OF_VECTORS = {"Cross": "CROSS_PRODUCT", "Dot": "DOT_PRODUCT"}
+OF_GRADIENTS = {"Quadratic Sphere": "QUADRATIC_SPHERE", "Sphere": "SPHERICAL"}
+ONE = ("Dot", "Distance", "Length")
+def big(s): return s.upper().replace(" ", "_")
+
+class Net:
+    # The nodes of a material as Blender's own. What is one node here is one there, but for a few that need help.
+    KINDS = {"Value": "Value", "Color": "RGB", "Place": "TexCoord", "Mapping": "Mapping", "Noise": "TexNoise", "Voronoi": "TexVoronoi", "Wave": "TexWave", "Checker": "TexChecker", "Gradient": "TexGradient", "Brick": "TexBrick", "Magic": "TexMagic", "Ramp": "ValToRGB", "Mix": "Mix", "Math": "Math", "Range": "MapRange", "Hue": "HueSaturation", "Bright": "BrightContrast", "Invert": "Invert", "Gamma": "Gamma", "Picture": "TexImage", "Bump": "Bump", "Normal Map": "NormalMap", "Vector Math": "VectorMath"}
+    INS = {"Mapping": ["Vector", "Location", "Rotation", "Scale"], "Noise": ["Vector", "Scale", "Detail", "Roughness", "Lacunarity", "Distortion"], "Voronoi": ["Vector", "Scale", "Randomness"], "Wave": ["Vector", "Scale", "Distortion", "Detail", "Detail Scale", "Detail Roughness", "Phase Offset"], "Checker": ["Vector", "Color1", "Color2", "Scale"], "Gradient": ["Vector"], "Brick": ["Vector", "Color1", "Color2", "Mortar", "Scale", "Mortar Size", "Mortar Smooth", "Bias", "Brick Width", "Row Height"], "Magic": ["Vector", "Scale", "Distortion"], "Ramp": ["Fac"], "Range": ["Value", "From Min", "From Max", "To Min", "To Max"], "Hue": ["Color", "Hue", "Saturation", "Value", "Fac"], "Bright": ["Color", "Bright", "Contrast"], "Invert": ["Color", "Fac"], "Gamma": ["Color", "Gamma"], "Picture": ["Vector"], "Bump": ["Strength", "Distance", "Height", "Normal"], "Normal Map": ["Strength", "Color"]}
+    OUTS = {"Value": ["Value"], "Color": ["Color"], "Place": ["Generated", "Object", "UV", "Normal"], "Mapping": ["Vector"], "Noise": ["Fac", "Color"], "Voronoi": ["Distance", "Color"], "Wave": ["Fac"], "Checker": ["Color", "Fac"], "Gradient": ["Fac"], "Brick": ["Color", "Fac"], "Magic": ["Color", "Fac"], "Ramp": ["Color"], "Math": ["Value"], "Range": ["Result"], "Hue": ["Color"], "Bright": ["Color"], "Invert": ["Color"], "Gamma": ["Color"], "Picture": ["Color", "Alpha"], "Bump": ["Normal"], "Normal Map": ["Normal"]}
+    ALSO = {"Fac": "Factor", "Bright": "Brightness"}
+    def __init__(self, t, nodes):
+        self.t, self.nodes, self.made, self.held = t, nodes, [], {}
+        self.at = {n["id"]: i for i, n in enumerate(nodes)}
+        for n in nodes: self.made.append(None if n["kind"] == "Surface" else self.make(n))
+        for n, m in zip(nodes, self.made):
+            if m is not None: self.fill(n, m)
+    def new(self, kind, at):
+        m = self.t.nodes.new("ShaderNode" + kind)
+        m.location = (at[0], -at[1])
+        return m
+    def named(self, all, name):
+        for want in (name, self.ALSO.get(name)):
+            for s in all:
+                if s.name == want and s.enabled: return s
+        return next(s for s in all if s.name in (name, self.ALSO.get(name)))
+    def make(self, n):
+        k, way, at = n["kind"], n["way"], n["at"]
+        # A picture that is missing is black here, and something glaring there.
+        if k == "Picture" and n["picture"] is None: return self.new("RGB", at)
+        if k in ("Split", "Join"):
+            m = self.new(("Separate" if k == "Split" else "Combine") + ("Color" if way == "HSV" else "XYZ"), at)
+            if way == "HSV": m.mode = "HSV"
+            return m
+        m = self.new(self.KINDS[k], at)
+        if k == "Voronoi": m.feature = {"Second": "F2", "Edge": "DISTANCE_TO_EDGE"}.get(way, "F1")
+        elif k == "Wave":
+            words = way.split()
+            m.wave_profile = {"Saw": "SAW", "Triangle": "TRI"}.get(words[0], "SIN")
+            m.wave_type = words[-2].upper()
+            put(m, "bands_direction" if words[-2] == "Bands" else "rings_direction", {"Sphere": "SPHERICAL"}.get(words[-1], words[-1].upper()))
+        elif k == "Gradient": m.gradient_type = OF_GRADIENTS.get(way, big(way))
+        elif k == "Mix":
+            m.data_type = "RGBA"
+            m.blend_type = big(way)
+        elif k == "Math": m.operation = OF_MATH.get(way, big(way))
+        elif k == "Range":
+            m.interpolation_type = {"Smooth": "SMOOTHSTEP", "Smoother": "SMOOTHERSTEP"}.get(way, "LINEAR")
+            m.clamp = way != "Free"
+        elif k == "Bump": m.invert = way == "In"
+        elif k == "Vector Math":
+            try: m.operation = OF_VECTORS.get(way, big(way))
+            except TypeError:
+                # Before 5 a few of these are there for numbers only.
+                self.t.nodes.remove(m)
+                return self.apart(way, at)
+        elif k == "Picture":
+            m.projection = {"Box": "BOX", "Ball": "SPHERE"}.get(way.split()[0], "FLAT")
+            if n["picture"] is not None:
+                m.image = picture(n["picture"], way.endswith("Numbers"))
+                # Its colours aren't darker where it is clear.
+                if m.image.channels == 4: m.image.alpha_mode = "CHANNEL_PACKED"
+        elif k == "Ramp":
+            r = m.color_ramp
+            r.interpolation = big(way)
+            s = n["stops"]
+            while len(r.elements) > 1: r.elements.remove(r.elements[-1])
+            r.elements[0].position = 0.0
+            for i in range(1, len(s)): r.elements.new(i / len(s))
+            low, high = min(min(c) for p, c in s), max(max(c) for p, c in s)
+            # Its colours can't be less than nothing there: then it goes from 0 to 1, and is made what it was after that.
+            if low < 0.0:
+                n["span"] = (max(high - low, 1e-9), low)
+                s = [(p, [(v - low) / n["span"][0] for v in c]) for p, c in s]
+            for e, (p, c) in zip(r.elements, s): e.color = c + [1.0]
+            for i in reversed(range(len(s))): r.elements[i].position = s[i][0]
+        return m
+"#, r#"
+    def apart(self, way, at):
+        a, b, j = self.new("SeparateXYZ", at), self.new("SeparateXYZ", at), self.new("CombineXYZ", at)
+        for i in range(3):
+            m = self.new("Math", at)
+            m.operation = big(way)
+            self.t.links.new(a.outputs[i], m.inputs[0])
+            if m.inputs[1].enabled: self.t.links.new(b.outputs[i], m.inputs[1])
+            self.t.links.new(m.outputs[0], j.inputs[i])
+        return (a, b, j)
+    def input(self, n, m, i):
+        k = n["kind"]
+        if k in ("Split", "Join", "Math"): return m.inputs[i]
+        if k == "Mix": return m.inputs[(0, 6, 7)[i]]
+        if k == "Vector Math": return (m[i].inputs[0] if i < 2 else None) if type(m) is tuple else m.inputs[i]
+        names = self.INS.get(k, [])
+        return self.named(m.inputs, names[i]) if i < len(names) else None
+    def set(self, s, v, at):
+        # A slot may take less than a value here can be: then a node gives it.
+        if s.type == "VALUE":
+            s.default_value = v[0]
+            if abs(s.default_value - v[0]) <= 1e-6 * max(1.0, abs(v[0])): return
+            m = self.new("Value", at)
+            m.outputs[0].default_value = v[0]
+        elif s.type in ("VECTOR", "RGBA"):
+            for i in range(3): s.default_value[i] = v[i]
+            if all(abs(s.default_value[i] - v[i]) <= 1e-6 * max(1.0, abs(v[i])) for i in range(3)): return
+            m = self.new("CombineXYZ", at)
+            for i in range(3): m.inputs[i].default_value = v[i]
+        else: return
+        self.t.links.new(m.outputs[0], s)
+    def fill(self, n, m):
+        k = n["kind"]
+        if k == "Value": m.outputs[0].default_value = n["ins"][0][0][0]; return
+        if k == "Picture" and n["picture"] is None: m.outputs[0].default_value = [0.0, 0.0, 0.0, 1.0]; return
+        if k == "Color": m.outputs[0].default_value = n["ins"][0][0] + [1.0]; return
+        v = [i[0][0] for i in n["ins"]]
+        if k == "Brick":
+            o, s = (min(int(max(v[i], 0.0) + 0.5), 99) for i in (11, 13))
+            if o < 1 or s < 1: m.offset, m.offset_frequency, m.squash, m.squash_frequency = 0.0, 1, 1.0, 1
+            else: m.offset, m.offset_frequency, m.squash, m.squash_frequency = v[10], o, v[12], s
+        elif k == "Magic": m.turbulence_depth = int(max(0.0, min(v[3], 10.0)))
+        for i, (value, of, out) in enumerate(n["ins"]):
+            s = self.input(n, m, i)
+            # Not all ways need all; a line to one that is off would be shown as wrong.
+            if s is None or not s.enabled: continue
+            if of is not None: self.t.links.new(self.out(of, out, s.type), s)
+            elif s.name == "Normal": pass
+            elif s.name == "Vector" and i == 0 and k not in ("Split", "Vector Math"):
+                # On its own a mapping has no place there, and a picture lies by the map.
+                if k == "Mapping" or k == "Picture" and n["way"].split()[0] != "Flat": self.t.links.new(self.whole(n["at"]), s)
+            else: self.set(s, value, (n["at"][0] - 180.0, n["at"][1] + 24.0 * i))
+    def whole(self, at):
+        if "whole" not in self.held: self.held["whole"] = self.new("TexCoord", (at[0] - 200.0, at[1])).outputs["Generated"]
+        return self.held["whole"]
+    def out(self, of, out, to):
+        n, m = self.nodes[self.at[of]], self.made[self.at[of]]
+        k, way, at = n["kind"], n["way"], n["at"]
+        key = (of, out, to == "VALUE")
+        if key in self.held: return self.held[key]
+        if k == "Split": s = m.outputs[out]
+        elif k == "Mix": s = m.outputs[2]
+        elif k == "Picture" and n["picture"] is None: s = m.outputs[0]
+        elif k == "Join":
+            s = m.outputs[0]
+            if way == "HSV" and to == "VALUE":
+                # As one number it is the mean here; a colour is how bright it is.
+                x = self.new("VectorMath", (at[0] + 20.0, at[1] + 40.0))
+                self.t.links.new(s, x.inputs[0])
+                s = x.outputs[0]
+        elif k == "Voronoi" and way == "Edge" and out == 1:
+            # The colours are of the nearest one.
+            x = self.new("TexVoronoi", (at[0], at[1] + 200.0))
+            for i, name in enumerate(self.INS["Voronoi"]):
+                value, f, o = n["ins"][i]
+                q = self.named(x.inputs, name)
+                if f is not None: self.t.links.new(self.out(f, o, q.type), q)
+                elif i: self.set(q, value, at)
+            s = x.outputs["Color"]
+        elif "span" in n:
+            x = self.new("VectorMath", (at[0] + 20.0, at[1] + 40.0))
+            x.operation = "MULTIPLY_ADD"
+            self.t.links.new(m.outputs["Color"], x.inputs[0])
+            for i in (1, 2): x.inputs[i].default_value = [n["span"][i - 1]] * 3
+            s = x.outputs[0]
+        elif k == "Vector Math":
+            s = m[2].outputs[0] if type(m) is tuple else m.outputs["Value"] if way in ONE else m.outputs["Vector"]
+            if out == 1 and way not in ONE and to == "VALUE":
+                x = self.new("SeparateXYZ", (at[0] + 20.0, at[1] + 40.0))
+                self.t.links.new(s, x.inputs[0])
+                s = x.outputs[0]
+        else: s = self.named(m.outputs, self.OUTS[k][out])
+        self.held[key] = s
+        return s
+    def bounded(self, of, had):
+        # Whether a colour surely isn't more than all light.
+        if of in had: return had[of]
+        had[of] = False
+        n = self.nodes[self.at[of]]
+        k, way = n["kind"], n["way"]
+        def ins(*l): return all(max(n["ins"][i][0]) <= 1.0 if n["ins"][i][1] is None else self.bounded(n["ins"][i][1], had) for i in l)
+        def least(i): return n["ins"][i][0][0] if n["ins"][i][1] is None else None
+        if k in ("Noise", "Wave", "Gradient", "Magic"): r = True
+        elif k in ("Value", "Color"): r = ins(0)
+        elif k == "Ramp": r = all(max(c) <= 1.0 for p, c in n["stops"])
+        elif k == "Checker": r = ins(1, 2)
+        elif k == "Brick": r = ins(1, 2, 3)
+        elif k == "Picture": r = n["picture"] is None or not T["pictures"][n["picture"]][0].endswith(".hdr")
+        elif k == "Mix": r = way not in ("Add", "Divide", "Linear Light") and ins(1, 2) or way == "Darken" and least(0) == 1.0 and (ins(1) or ins(2))
+        elif k == "Range": r = way != "Free" and ins(3, 4)
+        elif k == "Gamma": r = ins(0) and least(1) is not None and least(1) >= 0.0
+        elif k == "Hue": r = ins(0) and least(3) is not None and least(3) <= 1.0
+        elif k == "Join": r = ins(2) if way == "HSV" else ins(0, 1, 2)
+        else: r = False
+        had[of] = r
+        return had[of]
+    def color(self, of, out, at):
+        s = self.out(of, out, "RGBA")
+        if self.bounded(of, {}): return s
+        x = self.new("Mix", at)
+        x.data_type = "RGBA"
+        x.clamp_result = True
+        x.inputs[0].default_value = 0.0
+        self.t.links.new(s, x.inputs[6])
+        return x.outputs[2]
+
+def spread(t):
+    # Blender's nodes are wider and taller than those here: they lie further apart, and one that would be on another goes below it.
+    more = {"ShaderNodeValToRGB": 130, "ShaderNodeTexImage": 170, "ShaderNodeBsdfPrincipled": 280, "ShaderNodeValue": -20, "ShaderNodeRGB": 130, "ShaderNodeTexBrick": 100, "ShaderNodeMix": 100, "ShaderNodeTexNoise": 80, "ShaderNodeTexVoronoi": 80, "ShaderNodeTexWave": 90, "ShaderNodeMath": 60, "ShaderNodeMapRange": 80, "ShaderNodeTexCoord": 60}
+    def tall(n): return 46 + 22 * (sum(1 for s in list(n.inputs) + list(n.outputs) if s.enabled and not s.hide) + sum(3 for s in n.inputs if s.type == "VECTOR" and not s.is_linked and not s.hide_value and s.enabled)) + more.get(n.bl_idname, 24)
+    lie = []
+    for n in sorted(t.nodes, key=lambda n: (-n.location.x, -n.location.y)):
+        x, y, w, h = n.location.x * 1.35, n.location.y * 1.35, n.width + 16, tall(n)
+        near = sorted((b for b in lie if abs(b[0] - x) < (b[2] if b[0] < x else w)), key=lambda b: -b[1])
+        for b in near:
+            if y - h < b[1] and b[1] - b[3] < y: y = b[1] - b[3] - 4
+        lie.append((x, y, w, h))
+        n.location = (x, y)
 "#, r#"
 def stuff(d):
     m = bpy.data.materials.new(d["name"])
@@ -49,19 +270,34 @@ def stuff(d):
     b.inputs["Emission Color"].default_value = d["glow"] + [1.0]
     b.inputs["Emission Strength"].default_value = strength
     b.inputs["Alpha"].default_value = alpha
-    if d["picture"] is not None:
+    net = Net(t, d["nodes"]) if d["nodes"] else None
+    lines = net.nodes[0]["ins"] if net else [[None, None, 0]] * 4
+    base = None
+    if net:
+        here = net.nodes[0]["at"]
+        b.location = (here[0], -here[1])
+        next(n for n in t.nodes if n.type == "OUTPUT_MATERIAL").location = (here[0] + 300.0, -here[1])
+        if lines[0][1] is not None: base = net.color(lines[0][1], lines[0][2], (here[0] - 200.0, here[1]))
+        for name, line in (("Metallic", lines[1]), ("Roughness", lines[2]), ("Normal", lines[3])):
+            if line[1] is not None: t.links.new(net.out(line[1], line[2], b.inputs[name].type), b.inputs[name])
+        # What is under a varnish shapes it here.
+        if lines[3][1] is not None and coat > 0.0: t.links.new(net.out(lines[3][1], lines[3][2], "VECTOR"), b.inputs["Coat Normal"])
+    if d["picture"] is None:
+        if base is not None: t.links.new(base, b.inputs["Base Color"])
+    else:
         i = t.nodes.new("ShaderNodeTexImage")
         i.image = picture(d["picture"])
-        i.location = (-620, 300)
+        i.location = (b.location.x - 630, b.location.y + 300)
         out = i.outputs["Color"]
-        if min(d["color"]) < 0.9999:
+        if base is not None or min(d["color"]) < 0.9999:
             x = t.nodes.new("ShaderNodeMix")
             x.data_type = "RGBA"
             x.blend_type = "MULTIPLY"
-            x.location = (-260, 300)
+            x.location = (b.location.x - 270, b.location.y + 300)
             x.inputs[0].default_value = 1.0
             t.links.new(out, x.inputs[6])
-            x.inputs[7].default_value = color
+            if base is None: x.inputs[7].default_value = color
+            else: t.links.new(base, x.inputs[7])
             out = x.outputs[2]
         t.links.new(out, b.inputs["Base Color"])
         if d["holes"]:
@@ -69,11 +305,12 @@ def stuff(d):
             if alpha < 1.0:
                 x = t.nodes.new("ShaderNodeMath")
                 x.operation = "MULTIPLY"
-                x.location = (-260, 60)
+                x.location = (b.location.x - 270, b.location.y + 60)
                 t.links.new(out, x.inputs[0])
                 x.inputs[1].default_value = alpha
                 out = x.outputs[0]
             t.links.new(out, b.inputs["Alpha"])
+    if net: spread(t)
     # As it looks where nothing is rendered.
     m.diffuse_color = d["color"] + [alpha]
     m.metallic = d["metallic"]

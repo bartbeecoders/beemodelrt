@@ -1,0 +1,794 @@
+//! Blender's nets of nodes once more, now as nets of BeeModel's own nodes: patterns, and what is done to pictures, stay what
+//! they are and can be changed. Groups are taken out, and shaders that are mixed become one surface whose colour, metallic
+//! and roughness are.
+use crate::dna::At;
+use crate::nodes::{curved, grey, input, line_at, ramp, value, Got, Nodes, Tex, GREY};
+use crate::world::miss as lose;
+use crate::world::{unbent, Knot, Lie, Losses, Stuff, Web};
+
+/// So many nodes there can be one after another.
+const DEEP: usize = 120;
+/// How far is looked for what only has to be known about.
+const SOME: usize = 24;
+/// So many nodes there can be.
+const MOST: usize = 250;
+const LIE: &str = "some of how pictures lie";
+/// What is told when nets aren't taken over, and isn't true when they are.
+pub const NETTED: &[&str] = &["some of what nodes do to pictures", "patterns that nodes make", "pictures and nodes for roughness and the like", "bumps and normal maps", "mixed materials (only their main part)", "some of how pictures lie", "pictures around a ball or a tube"];
+const MATHS: &[&str] = &["Add", "Subtract", "Multiply", "Divide", "Sine", "Cosine", "Tangent", "Arcsine", "Arccosine", "Arctangent", "Power", "Logarithm", "Minimum", "Maximum", "Round", "Less Than", "Greater Than", "Modulo", "Absolute", "Arctan2", "Floor", "Ceil", "Fraction", "Square Root", "Inverse Square Root", "Sign", "Exponent", "To Radians", "To Degrees", "Hyperbolic Sine", "Hyperbolic Cosine", "Hyperbolic Tangent", "Truncate", "Snap", "Wrap", "Compare", "Multiply Add", "Ping-Pong", "Smooth Minimum", "Smooth Maximum", "Floored Modulo"];
+const VECTORS: &[&str] = &["Add", "Subtract", "Multiply", "Divide", "Cross", "Project", "Reflect", "Dot", "Distance", "Length", "Scale", "Normalize", "Snap", "Floor", "Ceil", "Modulo", "Fraction", "Absolute", "Minimum", "Maximum", "Wrap", "Sine", "Cosine", "Tangent", "", "", "Multiply Add", "Power", "Sign", "Round"];
+const MIXES: &[&str] = &["Mix", "Add", "Multiply", "Subtract", "Screen", "Divide", "Difference", "Darken", "Lighten", "Overlay", "Dodge", "Burn", "Hue", "Saturation", "Value", "Color", "Soft Light", "Linear Light", "Exclusion"];
+const GRADIENTS: &[&str] = &["Linear", "Quadratic", "Easing", "Diagonal", "Radial", "Quadratic Sphere", "Sphere"];
+const WAVES: &[&str] = &["Bands X", "Bands Y", "Bands Z", "Bands Diagonal", "Rings X", "Rings Y", "Rings Z", "Rings Sphere"];
+fn named(list: &[&'static str], i: i64) -> &'static str { if i < 0 { return ""; } match list.get(i as usize) { Some(n) => *n, None => "" } }
+
+/// Where a value comes from: it is just this, of a sort as Blender counts them (0 a number, 1 a vector, 2 a colour); or it is
+/// an output of a knot. Then it may have gone through a number on its way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wire { Is([f32; 3], i64), By(usize, u8, bool) }
+const PLAIN: Option<[f32; 4]> = Some([1.0, 0.0, 0.0, 0.0]);
+fn number(v: [f32; 3], sort: i64) -> f32 { let [a, b, c] = v; if sort == 1 { (a + b + c) / 3.0 } else if sort == 2 { grey(v) } else { a } }
+/// All that a surface is, or one shader of it.
+#[derive(Clone, Copy)]
+struct Skin { color: Wire, metal: Wire, rough: Wire, bend: Option<(usize, u8)>, /** A mirror, or nothing of one. */ mirror: bool, matte: bool, glass: bool, /** How clear, how strong it glows, its varnish and what goes in; none if that isn't the same everywhere. */ more: Option<[f32; 4]> }
+
+/// What a name stands for on the meshes that a material is on.
+#[derive(Clone, Copy)]
+enum Named { Map, /** Painted, and this is its mean. */ Paint([f32; 3]), /** Something that isn't read: weights, or what the changes of an object make. */ Other, Nothing }
+/// How what a mesh has by a name is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort { Bytes, Number, Vector, Color }
+/// The mean of what a mesh has by a name, as of the colours that are painted on it.
+fn mean(d: &[u8], sort: Sort) -> Option<[f32; 3]> {
+    let (size, fine) = match sort { Sort::Bytes => (4usize, false), Sort::Number => (4, true), Sort::Vector => (12, true), Sort::Color => (16, true) };
+    let step = (d.len() / size / 20_000).max(1);
+    let (mut sum, mut n) = ([0.0f64; 3], 0.0f64);
+    for c in d.chunks_exact(size).step_by(step) {
+        let v = if fine { let mut v = [0.0f32; 3]; for (v, b) in v.iter_mut().zip(c.chunks_exact(4)) { if let [a, b, c, d] = b { *v = f32::from_le_bytes([*a, *b, *c, *d]); } } v } else { match c { [r, g, b, _] => [unbent(*r as f32 / 255.0), unbent(*g as f32 / 255.0), unbent(*b as f32 / 255.0)], _ => [0.0; 3] } };
+        let v = if sort == Sort::Number { let [a, _, _] = v; [a; 3] } else { v };
+        if v.iter().all(|v| v.is_finite()) { for (s, v) in sum.iter_mut().zip(v.iter()) { *s += *v as f64; } n += 1.0; }
+    }
+    if n == 0.0 { return None; }
+    let [a, b, c] = sum;
+    Some([(a / n) as f32, (b / n) as f32, (c / n) as f32])
+}
+/// What this mesh has by a name; "" is the colours that pictures are made with.
+fn on_mesh(m: &At, name: &str) -> Named {
+    let wanted = if name.is_empty() { m.letters("default_color_attribute") } else { name.to_string() };
+    if let Some(s) = m.sub("attribute_storage") {
+        for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() {
+            if a.letters("name") != wanted { continue; }
+            match a.int("data_type") {
+                6 if a.int("domain") == 3 => return Named::Map,
+                k if k == 5 || k == 7 || k == 9 || k == 10 => { if let Some(d) = match a.go("data") { Some(d) => d.bytes("data"), None => None } { if let Some(v) = mean(d, if k == 5 { Sort::Number } else if k == 7 { Sort::Vector } else if k == 9 { Sort::Bytes } else { Sort::Color }) { return Named::Paint(v); } } }
+                _ => return Named::Other
+            }
+        }
+    }
+    for place in ["ldata", "vdata"].iter() {
+        if let Some(l) = m.sub(place) { for a in l.row("layers", l.int("totlayer").max(0) as usize).iter() {
+            if a.text("name") != wanted { continue; }
+            match a.int("type") {
+                49 => return Named::Map,
+                k if k == 10 || k == 48 || k == 17 || k == 47 => { if let Some(d) = a.bytes("data") { if let Some(v) = mean(d, if k == 10 { Sort::Number } else if k == 48 { Sort::Vector } else if k == 17 { Sort::Bytes } else { Sort::Color }) { return Named::Paint(v); } } }
+                _ => return Named::Other
+            }
+        } }
+    }
+    if !name.is_empty() && m.chain("vertex_group_names").iter().any(|g| g.text("name") == name) { return Named::Other; }
+    Named::Nothing
+}
+/// The same for all that a material is on: a map if one of them has that, or else the mean of what is painted on them.
+fn on_all(m: &At, name: &str) -> Named {
+    let has = |a: &At| a.pointers("mat", a.int("totcol").max(0) as usize).iter().any(|p| *p != 0 && *p == m.old);
+    let mut meshes: Vec<At> = m.each(b"ME\0\0").into_iter().filter(|a| has(a)).collect();
+    let mut other = false;
+    for o in m.each(b"OB\0\0").iter() {
+        if o.int("type") != 1 || !has(o) && match o.go("data") { Some(d) => !meshes.iter().any(|a| a.me() == d.me()), None => true } { continue; }
+        // Nodes for shapes can make anything.
+        if !name.is_empty() && o.chain("modifiers").iter().any(|c| match c.sub("modifier") { Some(c) => c.int("type") == 57, None => c.int("type") == 57 }) { other = true; }
+        if has(o) { if let Some(d) = o.go("data") { if !meshes.iter().any(|a| a.me() == d.me()) { meshes.push(d); } } } }
+    let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+    for a in meshes.iter().take(200) { match on_mesh(a, name) { Named::Map => return Named::Map, Named::Paint(v) => { for (s, v) in sum.iter_mut().zip(v.iter()) { *s += *v; } n += 1.0; } Named::Other => other = true, Named::Nothing => {} } }
+    if n == 0.0 { return if other { Named::Other } else { Named::Nothing }; }
+    let [a, b, c] = sum;
+    Named::Paint([a / n, b / n, c / n])
+}
+
+/// The same line with only the points that it needs: what is left out lies within 0.002 of it.
+fn thin(all: Vec<(f32, [f32; 3])>) -> Vec<(f32, [f32; 3])> {
+    let mut out: Vec<(f32, [f32; 3])> = Vec::new();
+    let mut from = 0usize;
+    while let Some(a) = all.get(from) {
+        out.push(*a);
+        let mut to = from.saturating_add(1);
+        for j in from.saturating_add(2)..all.len() {
+            let b = match all.get(j) { Some(b) => *b, None => break };
+            let far = b.0 - a.0;
+            let near = all.iter().take(j).skip(from.saturating_add(1)).all(|m| { let t = if far > 0.0 { (m.0 - a.0) / far } else { 0.0 }; m.1.iter().zip(a.1.iter().zip(b.1.iter())).all(|(v, (x, y))| (x + (y - x) * t - v).abs() <= 0.002) });
+            if !near { break; }
+            to = j;
+        }
+        from = to;
+    }
+    out
+}
+
+/// A net that is being made.
+pub struct Weave<'a> { /** What it is made of. */ stuff: At<'a>, /** The names that were looked up. */ names: Vec<(String, Named)>, knots: Vec<Knot>, images: Vec<At<'a>>, /** Which knots a node became: its level, the node, and which of them. */ had: Vec<((usize, u64, u8), usize)>, edges: Vec<Lie>, maps: Vec<String>, /** How the picture lies that stays outside. */ cover: Option<Lie>, lost: Losses, /** It is too much, or there is something in it that can't be here. */ fails: bool, /** Not all of it is one colour. */ alive: bool, /** Something without any shine is mixed with a mirror: only that mirrors. */ dull: bool }
+
+/// Where a node was drawn; with older files what it is in counts too.
+fn drawn(n: &At) -> [f32; 2] {
+    if n.has("location") { let [x, y, _] = n.three("location"); if x != 0.0 || y != 0.0 { return [x as f32, 0.0 - y as f32]; } }
+    let (mut x, mut y, mut now) = (0.0f32, 0.0f32, Some(*n));
+    for _ in 0..16 { let a = match now { Some(a) => a, None => break }; x += a.float("locx"); y -= a.float("locy"); now = a.go("parent"); }
+    [x, y]
+}
+/// Its colours are taken as they are in the file, as those of heights and directions.
+fn holds_numbers(i: &At) -> bool { match i.sub("colorspace_settings") { Some(c) => { let c = c.text("name"); let low = i.text("name").to_lowercase(); !low.ends_with(".hdr") && !low.ends_with(".exr") && (c.as_str() == "Non-Color" || c.as_str() == "Raw" || c.starts_with("Linear") || c.as_str() == "Generic Data") } None => false } }
+fn off(s: &At) -> bool { s.int("flag") & 8 != 0 }
+
+impl<'a> Weave<'a> {
+    fn stands_for(&mut self, name: &str) -> Named {
+        if let Some(n) = self.names.iter().find(|n| n.0.as_str() == name) { return n.1; }
+        let n = on_all(&self.stuff, name);
+        self.names.push((name.to_string(), n));
+        n
+    }
+    fn new(stuff: At<'a>, cover: Option<Lie>, now: &str) -> Weave<'a> { let mut lost = Losses::new(); lost.now = now.to_string(); Weave { stuff, names: Vec::new(), knots: vec![Knot::new("Surface", "", [0.0; 2])], images: Vec::new(), had: Vec::new(), edges: Vec::new(), maps: Vec::new(), cover, lost, fails: false, alive: false, dull: false } }
+    fn add(&mut self, kind: &'static str, way: &'static str, at: [f32; 2]) -> usize {
+        if self.knots.len() >= MOST { self.fails = true; return self.knots.len().saturating_sub(1); }
+        self.knots.push(Knot::new(kind, way, at));
+        self.knots.len().saturating_sub(1)
+    }
+    fn at(&self, k: usize) -> [f32; 2] { match self.knots.get(k) { Some(k) => k.at, None => [0.0; 2] } }
+    /// The knot that a node became, and whether it is new.
+    fn of(&mut self, level: usize, n: &At<'a>, which: u8, kind: &'static str, way: &'static str) -> (usize, bool) {
+        let me = (level, n.old, which);
+        for (m, k) in self.had.iter() { if *m == me { return (*k, false); } }
+        let k = self.add(kind, way, drawn(n));
+        self.had.push((me, k));
+        (k, true)
+    }
+    /// Gives an input its value. `one`: that is a number.
+    fn put(&mut self, k: usize, name: &'static str, wire: Wire, one: bool) {
+        let (v, from) = match wire {
+            Wire::Is(v, sort) => (if one || sort == 0 { [number(v, sort); 3] } else { v }, None),
+            Wire::By(j, o, true) if !one => { let at = self.at(k); let m = self.add("Math", "Add", at); self.put(m, "A", Wire::By(j, o, false), true); self.put(m, "B", Wire::Is([0.0; 3], 0), true); ([0.0; 3], Some((m, 0u8))) }
+            Wire::By(j, o, _) => ([0.0; 3], Some((j, o))),
+        };
+        if let Some(k) = self.knots.get_mut(k) { k.ins.push((name, v, from)); }
+    }
+    /// The same for a place, that is where it is on the object if nothing is said.
+    fn put_place(&mut self, k: usize, wire: Wire) {
+        if let Wire::Is(v, sort) = wire {
+            let [x, y, z] = if sort == 0 { [number(v, sort); 3] } else { v };
+            let at = self.at(k);
+            let j = self.add("Join", "Plain", at);
+            for (name, v) in [("X", x), ("Y", y), ("Z", z)].iter() { self.put(j, *name, Wire::Is([*v; 3], 0), true); }
+            self.put(k, "Vector", Wire::By(j, 0, false), false);
+        } else { self.put(k, "Vector", wire, false); }
+    }
+    fn sum(&mut self, near: usize, way: &'static str, a: Wire, b: f32) -> Wire { let at = self.at(near); let k = self.add("Math", way, at); self.put(k, "A", a, true); self.put(k, "B", Wire::Is([b; 3], 0), true); Wire::By(k, 0, false) }
+    /// Not below 0 and not above 1.
+    fn cut(&mut self, near: usize, a: Wire) -> Wire {
+        let mut a = a;
+        for (way, v) in [("Lighten", 0.0f32), ("Darken", 1.0)].iter() { let at = self.at(near); let k = self.add("Mix", *way, at); self.put(k, "Factor", Wire::Is([1.0; 3], 0), true); self.put(k, "A", a, false); self.put(k, "B", Wire::Is([*v; 3], 2), false); a = Wire::By(k, 0, false); }
+        a
+    }
+    fn mix(&mut self, f: Wire, a: Wire, b: Wire, one: bool) -> Wire {
+        if a == b { return a; }
+        if let (Wire::Is(f, s), Wire::Is(a, t), Wire::Is(b, u)) = (f, a, b) { let k = number(f, s).max(0.0).min(1.0); let ([p, q, r], [x, y, z]) = (if one { [number(a, t); 3] } else { a }, if one { [number(b, u); 3] } else { b }); return Wire::Is([p + (x - p) * k, q + (y - q) * k, r + (z - r) * k], if one { 0 } else { 2 }); }
+        let near = match b { Wire::By(k, _, _) => k, _ => match a { Wire::By(k, _, _) => k, _ => 0 } };
+        let at = self.at(near);
+        let k = self.add("Mix", "Mix", at);
+        self.put(k, "Factor", f, true); self.put(k, "A", a, one); self.put(k, "B", b, one);
+        Wire::By(k, 0, false)
+    }
+    /// Two colours together.
+    fn both(&mut self, a: Wire, b: Wire) -> Wire {
+        if let (Wire::Is([p, q, r], _), Wire::Is([x, y, z], _)) = (a, b) { return Wire::Is([p + x, q + y, r + z], 2); }
+        let near = match b { Wire::By(k, _, _) => k, _ => match a { Wire::By(k, _, _) => k, _ => 0 } };
+        let at = self.at(near);
+        let k = self.add("Mix", "Add", at);
+        self.put(k, "Factor", Wire::Is([1.0; 3], 0), true); self.put(k, "A", a, false); self.put(k, "B", b, false);
+        Wire::By(k, 0, false)
+    }
+    fn map(&mut self, name: String) { if !self.maps.iter().any(|m| *m == name) { self.maps.push(name); } }
+    fn stops(&mut self, k: usize, stops: Vec<(f32, [f32; 3])>) {
+        let mut stops = stops;
+        for (p, _) in stops.iter_mut() { *p = p.max(0.0).min(1.0); }
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if stops.is_empty() { stops.push((0.0, GREY)); }
+        if let Some(k) = self.knots.get_mut(k) { k.stops = stops; }
+    }
+    /// A ramp that follows a line, by 32 points of it: closer together where it is dark.
+    fn line(&mut self, near: usize, from: Wire, all: Vec<(f32, [f32; 3])>) -> Wire {
+        let at = self.at(near);
+        let k = self.add("Ramp", "Linear", at);
+        self.put(k, "Factor", from, true);
+        self.stops(k, thin(all));
+        Wire::By(k, 0, false)
+    }
+}
+/// Where a line that is followed by steps is looked at: closer together where it is dark.
+fn steps() -> Vec<f32> { (0..32u8).map(|i| { let t = i as f32 / 31.0; (t * t + t) * 0.5 }).collect() }
+
+impl<'a> Nodes<'a> {
+    fn give(&mut self, w: &mut Weave<'a>, level: usize, n: &At<'a>, k: usize, name: &'static str, names: &[&str], one: bool, deep: usize) { if let Some(s) = input(n, names) { let v = self.source(w, level, &s, deep); w.put(k, name, v, one); } }
+    /// Where a pattern is asked for, if that is said.
+    fn give_place(&mut self, w: &mut Weave<'a>, level: usize, n: &At<'a>, k: usize, deep: usize) -> bool {
+        let s = match input(n, &["Vector"]) { Some(s) => s, None => return false };
+        if self.from(level, s.old).is_none() { return false; }
+        let v = self.source(w, level, &s, deep);
+        w.put_place(k, v);
+        true
+    }
+    /// What an input gets.
+    fn source(&mut self, w: &mut Weave<'a>, level: usize, s: &At<'a>, deep: usize) -> Wire {
+        let sort = s.int("type");
+        let (n, out) = match self.from(level, s.old) { Some(f) => f, None => return Wire::Is(value(s), sort) };
+        if n.kind() == "bNodeSocket" { return Wire::Is([0.0; 3], sort); }
+        if deep == 0 || self.left == 0 { w.fails = true; return Wire::Is(GREY, 2); }
+        self.left = self.left.saturating_sub(1);
+        let deep = deep.saturating_sub(1);
+        let name = out.text("identifier");
+        let got = match n.text("idname").as_str() {
+            "NodeGroupInput" => match self.above(level) { Some((up, node)) => match input(&node, &[name.as_str()]) { Some(s) => self.source(w, up, &s, deep), None => Wire::Is(GREY, 2) }, None => Wire::Is(GREY, 2) },
+            "ShaderNodeGroup" => match self.inside(level, &n) { Some(l) => match self.end(l, "NodeGroupOutput") { Some(e) => match input(&e, &[name.as_str()]) { Some(s) => self.source(w, l, &s, deep), None => Wire::Is([0.0; 3], 2) }, None => Wire::Is([0.0; 3], 2) }, None => { w.fails = true; Wire::Is(GREY, 2) } },
+            _ => return self.knot(w, level, &n, &out, deep),
+        };
+        // What goes in or out of a group as a number is one.
+        if out.int("type") != 0 { return got; }
+        match got { Wire::Is(v, s) => Wire::Is([number(v, s); 3], 0), Wire::By(k, o, _) => Wire::By(k, o, true) }
+    }
+    fn knot(&mut self, w: &mut Weave<'a>, level: usize, n: &At<'a>, out: &At<'a>, deep: usize) -> Wire {
+        let (kind, name) = (n.text("idname"), out.text("identifier"));
+        let set = n.go("storage");
+        let int = |f: &str| match &set { Some(s) => s.int(f), None => 0 };
+        let float = |f: &str| match &set { Some(s) => s.float(f), None => 0.0 };
+        let second = |b: &str| if name.as_str() == b { 1u8 } else { 0 };
+        match kind.as_str() {
+            "ShaderNodeRGB" => { let (k, new) = w.of(level, n, 0, "Color", ""); if new { w.put(k, "Color", Wire::Is(value(out), 2), false); } Wire::By(k, 0, false) }
+            "ShaderNodeValue" => { let (k, new) = w.of(level, n, 0, "Value", ""); if new { w.put(k, "Value", Wire::Is(value(out), 0), true); } Wire::By(k, 0, false) }
+            "ShaderNodeTexImage" => { let k = self.woven_picture(w, level, n, deep); Wire::By(k, second("Alpha"), false) }
+            "ShaderNodeTexCoord" => {
+                let (k, _) = w.of(level, n, 0, "Place", "");
+                w.alive = true;
+                let o = match name.as_str() { "Generated" => 0u8, "Object" => 1, "UV" => { w.map(String::new()); 2 } "Normal" => 3, _ => { lose(&mut w.lost, "patterns that go by the camera"); 1 } };
+                if o == 1 && n.pointer("id") != 0 { lose(&mut w.lost, "pictures that lie by another object"); }
+                Wire::By(k, o, false)
+            }
+            "ShaderNodeAttribute" | "ShaderNodeVertexColor" => {
+                let of = match &set { Some(s) => s.text(if kind.as_str() == "ShaderNodeAttribute" { "name" } else { "layer_name" }), None => String::new() };
+                // One of the object, of what made it, or of the view.
+                if kind.as_str() == "ShaderNodeAttribute" && match &set { Some(s) => s.int("type") != 0, None => false } { lose(&mut w.lost, "nodes that BeeModel doesn't have"); return Wire::Is(GREY, out.int("type")); }
+                match w.stands_for(&of) {
+                    Named::Map if name.as_str() == "Alpha" => Wire::Is([1.0; 3], 0),
+                    Named::Map => { let (k, _) = w.of(level, n, 0, "Place", ""); w.alive = true; w.map(of); Wire::By(k, 2, name.as_str() == "Fac") }
+                    Named::Paint(v) => { lose(&mut w.lost, "what is painted on meshes, or has a name there (its mean is taken)"); if name.as_str() == "Alpha" { Wire::Is([1.0; 3], 0) } else if name.as_str() == "Fac" { let [a, b, c] = v; Wire::Is([(a + b + c) / 3.0; 3], 0) } else { Wire::Is(v, 2) } }
+                    Named::Other => { lose(&mut w.lost, "weights and other values that meshes have by a name (Attribute)"); Wire::Is([0.0; 3], out.int("type")) }
+                    // As Blender has it.
+                    Named::Nothing => Wire::Is([0.0; 3], out.int("type")),
+                }
+            }
+            "ShaderNodeUVMap" => {
+                let (k, _) = w.of(level, n, 0, "Place", "");
+                w.alive = true;
+                let of = match &set { Some(s) => s.text("uv_map"), None => String::new() };
+                if !of.is_empty() && !matches!(w.stands_for(&of), Named::Map) { lose(&mut w.lost, "maps that meshes don't have (the usual one is taken)"); }
+                w.map(of);
+                Wire::By(k, 2, false)
+            }
+            "ShaderNodeNewGeometry" => {
+                let o = match name.as_str() { "Position" => 1u8, "Normal" | "True Normal" => 3, "Backfacing" => return Wire::Is([0.0; 3], 0), _ => { lose(&mut w.lost, "nodes that BeeModel doesn't have"); return Wire::Is(GREY, 0); } };
+                lose(&mut w.lost, "patterns that go by the place in the world (they go by the object here)");
+                w.alive = true;
+                let (k, _) = w.of(level, n, 0, "Place", "");
+                Wire::By(k, o, false)
+            }
+            "ShaderNodeMapping" => self.mapping(w, level, n, deep),
+            "ShaderNodeTexNoise" | "ShaderNodeTexMusgrave" => {
+                let old = kind.as_str() == "ShaderNodeTexMusgrave";
+                let (k, new) = w.of(level, n, 0, "Noise", "");
+                if new {
+                    w.alive = true;
+                    if old || int("dimensions") != 3 || match &set { Some(s) => s.has("type") && s.int("type") != 1, None => false } { lose(&mut w.lost, "noise of another kind (it looks alike here)"); }
+                    self.give_place(w, level, n, k, deep);
+                    for (to, from) in [("Scale", "Scale"), ("Detail", "Detail"), ("Roughness", "Roughness"), ("Lacunarity", "Lacunarity"), ("Distortion", "Distortion")].iter() { self.give(w, level, n, k, *to, &[*from], true, deep); }
+                }
+                let plain = Wire::By(k, second("Color"), false);
+                let raw = match &set { Some(s) => !old && s.has("normalize") && s.int("normalize") == 0, None => false };
+                if !raw { return plain; }
+                // As it comes, around 0: as far as all of its steps reach together.
+                let (d, r) = (self.roughly(level, n, "Detail"), self.roughly(level, n, "Roughness"));
+                let (mut most, mut much, detail, rough) = (0.0f32, 1.0f32, grey(d.v).max(0.0).min(15.0), grey(r.v).max(0.0));
+                for i in 0..17usize { let part = (detail + 1.0 - i as f32).max(0.0).min(1.0); most += much * part; much *= rough; }
+                let (m, new) = w.of(level, n, 1u8.saturating_add(second("Color")), "Vector Math", "Multiply Add");
+                if new { w.put(m, "A", plain, false); w.put(m, "B", Wire::Is([2.0 * most; 3], 1), false); w.put(m, "C", Wire::Is([0.0 - most; 3], 1), false); }
+                Wire::By(m, 0, false)
+            }
+            "ShaderNodeTexVoronoi" => {
+                let feature = int("feature");
+                let (k, new) = w.of(level, n, 0, "Voronoi", match feature { 1 => "Second", 3 => "Edge", _ => "Nearest" });
+                if new {
+                    w.alive = true;
+                    let detail = match input(n, &["Detail"]) { Some(s) => !off(&s) && (self.from(level, s.old).is_some() || grey(value(&s)) > 0.0), None => false };
+                    if set.is_some() && int("dimensions") != 3 || int("distance") != 0 && feature != 3 || feature == 2 || feature == 4 || int("normalize") != 0 || detail { lose(&mut w.lost, "cells of another kind (Voronoi; they look alike here)"); }
+                    self.give_place(w, level, n, k, deep);
+                    self.give(w, level, n, k, "Scale", &["Scale"], true, deep);
+                    self.give(w, level, n, k, "Randomness", &["Randomness"], true, deep);
+                }
+                if name.as_str() == "Position" || name.as_str() == "W" { lose(&mut w.lost, "cells of another kind (Voronoi; they look alike here)"); }
+                Wire::By(k, second("Color"), false)
+            }
+            "ShaderNodeTexWave" => {
+                let turn = if int("wave_type") == 1 { int("rings_direction").max(0).min(3).saturating_add(4) } else { int("bands_direction").max(0).min(3) };
+                let base = named(WAVES, turn);
+                let way = match int("wave_profile") { 1 => match base { "Bands X" => "Saw Bands X", "Bands Y" => "Saw Bands Y", "Bands Z" => "Saw Bands Z", "Bands Diagonal" => "Saw Bands Diagonal", "Rings X" => "Saw Rings X", "Rings Y" => "Saw Rings Y", "Rings Z" => "Saw Rings Z", _ => "Saw Rings Sphere" }, 2 => match base { "Bands X" => "Triangle Bands X", "Bands Y" => "Triangle Bands Y", "Bands Z" => "Triangle Bands Z", "Bands Diagonal" => "Triangle Bands Diagonal", "Rings X" => "Triangle Rings X", "Rings Y" => "Triangle Rings Y", "Rings Z" => "Triangle Rings Z", _ => "Triangle Rings Sphere" }, _ => base };
+                let (k, new) = w.of(level, n, 0, "Wave", way);
+                if new {
+                    w.alive = true;
+                    self.give_place(w, level, n, k, deep);
+                    for (to, from) in [("Scale", "Scale"), ("Distortion", "Distortion"), ("Detail", "Detail"), ("Detail Scale", "Detail Scale"), ("Detail Roughness", "Detail Roughness"), ("Phase", "Phase Offset")].iter() { self.give(w, level, n, k, *to, &[*from], true, deep); }
+                }
+                Wire::By(k, 0, false)
+            }
+            "ShaderNodeTexChecker" => {
+                let (k, new) = w.of(level, n, 0, "Checker", "");
+                if new { w.alive = true; self.give_place(w, level, n, k, deep); self.give(w, level, n, k, "Color 1", &["Color1"], false, deep); self.give(w, level, n, k, "Color 2", &["Color2"], false, deep); self.give(w, level, n, k, "Scale", &["Scale"], true, deep); }
+                Wire::By(k, second("Fac"), false)
+            }
+            "ShaderNodeTexGradient" => { let (k, new) = w.of(level, n, 0, "Gradient", named(GRADIENTS, int("gradient_type"))); if new { w.alive = true; self.give_place(w, level, n, k, deep); } Wire::By(k, 0, false) }
+            "ShaderNodeTexMagic" => {
+                let (k, new) = w.of(level, n, 0, "Magic", "");
+                if new { w.alive = true; self.give_place(w, level, n, k, deep); self.give(w, level, n, k, "Scale", &["Scale"], true, deep); self.give(w, level, n, k, "Distortion", &["Distortion"], true, deep); w.put(k, "Depth", Wire::Is([int("depth") as f32; 3], 0), true); }
+                Wire::By(k, second("Fac"), false)
+            }
+            "ShaderNodeTexBrick" => {
+                let (k, new) = w.of(level, n, 0, "Brick", "");
+                if new {
+                    w.alive = true;
+                    self.give_place(w, level, n, k, deep);
+                    for (to, from) in [("Color 1", "Color1"), ("Color 2", "Color2"), ("Mortar", "Mortar")].iter() { self.give(w, level, n, k, *to, &[*from], false, deep); }
+                    for (to, from) in [("Scale", "Scale"), ("Mortar Size", "Mortar Size"), ("Mortar Smooth", "Mortar Smooth"), ("Bias", "Bias"), ("Width", "Brick Width"), ("Height", "Row Height")].iter() { self.give(w, level, n, k, *to, &[*from], true, deep); }
+                    for (to, v) in [("Offset", float("offset")), ("Offset Every", int("offset_freq") as f32), ("Squash", float("squash")), ("Squash Every", int("squash_freq") as f32)].iter() { w.put(k, *to, Wire::Is([*v; 3], 0), true); }
+                }
+                Wire::By(k, second("Fac"), false)
+            }
+            "ShaderNodeValToRGB" => {
+                let r = match &set { Some(r) => *r, None => return Wire::Is(GREY, 2) };
+                let clear = name.as_str() == "Alpha";
+                let mut own: Vec<(f32, [f32; 3])> = Vec::new();
+                for i in 0..r.int("tot").max(0).min(32) as usize { if let Some(d) = r.part("data", i) { own.push((d.float("pos"), if clear { [d.float("a"); 3] } else { [d.float("r"), d.float("g"), d.float("b")] })); } }
+                let sort = r.int("ipotype");
+                let plain = r.int("color_mode") == 0 && sort != 2 && sort != 3;
+                let (k, new) = w.of(level, n, second("Alpha"), "Ramp", if plain || clear { if sort == 1 { "Ease" } else if sort == 4 { "Constant" } else { "Linear" } } else { "Linear" });
+                if new {
+                    self.give(w, level, n, k, "Factor", &["Fac", "Factor"], true, deep);
+                    // Another way from one to the next is followed by many steps.
+                    if !plain && !clear { own = Vec::new(); for i in 0..32usize { let t = i as f32 / 31.0; own.push((t, ramp(&r, t).0)); } own = thin(own); }
+                    w.stops(k, own);
+                }
+                Wire::By(k, 0, clear)
+            }
+            "ShaderNodeRGBCurve" => {
+                let m = match &set { Some(m) => *m, None => return self.pass(w, level, n, &["Color"], deep) };
+                // One that was never changed.
+                if steps().iter().all(|v| match curved(&m, [*v; 3]) { Some(c) => c.iter().all(|c| (c - v).abs() < 0.002), None => false }) { return self.pass(w, level, n, &["Color"], deep); }
+                let (k, new) = w.of(level, n, 0, "Mix", "Mix");
+                if new {
+                    let c = match input(n, &["Color"]) { Some(s) => self.source(w, level, &s, deep), None => Wire::Is(GREY, 2) };
+                    self.give(w, level, n, k, "Factor", &["Fac", "Factor"], true, deep);
+                    w.put(k, "A", c, false);
+                    let at = w.at(k);
+                    let (s, j) = (w.add("Split", "Plain", at), w.add("Join", "Plain", at));
+                    w.put(s, "Vector", c, false);
+                    for (i, to) in ["X", "Y", "Z"].iter().enumerate() {
+                        let mut all = Vec::new(); for v in steps() { let c = match curved(&m, [v; 3]) { Some([r, g, b]) => if i == 0 { r } else if i == 1 { g } else { b }, None => v }; all.push((v, [c; 3])); }
+                        let l = w.line(k, Wire::By(s, i as u8, false), all);
+                        w.put(j, *to, l, true);
+                    }
+                    w.put(k, "B", Wire::By(j, 0, false), false);
+                }
+                Wire::By(k, 0, false)
+            }
+            "ShaderNodeFloatCurve" => {
+                let m = match set.and_then(|m| m.part("cm", 0)) { Some(m) => m, None => return self.pass(w, level, n, &["Value"], deep) };
+                // It goes on beyond its ends, or stays as it is there.
+                let on = set.map(|m| m.int("flag") & 16 != 0) == Some(true);
+                if on && steps().iter().all(|v| (line_at(&m, *v, true) - v).abs() < 0.002) { return match self.pass(w, level, n, &["Value"], deep) { Wire::Is(v, s) => Wire::Is([number(v, s); 3], 0), Wire::By(k, o, _) => Wire::By(k, o, true) }; }
+                let (k, new) = w.of(level, n, 0, "Mix", "Mix");
+                if new {
+                    let c = match input(n, &["Value"]) { Some(s) => self.source(w, level, &s, deep), None => Wire::Is(GREY, 2) };
+                    self.give(w, level, n, k, "Factor", &["Factor", "Fac"], true, deep);
+                    w.put(k, "A", c, true);
+                    let mut all = Vec::new(); for v in steps() { all.push((v, [line_at(&m, v, false); 3])); }
+                    let mut l = w.line(k, c, all);
+                    let within = match c { Wire::By(j, _, _) => match w.knots.get(j) { Some(j) => ["Noise", "Wave", "Gradient", "Checker", "Ramp", "Picture", "Brick", "Magic"].iter().any(|n| *n == j.kind) || j.way == "Clamped", None => false }, Wire::Is(v, s) => { let v = number(v, s); v >= 0.0 && v <= 1.0 } };
+                    if on && !within {
+                        let (low, high) = (line_at(&m, 0.0, true) - line_at(&m, 0.0 - 1.0, true), line_at(&m, 2.0, true) - line_at(&m, 1.0, true));
+                        for (slope, way) in [(low, "Minimum"), (high, "Maximum")].iter() {
+                            if slope.abs() < 0.001 { continue; }
+                            let from = if *way == "Maximum" { w.sum(k, "Subtract", c, 1.0) } else { c };
+                            let past = w.sum(k, way, from, 0.0);
+                            let at = w.at(k);
+                            let j = w.add("Math", "Multiply Add", at);
+                            w.put(j, "A", past, true); w.put(j, "B", Wire::Is([*slope; 3], 0), true); w.put(j, "C", l, true);
+                            l = Wire::By(j, 0, false);
+                        }
+                    }
+                    w.put(k, "B", l, true);
+                }
+                Wire::By(k, 0, false)
+            }
+            "ShaderNodeMixRGB" | "ShaderNodeMix" => {
+                let old = kind.as_str() == "ShaderNodeMixRGB";
+                let sort = if old { 2 } else { int("data_type") };
+                let how = if old { n.int("custom1") } else if sort == 2 { int("blend_type") } else { 0 };
+                let one = sort == 0;
+                // Beyond the two that it mixes, if its factor isn't cut off.
+                let free = !old && int("clamp_factor") == 0 && !(sort == 1 && int("factor_mode") == 1) && match input(n, &["Factor_Float"]) { Some(f) => self.from(level, f.old).is_some() || { let k = grey(value(&f)); k < 0.0 || k > 1.0 }, None => false };
+                if free && how != 0 { lose(&mut w.lost, "mixes of less than nothing or more than all (Clamp Factor)"); }
+                if free && how == 0 {
+                    let (a, b): (&[&str], &[&str]) = if sort == 2 { (&["A_Color"], &["B_Color"]) } else if sort == 1 { (&["A_Vector"], &["B_Vector"]) } else { (&["A_Float"], &["B_Float"]) };
+                    let (k, new) = w.of(level, n, 0, "Vector Math", "Multiply Add");
+                    if new {
+                        let at = w.at(k);
+                        let (a, b, f) = (self.pass(w, level, n, a, deep), self.pass(w, level, n, b, deep), self.pass(w, level, n, &["Factor_Float"], deep));
+                        let d = w.add("Vector Math", "Subtract", at);
+                        w.put(d, "A", b, one); w.put(d, "B", a, one);
+                        let f = match f { Wire::Is(v, s) => Wire::Is([number(v, s); 3], 0), Wire::By(k, o, _) => Wire::By(k, o, true) };
+                        w.put(k, "A", Wire::By(d, 0, false), false); w.put(k, "B", f, false); w.put(k, "C", a, one);
+                    }
+                    let mut c = Wire::By(k, 0, false);
+                    if sort == 2 {
+                        // As a colour again.
+                        let cut = int("clamp_result") != 0;
+                        for (m, j) in w.had.iter() { if *m == (level, n.old, 1) { return Wire::By(*j, 0, false); } }
+                        if cut { c = w.cut(k, c); } else { let at = w.at(k); let m = w.add("Mix", "Mix", at); w.put(m, "Factor", Wire::Is([0.0; 3], 0), true); w.put(m, "A", c, false); c = Wire::By(m, 0, false); }
+                        if let Wire::By(j, _, _) = c { w.had.push(((level, n.old, 1), j)); }
+                    }
+                    return c;
+                }
+                let (k, new) = w.of(level, n, 0, "Mix", named(MIXES, how));
+                if new {
+                    let (a, b): (&[&str], &[&str]) = if old { (&["Color1"], &["Color2"]) } else if sort == 2 { (&["A_Color"], &["B_Color"]) } else if sort == 1 { (&["A_Vector"], &["B_Vector"]) } else { (&["A_Float"], &["B_Float"]) };
+                    if !old && sort > 2 || sort == 1 && int("factor_mode") == 1 { lose(&mut w.lost, "nodes that BeeModel doesn't have"); }
+                    self.give(w, level, n, k, "Factor", if old { &["Fac", "Factor"] } else { &["Factor_Float"] }, true, deep);
+                    self.give(w, level, n, k, "A", a, one, deep);
+                    self.give(w, level, n, k, "B", b, one, deep);
+                }
+                let cut = if old { n.int("custom2") & 2 != 0 } else { sort == 2 && int("clamp_result") != 0 };
+                if !cut { return Wire::By(k, 0, false); }
+                for (m, j) in w.had.iter() { if *m == (level, n.old, 1) { return Wire::By(*j, 0, false); } }
+                let c = w.cut(k, Wire::By(k, 0, false));
+                if let Wire::By(j, _, _) = c { w.had.push(((level, n.old, 1), j)); }
+                c
+            }
+            "ShaderNodeHueSaturation" => {
+                let (k, new) = w.of(level, n, 0, "Hue", "");
+                if new { self.give(w, level, n, k, "Color", &["Color"], false, deep); for (to, from) in [("Hue", "Hue"), ("Saturation", "Saturation"), ("Value", "Value"), ("Factor", "Fac")].iter() { self.give(w, level, n, k, *to, &[*from, *to], true, deep); } }
+                Wire::By(k, 0, false)
+            }
+            "ShaderNodeBrightContrast" => { let (k, new) = w.of(level, n, 0, "Bright", ""); if new { self.give(w, level, n, k, "Color", &["Color"], false, deep); self.give(w, level, n, k, "Bright", &["Bright", "Brightness"], true, deep); self.give(w, level, n, k, "Contrast", &["Contrast"], true, deep); } Wire::By(k, 0, false) }
+            "ShaderNodeGamma" => { let (k, new) = w.of(level, n, 0, "Gamma", ""); if new { self.give(w, level, n, k, "Color", &["Color"], false, deep); self.give(w, level, n, k, "Gamma", &["Gamma"], true, deep); } Wire::By(k, 0, false) }
+            "ShaderNodeInvert" => { let (k, new) = w.of(level, n, 0, "Invert", ""); if new { self.give(w, level, n, k, "Color", &["Color"], false, deep); self.give(w, level, n, k, "Factor", &["Fac", "Factor"], true, deep); } Wire::By(k, 0, false) }
+            "ShaderNodeRGBToBW" => match self.pass(w, level, n, &["Color"], deep) { Wire::By(k, o, _) => Wire::By(k, o, true), Wire::Is(v, s) => Wire::Is([number(v, s); 3], 0) },
+            "ShaderNodeClamp" => {
+                let (k, new) = w.of(level, n, 0, "Math", "Minimum");
+                if new {
+                    let v = self.pass(w, level, n, &["Value"], deep);
+                    let low = self.pass(w, level, n, &["Min"], deep);
+                    let at = w.at(k);
+                    let m = w.add("Math", "Maximum", at);
+                    w.put(m, "A", v, true); w.put(m, "B", low, true);
+                    w.put(k, "A", Wire::By(m, 0, false), true);
+                    self.give(w, level, n, k, "B", &["Max"], true, deep);
+                }
+                Wire::By(k, 0, false)
+            }
+            "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" | "ShaderNodeSeparateXYZ" => {
+                let mode = if kind.as_str() == "ShaderNodeSeparateColor" { int("mode") } else { 0 };
+                if mode > 1 { lose(&mut w.lost, "nodes that BeeModel doesn't have"); }
+                let (k, new) = w.of(level, n, 0, "Split", if mode == 1 { "HSV" } else { "Plain" });
+                if new { self.give(w, level, n, k, "Vector", &["Color", "Image", "Vector"], false, deep); }
+                Wire::By(k, match name.as_str() { "Red" | "R" | "X" => 0, "Green" | "G" | "Y" => 1, _ => 2 }, false)
+            }
+            "ShaderNodeCombineColor" | "ShaderNodeCombineRGB" | "ShaderNodeCombineXYZ" => {
+                let mode = if kind.as_str() == "ShaderNodeCombineColor" { int("mode") } else { 0 };
+                if mode > 1 { lose(&mut w.lost, "nodes that BeeModel doesn't have"); }
+                let (k, new) = w.of(level, n, 0, "Join", if mode == 1 { "HSV" } else { "Plain" });
+                if new { self.give(w, level, n, k, "X", &["Red", "R", "X"], true, deep); self.give(w, level, n, k, "Y", &["Green", "G", "Y"], true, deep); self.give(w, level, n, k, "Z", &["Blue", "B", "Z"], true, deep); }
+                // A colour that is used as a number is how bright it is, and not the mean.
+                if kind.as_str() == "ShaderNodeCombineXYZ" { return Wire::By(k, 0, false); }
+                let (m, new) = w.of(level, n, 1, "Mix", "Mix");
+                if new { w.put(m, "Factor", Wire::Is([0.0; 3], 0), true); w.put(m, "A", Wire::By(k, 0, false), false); }
+                Wire::By(m, 0, false)
+            }
+            "ShaderNodeMapRange" => {
+                let (sort, how, cut) = match &set { Some(s) => (s.int("data_type"), s.int("interpolation_type"), s.int("clamp") != 0), None => (0, 0, true) };
+                if sort != 0 && sort != 10 || how == 1 { lose(&mut w.lost, "nodes that BeeModel doesn't have"); }
+                let (k, new) = w.of(level, n, 0, "Range", match how { 2 => "Smooth", 3 => "Smoother", _ => if cut { "Clamped" } else { "Free" } });
+                if new { for x in ["Value", "From Min", "From Max", "To Min", "To Max"].iter() { self.give(w, level, n, k, *x, &[*x], true, deep); } }
+                Wire::By(k, 0, false)
+            }
+            "ShaderNodeMath" => {
+                let way = named(MATHS, n.int("custom1"));
+                if way.is_empty() { lose(&mut w.lost, "nodes that BeeModel doesn't have"); return Wire::Is([0.0; 3], 0); }
+                let (k, new) = w.of(level, n, 0, "Math", way);
+                if new { for (to, s) in ["A", "B", "C"].iter().zip(n.chain("inputs").iter()) { let v = self.source(w, level, s, deep); w.put(k, *to, v, true); } }
+                if n.int("custom2") & 1 == 0 { return Wire::By(k, 0, false); }
+                let (c, new) = w.of(level, n, 1, "Range", "Clamped");
+                if new { w.put(c, "Value", Wire::By(k, 0, false), true); }
+                Wire::By(c, 0, false)
+            }
+            "ShaderNodeVectorMath" => {
+                let way = named(VECTORS, n.int("custom1"));
+                if way.is_empty() { lose(&mut w.lost, "nodes that BeeModel doesn't have"); return Wire::Is([0.0; 3], 1); }
+                let (k, new) = w.of(level, n, 0, "Vector Math", way);
+                if new { for (to, s) in ["A", "B", "C", "Scale"].iter().zip(n.chain("inputs").iter()) { let v = self.source(w, level, s, deep); w.put(k, *to, v, *to == "Scale"); } }
+                Wire::By(k, second("Value"), false)
+            }
+            // It would be dark in corners; the colour itself goes through.
+            "ShaderNodeAmbientOcclusion" => { lose(&mut w.lost, "what nodes make dark in corners (Ambient Occlusion)"); if name.as_str() == "AO" { Wire::Is([1.0; 3], 0) } else { self.pass(w, level, n, &["Color"], deep) } }
+            // The values that a bump or a normal map has as a vector.
+            "ShaderNodeBump" | "ShaderNodeNormalMap" => { lose(&mut w.lost, "nodes that BeeModel doesn't have"); Wire::Is([0.0, 0.0, 1.0], 1) }
+            // Something else: what it is if that is one value, or about that.
+            _ => {
+                let left = self.aside();
+                let known = self.known(level, n, out);
+                self.back(left);
+                let what = if known.rim { "colours that are others at the rim" } else if kind.as_str() == "ShaderNodeLightPath" { "materials that are others for light than for the camera (Light Path)" } else if kind.as_str() == "ShaderNodeObjectInfo" { "what is another for each object (Object Info)" } else { "nodes that BeeModel doesn't have" };
+                let left = self.aside();
+                let varies = n.chain("inputs").iter().any(|s| { let g = self.value(level, s, SOME); g.rough || g.rim || g.photo.is_some() });
+                self.back(left);
+                if known.rough || known.rim || known.photo.is_some() || varies { lose(&mut w.lost, what); }
+                Wire::Is(known.v, out.int("type"))
+            }
+        }
+    }
+    /// What it has there, or about that.
+    fn roughly(&mut self, level: usize, n: &At<'a>, name: &str) -> Got<'a> { let left = self.aside(); let g = self.some(level, n, &[name], SOME); self.back(left); g }
+    fn pass(&mut self, w: &mut Weave<'a>, level: usize, n: &At<'a>, names: &[&str], deep: usize) -> Wire { match input(n, names) { Some(s) => self.source(w, level, &s, deep), None => Wire::Is(GREY, 2) } }
+    /// What goes into a mix that does nothing but cut its colour off at 1: a surface does that itself.
+    fn uncut(&self, level: usize, s: At<'a>) -> At<'a> {
+        let (n, _) = match self.from(level, s.old) { Some(f) => f, None => return s };
+        if n.text("idname").as_str() != "ShaderNodeMix" { return s; }
+        let set = match n.go("storage") { Some(s) => s, None => return s };
+        if set.int("data_type") != 2 || set.int("blend_type") != 0 || set.int("clamp_result") == 0 { return s; }
+        match input(&n, &["Factor_Float"]) { Some(f) if self.from(level, f.old).is_none() && grey(value(&f)) == 0.0 => match input(&n, &["A_Color"]) { Some(a) => a, None => s }, _ => s }
+    }
+    fn woven_picture(&mut self, w: &mut Weave<'a>, level: usize, n: &At<'a>, deep: usize) -> usize {
+        let (mut wrap, mut edge) = (0i64, false);
+        if let Some(s) = n.go("storage") {
+            wrap = s.int("projection");
+            edge = s.int("extension") != 0;
+            if wrap == 1 && s.float("projection_blend") > 0.01 { lose(&mut w.lost, "soft edges between the sides of pictures"); }
+            if s.int("interpolation") == 1 { lose(&mut w.lost, "pictures whose pixels stay sharp (Closest)"); }
+            if wrap > 2 { wrap = 0; lose(&mut w.lost, "pictures around a ball or a tube"); }
+        }
+        let image = n.go("id");
+        // Whether it holds colours, or numbers.
+        let mut plain = false;
+        if let Some(c) = image.and_then(|i| i.sub("colorspace_settings")) { let c = c.text("name"); plain = image.map(|i| holds_numbers(&i)) == Some(true); if !plain && !c.is_empty() && c.as_str() != "sRGB" { lose(&mut w.lost, "how the colours of some pictures are meant (Color Space)"); } }
+        let lies = self.lie_of(&Tex { node: *n, level });
+        // One that lies as the picture outside does has its place in the map already.
+        let same = match &w.cover { Some(l) => *l == lies, None => false };
+        if same { wrap = 0; }
+        let (k, new) = w.of(level, n, 0, "Picture", match (wrap, plain) { (1, false) => "Box", (1, _) => "Box Numbers", (2, false) => "Ball", (2, _) => "Ball Numbers", (_, false) => "Flat", _ => "Flat Numbers" });
+        if !new { return k; }
+        w.alive = true;
+        if let Some(i) = image { let at = match w.images.iter().position(|o| o.me() == i.me()) { Some(p) => p, None => { w.images.push(i); w.images.len().saturating_sub(1) } }; if let Some(k) = w.knots.get_mut(k) { k.picture = Some(at); } }
+        if edge { w.edges.push(lies.clone()); }
+        if same { return k; }
+        if !self.give_place(w, level, n, k, deep) {
+            w.map(String::new());
+            if wrap != 0 { let at = w.at(k); let p = w.add("Place", "", at); w.put(k, "Vector", Wire::By(p, 2, false), false); }
+        }
+        k
+    }
+    fn mapping(&mut self, w: &mut Weave<'a>, level: usize, n: &At<'a>, deep: usize) -> Wire {
+        let sort = n.int("custom1");
+        let from = match input(n, &["Vector"]) { Some(s) => self.source(w, level, &s, deep), None => Wire::Is([0.0; 3], 1) };
+        if sort != 1 && sort != 3 {
+            let (k, new) = w.of(level, n, 0, "Mapping", "");
+            if new { w.put_place(k, from); if sort != 2 { self.give(w, level, n, k, "Location", &["Location"], false, deep); } self.give(w, level, n, k, "Rotation", &["Rotation"], false, deep); self.give(w, level, n, k, "Scale", &["Scale"], false, deep); }
+            return Wire::By(k, 0, false);
+        }
+        for (m, k) in w.had.iter() { if *m == (level, n.old, 9) { return Wire::By(*k, 0, false); } }
+        let (at, turn, size) = (self.roughly(level, n, "Location"), self.roughly(level, n, "Rotation"), self.roughly(level, n, "Scale"));
+        if at.rough || turn.rough || size.rough || sort == 3 { lose(&mut w.lost, LIE); }
+        let ([x, y, z], [a, b, c], [p, q, r]) = (at.v, turn.v, size.v);
+        let over = |v: f32| if v != 0.0 { 1.0 / v } else { 0.0 };
+        // The other way round: first back from its place, then each turn back, and then as much smaller.
+        let steps = [([0.0 - x, 0.0 - y, 0.0 - z], [0.0f32; 3], [1.0f32; 3]), ([0.0; 3], [0.0, 0.0, 0.0 - c], [1.0; 3]), ([0.0; 3], [0.0, 0.0 - b, 0.0], [1.0; 3]), ([0.0; 3], [0.0 - a, 0.0, 0.0], [1.0; 3]), ([0.0; 3], [0.0; 3], [over(p), over(q), over(r)])];
+        let mut now = from;
+        for (at, turn, size) in steps.iter() {
+            if *at == [0.0; 3] && *turn == [0.0; 3] && *size == [1.0; 3] { continue; }
+            let k = w.add("Mapping", "", drawn(n));
+            w.put_place(k, now);
+            for (name, v) in [("Location", *at), ("Rotation", *turn), ("Scale", *size)].iter() { w.put(k, *name, Wire::Is(*v, 1), false); }
+            now = Wire::By(k, 0, false);
+        }
+        if let Wire::By(k, 0, false) = now { if now != from { w.had.push(((level, n.old, 9), k)); } }
+        now
+    }
+    /// What bends the light there, if anything does.
+    fn bend(&mut self, w: &mut Weave<'a>, level: usize, s: &At<'a>, deep: usize) -> Option<(usize, u8)> {
+        let (n, out) = self.from(level, s.old)?;
+        if n.kind() == "bNodeSocket" { return None; }
+        if deep == 0 || self.left == 0 { w.fails = true; return None; }
+        self.left = self.left.saturating_sub(1);
+        let deep = deep.saturating_sub(1);
+        let name = out.text("identifier");
+        match n.text("idname").as_str() {
+            "NodeGroupInput" => { let (up, node) = self.above(level)?; let s = input(&node, &[name.as_str()])?; self.bend(w, up, &s, deep) }
+            "ShaderNodeGroup" => { let l = self.inside(level, &n)?; let e = self.end(l, "NodeGroupOutput")?; let s = input(&e, &[name.as_str()])?; self.bend(w, l, &s, deep) }
+            "ShaderNodeBump" => {
+                let height = input(&n, &["Height"])?;
+                let under = match input(&n, &["Normal"]) { Some(s) => self.bend(w, level, &s, deep), None => None };
+                if self.from(level, height.old).is_none() { return under; }
+                let (k, new) = w.of(level, &n, 0, "Bump", if n.int("custom1") == 1 { "In" } else { "Out" });
+                if new {
+                    self.give(w, level, &n, k, "Strength", &["Strength"], true, deep);
+                    self.give(w, level, &n, k, "Distance", &["Distance"], true, deep);
+                    self.give(w, level, &n, k, "Height", &["Height"], true, deep);
+                    if let Some((j, o)) = under { w.put(k, "Normal", Wire::By(j, o, false), false); }
+                }
+                Some((k, 0))
+            }
+            "ShaderNodeNormalMap" => {
+                let (space, other) = match n.go("storage") { Some(s) => (s.int("space"), s.int("convention") == 1), None => (0, false) };
+                if space != 0 { lose(&mut w.lost, "normal maps that don't go by the surface (Object or World Space)"); return None; }
+                let (k, new) = w.of(level, &n, 0, "Normal Map", "");
+                if new {
+                    let named = match n.go("storage") { Some(s) => s.text("uv_map"), None => String::new() };
+                    w.map(named);
+                    self.give(w, level, &n, k, "Strength", &["Strength"], true, deep);
+                    let mut v = self.pass(w, level, &n, &["Color"], deep);
+                    // DirectX has green the other way round.
+                    if other { let at = w.at(k); let m = w.add("Vector Math", "Multiply Add", at); w.put(m, "A", v, false); w.put(m, "B", Wire::Is([1.0, 0.0 - 1.0, 1.0], 1), false); w.put(m, "C", Wire::Is([0.0, 1.0, 0.0], 1), false); v = Wire::By(m, 0, false); }
+                    w.put(k, "Color", v, false);
+                }
+                Some((k, 0))
+            }
+            "ShaderNodeTexCoord" | "ShaderNodeNewGeometry" => None,
+            "ShaderNodeBevel" => { lose(&mut w.lost, "edges that nodes make round (Bevel)"); let s = input(&n, &["Normal"])?; self.bend(w, level, &s, deep) }
+            _ => { lose(&mut w.lost, "bumps and normal maps"); None }
+        }
+    }
+    /// One shader, or several as one. `None`: what has no surface of its own, as light and what is clear.
+    fn skin(&mut self, w: &mut Weave<'a>, level: usize, socket: u64, deep: usize) -> Option<Skin> {
+        let (n, out) = self.from(level, socket)?;
+        if n.kind() == "bNodeSocket" { return None; }
+        if deep == 0 || self.left == 0 { w.fails = true; return None; }
+        self.left = self.left.saturating_sub(1);
+        let deep = deep.saturating_sub(1);
+        let name = out.text("identifier");
+        let kind = n.text("idname");
+        let bend = |me: &mut Self, w: &mut Weave<'a>| match input(&n, &["Normal"]) { Some(s) => me.bend(w, level, &s, DEEP), None => None };
+        let (none, one) = (Wire::Is([0.0; 3], 0), Wire::Is([1.0; 3], 0));
+        match kind.as_str() {
+            "NodeGroupInput" => { let (up, node) = self.above(level)?; let s = input(&node, &[name.as_str()])?; self.skin(w, up, s.old, deep) }
+            "ShaderNodeGroup" => { let l = self.inside(level, &n)?; let e = self.end(l, "NodeGroupOutput")?; let s = input(&e, &[name.as_str()])?; self.skin(w, l, s.old, deep) }
+            "ShaderNodeBsdfPrincipled" => {
+                let color = match input(&n, &["Base Color", "Color"]) { Some(s) => { let s = self.uncut(level, s); self.source(w, level, &s, DEEP) } None => Wire::Is(GREY, 2) };
+                let (metal, rough) = (self.pass(w, level, &n, &["Metallic"], DEEP), self.pass(w, level, &n, &["Roughness"], DEEP));
+                let left = self.aside();
+                let glass = self.some(level, &n, &["Transmission Weight", "Transmission"], SOME);
+                let (alpha, light, glow) = (self.some(level, &n, &["Alpha"], SOME), self.some(level, &n, &["Emission Strength"], SOME), self.some(level, &n, &["Emission Color", "Emission"], SOME));
+                let (coat, under) = (self.some(level, &n, &["Coat Weight", "Clearcoat"], SOME), self.some(level, &n, &["Subsurface Weight", "Subsurface"], SOME));
+                self.back(left);
+                let much = if grey(light.v) > 0.0 { grey(light.v) * grey(glow.v) } else { 0.0 };
+                let more = if [&alpha, &light, &coat, &under].iter().any(|g| g.rough || g.photo.is_some()) || much > 0.0 && (glow.rough || glow.photo.is_some()) { None } else { Some([grey(alpha.v), much, grey(coat.v), grey(under.v)]) };
+                Some(Skin { color, metal, rough, bend: bend(self, w), mirror: false, matte: false, glass: grey(glass.v) > 0.5, more })
+            }
+            "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfSheen" | "ShaderNodeBsdfVelvet" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | "ShaderNodeBsdfToon" => { let color = self.pass(w, level, &n, &["Color"], DEEP); Some(Skin { color, metal: none, rough: one, bend: bend(self, w), mirror: false, matte: true, glass: false, more: PLAIN }) }
+            "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfMetallic" => { let color = self.pass(w, level, &n, &["Base Color", "Color"], DEEP); let rough = self.pass(w, level, &n, &["Roughness"], DEEP); Some(Skin { color, metal: one, rough, bend: bend(self, w), mirror: true, matte: false, glass: false, more: PLAIN }) }
+            "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction" => { let color = self.pass(w, level, &n, &["Color"], DEEP); let rough = self.pass(w, level, &n, &["Roughness"], DEEP); Some(Skin { color, metal: none, rough, bend: bend(self, w), mirror: false, matte: false, glass: true, more: PLAIN }) }
+            "ShaderNodeAddShader" => {
+                let all = n.chain("inputs");
+                let mut both: Option<Skin> = None;
+                for s in all.iter() { let k = self.skin(w, level, s.old, deep); both = match (both, k) { (Some(a), Some(b)) => Some(if a.matte && b.matte || a.mirror && b.mirror { Skin { color: w.both(a.color, b.color), bend: if a.bend.is_some() { a.bend } else { b.bend }, ..a } } else { varnish(a, b) }), (a, b) => if a.is_some() { a } else { b } }; }
+                both
+            }
+            "ShaderNodeMixShader" => {
+                let all = n.chain("inputs");
+                if let [f, a, b, ..] = all.as_slice() {
+                    let left = self.aside();
+                    let how = self.value(level, f, SOME);
+                    self.back(left);
+                    let k = number(how.v, if f.int("type") == 2 { 2 } else { 0 }).max(0.0).min(1.0);
+                    if !how.rough && !how.rim && how.photo.is_none() && (k <= 0.001 || k >= 0.999) { return self.skin(w, level, if k > 0.5 { b.old } else { a.old }, deep); }
+                    let (p, q) = (self.skin(w, level, a.old, deep), self.skin(w, level, b.old, deep));
+                    let (p, q) = match (p, q) { (Some(p), Some(q)) => (p, q), (p, q) => {
+                        // What glows and is mixed in leaves less of the surface.
+                        let glows = match self.from(level, if p.is_some() { b.old } else { a.old }) { Some((n, _)) => n.text("idname").as_str() == "ShaderNodeEmission", None => false };
+                        let there = if p.is_some() { 1.0 - k } else { k };
+                        let is = if p.is_some() { p } else { q };
+                        return match is { Some(s) if glows && !how.rough && !how.rim && how.photo.is_none() => Some(Skin { color: w.mix(Wire::Is([there; 3], 0), Wire::Is([0.0; 3], 2), s.color, false), ..s }), _ => is };
+                    } };
+                    // How much of it mirrors on what doesn't.
+                    let shine = if p.matte && q.mirror { k } else if p.mirror && q.matte { 1.0 - k } else { 1.0 };
+                    if how.rim || shine < 0.26 && !how.rough && how.photo.is_none() { return Some(if p.mirror && q.matte { varnish(q, p) } else { varnish(p, q) }); }
+                    if p.glass != q.glass { lose(&mut w.lost, "mixed materials (only their main part)"); return Some(if k > 0.5 { q } else { p }); }
+                    if p.more.is_none() || q.more.is_none() || p.more != q.more { lose(&mut w.lost, "mixed materials (only their main part)"); }
+                    if p.matte && q.mirror || p.mirror && q.matte { w.dull = true; }
+                    let f = self.source(w, level, f, DEEP);
+                    let bend = match (p.bend, q.bend) { (Some(a), Some(b)) => { if a != b { lose(&mut w.lost, "bumps and normal maps"); } Some(a) } (a, b) => if a.is_some() { a } else { b } };
+                    return Some(Skin { color: w.mix(f, p.color, q.color, false), metal: w.mix(f, p.metal, q.metal, true), rough: if p.matte && q.mirror { q.rough } else if p.mirror && q.matte { p.rough } else { w.mix(f, p.rough, q.rough, true) }, bend, mirror: p.mirror && q.mirror, matte: p.matte && q.matte, glass: p.glass, more: p.more });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    /// The material as a net, if there is more to it than a colour or a picture. `s` is what was made of it without one, and
+    /// `photo` its picture; `first` what couldn't be. Gives whether the picture stays outside: that makes the holes.
+    pub fn weave(&mut self, m: &At<'a>, s: &mut Stuff, photo: Option<Tex<'a>>, first: &Losses, lost: &mut Losses) -> Option<(Vec<At<'a>>, bool)> {
+        let mut own = Losses::new();
+        let lies = match &photo { Some(p) => self.lie(p, &mut own), None => Lie::plain() };
+        let holes = match &photo { Some(p) => !s.solid && self.is_clear_used(p), None => false };
+        let plain = match photo.and_then(|p| p.image()) { Some(i) => holds_numbers(&i), None => false };
+        if s.tone.is_none() && !plain && !first.list.iter().chain(own.list.iter()).any(|l| NETTED.iter().any(|n| *n == l.what)) { return None; }
+        let mut w = Weave::new(*m, if holes { Some(lies) } else { None }, &lost.now);
+        self.left = 4000;
+        let e = self.end(0, "ShaderNodeOutputMaterial")?;
+        let skin = self.skin(&mut w, 0, input(&e, &["Surface"])?.old, DEEP);
+        if w.fails { lose(lost, "nets of nodes that are too large"); return None; }
+        let skin = skin?;
+        let mut bend = skin.bend;
+        // What moves the surface bends its light at least.
+        if let Some(s) = input(&e, &["Displacement"]) { if self.from(0, s.old).is_some() { bend = self.moved(&mut w, 0, &s, bend, DEEP); if m.has("displacement_method") && m.int("displacement_method") > 0 { lose(&mut w.lost, "relief that is really there (Displacement; it only looks so here)"); } } }
+        if w.fails { lose(lost, "nets of nodes that are too large"); return None; }
+        if !w.alive && w.knots.len() < 2 { return None; }
+        if !holes { w.put(0, "Color", skin.color, false); if let Wire::Is(v, t) = skin.color { s.color = if t == 0 { [number(v, t); 3] } else { v }; } }
+        w.put(0, "Metallic", skin.metal, true); if let Wire::Is(v, t) = skin.metal { s.metallic = number(v, t); }
+        w.put(0, "Roughness", skin.rough, true); if let Wire::Is(v, t) = skin.rough { s.roughness = number(v, t); }
+        if let Some((k, o)) = bend { w.put(0, "Normal", Wire::By(k, o, false), false); }
+        // Those of the colour are still true if that isn't in it.
+        for l in first.list.iter() { if !NETTED.iter().any(|n| *n == l.what) || holes && (l.what == "some of what nodes do to pictures" || l.what == "patterns that nodes make") { lose(lost, l.what); } }
+        for l in w.lost.list.iter() { lose(lost, l.what); }
+        if w.dull { s.ior = 1.0; }
+        s.web = Some(Web { knots: w.knots, edges: w.edges, maps: w.maps, instead: None, lost: Vec::new() });
+        Some((w.images, holes))
+    }
+    /// The end for what moves a surface, as a bump on top of another.
+    fn moved(&mut self, w: &mut Weave<'a>, level: usize, s: &At<'a>, under: Option<(usize, u8)>, deep: usize) -> Option<(usize, u8)> {
+        let (n, out) = match self.from(level, s.old) { Some(f) => f, None => return under };
+        if deep == 0 { return under; }
+        let deep = deep.saturating_sub(1);
+        let name = out.text("identifier");
+        match n.text("idname").as_str() {
+            "NodeGroupInput" => match self.above(level) { Some((up, node)) => match input(&node, &[name.as_str()]) { Some(s) => self.moved(w, up, &s, under, deep), None => under }, None => under },
+            "ShaderNodeGroup" => match self.inside(level, &n) { Some(l) => match self.end(l, "NodeGroupOutput") { Some(e) => match input(&e, &[name.as_str()]) { Some(s) => self.moved(w, l, &s, under, deep), None => under }, None => under }, None => under },
+            "ShaderNodeDisplacement" => {
+                if match input(&n, &["Height"]) { Some(h) => self.from(level, h.old).is_none(), None => true } { return under; }
+                let (k, new) = w.of(level, &n, 0, "Bump", "Out");
+                if new {
+                    w.put(k, "Strength", Wire::Is([1.0; 3], 0), true);
+                    self.give(w, level, &n, k, "Distance", &["Scale"], true, DEEP);
+                    self.give(w, level, &n, k, "Height", &["Height"], true, DEEP);
+                    if let Some((j, o)) = under { w.put(k, "Normal", Wire::By(j, o, false), false); }
+                }
+                Some((k, 0))
+            }
+            "ShaderNodeVectorDisplacement" => { lose(&mut w.lost, "bumps and normal maps"); under }
+            // A number that goes there itself is how high it is.
+            _ => {
+                if n.kind() == "bNodeSocket" { return under; }
+                let v = self.source(w, level, s, DEEP);
+                if let Wire::Is(..) = v { return under; }
+                let k = w.add("Bump", "Out", drawn(&n));
+                w.put(k, "Strength", Wire::Is([1.0; 3], 0), true); w.put(k, "Distance", Wire::Is([1.0; 3], 0), true); w.put(k, "Height", v, true);
+                if let Some((j, o)) = under { w.put(k, "Normal", Wire::By(j, o, false), false); }
+                Some((k, 0))
+            }
+        }
+    }
+}
+/// Something that mirrors on something else: varnish, plastic. It is as rough as what mirrors.
+fn varnish(under: Skin, over: Skin) -> Skin {
+    if over.mirror && !under.mirror { Skin { rough: if under.matte { over.rough } else { under.rough }, matte: false, bend: if under.bend.is_some() { under.bend } else { over.bend }, ..under } } else { under }
+}

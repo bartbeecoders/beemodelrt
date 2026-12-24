@@ -51,7 +51,8 @@ static bool wide; // lines may be wider than a pixel
 static BeeImg color, depth, flat_depth, mask, mask_depth; static int iw, ih;
 static VkDescriptorSetLayout dsl; static VkDescriptorPool pool; static VkDescriptorSet dset[FRAMES]; static VkPipelineLayout layout;
 static bool rays; // meshes are followed by rays too
-static VkPipeline depth_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
+static bool worn; // something has nodes
+static VkPipeline depth_pipe, seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
 
 static void *grown(void *p, uint32_t *room, uint32_t want, size_t each) {
     if (want <= *room) return p;
@@ -185,6 +186,8 @@ int32_t bee_view_scene(const float *o, size_t on, const uint32_t *r, size_t rn, 
     if (on) memcpy(a, o, on * 4);
     if (rn) { memcpy(b, r, rn * 4); memcpy(e, s, sn * 4); }
     free(object); free(run); free(ball); free(net); object = a; run = b; ball = e; net = d; net_n = (uint32_t)wn; object_n = n; run_n = (uint32_t)(rn / 4); version++;
+    worn = false;
+    for (uint32_t i = 0; i < n && !worn; i++) worn = ((const uint32_t *)object)[(size_t)i * OBJECT + 24] != 0;
     return 1;
 }
 // One camera for each view, and none for no view.
@@ -410,7 +413,10 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
         const bool wire = camera[i][43] < 0.5f, light = camera[i][43] > 2.5f && bee_trace_draw(c, traced++, &camera[i][32]);
         // Over it only what is drawn on top, for which it has to be known how far everything is.
         if (light) look(c, f, i);
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, wire ? wire_pipe : light ? depth_pipe : mesh_pipe);
+        // Nodes are much work for each place: first how far everything is, and then only what is seen.
+        const bool twice = worn && !wire && !light && camera[i][43] > 1.5f;
+        if (twice) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipe); objects(c, f, i, SOLID); }
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, wire ? wire_pipe : light ? depth_pipe : twice ? seen_pipe : mesh_pipe);
         const float top = limits.lineWidthRange[1], w = !wide || !(line_width > 1) ? 1 : line_width < top ? line_width : top;
         if (wire) vkCmdSetLineWidth(c, w);
         objects(c, f, i, wire ? WIRE : SOLID);
@@ -444,8 +450,8 @@ static void close_(void) {
     for (int i = 0; i < 5; i++) bee_img_free(all[i]);
     for (uint32_t i = 0; i < pages; i++) { bee_buf_free(&page[i].b); bee_buf_free(&page[i].map); free(page[i].free); }
     for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].nets); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].chunks); bee_buf_free(&frame[i].seen); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); bee_buf_free(&frame[i].edit); }
-    VkPipeline p[] = {mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe};
-    for (int i = 0; i < 7; i++) vkDestroyPipeline(dev, p[i], 0);
+    VkPipeline p[] = {seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe};
+    for (size_t i = 0; i < sizeof p / sizeof p[0]; i++) vkDestroyPipeline(dev, p[i], 0);
     for (int i = 0; i < 6; i++) vkDestroyPipeline(dev, edit_pipe[i / 3][i % 3], 0);
     bee_trace_close();
     bee_pictures_close();
@@ -454,7 +460,7 @@ static void close_(void) {
     ball = 0; copy = 0; dirty = 0; copy_n = copy_room = dirty_n = dirty_room = 0; version++;
     mesh = 0; old = 0; patch = 0; patch_data = 0; object = 0; run = 0; pages = meshes = 0; open_ = false;
     old_n = old_room = patch_n = patch_room = object_n = run_n = views = 0; patch_size = patch_data_room = 0; iw = ih = 0;
-    depth_pipe = mesh_pipe = grid_pipe = mask_pipe = outline_pipe = wire_pipe = cull_pipe = 0; layout = 0; pool = 0; dsl = 0;
+    depth_pipe = seen_pipe = mesh_pipe = grid_pipe = mask_pipe = outline_pipe = wire_pipe = cull_pipe = 0; layout = 0; pool = 0; dsl = 0;
     free(edit.words); memset(&edit, 0, sizeof edit); memset(edit_pipe, 0, sizeof edit_pipe);
     memset(frame, 0, sizeof frame);
 }
@@ -496,7 +502,8 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
     VkShaderModule v = bee_shader(vs, vn), f = bee_shader(fs, fn);
     VkPipelineShaderStageCreateInfo st[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main"}};
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main",
+            .pSpecializationInfo = &(VkSpecializationInfo){1, &(VkSpecializationMapEntry){0, 0, 4}, 4, &(uint32_t){k.blind}}}};
     VkVertexInputBindingDescription bd[2] = {{0, VERTEX, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 8, VK_VERTEX_INPUT_RATE_VERTEX}};
     VkVertexInputAttributeDescription ad[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32_UINT, 12}, {2, 1, VK_FORMAT_R32G32_SFLOAT, 0}};
     VkPipelineVertexInputStateCreateInfo in = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = k.vertices ? 2 : 0, .pVertexBindingDescriptions = bd, .vertexAttributeDescriptionCount = k.vertices ? 3 : 0, .pVertexAttributeDescriptions = ad};
@@ -550,6 +557,7 @@ int32_t bee_view_open(void) {
     const VkSampleCountFlagBits one = VK_SAMPLE_COUNT_1_BIT;
     ok = ok && pipeline(&mesh_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false}) &&
         pipeline(&depth_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false, true}) &&
+        pipeline(&seen_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, false, false, false, false}) &&
         pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
         pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false, false}) &&
         pipeline(&outline_pipe, full_vs, sizeof full_vs, outline_fs, sizeof outline_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&

@@ -2,7 +2,7 @@
 //! here: only Blender knows for sure how each of its versions wants it.
 use crate::document::Snapshot;
 use crate::exchange::{light, lying, quoted};
-use bee_scene::{Lamp, Mesh, ObjectId, What, Wrap};
+use bee_scene::{Kind as Sort, Net, Lamp, Mesh, ObjectId, What, Wrap};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -11,6 +11,21 @@ pub struct ForBlender { pub table: String, pub numbers: Vec<u8>, pub pictures: V
 
 fn row(v: &[f32]) -> String { format!("[{}]", v.iter().map(|x| format!("{}", x)).collect::<Vec<String>>().join(",")) }
 fn linear(c: [f32; 3]) -> [f32; 3] { let [r, g, b] = c; [light(r), light(g), light(b)] }
+
+/// The nodes of a material: of each its kind and way, where it is drawn, and what goes into it.
+fn nodes(n: &Net, picture: &mut dyn FnMut(&Arc<bee_scene::Picture>) -> usize) -> String {
+    let all: Vec<String> = n.nodes.iter().map(|k| {
+        let a = k.kind.about();
+        let ins: Vec<String> = k.ins.iter().map(|i| format!("[{},{}]", row(&i.value), match i.from { Some((f, o)) => format!("{},{}", f, o), None => "null,0".to_string() })).collect();
+        let stops: Vec<String> = k.stops.iter().map(|s| format!("[{},{}]", s.0, row(&s.1))).collect();
+        format!("{{\"id\":{},\"kind\":\"{}\",\"way\":\"{}\",\"at\":{},\"ins\":[{}],\"stops\":[{}],\"picture\":{}}}", k.id, a.id, a.ways.get(k.way as usize).copied().unwrap_or(""), row(&[k.at.0, k.at.1]), ins.join(","), stops.join(","), match &k.picture { Some(p) => picture(p).to_string(), None => "null".to_string() })
+    }).collect();
+    format!("[{}]", all.join(","))
+}
+/// Whether something in it goes by the map.
+fn by_map(n: &Net) -> bool { n.nodes.iter().any(|k| k.kind == Sort::Relief || k.kind == Sort::Picture && k.way < 2 && k.ins[0].from.is_none() || k.ins.iter().any(|i| match i.from { Some((f, 2)) => n.get(f).map(|k| k.kind) == Some(Sort::Place), _ => false })) }
+/// Whether a line goes to what is a setting in Blender, and no slot.
+fn set_by_line(n: &Net) -> bool { n.nodes.iter().any(|k| match k.kind { Sort::Brick => k.ins[10..].iter().any(|i| i.from.is_some()), Sort::Magic => k.ins[3].from.is_some(), _ => false }) }
 
 /// The meshes, each once for all that have it.
 struct Shapes { bin: Vec<u8>, all: Vec<String>, known: HashMap<(u64, bool, Vec<u32>), usize> }
@@ -72,10 +87,10 @@ impl Snapshot {
                 What::Camera(l) => line.push_str(&format!(",\"lens\":{}", row(&[l.length, l.stop, l.focus]))),
                 What::Mesh => {
                     let mesh = s.mesh(o);
-                    if (0..o.slots()).any(|k| o.look(k).tape().is_some()) { note("nodes don't go along yet: their materials have one colour there"); }
                     // As it lies on what it starts from: that goes through the modifiers with it.
                     let own: Vec<Option<bee_scene::Cover>> = (0..o.slots()).map(|k| match o.look(k).cover { Some(c) => { let c = c.on(mesh); if c.wrap == Wrap::Map { None } else { if !o.is_plain() { note("pictures that wrap by themselves lie on the shape before its modifiers"); } Some(c) } } None => None }).collect();
                     let laid = own.iter().any(|c| c.is_some());
+                    if laid && (0..o.slots()).any(|k| o.look(k).net.map(|n| by_map(n)) == Some(true)) { note("where a picture wraps by itself, the nodes that go by the map (UV) follow that there"); }
                     let mut key: Vec<u32> = Vec::new();
                     if laid { for c in own.iter() { match c { Some(c) => key.extend([long.x, long.y, long.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits())), None => key.push(0) } } }
                     // Those that are only alike stay apart: what is changed on one there would change the others.
@@ -100,7 +115,8 @@ impl Snapshot {
                     for k in 0..most {
                         let o = o.look(k);
                         let p = o.paint;
-                        let look = format!("\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{}", row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match o.cover { Some(c) => c.picture.has_holes(), None => false });
+                        let net = match o.net { Some(n) if o.tape().is_some() => { if set_by_line(n) { note("the offset and squash of bricks and the depth of magic can't come from other nodes there"); } nodes(n, &mut picture) } _ => "null".to_string() };
+                        let look = format!("\"nodes\":{},\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{}", net, row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match o.cover { Some(c) => c.picture.has_holes(), None => false });
                         let next = stuffs.len();
                         let stuff = *colors.entry(format!("{}{}{}", look, if o.material.is_empty() { k.to_string() + " " } else { String::new() }, o.material)).or_insert_with(|| { stuffs.push(format!("{{\"name\":{},{}}}", if o.material.is_empty() { format!("\"Color {}\"", next + 1) } else { quoted(o.material) }, look)); next });
                         mine.push(stuff.to_string());
