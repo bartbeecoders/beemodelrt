@@ -1508,7 +1508,7 @@ fn a_picture_lies_over_the_whole_shape_and_can_be_solid() {
     // Half of it is clear; written and read again it is the same.
     let dots = [[255u8, 0, 0, 255], [0, 255, 0, 0], [0, 0, 255, 128], [9, 8, 7, 255]];
     let file = bee_wire::png_clear(2, 2, &dots).unwrap();
-    assert!(crate::read_picture("a.png", file.clone()).unwrap().dots == dots);
+    assert!(crate::read_picture("a.png", file.clone()).unwrap().dots() == dots);
     assert!(bee_wire::png_clear(2, 3, &dots).is_none() && bee_wire::png_clear(0, 0, &[]).is_none());
     let mut w = guest_world();
     w.photos.push(Photo { name: "a.png".to_string(), data: Some(file), path: String::new() });
@@ -1522,7 +1522,7 @@ fn a_picture_lies_over_the_whole_shape_and_can_be_solid() {
         let o = m.scene().get(*id).unwrap();
         // The first is solid now, the second is as it was.
         let p = &o.cover.as_ref().unwrap().picture;
-        assert_eq!((p.has_holes(), p.dots[1]), (i == 1, [0, 255, 0, if i == 1 { 0 } else { 255 }]));
+        assert_eq!((p.has_holes(), p.dot(1, 0)), (i == 1, [0, 255, 0, if i == 1 { 0 } else { 255 }]));
         // A corner of the cube is a corner of the picture; what has the second material has none at the back left.
         let mesh = m.scene().mesh(o);
         let map = mesh.map().unwrap();
@@ -2021,4 +2021,115 @@ fn the_view_goes_in_steps() {
     m.run_text("view.zoom way=In").unwrap();
     m.run_text("view.pan way=Left").unwrap();
     assert!(m.eye.camera.distance < d && m.eye.camera.axes().0.dot(m.eye.camera.target.minus(t)) < 0.0);
+}
+
+#[test]
+fn painting_makes_what_it_needs_and_is_one_step() {
+    let mut m = model();
+    m.eye.camera.yaw = -90.0;
+    m.eye.camera.pitch = 0.0;
+    m.pointer = (400.0, 300.0);
+    let look = |m: &Model| { let s = m.scene(); let o = s.get(s.active().unwrap()).unwrap(); o.look(0).cover.map(|c| c.picture.clone()) };
+    m.run_text("paint.brush color=1,0,0 radius=20 hardness=1 size=512").unwrap();
+    m.paint_start(false, false).unwrap();
+    for i in 0..40 { m.paint_to((400.0 + i as f32, 300.0)); }
+    assert!(m.paint_now() && m.paints());
+    m.paint_end();
+    let p = look(&m).unwrap();
+    let red = |p: &bee_scene::Picture| p.dots().iter().filter(|d| **d == [255, 0, 0, 255]).count();
+    let n = red(&p);
+    assert!(n > 100 && p.w == 512, "{}", n);
+    // It says what colour is there, and a second stroke in another is a step of its own.
+    m.run_text("paint.brush color=0,1,0").unwrap();
+    m.pointer = (420.0, 300.0);
+    m.run_text("paint.pick").unwrap();
+    assert!(m.tip.color == [1.0, 0.0, 0.0]);
+    m.run_text("paint.swap").unwrap();
+    m.paint_start(false, false).unwrap();
+    m.paint_end();
+    assert!(red(&look(&m).unwrap()) < n);
+    m.undo();
+    assert!(std::sync::Arc::ptr_eq(&look(&m).unwrap(), &p));
+    // Dropped in the middle, it was never there.
+    m.paint_start(false, false).unwrap();
+    m.paint_drop();
+    assert!(std::sync::Arc::ptr_eq(&look(&m).unwrap(), &p));
+    m.undo();
+    assert!(red(&look(&m).unwrap()) == 0);
+    m.undo();
+    assert!(look(&m).is_none());
+}
+#[test]
+fn what_is_painted_is_in_the_file_and_copies_can_have_their_own() {
+    let mut m = model();
+    m.run_text("paint.picture size=512").unwrap();
+    m.run_text("paint.fill color=0,0,1").unwrap();
+    let p = |m: &Model, name: &str| { let s = m.scene(); let id = s.ids().iter().find(|i| s.get(**i).unwrap().name == name).copied().unwrap(); s.get(id).unwrap().look(0).cover.unwrap().picture.clone() };
+    let blue = p(&m, "Cube");
+    assert!(blue.dots().iter().filter(|d| **d == [0, 0, 255, 255]).count() > 512 * 512 / 4);
+    m.run_text("object.duplicate").unwrap();
+    let copy = m.scene().get(m.scene().active().unwrap()).unwrap().name.clone();
+    assert!(std::sync::Arc::ptr_eq(&p(&m, &copy), &blue));
+    m.run_text("paint.single").unwrap();
+    m.run_text("paint.fill color=0,1,0").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&p(&m, "Cube"), &blue) && p(&m, &copy).key() != blue.key());
+    // On the map: a dot in the middle of the picture.
+    m.run_text("paint.brush color=1,0,0 hardness=1").unwrap();
+    m.paint_start_flat([0.5, 0.5], 0.012, false, false).unwrap();
+    m.paint_end();
+    assert!(p(&m, &copy).dot(256, 256) == [255, 0, 0, 255]);
+    let mut o = model();
+    o.open(Opened::read(&m.snapshot().write("")).unwrap());
+    assert!(p(&o, &copy).dots() == p(&m, &copy).dots() && p(&o, "Cube").dots() == blue.dots());
+}
+
+#[test]
+fn the_first_stroke_paints_also_with_modifiers() {
+    let mut m = model();
+    m.eye.camera.yaw = -90.0;
+    m.eye.camera.pitch = 0.0;
+    m.pointer = (400.0, 300.0);
+    m.run_text("modifier.add kind=Subdivision").unwrap();
+    m.run_text("paint.brush color=1,0,0 radius=20 hardness=1 size=512").unwrap();
+    m.paint_start(false, false).unwrap();
+    m.paint_end();
+    let s = m.scene();
+    let p = s.get(s.active().unwrap()).unwrap().look(0).cover.unwrap().picture.clone();
+    assert!(p.dots().iter().any(|d| *d == [255, 0, 0, 255]));
+    // Without strength nothing happens, and that is no step.
+    let before = m.history().state();
+    m.run_text("paint.brush strength=0 color=0,1,0").unwrap();
+    m.paint_start(false, false).unwrap();
+    m.paint_end();
+    assert_eq!(m.history().state(), before);
+}
+
+#[test]
+fn copies_that_are_made_single_all_differ() {
+    let mut m = model();
+    for c in ["paint.picture size=512", "object.duplicate by=3,0,0", "select.all", "paint.single"] { m.run_text(c).unwrap(); }
+    let s = m.scene();
+    let l: Vec<_> = s.ids().iter().filter_map(|i| s.get(*i).and_then(|o| o.look(0).cover.map(|c| c.picture.clone()))).collect();
+    assert_eq!(l.len(), 2);
+    assert!(!std::sync::Arc::ptr_eq(&l[0], &l[1]));
+}
+
+#[test]
+fn an_order_during_a_stroke_comes_after_it() {
+    let mut m = model();
+    m.eye.camera.yaw = -90.0;
+    m.eye.camera.pitch = 0.0;
+    m.run_text("modifier.add kind=Subdivision").unwrap();
+    m.run_text("paint.fill color=0,0,1").unwrap();
+    m.pointer = (400.0, 300.0);
+    let before = m.history().state();
+    m.run_text("paint.brush color=1,0,0").unwrap();
+    m.paint_start(false, false).unwrap();
+    m.paint_to((420.0, 300.0));
+    m.run_text("edit.undo").unwrap();
+    assert!(!m.paints());
+    assert_eq!(m.history().state(), before);
+    m.paint_to((440.0, 300.0));
+    m.paint_end();
+    assert_eq!(m.history().state(), before);
 }

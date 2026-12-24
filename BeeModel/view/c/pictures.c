@@ -5,7 +5,9 @@
 #include <string.h>
 
 typedef struct { VkImage i; VkDeviceMemory m; VkImageView v; } Img;
-typedef struct { Img i; BeeBuf from; uint32_t w, h, levels, sent; bool used, waits; } Pic; // `from`: until the GPU has it; `sent`: in which frame
+typedef struct { BeeBuf from; VkBufferImageCopy *at; uint32_t n, x0, y0, x1, y1; } Patch; // tiles in the place of others, and the box around them
+#define PATCHES 8
+typedef struct { Img i; BeeBuf from; uint32_t w, h, levels, sent, patches; bool used, waits; Patch patch[PATCHES]; } Pic; // `from`: until the GPU has it; `sent`: in which frame
 typedef struct { Img i; BeeBuf from; uint32_t frame; } Gone;
 static VkDevice dev; static VkPhysicalDevice phys;
 static Pic pic[BEE_PICTURES]; static Gone *gone; static uint32_t gone_n, gone_room;
@@ -35,11 +37,16 @@ static bool img_new(Img *i, uint32_t w, uint32_t h, uint32_t levels) {
     return false;
 }
 
+static void lose(Pic *p) {
+    for (uint32_t k = 0; k < p->patches; k++) { bee_buf_free(&p->patch[k].from); free(p->patch[k].at); } // the GPU hasn't been told of these
+    later(p->i, p->from); *p = (Pic){};
+}
+
 // RGBA, row by row from the top. 1 fine; 0 there is no room.
 int32_t bee_view_picture(uint32_t slot, uint32_t w, uint32_t h, const uint8_t *d, size_t n) {
     if (!dev || slot >= BEE_PICTURES || !w || !h || w > 4096 || h > 4096 || n != (size_t)w * h * 4) return 0;
     Pic *p = &pic[slot];
-    later(p->i, p->from); *p = (Pic){};
+    lose(p);
     uint32_t levels = 1; while ((w > h ? w : h) >> levels) levels++;
     if (!bee_buf_new(&p->from, n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) || !img_new(&p->i, w, h, levels)) { bee_buf_free(&p->from); *p = (Pic){}; return 0; }
     memcpy(p->from.p, d, n);
@@ -49,7 +56,36 @@ int32_t bee_view_picture(uint32_t slot, uint32_t w, uint32_t h, const uint8_t *d
         .pImageInfo = &(VkDescriptorImageInfo){sampler, p->i.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}, 0, 0);
     return 1;
 }
-void bee_view_picture_drop(uint32_t slot) { if (slot < BEE_PICTURES && pic[slot].used) { later(pic[slot].i, pic[slot].from); pic[slot] = (Pic){}; } }
+void bee_view_picture_drop(uint32_t slot) { if (slot < BEE_PICTURES && pic[slot].used) lose(&pic[slot]); }
+// Parts of one that is there already, n of them: `at` has x, y, w and h of each, and `d` their pixels one after the other.
+// 1 fine; 0 it can't, and nothing changed.
+int32_t bee_view_picture_parts(uint32_t slot, const uint32_t *at, size_t many, const uint8_t *d, size_t bytes) {
+    if (!dev || slot >= BEE_PICTURES || !pic[slot].used || !many || many % 4 || many > 1 << 20 || pic[slot].patches == PATCHES) return 0;
+    Pic *p = &pic[slot]; const uint32_t n = (uint32_t)(many / 4); size_t sum = 0;
+    Patch q = {.n = n, .x0 = p->w, .y0 = p->h};
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t x = at[i * 4], y = at[i * 4 + 1], w = at[i * 4 + 2], h = at[i * 4 + 3];
+        if (!w || !h || w > p->w || h > p->h || x > p->w - w || y > p->h - h) return 0;
+        sum += (size_t)w * h * 4;
+    }
+    if (sum != bytes) return 0;
+    q.at = calloc(n, sizeof *q.at);
+    if (!q.at) return 0;
+    if (!bee_buf_new(&q.from, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) { free(q.at); return 0; }
+    memcpy(q.from.p, d, bytes);
+    sum = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t x = at[i * 4], y = at[i * 4 + 1], w = at[i * 4 + 2], h = at[i * 4 + 3];
+        q.at[i] = (VkBufferImageCopy){.bufferOffset = sum, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {(int32_t)x, (int32_t)y, 0}, .imageExtent = {w, h, 1}};
+        sum += (size_t)w * h * 4;
+        if (x < q.x0) q.x0 = x;
+        if (y < q.y0) q.y0 = y;
+        if (x + w > q.x1) q.x1 = x + w;
+        if (y + h > q.y1) q.y1 = y + h;
+    }
+    p->patch[p->patches++] = q;
+    return 1;
+}
 
 static void turn(VkCommandBuffer c, VkImage i, uint32_t level, uint32_t n, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 s0, VkAccessFlags2 a0, VkPipelineStageFlags2 s1, VkAccessFlags2 a1) {
     vkCmdPipelineBarrier2(c, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &(VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = s0, .srcAccessMask = a0, .dstStageMask = s1, .dstAccessMask = a1,
@@ -63,17 +99,45 @@ void bee_pictures_record(VkCommandBuffer c) {
     for (uint32_t s = 0; s < BEE_PICTURES; s++) {
         Pic *p = &pic[s];
         if (!p->used) continue;
-        if (!p->waits) { if (p->from.b && bee_frames() - p->sent > BEE_FRAMES) bee_buf_free(&p->from); continue; }
-        turn(c, p->i.i, 0, p->levels, none, to, 0, 0, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        vkCmdCopyBufferToImage(c, p->from.b, p->i.i, to, 1, &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {p->w, p->h, 1}});
+        if (!p->waits && p->from.b && bee_frames() - p->sent > BEE_FRAMES) bee_buf_free(&p->from);
+        if (!p->waits && !p->patches) continue;
+        // What is read of its smaller ones, and so what has to be made again: all of it, or around the patches.
+        uint32_t x0 = p->w, y0 = p->h, x1 = 0, y1 = 0;
+        if (p->waits) {
+            x0 = y0 = 0; x1 = p->w; y1 = p->h;
+            turn(c, p->i.i, 0, p->levels, none, to, 0, 0, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdCopyBufferToImage(c, p->from.b, p->i.i, to, 1, &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {p->w, p->h, 1}});
+            p->sent = bee_frames();
+        } else turn(c, p->i.i, 0, p->levels, read, to, see, 0, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        for (uint32_t k = 0; k < p->patches; k++) {
+            Patch *q = &p->patch[k];
+            // One may lie over another.
+            if (k || p->waits) turn(c, p->i.i, 0, 1, to, to, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdCopyBufferToImage(c, q->from.b, p->i.i, to, q->n, q->at);
+            if (q->x0 < x0) x0 = q->x0;
+            if (q->y0 < y0) y0 = q->y0;
+            if (q->x1 > x1) x1 = q->x1;
+            if (q->y1 > y1) y1 = q->y1;
+            free(q->at); later((Img){}, q->from); *q = (Patch){};
+        }
+        p->patches = 0;
         for (uint32_t l = 1; l < p->levels; l++) {
             turn(c, p->i.i, l - 1, 1, to, from, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
-            const int32_t w = (int32_t)(p->w >> (l - 1)), h = (int32_t)(p->h >> (l - 1));
-            vkCmdBlitImage(c, p->i.i, from, p->i.i, to, 1, &(VkImageBlit){{VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1}, {{0, 0, 0}, {w > 1 ? w : 1, h > 1 ? h : 1, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {{0, 0, 0}, {w > 2 ? w / 2 : 1, h > 2 ? h / 2 : 1, 1}}}, VK_FILTER_LINEAR);
+            uint32_t w = p->w >> (l - 1), h = p->h >> (l - 1);
+            if (!w) w = 1;
+            if (!h) h = 1;
+            const uint32_t w2 = w > 1 ? w / 2 : 1, h2 = h > 1 ? h / 2 : 1;
+            // Two by two become one. With an odd number they don't, and then all of it is made again.
+            if ((w & 1) || (h & 1)) { x0 = y0 = 0; x1 = w; y1 = h; } else { x0 &= ~1u; y0 &= ~1u; x1 = (x1 + 1) & ~1u; y1 = (y1 + 1) & ~1u; }
+            const bool all = !x0 && !y0 && x1 >= w && y1 >= h;
+            const uint32_t a0 = all ? 0 : x0 / 2, b0 = all ? 0 : y0 / 2, a1 = all ? w2 : x1 / 2, b1 = all ? h2 : y1 / 2;
+            if (all) { x1 = w; y1 = h; }
+            vkCmdBlitImage(c, p->i.i, from, p->i.i, to, 1, &(VkImageBlit){{VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1}, {{(int32_t)x0, (int32_t)y0, 0}, {(int32_t)x1, (int32_t)y1, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {{(int32_t)a0, (int32_t)b0, 0}, {(int32_t)a1, (int32_t)b1, 1}}}, VK_FILTER_LINEAR);
+            x0 = a0; y0 = b0; x1 = a1; y1 = b1;
         }
         if (p->levels > 1) turn(c, p->i.i, 0, p->levels - 1, from, read, copy, VK_ACCESS_2_TRANSFER_READ_BIT, see, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         turn(c, p->i.i, p->levels - 1, 1, to, read, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, see, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        p->waits = false; p->sent = bee_frames();
+        p->waits = false;
     }
 }
 VkDescriptorSetLayout bee_pictures_layout(void) { return dsl; }
@@ -89,7 +153,7 @@ bool bee_pictures_open(const BeeGpu *g) {
 }
 void bee_pictures_close(void) {
     if (!dev) return;
-    for (uint32_t s = 0; s < BEE_PICTURES; s++) if (pic[s].used) { img_free(&pic[s].i); bee_buf_free(&pic[s].from); }
+    for (uint32_t s = 0; s < BEE_PICTURES; s++) if (pic[s].used) { for (uint32_t k = 0; k < pic[s].patches; k++) { bee_buf_free(&pic[s].patch[k].from); free(pic[s].patch[k].at); } img_free(&pic[s].i); bee_buf_free(&pic[s].from); }
     for (uint32_t i = 0; i < gone_n; i++) { img_free(&gone[i].i); bee_buf_free(&gone[i].from); }
     vkDestroyDescriptorPool(dev, pool, 0); vkDestroyDescriptorSetLayout(dev, dsl, 0); vkDestroySampler(dev, sampler, 0);
     free(gone); gone = 0; gone_n = gone_room = 0; memset(pic, 0, sizeof pic);

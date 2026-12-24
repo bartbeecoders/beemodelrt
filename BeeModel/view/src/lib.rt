@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 //! Keeps the GPU's copy of a scene up to date, over the C in `c/`.
-use bee_scene::{Layout, Camera, Chosen, Faces, Level, Mat4, Mesh, Scene, Topo, Vec3};
+use bee_scene::{TILE, Layout, Camera, Chosen, Faces, Level, Mat4, Mesh, Scene, Topo, Vec3};
 use bee_render::{focus, lookout, Desk, Plan, Reach};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ unsafe extern "C" {
     safe fn bee_trace_state(out: &mut [u32]);
     safe fn bee_view_picture(slot: u32, w: u32, h: u32, rgba: &[u8]) -> i32;
     safe fn bee_view_picture_drop(slot: u32);
+    safe fn bee_view_picture_parts(slot: u32, at: &[u32], rgba: &[u8]) -> i32;
     safe fn bee_view_memory(out: &mut [u64]);
 }
 
@@ -42,7 +43,7 @@ const SPARE: usize = 512 << 20;
 const FEW: usize = 500;
 
 /// A picture that the GPU has, or had no room for.
-struct Pictured { key: u64, fits: bool, seen: u64 }
+struct Pictured { key: u64, fits: bool, seen: u64, /** What the GPU has. */ is: Arc<bee_scene::Picture> }
 /// As many as the shader can choose from, and pixels on a side: larger ones are sent smaller.
 const PICTURES: usize = 256;
 const SIDE: usize = 4096;
@@ -86,6 +87,33 @@ const VIEWS: usize = 32;
 /// And of those, how many light can be followed in: JOBS in trace.c.
 const TRACED: usize = 8;
 
+/// A part of a picture as the GPU gets it, where `n` by `n` pixels are one: x, y, w and h, in those.
+fn shrunk(p: &bee_scene::Picture, n: usize, part: [usize; 4], out: &mut Vec<u8>) {
+    let (w, h) = (p.w as usize, p.h as usize);
+    let [x0, y0, a, b] = part;
+    for y in y0..y0 + b {
+        if !p.light && n == 1 {
+            // Tile by tile.
+            let mut x = x0;
+            while x < x0 + a {
+                let m = (TILE - x % TILE).min(x0 + a - x);
+                let from = y % TILE * TILE + x % TILE;
+                for d in p.tiles()[y / TILE * p.tiles_across() + x / TILE][from..from + m].iter() { out.extend_from_slice(d); }
+                x += m;
+            }
+            continue;
+        }
+        for x in x0..x0 + a {
+            // Smaller: the mean of all that becomes one, so that nothing in it flickers.
+            let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
+            for j in y * n..((y + 1) * n).min(h) { for i in x * n..((x + 1) * n).min(w) { let q = if p.light { 1.0 } else { p.dot(i, j)[3] as f32 / 255.0 }; let v = p.at(i, j); for (c, v) in c.iter_mut().zip(v.iter()) { *c += *v * q; } a += q; } }
+            let k = if a > 0.0 { 1.0 / a } else { 0.0 };
+            for c in c.iter() { let k = (*c * k).max(0.0).min(1.0); out.push((if k <= 0.0031308 { k * 12.92 } else { 1.055 * k.powf(1.0 / 2.4) - 0.055 } * 255.0 + 0.5) as u8); }
+            out.push((a / (n * n) as f32 * 255.0 + 0.5).min(255.0) as u8);
+        }
+    }
+}
+
 impl View {
     /// `None` if the GPU can't. A window must be open.
     pub fn open() -> Option<View> {
@@ -126,26 +154,38 @@ impl View {
         s
     }
     /// Which picture it is for the shader, + 1; or 0.
-    fn pictured(&mut self, p: &bee_scene::Picture) -> u32 {
+    fn pictured(&mut self, p: &Arc<bee_scene::Picture>) -> u32 {
         for (i, h) in self.pictures.iter_mut().enumerate() { if let Some(h) = h { if h.key == p.key() { h.seen = self.round; if !h.fits { self.bare += 1; } return if h.fits { i as u32 + 1 } else { 0 }; } } }
+        let n = (p.w.max(p.h) as usize + SIDE - 1) / SIDE;
+        // One that was painted on, or was before that was undone: only what isn't the same. Not in one that something needs as it is.
+        let kin = self.pictures.iter().enumerate().position(|(i, h)| h.as_ref().map(|h| h.fits && h.seen != self.round && h.is.is_kin(p)) == Some(true) && !self.traced.held_pictures.contains(&(i as u32)));
+        if let Some(i) = kin { if self.patched(i, p, n) { return i as u32 + 1; } }
         let i = match self.pictures.iter().position(|h| h.is_none()) { Some(i) => i, None => { if self.pictures.len() >= PICTURES { self.bare += 1; return 0; } self.pictures.push(None); self.pictures.len() - 1 } };
-        let (w, h) = (p.w as usize, p.h as usize);
-        let n = (w.max(h) + SIDE - 1) / SIDE;
-        let (a, b) = ((w / n).max(1), (h / n).max(1));
+        let (a, b) = ((p.w as usize / n).max(1), (p.h as usize / n).max(1));
         let mut out: Vec<u8> = Vec::with_capacity(a * b * 4);
-        for y in 0..b { for x in 0..a {
-            // Smaller: the mean of all that becomes one, so that nothing in it flickers.
-            if p.light || n > 1 {
-                let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
-                for j in y * n..((y + 1) * n).min(h) { for i in x * n..((x + 1) * n).min(w) { let q = if p.light { 1.0 } else { p.dots[j * w + i][3] as f32 / 255.0 }; let v = p.at(i, j); for (c, v) in c.iter_mut().zip(v.iter()) { *c += *v * q; } a += q; } }
-                let k = if a > 0.0 { 1.0 / a } else { 0.0 };
-                for c in c.iter_mut() { *c *= k; }
-                for k in c.iter() { let k = k.max(0.0).min(1.0); out.push((if k <= 0.0031308 { k * 12.92 } else { 1.055 * k.powf(1.0 / 2.4) - 0.055 } * 255.0 + 0.5) as u8); } out.push((a / (n * n) as f32 * 255.0 + 0.5).min(255.0) as u8); } else { out.extend_from_slice(&p.dots[y * n * w + x * n]); }
-        } }
+        shrunk(p, n, [0, 0, a, b], &mut out);
         let fits = bee_view_picture(i as u32, a as u32, b as u32, &out) != 0;
-        self.pictures[i] = Some(Pictured { key: p.key(), fits, seen: self.round });
+        self.pictures[i] = Some(Pictured { key: p.key(), fits, seen: self.round, is: p.clone() });
         if !fits { self.bare += 1; }
         if fits { i as u32 + 1 } else { 0 }
+    }
+    /// Turns the picture in a slot into its kin.
+    fn patched(&mut self, i: usize, p: &Arc<bee_scene::Picture>, n: usize) -> bool {
+        let list = match &self.pictures[i] { Some(h) => p.differs(&h.is), None => return false };
+        // With so much of it, all at once is as fast; and a tile has to be a whole number of pixels there.
+        if TILE % n != 0 || list.len() * 2 > p.tiles().len() + 32 { return false; }
+        let (w, h, side) = ((p.w as usize / n).max(1), (p.h as usize / n).max(1), TILE / n);
+        let (mut at, mut out): (Vec<u32>, Vec<u8>) = (Vec::with_capacity(list.len() * 4), Vec::with_capacity(list.len() * side * side * 4));
+        for t in list.iter() {
+            let (x, y) = (t % p.tiles_across() * side, t / p.tiles_across() * side);
+            if x >= w || y >= h { continue; }
+            let (a, b) = (side.min(w - x), side.min(h - y));
+            at.extend_from_slice(&[x as u32, y as u32, a as u32, b as u32]);
+            shrunk(p, n, [x, y, a, b], &mut out);
+        }
+        if !at.is_empty() && bee_view_picture_parts(i as u32, &at, &out) == 0 { return false; }
+        self.pictures[i] = Some(Pictured { key: p.key(), fits: true, seen: self.round, is: p.clone() });
+        true
     }
     fn look(v: &Shown, scale: f32, out: &mut Vec<f32>) {
         let (camera, [x, y, w, h], what) = (&v.0, v.1, v.2);
@@ -263,7 +303,7 @@ impl View {
     fn send(&mut self, which: u32, scene: &Scene, p: &Plan) -> bool {
         let key = match &p.sky { Some(s) => s.key, None => 0 };
         if which == 1 || key != self.traced.sky {
-            let ok = match &p.sky { Some(s) => { let (parts, rows) = s.tables(); bee_trace_sky(which, &s.picture.dots.concat(), s.picture.w, s.picture.h, s.picture.light as i32, parts, rows) != 0 } None => bee_trace_sky(which, &[], 0, 0, 0, &[], &[]) != 0 };
+            let ok = match &p.sky { Some(s) => { let (parts, rows) = s.tables(); bee_trace_sky(which, &s.picture.dots().concat(), s.picture.w, s.picture.h, s.picture.light as i32, parts, rows) != 0 } None => bee_trace_sky(which, &[], 0, 0, 0, &[], &[]) != 0 };
             if which == 0 { self.traced.sky = if ok { key } else { 0 }; }
             if !ok { return false; }
         }

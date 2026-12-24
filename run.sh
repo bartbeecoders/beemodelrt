@@ -11,6 +11,7 @@
 #   ./run.sh materials       the same with a chair, a lamp and a cheese that each have several materials (BeeModel/app/materials.txt)
 #   ./run.sh parents         the same with a lamp that bends at its joints and a cabinet with drawers (BeeModel/app/parents.txt)
 #   ./run.sh uv              the same with a crate, a globe, a ring and a mug that are laid flat for a picture (BeeModel/app/uv.txt)
+#   ./run.sh paint           the same with a ball, a mug and a block to paint on (BeeModel/app/paint.txt)
 #   ./run.sh large           the same with 16,384 objects, for how fast it draws (BeeModel/app/large.txt)
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
 #   ./run.sh notes           a small app on BeeUi alone: search, keys, files and recovery
@@ -35,10 +36,12 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         "$bin" --size 1560x923 --do "$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ') run file.save_as path=\"$tmp/$what.bee\"" "$@"
-        "$bin" "$tmp/$what.bee" ;;
+        # The brush is ready then.
+        first=(); [[ $what != paint ]] || first=(--first "app.page name=Painting")
+        "$bin" "${first[@]}" "$tmp/$what.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;
     test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //scene:test //render:test //ops:test & b=$!; wait $a; wait $b ;;

@@ -1,0 +1,298 @@
+//! Painting on the pictures of an object, in the view and on its map. A stroke is one step to undo.
+use crate::command::Run;
+use crate::model::{Doc, Eye, Model};
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{region, touched, Brush, Camera, Cover, ObjectId, Picture, Scene, Seen, Skin, Stroke, Touch, Wrap};
+use std::sync::Arc;
+
+/// What a press does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hand { Draw, Soften, Fill }
+pub const HANDS: &[&str] = &["Draw", "Soften", "Fill"];
+impl Hand {
+    pub fn of(name: &str) -> Option<Hand> { match name { "Draw" => Some(Hand::Draw), "Soften" => Some(Hand::Soften), "Fill" => Some(Hand::Fill), _ => None } }
+    pub fn name(self) -> &'static str { HANDS[self as usize] }
+}
+/// How large a picture is that is made to paint on.
+pub const SIDES: &[&str] = &["512", "1024", "2048", "4096"];
+pub const RADIUS: (f32, f32) = (1.0, 500.0);
+
+/// The brush as it is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tip {
+    pub hand: Hand, pub color: [f32; 3],
+    /// What is painted with Ctrl, and what X changes places with.
+    pub other: [f32; 3],
+    /// In points of the screen.
+    pub radius: f32,
+    pub strength: f32, pub hard: f32,
+    /// Of new pictures.
+    pub side: u32,
+}
+impl Tip { pub fn new() -> Tip { Tip { hand: Hand::Draw, color: [0.85, 0.16, 0.10], other: [1.0, 1.0, 1.0], radius: 30.0, strength: 1.0, hard: 0.5, side: 2048 } } }
+pub fn bytes(c: [f32; 3]) -> [u8; 3] { let one = |v: f32| (v.max(0.0).min(1.0) * 255.0 + 0.5) as u8; [one(c[0]), one(c[1]), one(c[2])] }
+
+enum On { /** In the view, with what is seen from there. */ View(Skin, Seen, Camera, (f32, f32)), /** On its map: which of the pictures. */ Flat(usize) }
+/// A stroke that is being made.
+pub struct Painting { stroke: Stroke, on: On, id: ObjectId, last: (f32, f32), /** Where the pointer has been since. */ todo: Vec<(f32, f32)>, name: &'static str }
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+pub const PICTURE_ARGS: &[Arg] = &[arg("size", Kind::OneOf(SIDES), "how many pixels wide and high; usually 2048")];
+pub const FILL_ARGS: &[Arg] = &[Arg { name: "color", kind: Kind::Vector, needed: true, about: "red, green and blue from 0 to 1" }];
+pub const TIP_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(HANDS), "Draw lays the colour on, Soften blurs what is there, Fill gives a whole side the colour"), arg("color", Kind::Vector, "red, green and blue from 0 to 1"), arg("radius", Kind::Number, "in points of the screen, from 1 to 500"), arg("strength", Kind::Number, "from 0 to 1: how much a stroke covers"), arg("hardness", Kind::Number, "from 0, soft from the middle on, to 1, with a sharp edge"), arg("size", Kind::OneOf(SIDES), "of new pictures")];
+
+/// This picture's place is taken by another, wherever it is on something.
+fn replace(s: &mut Scene, old: &Arc<Picture>, new: &Arc<Picture>) {
+    let ids: Vec<ObjectId> = s.ids().iter().filter(|i| s.get(**i).map(|o| o.covers().iter().any(|c| Arc::ptr_eq(&c.picture, old))) == Some(true)).map(|i| *i).collect();
+    for id in ids.iter() { if let Some(o) = s.edit(*id) { for k in 0..o.slots() {
+        if o.look(k).cover.map(|c| Arc::ptr_eq(&c.picture, old)) != Some(true) { continue; }
+        o.swap_look(k);
+        if let Some(c) = &mut o.cover { c.picture = new.clone(); }
+        o.swap_look(k);
+    } } }
+}
+/// Which slots its faces have.
+fn used(s: &Scene, id: ObjectId) -> Vec<bool> {
+    let n = match s.get(id) { Some(o) => o.slots(), None => return Vec::new() };
+    let mut out = vec![false; n];
+    let m = s.shown(id);
+    for f in 0..m.count() { out[(m.part(f) as usize).min(n - 1)] = true; }
+    out
+}
+/// Gives an object what it lacks to be painted on: a map, and a picture in its own colour. `only`: for one of its slots.
+fn prepare(d: &mut Doc, id: ObjectId, side: u32, only: Option<usize>) -> Result<String, String> {
+    let (mesh, name) = match d.scene.get(id) { Some(o) if o.is_mesh() => (o.mesh(), o.name.clone()), _ => return Err("only a shape can be painted on".to_string()) };
+    let bare: Vec<usize> = { let o = match d.scene.get(id) { Some(o) => o, None => return Err("it is gone".to_string()) }; used(&d.scene, id).into_iter().enumerate().filter(|(k, u)| *u && o.look(*k).cover.is_none() && only.map(|n| n == *k) != Some(false)).map(|(k, _)| k).collect() };
+    if bare.is_empty() { return Err("it has a picture already".to_string()); }
+    let mut says = String::new();
+    if d.scene.shared(mesh).map(|m| m.map().is_some()) != Some(true) {
+        // Paint goes a little beyond the end of an island, so there has to be room between them.
+        crate::uv::lay_out(d, id, 0.01)?;
+        says = "It was laid flat (UV), and ".to_string();
+    }
+    for k in bare.iter() {
+        let (color, material) = match d.scene.get(id) { Some(o) => (o.look(*k).color, o.look(*k).material.to_string()), None => continue };
+        // Others that are made of the same stay as they are.
+        let own = if material.is_empty() || d.scene.made_of(&material).len() < 2 { material } else { let all = d.scene.materials(); let mut n = 2; while all.contains(&format!("{} {}", material, n)) { n += 1; } format!("{} {}", material, n) };
+        let c = bytes(color);
+        let p = match Picture::plain(&if *k == 0 { format!("{}.png", name) } else { format!("{} {}.png", name, k + 1) }, side, side, [c[0], c[1], c[2], 255]) { Some(p) => Arc::new(p), None => return Err("the picture couldn't be made".to_string()) };
+        if let Some(o) = d.scene.edit(id) {
+            o.swap_look(*k);
+            o.cover = Some(Cover { under: Some(o.color), wrap: Wrap::Map, ..Cover::new(p) });
+            o.color = [1.0, 1.0, 1.0];
+            o.material = own;
+            o.swap_look(*k);
+        }
+    }
+    Ok(format!("{}{} got {} of {} by {} to paint on", says, name, if bare.len() == 1 { "a picture".to_string() } else { format!("{} pictures", bare.len()) }, side, side))
+}
+fn target(s: &Scene) -> Result<ObjectId, String> {
+    match s.editing().or(s.active()) { Some(i) if s.get(i).map(|o| o.is_mesh()) == Some(true) => Ok(i), _ => Err("select a shape to paint on first".to_string()) }
+}
+fn side(g: &Given) -> u32 { g.text("size").and_then(|t| t.parse().ok()).unwrap_or(2048) }
+fn picture(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let id = target(&d.scene)?; prepare(d, id, side(g), None) }
+pub const PICTURE: Run = Run::Edit(picture);
+/// Why it can't be painted on; where nothing is wrong but that there is no picture yet, that is what to do about it.
+fn skin(s: &Scene, id: ObjectId, last: Option<&Skin>) -> Result<Skin, String> { Skin::again(s, id, last).map_err(|e| if e.is_empty() { "it has no picture yet: paint.picture makes one".to_string() } else { e }) }
+/// The faces that are selected in edit mode, or all of it.
+fn fill(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let c = g.vector("color").unwrap_or([1.0; 3]);
+    if c.iter().any(|v| !(*v >= 0.0 && *v <= 1.0)) { return Err("a colour is three numbers from 0 to 1".to_string()); }
+    let id = target(&d.scene)?;
+    let mut says = String::new();
+    let used = used(&d.scene, id);
+    if d.scene.get(id).map(|o| (0..o.slots()).any(|k| used[k] && o.look(k).cover.is_none())) == Some(true) { says = format!("{}. ", prepare(d, id, 2048, None)?);
+        // What its modifiers make of it has the map too.
+        loop { let all = d.scene.work(); if all.is_empty() { break; } for w in all.into_iter() { d.scene.take(w.run()); } }
+    }
+    let s = if d.scene.editing() == Some(id) { let m = match d.scene.get(id).and_then(|o| d.scene.shared(o.mesh())) { Some(m) => m.clone(), None => return Err("it is gone".to_string()) }; Skin::on(&d.scene, id, &m, None) } else { Skin::of(&d.scene, id) };
+    let s = s?;
+    let mut k = Stroke::new(Brush { touch: Touch::Draw, color: bytes(c), radius: 1.0, strength: 1.0, hard: 1.0 }, &s.pictures);
+    let on = if d.scene.editing() == Some(id) { crate::uv::target(d, id).map(|t| t.on).unwrap_or(Vec::new()) } else { vec![true; s.faces()] };
+    let all = on.iter().all(|f| *f);
+    k.fill(&s, &on);
+    let new = k.settle();
+    if new.is_empty() { return Err("select faces first".to_string()); }
+    for (a, b) in new.iter() { replace(&mut d.scene, a, b); }
+    Ok(format!("{}{}", says, if all { "All of it has the colour now" } else { "The selected faces have the colour now" }))
+}
+pub const FILL: Run = Run::Edit(fill);
+/// Copies that share a picture go their own way.
+fn single(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| d.scene.get(*i).map(|o| !o.covers().is_empty()) == Some(true)).collect();
+    if ids.is_empty() { return Err("select something with a picture first".to_string()); }
+    let mut n = 0;
+    for id in ids.iter() { let mut had: Vec<(Arc<Picture>, Arc<Picture>)> = Vec::new(); if let Some(o) = d.scene.edit(*id) { for k in 0..o.slots() {
+        o.swap_look(k);
+        if let Some(c) = &mut o.cover {
+            let new = match had.iter().find(|h| Arc::ptr_eq(&h.0, &c.picture)) { Some(h) => h.1.clone(), None => { let n = Arc::new(c.picture.painted(Vec::new())); had.push((c.picture.clone(), n.clone())); n } };
+            c.picture = new;
+            o.material = String::new();
+        }
+        o.swap_look(k);
+    } } n += had.len(); }
+    Ok(if n == 1 { "1 picture of its own".to_string() } else { format!("{} pictures of their own", n) })
+}
+pub const SINGLE: Run = Run::Edit(single);
+fn set(m: &mut Model, g: &Given) -> Result<String, String> {
+    let mut t = m.tip;
+    if let Some(h) = g.text("kind").and_then(Hand::of) { t.hand = h; }
+    if let Some(c) = g.vector("color") { if c.iter().any(|v| !(*v >= 0.0 && *v <= 1.0)) { return Err("a colour is three numbers from 0 to 1".to_string()); } t.color = c; }
+    if let Some(r) = g.number("radius") { if !(r >= RADIUS.0 && r <= RADIUS.1) { return Err("the radius is from 1 to 500".to_string()); } t.radius = r; }
+    for (name, v) in [("strength", &mut t.strength), ("hardness", &mut t.hard)] { if let Some(n) = g.number(name) { if !(n >= 0.0 && n <= 1.0) { return Err(format!("the {} is from 0 to 1", name)); } *v = n; } }
+    if let Some(n) = g.text("size").and_then(|t| t.parse().ok()) { t.side = n; }
+    m.tip = t;
+    Ok(format!("{}, radius {:.0}, strength {:.2}, hardness {:.2}", t.hand.name(), t.radius, t.strength, t.hard))
+}
+pub const SET: Run = Run::Flow(set);
+fn swap(m: &mut Model, _: &Given) -> Result<String, String> { let t = &mut m.tip; (t.color, t.other) = (t.other, t.color); Ok(String::new()) }
+pub const SWAP: Run = Run::Flow(swap);
+/// The colour under the pointer.
+fn pick(m: &mut Model, _: &Given) -> Result<String, String> {
+    let (id, slot, at) = match m.pointed() { Some(p) => p, None => return Err("there is nothing under the pointer".to_string()) };
+    let o = match m.scene().get(id) { Some(o) => o, None => return Err("it is gone".to_string()) };
+    let l = o.look(slot);
+    let c = match (l.cover.map(|c| c.on(m.scene().shown(id))), at) {
+        (Some(c), Some(u)) if c.wrap == Wrap::Map && !c.picture.light => { let d = dot(&c.picture, u); let one = |i: usize| d[i] as f32 / 255.0; [one(0), one(1), one(2)] }
+        (Some(_), _) => return Err("the picture there doesn't lie by a map (UV)".to_string()),
+        _ => l.color,
+    };
+    m.tip.color = c;
+    Ok("The brush has this colour now".to_string())
+}
+pub const PICK: Run = Run::Flow(pick);
+/// The pixel at a place of the map.
+pub fn dot(p: &Picture, u: [f32; 2]) -> [u8; 4] { let one = |v: f32, n: u32| (((v - v.floor()) * n as f32) as usize).min(n as usize - 1); p.dot(one(u[0], p.w), one(1.0 - u[1], p.h)) }
+
+impl Model {
+    pub fn paints(&self) -> bool { self.painting.is_some() }
+    /// What is under the pointer: which object, slot, and place of its map.
+    fn pointed(&self) -> Option<(ObjectId, usize, Option<[f32; 2]>)> {
+        let ray = self.eye.camera.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
+        let (id, _) = bee_scene::pick(self.scene(), ray)?;
+        let (_, slot, at) = touched(self.scene(), id, ray)?;
+        Some((id, slot, at))
+    }
+    fn brush(&self, less: bool, soft: bool) -> Brush {
+        let t = &self.tip;
+        Brush { touch: if soft || t.hand == Hand::Soften { Touch::Soften } else { Touch::Draw }, color: bytes(if less { t.other } else { t.color }), radius: t.radius, strength: t.strength, hard: t.hard }
+    }
+    /// The object that is painted on has all it needs; what was done for that is a step of its own.
+    fn ready(&mut self, id: ObjectId, slot: Option<usize>) -> Result<(), String> {
+        let s = self.scene();
+        let bare = match s.get(id) { Some(o) => { let u = used(s, id); (0..o.slots()).filter(|k| u[*k] && slot.map(|n| n == *k) != Some(false)).any(|k| o.look(k).cover.is_none()) } None => false };
+        if bare {
+            let side = self.tip.side;
+            // A stroke goes on over the other materials, unless those are very many.
+            let few = match s.get(id) { Some(o) => o.slots() <= 8, None => false };
+            let slot = if few { None } else { slot };
+            let says = self.edit("Picture to paint on", |d, _| prepare(d, id, side, slot))?;
+            self.said = (says, false);
+            // What its modifiers make of it has the map too, and at once.
+            self.refresh(usize::MAX);
+        }
+        Ok(())
+    }
+    /// The button went down in the view. `less`: with the other colour; `soft`: softens, whatever the brush does.
+    pub fn paint_start(&mut self, less: bool, soft: bool) -> Result<(), String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.paint_end();
+        self.end_tweak();
+        if self.editing() { return Err("leave edit mode first, with Tab".to_string()); }
+        self.settle();
+        self.eye.spin = false;
+        // What it begins on is what is painted; beside everything it is what is selected.
+        let on = self.pointed();
+        let id = match on { Some((i, _, _)) => i, None => target(self.scene())? };
+        if self.scene().active() != Some(id) || !self.scene().is_selected(id) { self.choose_all(id, &[id], false); }
+        self.ready(id, on.map(|o| o.1))?;
+        self.settle();
+        let skin = skin(self.scene(), id, self.skin.as_ref())?;
+        self.skin = Some(skin.same());
+        if self.tip.hand == Hand::Fill && !soft {
+            let ray = self.eye.camera.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
+            let face = match touched(self.scene(), id, ray) { Some((f, _, _)) => f, None => return Err("press on a side of it".to_string()) };
+            return self.fill_from(id, &skin, face, less);
+        }
+        let seen = Seen::of(self.scene(), &skin, &self.eye.camera, self.size);
+        let b = self.brush(less, soft);
+        let stroke = Stroke::on(b, &skin);
+        self.painting = Some(Painting { stroke, on: On::View(skin, seen, self.eye.camera, self.size), id, last: self.pointer, todo: vec![self.pointer], name: if b.touch == Touch::Soften { "Soften" } else { "Paint" } });
+        self.paint_now();
+        Ok(())
+    }
+    /// The same on the map. `at`: from 0 to 1; `radius`: as a part of the picture's height.
+    pub fn paint_start_flat(&mut self, at: [f32; 2], radius: f32, less: bool, soft: bool) -> Result<(), String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.paint_end();
+        self.end_tweak();
+        if self.editing() { return Err("leave edit mode first, with Tab".to_string()); }
+        let id = target(self.scene())?;
+        // The picture that the editor shows.
+        let shown = |m: &mut Model| { let t = m.uv_target()?; Ok::<_, String>(m.uv_picture(&t)) };
+        if shown(self)?.is_none() { self.ready(id, None)?; self.settle(); }
+        let p = match shown(self)? { Some(p) => p, None => return Err("it has no picture yet".to_string()) };
+        let skin = skin(self.scene(), id, self.skin.as_ref())?;
+        self.skin = Some(skin.same());
+        let which = match skin.pictures.iter().position(|q| Arc::ptr_eq(q, &p)) { Some(i) => i, None => return Err("this picture can't be painted on".to_string()) };
+        if self.tip.hand == Hand::Fill && !soft {
+            let face = match skin.face_at(which, [at[0] * p.w as f32, (1.0 - at[1]) * p.h as f32]) { Some(f) => f, None => return Err("press on a face".to_string()) };
+            return self.fill_from(id, &skin, face, less);
+        }
+        let b = Brush { radius: (radius * p.h as f32).max(0.75), ..self.brush(less, soft) };
+        let q = (at[0] * p.w as f32, (1.0 - at[1]) * p.h as f32);
+        self.painting = Some(Painting { stroke: Stroke::on(b, &skin), on: On::Flat(which), id, last: q, todo: vec![q], name: if b.touch == Touch::Soften { "Soften" } else { "Paint" } });
+        self.paint_now();
+        Ok(())
+    }
+    /// The side that this face is a part of: up to where it bends.
+    fn fill_from(&mut self, id: ObjectId, skin: &Skin, face: usize, less: bool) -> Result<(), String> {
+        let on = region(self.scene().shown(id), face, 30.0);
+        let mut k = Stroke::new(Brush { strength: self.tip.strength, ..self.brush(less, false) }, &skin.pictures);
+        k.fill(skin, &on);
+        let new = k.settle();
+        self.edit("Fill", |d, _| { for (a, b) in new.iter() { replace(&mut d.scene, a, b); } Ok(String::new()) }).map(|_| ())
+    }
+    /// The pointer moved: in points of the view, or pixels of the picture. What it paints is done with the next frame.
+    pub fn paint_to(&mut self, at: (f32, f32)) { if let Some(p) = &mut self.painting { p.todo.push(at); } }
+    /// The size of the picture that is painted on by its map.
+    pub fn paint_flat(&self) -> Option<(f32, f32)> { match &self.painting { Some(p) => match &p.on { On::Flat(i) => p.stroke.size(*i), On::View(_, _, _, _) => None }, None => None } }
+    /// Paints where the pointer has been. `true` if there was something to do.
+    pub fn paint_now(&mut self) -> bool {
+        let p = match &mut self.painting { Some(p) => p, None => return false };
+        if p.todo.is_empty() { return false; }
+        let list = std::mem::take(&mut p.todo);
+        // The view moved under it: what is seen is another, and the line goes on from there.
+        if let On::View(skin, seen, camera, size) = &mut p.on { if *camera != self.eye.camera || *size != self.size {
+            (*camera, *size) = (self.eye.camera, self.size);
+            *seen = Seen::of(&self.doc.scene, skin, camera, *size);
+            p.last = list[0];
+        } }
+        // A mouse tells more often where it is than is of use.
+        let least = p.stroke.radius() * 0.1;
+        let mut line = vec![p.last];
+        for (i, at) in list.iter().enumerate() {
+            let (x, y) = (at.0 - p.last.0, at.1 - p.last.1);
+            if i + 1 < list.len() && x * x + y * y < least * least { continue; }
+            line.push(*at);
+            p.last = *at;
+        }
+        // All of it at once, so that it keeps up also when a frame took long. A long line in parts that are near each other.
+        let mut from = 0;
+        while from + 1 < line.len() {
+            let to = (from + 8).min(line.len() - 1);
+            match &p.on { On::View(skin, seen, _, _) => p.stroke.along(skin, seen, &line[from..to + 1]), On::Flat(k) => p.stroke.flat(*k, &line[from..to + 1]) }
+            from = to;
+        }
+        let (new, name) = (p.stroke.settle(), p.name);
+        // It was deleted meanwhile, or the like.
+        if self.doc.scene.get(p.id).is_none() { self.painting = None; return true; }
+        if new.is_empty() { return true; }
+        for (a, b) in new.iter() { replace(&mut self.doc.scene, a, b); }
+        self.tweaks_as(name);
+        true
+    }
+    pub fn paint_end(&mut self) { if self.painting.is_some() { self.paint_now(); self.painting = None; self.end_tweak(); } }
+    /// As if the stroke hadn't been.
+    pub fn paint_drop(&mut self) { if self.painting.take().is_some() { self.drop_tweak(); } }
+}

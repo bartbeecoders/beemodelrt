@@ -1,0 +1,753 @@
+//! Painting on a picture, through a view of the object that it is on or flat. What is seen is what is painted: each pixel of the
+//! picture is looked up on the screen, so the brush is round there whatever the map is like, and goes over seams.
+use crate::camera::{Camera, Ray};
+use crate::cover::Wrap;
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::picture::{Picture, Tile, TILE};
+use crate::scene::{ObjectId, Scene};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Touch { /** Lays its colour on. */ Draw, /** Mixes what lies beside each other. */ Soften }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Brush {
+    pub touch: Touch,
+    pub color: [u8; 3],
+    /// In pixels of the view, or of the picture if that is painted on flat.
+    pub radius: f32,
+    /// From 0 to 1: how much of what was there goes. One stroke never does more, however often it goes over a place.
+    pub strength: f32,
+    /// From 0 to 1: how much of it is full before it gets less towards its edge.
+    pub hard: f32,
+}
+impl Brush {
+    /// How much it does so far from its middle, from 0 to 255.
+    fn at(&self, d2: f32) -> u8 {
+        let r = self.radius;
+        if d2 >= r * r { return 0; }
+        // The edge is never sharper than a pixel or so.
+        let full = (r * self.hard).min(r - 1.0).max(0.0);
+        if d2 <= full * full { return 255; }
+        let k = ((r - d2.sqrt()) / (r - full)).min(1.0);
+        (k * k * (3.0 - 2.0 * k) * 255.0 + 0.5) as u8
+    }
+}
+/// How far `p` is from the line through these points, squared.
+fn beside(p: (f32, f32), line: &[(f32, f32)]) -> f32 { if line.len() == 1 { return away(p, line[0], line[0]); } line.windows(2).map(|w| away(p, w[0], w[1])).fold(f32::INFINITY, |a, b| a.min(b)) }
+/// From how many threads it is worth to do this.
+fn hands(pixels: usize) -> usize { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16).min(1 + pixels / 20_000) }
+/// How far `p` is from the line between two points, squared.
+fn away(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (d, q) = ((b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1));
+    let long = d.0 * d.0 + d.1 * d.1;
+    let t = if long > 0.0 { ((q.0 * d.0 + q.1 * d.1) / long).max(0.0).min(1.0) } else { 0.0 };
+    let (x, y) = (q.0 - d.0 * t, q.1 - d.1 * t);
+    x * x + y * y
+}
+
+/// The triangles of an object that have a picture by its map, as they are in the scene.
+pub struct Skin { leaves: Arc<Leaves>, pub pictures: Vec<Arc<Picture>> }
+impl std::ops::Deref for Skin { type Target = Leaves; fn deref(&self) -> &Leaves { &self.leaves } }
+/// Those triangles stay as they are while only the pictures change.
+pub struct Leaves {
+    /// Of which mesh, where, and how each slot's picture lies.
+    is: (u64, [f32; 16], Vec<Option<(u16, u32, u32)>>),
+    corners: Vec<[Vec3; 3]>,
+    /// In pixels of the picture, from its upper left.
+    map: Vec<[[f32; 2]; 3]>,
+    of: Vec<u16>,
+    face: Vec<u32>,
+    /// Which are at an end of the map, if only with a corner: their paint goes on beyond it.
+    ends: Vec<bool>,
+    mirrored: bool,
+    faces: usize,
+    /// How far paint goes beyond the ends, for each picture; and a bit for each pixel that a face has itself: no paint of another goes there.
+    bleeds: Vec<f32>,
+    taken: Vec<Arc<Vec<u64>>>,
+}
+impl Skin {
+    /// Why it can't be painted on is told.
+    pub fn of(s: &Scene, id: ObjectId) -> Result<Skin, String> { Skin::on(s, id, s.shown(id), None) }
+    /// The same, with the triangles of the last one if they still are those.
+    pub fn again(s: &Scene, id: ObjectId, last: Option<&Skin>) -> Result<Skin, String> { Skin::on(s, id, s.shown(id), last) }
+    pub fn same(&self) -> Skin { Skin { leaves: self.leaves.clone(), pictures: self.pictures.clone() } }
+    /// With another mesh than the one that shows: the one that is worked on, without what modifiers make of it.
+    pub fn on(s: &Scene, id: ObjectId, m: &Mesh, last: Option<&Skin>) -> Result<Skin, String> {
+        let o = match s.get(id) { Some(o) if o.is_mesh() => o, _ => return Err("only a shape can be painted on".to_string()) };
+        let to = s.place(o);
+        let mut pictures: Vec<Arc<Picture>> = Vec::new();
+        let (mut other, mut light) = (false, false);
+        let slots: Vec<Option<u16>> = (0..o.slots()).map(|k| match o.look(k).cover {
+            None => None,
+            Some(c) if c.on(m).wrap != Wrap::Map => { other = true; None }
+            Some(c) if c.picture.light => { light = true; None }
+            Some(c) => Some(match pictures.iter().position(|p| Arc::ptr_eq(p, &c.picture)) { Some(i) => i, None => { pictures.push(c.picture.clone()); pictures.len() - 1 } } as u16),
+        }).collect();
+        if pictures.is_empty() { return Err(if other { "its picture doesn't lie by a map (UV): unwrap it, and set Lies to Map" } else if light { "a photograph with light of its own (HDR) can't be painted on" } else { "" }.to_string()); }
+        let u = match m.map() { Some(u) => u, None => return Err(String::new()) };
+        let is = (m.stamp(), to.m, slots.iter().map(|k| k.map(|k| (k, pictures[k as usize].w, pictures[k as usize].h))).collect::<Vec<_>>());
+        if let Some(l) = last { if l.leaves.is == is { return Ok(Skin { leaves: l.leaves.clone(), pictures }); } }
+        let place: Vec<Vec3> = m.points().iter().map(|p| to.point(*p)).collect();
+        let mut out = Leaves { is, corners: Vec::new(), map: Vec::new(), of: Vec::new(), face: Vec::new(), ends: Vec::new(), mirrored: to.mirrors(), faces: m.count(), bleeds: pictures.iter().map(|p| bleed(p)).collect(), taken: Vec::new() };
+        // An edge that two triangles have in the same place of the map is no end of it.
+        let mut had: HashMap<(u64, u64), u32> = HashMap::new();
+        let mut all: Vec<[u64; 3]> = Vec::new();
+        let mut cut = Vec::new();
+        for f in 0..m.count() {
+            let k = match slots[(m.part(f) as usize).min(slots.len() - 1)] { Some(k) => k, None => continue };
+            let (w, h) = (pictures[k as usize].w as f32, pictures[k as usize].h as f32);
+            let from = m.faces().starts[f] as usize;
+            m.cut(f, &mut cut);
+            for t in cut.iter() {
+                let c = |i: usize| from + t[i] as usize;
+                let point = |i: usize| m.faces().corners[c(i)];
+                let key = |i: usize| { let q = u[c(i)]; (point(i) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (q[0].to_bits() as u64) << 32 ^ q[1].to_bits() as u64 };
+                let k3 = [key(0), key(1), key(2)];
+                for i in 0..3 { let (a, b) = (k3[i], k3[(i + 1) % 3]); *had.entry((a.min(b), a.max(b))).or_insert(0) += 1; }
+                all.push(k3);
+                out.corners.push([place[point(0) as usize], place[point(1) as usize], place[point(2) as usize]]);
+                let q = |i: usize| [u[c(i)][0] * w, (1.0 - u[c(i)][1]) * h];
+                out.map.push([q(0), q(1), q(2)]);
+                out.of.push(k);
+                out.face.push(f as u32);
+            }
+        }
+        let last: std::collections::HashSet<u64> = had.iter().filter(|(_, n)| **n < 2).flat_map(|(s, _)| [s.0, s.1]).collect();
+        for k in all.iter() { out.ends.push(k.iter().any(|k| last.contains(k))); }
+        out.taken = (0..pictures.len()).map(|k| Arc::new(out.interior(k as u16, &pictures[k]))).collect();
+        Ok(Skin { leaves: Arc::new(out), pictures })
+    }
+}
+impl Leaves {
+    pub fn faces(&self) -> usize { self.faces }
+    /// The face at a place of a picture, in its pixels from the upper left.
+    pub fn face_at(&self, which: usize, at: [f32; 2]) -> Option<usize> {
+        (0..self.of.len()).filter(|i| self.of[*i] as usize == which).find(|i| match sides(&self.map[*i]) { Some(s) => s.iter().all(|s| s[0] * at[0] + s[1] * at[1] + s[2] >= -1.0e-3), None => false }).map(|i| self.face[i] as usize)
+    }
+    /// How far beyond each side its paint goes.
+    fn least(&self, i: usize) -> [f32; 3] { [if self.ends[i] { -self.bleeds[self.of[i] as usize] } else { -1.0e-3 }; 3] }
+    fn is_taken(&self, of: u16, at: u32) -> bool { self.taken[of as usize].get(at as usize / 64).map(|b| b >> (at % 64) & 1 == 1) == Some(true) }
+    /// The pixels whose middle lies on a face.
+    fn interior(&self, of: u16, p: &Picture) -> Vec<u64> {
+        let words = p.tiles().len() * TILE * TILE / 64;
+        let some = |from: usize, to: usize| {
+            let mut out = vec![0u64; words];
+            for i in from..to {
+                if self.of[i] != of { continue; }
+                let m = &self.map[i];
+                let s = match sides(m) { Some(s) => s, None => continue };
+                let bound = |k: usize| (m[0][k].min(m[1][k]).min(m[2][k]).floor(), m[0][k].max(m[1][k]).max(m[2][k]).ceil());
+                let ((x0, x1), (y0, y1)) = (bound(0), bound(1));
+                if !(x1 - x0 < 1.0e5 && y1 - y0 < 1.0e5 && x0.abs() < 1.0e7 && y0.abs() < 1.0e7) { continue; }
+                for y in y0 as i32..y1 as i32 {
+                    let (a, b) = row(&s, &[0.0; 3], y as f32 + 0.5, x0, x1);
+                    for x in a..b { let at = place(p, x, y) as usize; out[at / 64] |= 1 << (at % 64); }
+                }
+            }
+            out
+        };
+        // It is dealt out by triangles, and each core has all of the bits.
+        let n = hands(self.of.len() * 200).min(8);
+        if n < 2 { return some(0, self.of.len()); }
+        let all: Vec<Vec<u64>> = std::thread::scope(|s| { let some = &some; let t: Vec<_> = (0..n).map(|h| s.spawn(move || some(self.of.len() * h / n, self.of.len() * (h + 1) / n))).collect(); t.into_iter().map(|t| t.join().unwrap_or(Vec::new())).collect() });
+        let mut out = vec![0u64; words];
+        for a in all.iter() { for (o, a) in out.iter_mut().zip(a.iter()) { *o |= *a; } }
+        out
+    }
+}
+
+/// The faces around one, up to where it bends by more than so many degrees.
+pub fn region(m: &Mesh, face: usize, degrees: f32) -> Vec<bool> {
+    let mut out = vec![false; m.count()];
+    if face >= out.len() { return out; }
+    let mut beside: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for f in 0..m.count() { let c = m.face(f); for i in 0..c.len() { let (a, b) = (c[i], c[(i + 1) % c.len()]); beside.entry((a.min(b), a.max(b))).or_insert_with(Vec::new).push(f as u32); } }
+    let least = (degrees * 0.017453292).cos();
+    let mut todo = vec![face];
+    out[face] = true;
+    while let Some(f) = todo.pop() {
+        let (n, c) = (m.normal(f).unit(), m.face(f));
+        for i in 0..c.len() {
+            let (a, b) = (c[i], c[(i + 1) % c.len()]);
+            if let Some(l) = beside.get(&(a.min(b), a.max(b))) { for g in l.iter() { let g = *g as usize; if !out[g] && m.normal(g).unit().dot(n) >= least { out[g] = true; todo.push(g); } } }
+        }
+    }
+    out
+}
+/// Where a ray meets an object first: the face, its slot, and the place on its map.
+pub fn touched(s: &Scene, id: ObjectId, ray: Ray) -> Option<(usize, usize, Option<[f32; 2]>)> {
+    let o = s.get(id)?;
+    let (m, back) = (s.shown(id), s.place(o).inverse()?);
+    let (from, dir) = (back.point(ray.from), back.direction(ray.dir));
+    let f = crate::pick::first_face(m, from, dir)?;
+    let slot = (m.part(f) as usize).min(o.slots() - 1);
+    let at = m.map().and_then(|u| {
+        let (c, first) = (m.face(f), m.faces().starts[f] as usize);
+        let mut cut = Vec::new();
+        m.cut(f, &mut cut);
+        let mut best: Option<(f32, [f32; 2])> = None;
+        for t in cut.iter() {
+            let p = |i: usize| m.points()[c[t[i] as usize] as usize];
+            let (e, g, q) = (p(1).minus(p(0)), p(2).minus(p(0)), from.minus(p(0)));
+            let k = dir.cross(g);
+            let det = e.dot(k);
+            if det == 0.0 { continue; }
+            let (a, b) = (q.dot(k) / det, dir.dot(q.cross(e)) / det);
+            // On a line between two of them neither may have it: then the nearest does.
+            let off = (-a).max(-b).max(a + b - 1.0);
+            if best.map(|b| b.0 <= off) == Some(true) { continue; }
+            let w = |i: usize| u[first + t[i] as usize];
+            best = Some((off, [w(0)[0] + (w(1)[0] - w(0)[0]) * a + (w(2)[0] - w(0)[0]) * b, w(0)[1] + (w(1)[1] - w(0)[1]) * a + (w(2)[1] - w(0)[1]) * b]));
+        }
+        best.map(|b| b.1)
+    });
+    Some((f, slot, at))
+}
+
+/// How a view turns places into pixels: across and up times how far away they are, that, and how far they are.
+struct Lens { eye: Vec3, right: Vec3, up: Vec3, back: Vec3, flat: bool, k: f32, w: f32, h: f32, near: f32 }
+impl Lens {
+    fn of(c: &Camera, size: (f32, f32)) -> Lens {
+        let (right, up, back) = c.axes();
+        // So many pixels is a metre at a distance of one, or anywhere if it is flat.
+        let k = if c.flat { 1.0 / c.pixel_size(c.target, size.1) } else { c.distance / c.pixel_size(c.target, size.1) };
+        Lens { eye: c.eye(), right, up, back, flat: c.flat, k, w: size.0, h: size.1, near: if c.flat { f32::NEG_INFINITY } else { c.distance * 1.0e-3 } }
+    }
+    fn see(&self, p: Vec3) -> [f32; 4] {
+        let d = p.minus(self.eye);
+        let far = -d.dot(self.back);
+        let w = if self.flat { 1.0 } else { far };
+        [self.w * 0.5 * w + d.dot(self.right) * self.k, self.h * 0.5 * w - d.dot(self.up) * self.k, w, far]
+    }
+    /// How long a pixel is so far away.
+    fn pixel(&self, far: f32) -> f32 { if self.flat { 1.0 / self.k } else { far / self.k } }
+}
+/// What one sees from somewhere: how far away the nearest thing is in each pixel.
+pub struct Seen { lens: Lens, wide: usize, high: usize, far: Vec<f32>, /** Whether that is seen from behind. */ back: Vec<bool>, corners: Vec<[[f32; 4]; 3]>, /** What each triangle covers of the view: from x and y to x and y. */ boxes: Vec<[f32; 4]>, /** How much each triangle faces the eye; below 0 from behind. */ faces: Vec<f32> }
+impl Seen {
+    pub fn of(s: &Scene, skin: &Skin, c: &Camera, size: (f32, f32)) -> Seen {
+        let lens = Lens::of(c, size);
+        let (wide, high) = ((size.0.ceil() as usize).max(1).min(8192), (size.1.ceil() as usize).max(1).min(8192));
+        let mut out = Seen { lens, wide, high, far: vec![f32::INFINITY; wide * high], back: vec![false; wide * high], corners: Vec::new(), boxes: Vec::new(), faces: Vec::new() };
+        let edges = s.cutters();
+        let mut cut = Vec::new();
+        for id in s.ids().iter() {
+            let o = match s.get(*id) { Some(o) if o.visible && o.is_mesh() && !edges.contains(&id.number()) => o, _ => continue };
+            let (m, to) = (s.shown(*id), s.place(o));
+            let p: Vec<[f32; 4]> = m.points().iter().map(|p| out.lens.see(to.point(*p))).collect();
+            let turned = to.mirrors();
+            for f in 0..m.count() {
+                let c = m.face(f);
+                if c.len() == 3 { out.fill(turned, [p[c[0] as usize], p[c[1] as usize], p[c[2] as usize]]); continue; }
+                m.cut(f, &mut cut);
+                for t in cut.iter() { out.fill(turned, [p[c[t[0] as usize] as usize], p[c[t[1] as usize] as usize], p[c[t[2] as usize] as usize]]); }
+            }
+        }
+        let side = if skin.mirrored { -1.0 } else { 1.0 };
+        for t in skin.corners.iter() {
+            let c = [out.lens.see(t[0]), out.lens.see(t[1]), out.lens.see(t[2])];
+            out.corners.push(c);
+            // One that goes on behind the eye may be anywhere.
+            let near = out.lens.near;
+            let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            if c.iter().all(|c| c[2] > near) { for c in c.iter() { let (x, y) = (c[0] / c[2], c[1] / c[2]); b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]; } }
+            else if c.iter().any(|c| c[2] > near) { b = [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]; }
+            out.boxes.push(b);
+            let n = t[1].minus(t[0]).cross(t[2].minus(t[0]));
+            let to = if out.lens.flat { out.lens.back } else { out.lens.eye.minus(t[0].plus(t[1]).plus(t[2]).times(1.0 / 3.0)) };
+            let long = n.length() * to.length();
+            out.faces.push(if long > 0.0 { n.dot(to) / long * side } else { 0.0 });
+        }
+        // Those that nothing can be painted on from here are out of it: seen from too far aside, or behind something.
+        let coarse = out.coarse();
+        for i in 0..out.faces.len() { if out.faces[i].abs() < 0.05 || out.hides(i, &coarse) { out.faces[i] = 0.0; } }
+        out
+    }
+    /// The farthest that is seen in each square of 8 by 8 pixels.
+    fn coarse(&self) -> (usize, Vec<f32>) {
+        let (w, h) = ((self.wide + 7) / 8, (self.high + 7) / 8);
+        let mut out = vec![f32::NEG_INFINITY; w * h];
+        for y in 0..self.high { for (x, f) in self.far[y * self.wide..(y + 1) * self.wide].iter().enumerate() { let o = &mut out[y / 8 * w + x / 8]; if *f > *o { *o = *f; } } }
+        (w, out)
+    }
+    /// All of a triangle is behind what is seen there, or beside the view.
+    fn hides(&self, i: usize, (w, coarse): &(usize, Vec<f32>)) -> bool {
+        let b = self.boxes[i];
+        if !(b[0] <= b[2]) { return true; }
+        if !(b[2] - b[0] < 1.0e6 && b[3] - b[1] < 1.0e6) { return false; }
+        if b[2] < 0.0 || b[3] < 0.0 || b[0] > self.wide as f32 || b[1] > self.high as f32 { return true; }
+        // With the pixel around it that is looked at too.
+        let (x0, x1) = (((b[0] - 1.5).max(0.0) as usize).min(self.wide - 1) / 8, ((b[2] + 1.5) as usize).min(self.wide - 1) / 8);
+        let (y0, y1) = (((b[1] - 1.5).max(0.0) as usize).min(self.high - 1) / 8, ((b[3] + 1.5) as usize).min(self.high - 1) / 8);
+        // A large one isn't worth the search: its pixels are looked at one by one.
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 1024 { return false; }
+        let near = self.corners[i].iter().map(|c| c[3]).fold(f32::INFINITY, |a, b| a.min(b));
+        let least = near - self.lens.pixel(near) * 20.0 - near.abs() * 1.0e-3;
+        for y in y0..y1 + 1 { for x in x0..x1 + 1 { if coarse[y * w + x] >= least { return false; } } }
+        true
+    }
+    fn fill(&mut self, turned: bool, t: [[f32; 4]; 3]) {
+        let near = self.lens.near;
+        let out = t.iter().filter(|p| !(p[2] > near)).count();
+        if out == 3 { return; }
+        if out == 0 { return self.fill_whole(turned, &t); }
+        // The part before the eye: a triangle, or two.
+        let mut part: Vec<[f32; 4]> = Vec::with_capacity(4);
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            if a[2] > near { part.push(a); }
+            if (a[2] > near) != (b[2] > near) { let k = (near * 1.001 - a[2]) / (b[2] - a[2]); let mut c = [0.0; 4]; for j in 0..4 { c[j] = a[j] + (b[j] - a[j]) * k; } part.push(c); }
+        }
+        for i in 2..part.len() { self.fill_whole(turned, &[part[0], part[i - 1], part[i]]); }
+    }
+    fn fill_whole(&mut self, turned: bool, t: &[[f32; 4]; 3]) {
+        let p = |i: usize| (t[i][0] / t[i][2], t[i][1] / t[i][2]);
+        let (a, b, c) = (p(0), p(1), p(2));
+        let (low, high) = ((a.0.min(b.0).min(c.0), a.1.min(b.1).min(c.1)), (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1)));
+        if !(high.0 > 0.0 && high.1 > 0.0 && low.0 < self.wide as f32 && low.1 < self.high as f32) { return; }
+        let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        if !(area.abs() > 1.0e-9) { return; }
+        // One over the distance, and the distance by that, are even over the screen.
+        let (i, far) = ([1.0 / t[0][2], 1.0 / t[1][2], 1.0 / t[2][2]], [t[0][3] / t[0][2], t[1][3] / t[1][2], t[2][3] / t[2][2]]);
+        let (x0, x1) = (low.0.max(0.0) as usize, (high.0.ceil().max(0.0) as usize).min(self.wide));
+        let (y0, y1) = (low.1.max(0.0) as usize, (high.1.ceil().max(0.0) as usize).min(self.high));
+        // From the front its corners go round against the clock, and here down is more.
+        let back = (area > 0.0) != turned;
+        let k = 1.0 / area;
+        for y in y0..y1 { for x in x0..x1 {
+            let q = (x as f32 + 0.5, y as f32 + 0.5);
+            let u = ((b.0 - q.0) * (c.1 - q.1) - (b.1 - q.1) * (c.0 - q.0)) * k;
+            let v = ((c.0 - q.0) * (a.1 - q.1) - (c.1 - q.1) * (a.0 - q.0)) * k;
+            let w = 1.0 - u - v;
+            if u < -1.0e-5 || v < -1.0e-5 || w < -1.0e-5 { continue; }
+            let d = (u * far[0] + v * far[1] + w * far[2]) / (u * i[0] + v * i[1] + w * i[2]);
+            let i = y * self.wide + x;
+            if d < self.far[i] { self.far[i] = d; self.back[i] = back; }
+        } }
+    }
+    /// Nothing is before it. `front`: its face looks at the eye.
+    fn sees(&self, x: f32, y: f32, far: f32, face: f32) -> bool {
+        if !(x >= 0.0 && y >= 0.0 && x < self.wide as f32 && y < self.high as f32) { return false; }
+        let (i, j) = ((x - 0.5).max(0.0) as usize, (y - 0.5).max(0.0) as usize);
+        let (i2, j2) = ((i + 1).min(self.wide - 1), (j + 1).min(self.high - 1));
+        // At an outline one of the four is enough. What is seen from behind shows only where nothing is before it: not just beyond
+        // the edge of what is seen from the front.
+        let least = far - self.lens.pixel(far) * 2.0 / face.abs().max(0.2) - far.abs() * 1.0e-4;
+        [j * self.wide + i, j * self.wide + i2, j2 * self.wide + i, j2 * self.wide + i2].iter().any(|p| self.far[*p] >= least && (face > 0.0 || self.back[*p]))
+    }
+}
+
+/// A picture while it is painted on.
+struct Canvas {
+    was: Arc<Picture>,
+    now: Arc<Picture>,
+    /// How much the brush has done to each pixel, for the tiles where it was.
+    done: Vec<Option<Vec<u8>>>,
+    /// Those with something new.
+    new: Vec<usize>,
+    /// Whether each tile is one of those.
+    fresh: Vec<bool>,
+    /// Softened, for as far as that was needed.
+    soft: Vec<Option<Tile>>,
+    /// A bit for each pixel that is on a face: what is beside them has a colour that nobody chose.
+    taken: Option<Arc<Vec<u64>>>,
+}
+impl Canvas {
+    fn index(&self, x: i32, y: i32) -> u32 { place(&self.was, x, y) }
+    fn had(&self, at: u32) -> u8 { match &self.done[at as usize / (TILE * TILE)] { Some(t) => t[at as usize % (TILE * TILE)], None => 0 } }
+    fn raise(&mut self, at: u32, much: u8) {
+        let i = at as usize / (TILE * TILE);
+        let d = &mut self.done[i].get_or_insert_with(|| vec![0; TILE * TILE])[at as usize % (TILE * TILE)];
+        if much > *d { *d = much; if !self.fresh[i] { self.fresh[i] = true; self.new.push(i); } }
+    }
+    /// Each pixel with those around it: a large picture has more in the same place.
+    fn softened(&self, i: usize) -> Tile {
+        let p = &self.was;
+        let (w, h, across) = (p.w as i32, p.h as i32, p.tiles_across());
+        let (x0, y0) = ((i % across * TILE) as i32, (i / across * TILE) as i32);
+        let step = ((w.max(h) + 256) / 512).max(1);
+        let weights = [1u32, 4, 6, 4, 1];
+        let mut out = Vec::with_capacity(TILE * TILE);
+        for y in 0..TILE as i32 { for x in 0..TILE as i32 {
+            if x0 + x >= w || y0 + y >= h { out.push([0; 4]); continue; }
+            let (mut sum, mut all) = ([0u32; 4], 0);
+            for (j, a) in weights.iter().enumerate() { for (k, b) in weights.iter().enumerate() {
+                let (x, y) = (x0 + x + (k as i32 - 2) * step, y0 + y + (j as i32 - 2) * step);
+                if let Some(t) = &self.taken { let at = place(p, x, y) as usize; if t[at / 64] >> (at % 64) & 1 == 0 { continue; } }
+                let d = p.dot(x.rem_euclid(w) as usize, y.rem_euclid(h) as usize);
+                all += a * b;
+                // What is clear has no colour to give.
+                for n in 0..3 { sum[n] += d[n] as u32 * d[3] as u32 * a * b; }
+                sum[3] += d[3] as u32 * a * b;
+            } }
+            // Far from all faces it stays as it is.
+            if all == 0 { out.push(p.dot((x0 + x) as usize, (y0 + y) as usize)); continue; }
+            let own = p.dot((x0 + x) as usize, (y0 + y) as usize);
+            let one = |n: usize| if sum[3] == 0 { own[n] } else { ((sum[n] + sum[3] / 2) / sum[3]) as u8 };
+            out.push([one(0), one(1), one(2), ((sum[3] + all / 2) / all) as u8]);
+        } }
+        Arc::new(out)
+    }
+    fn tile(&self, i: usize, b: &Brush, strong: u32) -> Option<(usize, Tile, Option<Tile>)> {
+        let done = self.done[i].as_ref()?;
+        let new = if b.touch == Touch::Soften && self.soft[i].is_none() { Some(self.softened(i)) } else { None };
+        let soft = if b.touch == Touch::Soften { new.as_ref().or(self.soft[i].as_ref()) } else { None };
+        let mut t = Vec::with_capacity(TILE * TILE);
+        for (k, (d, m)) in self.was.tiles()[i].iter().zip(done.iter()).enumerate() {
+            if *m == 0 { t.push(*d); continue; }
+            let to = match soft { Some(s) => s[k], None => [b.color[0], b.color[1], b.color[2], 255] };
+            let a = *m as u32 * strong; // of 65280
+            let clear = ((d[3] as u32 * (65280 - a) + to[3] as u32 * a + 32640) / 65280) as u8;
+            // By how much there is of each: a clear pixel has no colour to give.
+            let (p, q) = if d[3] == to[3] { ((65280 - a) as u64, a as u64) } else { ((65280 - a) as u64 * d[3] as u64, a as u64 * to[3] as u64) };
+            let one = |x: u8, y: u8| if p + q == 0 { x } else { ((x as u64 * p + y as u64 * q + (p + q) / 2) / (p + q)) as u8 };
+            t.push([one(d[0], to[0]), one(d[1], to[1]), one(d[2], to[2]), clear]);
+        }
+        Some((i, Arc::new(t), new))
+    }
+    /// What the brush did since the last time becomes a new picture.
+    fn settle(&mut self, b: &Brush) -> Option<(Arc<Picture>, Arc<Picture>)> {
+        if self.new.is_empty() { return None; }
+        let list: Vec<usize> = std::mem::take(&mut self.new);
+        for i in list.iter() { self.fresh[*i] = false; }
+        let strong = (b.strength.max(0.0).min(1.0) * 256.0 + 0.5) as u32;
+        let n = hands(list.len() * TILE * TILE).min(list.len());
+        // Each tile, and what it is softened if that is new.
+        let me = &*self;
+        let made: Vec<Vec<(usize, Tile, Option<Tile>)>> = if n < 2 { vec![list.iter().filter_map(|i| me.tile(*i, b, strong)).collect()] } else {
+            std::thread::scope(|s| {
+                let list = &list;
+                let all: Vec<_> = (0..n).map(|k| s.spawn(move || list[list.len() * k / n..list.len() * (k + 1) / n].iter().filter_map(|i| me.tile(*i, b, strong)).collect::<Vec<_>>())).collect();
+                all.into_iter().map(|t| t.join().unwrap_or(Vec::new())).collect()
+            })
+        };
+        let mut tiles = Vec::with_capacity(list.len());
+        for (i, t, soft) in made.into_iter().flatten() { if soft.is_some() { self.soft[i] = soft; } if *t != *self.now.tiles()[i] { tiles.push((i, t)); } }
+        // With no strength, or the colour that it had already, nothing happened.
+        if tiles.is_empty() { return None; }
+        let new = Arc::new(self.now.painted(tiles));
+        let old = std::mem::replace(&mut self.now, new);
+        Some((old, self.now.clone()))
+    }
+}
+
+/// How far paint goes beyond where a map ends, in pixels: the pixels there are mixed with those beside them when it is seen,
+/// and from afar, those of a large picture with others further away.
+fn bleed(p: &Picture) -> f32 { (p.w.max(p.h) as f32 / 256.0).max(2.5) }
+/// Pixels on a side of what is looked at together.
+const BLOCK: i32 = 16;
+
+/// From where the button goes down to where it is let go.
+pub struct Stroke { brush: Brush, canvases: Vec<Canvas> }
+impl Stroke {
+    pub fn new(brush: Brush, pictures: &[Arc<Picture>]) -> Stroke {
+        Stroke { brush, canvases: pictures.iter().map(|p| Canvas { was: p.clone(), now: p.clone(), done: vec![None; p.tiles().len()], new: Vec::new(), fresh: vec![false; p.tiles().len()], soft: vec![None; p.tiles().len()], taken: None }).collect() }
+    }
+    /// On the pictures of an object.
+    pub fn on(brush: Brush, skin: &Skin) -> Stroke {
+        let mut s = Stroke::new(brush, &skin.pictures);
+        for (c, t) in s.canvases.iter_mut().zip(skin.taken.iter()) { c.taken = Some(t.clone()); }
+        s
+    }
+    pub fn radius(&self) -> f32 { self.brush.radius }
+    pub fn size(&self, which: usize) -> Option<(f32, f32)> { self.canvases.get(which).map(|c| (c.was.w as f32, c.was.h as f32)) }
+    /// The pictures that became others since the last time: each as it was and as it is.
+    pub fn settle(&mut self) -> Vec<(Arc<Picture>, Arc<Picture>)> { let b = self.brush; self.canvases.iter_mut().filter_map(|c| c.settle(&b)).collect() }
+
+    /// Along a line on a picture itself, in its pixels from the upper left.
+    pub fn flat(&mut self, which: usize, line: &[(f32, f32)]) {
+        if line.is_empty() { return; }
+        let brush = self.brush;
+        let c = match self.canvases.get_mut(which) { Some(c) => c, None => return };
+        let (w, h, l) = (c.was.w as f32, c.was.h as f32, Line::new(line, brush.radius));
+        // Only the picture itself, not where it begins again.
+        let (x0, x1) = (l.low.0.max(0.0) as i32, (l.high.0 + 1.0).max(0.0).min(w) as i32);
+        let (y0, y1) = (l.low.1.max(0.0) as i32, (l.high.1 + 1.0).max(0.0).min(h) as i32);
+        if x1 <= x0 || y1 <= y0 { return; }
+        let rows = |from: i32, to: i32| {
+            let mut out: Vec<(u32, u8)> = Vec::new();
+            for y in from..to { for x in x0..x1 { let k = brush.at(beside((x as f32 + 0.5, y as f32 + 0.5), line)); if k > 0 { let p = c.index(x, y); if k > c.had(p) { out.push((p, k)); } } } }
+            out
+        };
+        let n = hands((x1 - x0) as usize * (y1 - y0) as usize) as i32;
+        let new: Vec<Vec<(u32, u8)>> = if n < 2 { vec![rows(y0, y1)] } else {
+            std::thread::scope(|s| {
+                let rows = &rows;
+                let all: Vec<_> = (0..n).map(|i| s.spawn(move || rows(y0 + (y1 - y0) * i / n, y0 + (y1 - y0) * (i + 1) / n))).collect();
+                all.into_iter().map(|t| t.join().unwrap_or(Vec::new())).collect()
+            })
+        };
+        for list in new.iter() { for (at, k) in list.iter() { c.raise(*at, *k); } }
+    }
+    /// Along a line in the view.
+    pub fn along(&mut self, skin: &Skin, seen: &Seen, line: &[(f32, f32)]) {
+        if line.is_empty() { return; }
+        let line = Line::new(line, self.brush.radius);
+        let (low, high) = (line.low, line.high);
+        // From so far aside there is nothing to aim at.
+        let near: Vec<u32> = seen.boxes.iter().zip(seen.faces.iter()).enumerate().filter(|(_, (b, f))| b[0] <= high.0 && b[2] >= low.0 && b[1] <= high.1 && b[3] >= low.1 && **f != 0.0).map(|(i, _)| i as u32).collect();
+        let (brush, canvases) = (self.brush, &self.canvases);
+        let cut = |near: &[u32]| { let mut work: Vec<(Leaf, [i32; 4])> = Vec::new(); for i in near.iter() { Leaf::cut(skin, seen, &line, *i as usize, &mut work); } work };
+        let dab = |work: &[(Leaf, [i32; 4])]| dab(skin, seen, &brush, &line, canvases, work);
+        // Many small ones are cut where they are painted; a few large ones first, so that each core gets a part of them.
+        let many = near.len() > 2000;
+        let work = if many { Vec::new() } else { cut(&near) };
+        let all: usize = work.iter().map(|w| (w.1[2] - w.1[0]) as usize * (w.1[3] - w.1[1]) as usize).sum();
+        let hands = if many { hands(near.len() * 100) } else { hands(all) };
+        let new: Vec<Vec<(u32, u32, u8)>> = if hands < 2 { vec![if many { dab(&cut(&near)) } else { dab(&work) }] } else {
+            std::thread::scope(|s| {
+                let (work, near, cut, dab) = (&work, &near, &cut, &dab);
+                let all: Vec<_> = (0..hands).map(|h| s.spawn(move || {
+                    let part = |n: usize| n * h / hands..n * (h + 1) / hands;
+                    if many { dab(&cut(&near[part(near.len())])) } else { dab(&work[part(work.len())]) }
+                })).collect();
+                all.into_iter().map(|t| t.join().unwrap_or(Vec::new())).collect()
+            })
+        };
+        for list in new.iter() { for (c, at, k) in list.iter() { self.canvases[*c as usize].raise(*at, *k); } }
+    }
+    /// All of these faces at once, whatever is seen of them. `on`: by the number of the face.
+    pub fn fill(&mut self, skin: &Skin, on: &[bool]) {
+        for i in 0..skin.of.len() {
+            if on.get(skin.face[i] as usize) != Some(&true) { continue; }
+            let (m, least) = (&skin.map[i], skin.least(i));
+            let sides = match sides(m) { Some(s) => s, None => continue };
+            let more = skin.bleeds[skin.of[i] as usize];
+            let bound = |k: usize| ((m[0][k].min(m[1][k]).min(m[2][k]) - more).floor() as i32, (m[0][k].max(m[1][k]).max(m[2][k]) + more).ceil() as i32);
+            let ((x0, x1), (y0, y1)) = (bound(0), bound(1));
+            if (x1 as i64 - x0 as i64) * (y1 as i64 - y0 as i64) > 1 << 30 { continue; }
+            let c = &mut self.canvases[skin.of[i] as usize];
+            for y in y0..y1 { for x in x0..x1 { 
+                let far = |k: usize| sides[k][0] * (x as f32 + 0.5) + sides[k][1] * (y as f32 + 0.5) + sides[k][2];
+                if (0..3).any(|k| far(k) < least[k]) { continue; }
+                let at = c.index(x, y);
+                if (0..3).all(|k| far(k) >= -1.0e-3) || !skin.is_taken(skin.of[i], at) { c.raise(at, 255); }
+            } }
+        }
+    }
+    /// All of every picture.
+    pub fn flood(&mut self) { for c in self.canvases.iter_mut() { for i in 0..c.done.len() { c.done[i] = Some(vec![255; TILE * TILE]); if !c.fresh[i] { c.fresh[i] = true; c.new.push(i); } } } }
+}
+/// Which pixels of a row may lie within these sides, or as far beyond them as `least` says.
+fn row(sides: &[[f32; 3]; 3], least: &[f32; 3], y: f32, x0: f32, x1: f32) -> (i32, i32) {
+    // The first and the last whose middle is in it.
+    let (mut from, mut to) = (x0, x1 - 1.0);
+    for k in 0..3 {
+        let (d, rest) = (sides[k][0], sides[k][1] * y + sides[k][2] - least[k]);
+        if d > 1.0e-7 { from = from.max(-rest / d - 0.5); } else if d < -1.0e-7 { to = to.min(-rest / d - 0.5); } else if rest < 0.0 { return (0, 0); }
+    }
+    (from.ceil() as i32, to.floor() as i32 + 1)
+}
+/// Which pixel this is: its tile, and the place in that. `x`, `y`: from the upper left; beyond an edge it begins again.
+fn place(p: &Picture, x: i32, y: i32) -> u32 {
+    let (w, h) = (p.w as i32, p.h as i32);
+    let (x, y) = (if x >= 0 && x < w { x } else { x.rem_euclid(w) } as usize, if y >= 0 && y < h { y } else { y.rem_euclid(h) } as usize);
+    ((y / TILE * p.tiles_across() + x / TILE) * TILE * TILE + y % TILE * TILE + x % TILE) as u32
+}
+/// What the brush did since the last time, in the view, and the box around it.
+struct Line<'a> { points: &'a [(f32, f32)], low: (f32, f32), high: (f32, f32) }
+impl<'a> Line<'a> {
+    fn new(points: &'a [(f32, f32)], r: f32) -> Line<'a> {
+        let (mut low, mut high) = ((f32::INFINITY, f32::INFINITY), (f32::NEG_INFINITY, f32::NEG_INFINITY));
+        for p in points.iter() { low = (low.0.min(p.0 - r), low.1.min(p.1 - r)); high = (high.0.max(p.0 + r), high.1.max(p.1 + r)); }
+        Line { points, low, high }
+    }
+    /// Nothing between these corners can be under it. Not so if one is behind the eye.
+    fn apart(&self, p: &[[f32; 4]], near: f32) -> bool {
+        let behind = p.iter().filter(|p| !(p[2] > near)).count();
+        if behind > 0 { return behind == p.len(); }
+        let (low, high) = (self.low, self.high);
+        p.iter().all(|p| p[0] < low.0 * p[2]) || p.iter().all(|p| p[0] > high.0 * p[2]) || p.iter().all(|p| p[1] < low.1 * p[2]) || p.iter().all(|p| p[1] > high.1 * p[2])
+    }
+}
+/// A triangle as its picture has it: how far within its sides a pixel is, and where that shows. All of it is even over the picture.
+#[derive(Clone, Copy)]
+struct Leaf { of: u16, face: f32, bleeds: bool, sides: [[f32; 3]; 3], least: [f32; 3], /** At the picture's corner, and what a pixel to the right and down adds. */ view: [[f32; 3]; 4] }
+impl Leaf {
+    fn at(&self, x: f32, y: f32) -> [f32; 4] { let one = |v: &[f32; 3]| v[0] + v[1] * x + v[2] * y; [one(&self.view[0]), one(&self.view[1]), one(&self.view[2]), one(&self.view[3])] }
+    /// In pieces of the picture: only those that may have something of it, and of the brush.
+    fn cut(skin: &Skin, seen: &Seen, line: &Line, i: usize, out: &mut Vec<(Leaf, [i32; 4])>) {
+        let (m, v, near) = (&skin.map[i], &seen.corners[i], seen.lens.near);
+        let (sides, area) = match sides(m) { Some(s) => (s, area(m)), None => return };
+        let mut view = [[0.0f32; 3]; 4];
+        for k in 0..4 {
+            let (p, q) = (v[1][k] - v[0][k], v[2][k] - v[0][k]);
+            let (x, y) = ((p * (m[2][1] - m[0][1]) - q * (m[1][1] - m[0][1])) / area, (q * (m[1][0] - m[0][0]) - p * (m[2][0] - m[0][0])) / area);
+            view[k] = [v[0][k] - x * m[0][0] - y * m[0][1], x, y];
+        }
+        let bleeds = skin.ends[i];
+        let l = Leaf { of: skin.of[i], face: seen.faces[i], bleeds, sides, least: skin.least(i), view };
+        let more = if bleeds { skin.bleeds[skin.of[i] as usize] } else { 0.0 };
+        let bound = |k: usize| (m[0][k].min(m[1][k]).min(m[2][k]) - more, m[0][k].max(m[1][k]).max(m[2][k]) + more);
+        let ((x0, x1), (y0, y1)) = (bound(0), bound(1));
+        if !(x1 - x0 < 1.0e5 && y1 - y0 < 1.0e5 && x0.abs() < 1.0e7 && y0.abs() < 1.0e7) { return; }
+        let (x0, x1, y0, y1) = (x0.floor() as i32, x1.ceil() as i32, y0.floor() as i32, y1.ceil() as i32);
+        if x1 - x0 <= BLOCK && y1 - y0 <= BLOCK { out.push((l, [x0, y0, x1, y1])); return; }
+        let test = |x: i32, y: i32, x2: i32, y2: i32| {
+            // What lies beyond an end is as the end is, so that a piece is as large as with that.
+            let q = [(x as f32 - more, y as f32 - more), (x2 as f32 + more, y as f32 - more), (x as f32 - more, y2 as f32 + more), (x2 as f32 + more, y2 as f32 + more)];
+            for k in 0..3 { if q.iter().all(|q| sides[k][0] * q.0 + sides[k][1] * q.1 + sides[k][2] < l.least[k]) { return false; } }
+            !line.apart(&[l.at(q[0].0, q[0].1), l.at(q[1].0, q[1].1), l.at(q[2].0, q[2].1), l.at(q[3].0, q[3].1)], near)
+        };
+        // In large pieces first, so that a large triangle under a small brush is soon done.
+        let strip = BLOCK * 16;
+        for y in (y0..y1).step_by(strip as usize) { for x in (x0..x1).step_by(strip as usize) {
+            let (x2, y2) = ((x + strip).min(x1), (y + strip).min(y1));
+            if (x1 - x0 > strip || y1 - y0 > strip) && !test(x, y, x2, y2) { continue; }
+            for j in (y..y2).step_by(BLOCK as usize) { for i in (x..x2).step_by(BLOCK as usize) { let (i2, j2) = ((i + BLOCK).min(x2), (j + BLOCK).min(y2)); if test(i, j, i2, j2) { out.push((l, [i, j, i2, j2])); } } }
+        } }
+    }
+}
+/// The pixels that get more than they had: of which picture, which of its pixels, and how much.
+fn dab(skin: &Skin, seen: &Seen, brush: &Brush, line: &Line, canvases: &[Canvas], work: &[(Leaf, [i32; 4])]) -> Vec<(u32, u32, u8)> {
+    let near = seen.lens.near;
+    let mut out = Vec::new();
+    let most = (brush.radius + 1.0) * (brush.radius + 1.0);
+    for (l, [x0, y0, x1, y1]) in work.iter() {
+        let c = &canvases[l.of as usize];
+        for j in *y0..*y1 {
+            let y = j as f32 + 0.5;
+            let (from, to) = row(&l.sides, &l.least, y, *x0 as f32, *x1 as f32);
+            for i in from..to {
+                let (mut px, mut py) = (i as f32 + 0.5, y);
+                // Beyond where it ends it is as its edge is: there may be nothing before that place, or something else.
+                let p = c.index(i, j);
+                if c.had(p) == 255 { continue; }
+                // What another face has itself isn't for the paint beyond an end.
+                if l.bleeds && l.sides.iter().any(|s| s[0] * px + s[1] * py + s[2] < 0.0) && skin.is_taken(l.of, p) { continue; }
+                if l.bleeds { for s in l.sides.iter() { let d = s[0] * px + s[1] * py + s[2]; if d < 0.0 { px -= s[0] * d; py -= s[1] * d; } } }
+                let q = l.at(px, py);
+                if !(q[2] > near) { continue; }
+                let at = (q[0] / q[2], q[1] / q[2]);
+                let far = beside(at, line.points);
+                if far > most { continue; }
+                let k = brush.at(far);
+                if k == 0 { continue; }
+                if k > c.had(p) && seen.sees(at.0, at.1, q[3], l.face) { out.push((l.of as u32, p, k)); }
+            }
+        }
+    }
+    out
+}
+
+/// How far within each side of a triangle a pixel is: what to multiply it with, and add. `None` for one without an area.
+fn sides(m: &[[f32; 2]; 3]) -> Option<[[f32; 3]; 3]> {
+    let area = area(m);
+    if !(area.abs() > 1.0e-6) { return None; }
+    let mut out = [[0.0f32; 3]; 3];
+    for k in 0..3 {
+        let (p, q) = (m[k], m[(k + 1) % 3]);
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let n = area.signum() / (dx * dx + dy * dy).sqrt().max(1.0e-9);
+        out[k] = [-dy * n, dx * n, (dy * p[0] - dx * p[1]) * n];
+    }
+    Some(out)
+}
+fn area(m: &[[f32; 2]; 3]) -> f32 { (m[1][0] - m[0][0]) * (m[2][1] - m[0][1]) - (m[1][1] - m[0][1]) * (m[2][0] - m[0][0]) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cover::Cover;
+    use crate::scene::Object;
+    fn scene(m: Mesh, n: u32) -> (Scene, ObjectId) {
+        let mut s = Scene::new();
+        let mesh = s.add_mesh(m);
+        let mut o = Object::new("a", mesh);
+        let mut c = Cover::new(Arc::new(Picture::plain("p", n, n, [255, 255, 255, 255]).unwrap()));
+        c.wrap = Wrap::Map;
+        o.cover = Some(c);
+        let id = s.add(o);
+        s.commit("");
+        (s, id)
+    }
+    fn front() -> Camera { let mut c = Camera::new(); c.yaw = -90.0; c.pitch = 0.0; c.distance = 10.0; c.flat = true; c }
+    fn red(r: f32) -> Brush { Brush { touch: Touch::Draw, color: [255, 0, 0], radius: r, strength: 1.0, hard: 1.0 } }
+    /// A cube whose sides each have a sixth of the picture.
+    fn cube() -> Mesh {
+        let m = Mesh::cube(2.0);
+        let mut map = Vec::new();
+        for f in 0..6 { let (x, y) = ((f % 3) as f32 / 3.0, (f / 3) as f32 / 2.0); for q in [[0.05f32, 0.05f32], [0.28, 0.05], [0.28, 0.45], [0.05, 0.45]].iter() { map.push([x + q[0], y + q[1]]); } }
+        m.with_map(Some(map))
+    }
+    fn count(p: &Picture) -> usize { p.dots().iter().filter(|d| d[1] < 128).count() }
+    #[test]
+    fn only_what_is_seen_is_painted() {
+        let (s, id) = scene(cube(), 600);
+        let skin = Skin::of(&s, id).unwrap();
+        let (c, size) = (front(), (400.0f32, 400.0f32));
+        let seen = Seen::of(&s, &skin, &c, size);
+        let mut k = Stroke::new(red(1000.0), &skin.pictures);
+        k.along(&skin, &seen, &[(200.0, 200.0), (200.0, 200.0)]);
+        let p = k.settle().pop().unwrap().1;
+        // One side of the six, and a little around it.
+        let side = (0.23f32 * 600.0) * (0.4 * 600.0);
+        assert!((count(&p) as f32) > side && (count(&p) as f32) < side * 1.08, "{} {}", count(&p), side);
+        // A round one, where it should be and as large as on the screen.
+        let mut k = Stroke::new(red(20.0), &skin.pictures);
+        k.along(&skin, &seen, &[(200.0, 200.0), (200.0, 200.0)]);
+        let p = k.settle().pop().unwrap().1;
+        let across = 2.0 / c.pixel_size(c.target, 400.0);
+        let want = 3.14159 * (20.0f32 / across).powi(2) * side;
+        assert!((count(&p) as f32 - want).abs() < want * 0.06, "{} {}", count(&p), want);
+        // Beside it, and again in the same place: nothing.
+        k.along(&skin, &seen, &[(5.0, 5.0), (5.0, 9.0)]);
+        k.along(&skin, &seen, &[(200.0, 200.0), (200.0, 200.0)]);
+        assert!(k.settle().is_empty());
+    }
+    #[test]
+    fn it_goes_over_seams_and_only_as_much_as_it_may() {
+        let (s, id) = scene(cube(), 600);
+        let skin = Skin::of(&s, id).unwrap();
+        let mut c = front();
+        c.yaw = -45.0;
+        c.flat = false;
+        let seen = Seen::of(&s, &skin, &c, (400.0, 400.0));
+        let mut k = Stroke::new(Brush { strength: 0.5, ..red(10.0) }, &skin.pictures);
+        for _ in 0..3 { k.along(&skin, &seen, &[(150.0, 200.0), (250.0, 200.0)]); }
+        let p = k.settle().pop().unwrap().1;
+        let on: Vec<usize> = (0..6).filter(|f| { let (x, y) = ((f % 3) * 200, 300 - (f / 3) * 300); (0..300).any(|j| (0..200).any(|i| p.dot(x + i, y + j)[1] < 255)) }).collect();
+        assert!(on.len() == 2 && p.dots().iter().all(|d| d[1] >= 127), "{:?}", on);
+    }
+    #[test]
+    fn faces_are_filled_and_a_flat_line_drawn() {
+        let (s, id) = scene(cube(), 300);
+        let skin = Skin::of(&s, id).unwrap();
+        let mut k = Stroke::new(red(5.0), &skin.pictures);
+        k.fill(&skin, &[true, false, false, false, false, true]);
+        let n = count(&k.settle()[0].1) as f32;
+        let side = (0.23f32 * 300.0) * (0.4 * 300.0);
+        assert!(n > side * 2.0 && n < side * 2.0 * 1.13, "{} {}", n, side);
+        let mut k = Stroke::new(red(5.0), &skin.pictures);
+        k.flat(0, &[(50.0, 50.0), (150.0, 50.0)]);
+        let n = count(&k.settle()[0].1) as f32;
+        assert!((n - 1078.0).abs() < 50.0, "{}", n);
+        let mut k = Stroke::new(red(5.0), &skin.pictures);
+        k.flood();
+        assert!(count(&k.settle()[0].1) == 90000);
+    }
+    #[test]
+    fn softening_an_even_colour_changes_nothing() {
+        let (s, id) = scene(cube(), 256);
+        let skin = Skin::of(&s, id).expect("skin");
+        let mut k = Stroke::on(red(1.0), &skin);
+        k.fill(&skin, &vec![true; skin.faces()]);
+        let p = k.settle().remove(0).1;
+        let skin = Skin { leaves: skin.leaves.clone(), pictures: vec![p.clone()] };
+        let mut k = Stroke::on(Brush { touch: Touch::Soften, ..red(1000.0) }, &skin);
+        k.flat(0, &[(128.0, 128.0)]);
+        for (_, new) in k.settle().iter() { for (i, d) in new.dots().iter().enumerate() { if skin.is_taken(0, place(new, (i % 256) as i32, (i / 256) as i32)) { assert_eq!(*d, [255, 0, 0, 255]); } } }
+    }
+    #[test]
+    fn softening_mixes() {
+        let p = Picture::plain("p", 128, 128, [0, 0, 0, 255]).unwrap();
+        let mut t = p.tiles()[0].to_vec();
+        for (i, d) in t.iter_mut().enumerate() { if i % 64 < 32 { *d = [255, 255, 255, 255]; } }
+        let mut k = Stroke::new(Brush { touch: Touch::Soften, ..red(20.0) }, &[Arc::new(p.painted(vec![(0, Arc::new(t))]))]);
+        k.flat(0, &[(32.0, 32.0), (32.0, 32.0)]);
+        let q = k.settle().pop().unwrap().1;
+        assert!(q.dot(31, 32)[0] < 255 && q.dot(32, 32)[0] > 0 && q.dot(20, 32)[0] == 255 && q.dot(31, 60)[0] == 255);
+    }
+}
