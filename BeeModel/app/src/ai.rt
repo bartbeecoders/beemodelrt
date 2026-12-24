@@ -31,7 +31,7 @@ fn stamp(p: &Path) -> Stamp { std::fs::metadata(p.to_path_buf()).ok().map(|m| (m
 
 /// What an answer waits for.
 enum For { /** The user, about the proposal. */ User, /** A file, and what is done with it. */ File(String, Option<PathBuf>) }
-struct Waits { asked: Asked, since: Instant, what: For }
+struct Waits { asked: Asked, /** By the assistant of this window. */ own: bool, since: Instant, what: For }
 
 pub struct Ai {
     may: usize,
@@ -87,20 +87,20 @@ fn server() -> Server {
                 given: schema(vec![("step", field("string", "What this work is, in a few words, for the user's undo history. The same words as the last time go on with that step, and are undone together with it.")),
                     ("commands", Json::map(vec![("type", Json::text("array")), ("items", Json::map(vec![("type", Json::text("object")), ("properties", Json::map(vec![("do", field("string", "the command")), ("on", names("the objects that it is for"))])), ("required", Json::List(vec![Json::text("do")]))]))]))], &["step", "commands"]) },
             Tool { name: "proposal", title: "Wait for the user's answer", reads: true, about: "Waits until the user accepts or rejects your proposal, at most 40 seconds, and says which. If it is still waiting then, ask the user in words, or wait again.".to_string(), given: schema(Vec::new(), &[]) },
-            Tool { name: "file", title: "Open, save, import or export", reads: false, about: "Works with files, if the user lets you: a permission of its own in the AI menu. \"open\" opens a BeeModel scene (.bee) in place of this one, which has to be saved first. \"new\" starts another. \"save\" writes the scene to its own file; with \"path\" it writes a copy there, or the scene itself if it has no file yet. \"import\" adds the objects of an OBJ or STL file. \"export\" writes a GLB, OBJ or STL file; for 3D printing that is STL with scale 1000. You can't write over a file that you didn't write yourself since AI was turned on.".to_string(),
+            Tool { name: "file", title: "Open, save, import or export", reads: false, about: "Works with files, if the user lets you: a permission of its own in the AI menu. \"open\" opens a BeeModel scene (.bee) in place of this one, which has to be saved first. \"new\" starts another. \"save\" writes the scene to its own file; with \"path\" it writes a copy there, or the scene itself if it has no file yet. \"import\" adds what is in a Blender (.blend), GLB, glTF, OBJ or STL file; in an empty scene its sky and camera too. \"export\" writes a GLB, OBJ or STL file; for 3D printing that is STL with scale 1000. You can't write over a file that you didn't write yourself since AI was turned on.".to_string(),
                 given: schema(vec![("do", one_of("what", DOES)), ("path", field("string", "the whole path, from / or ~/, with the ending that says what it is")), ("of", names("export only these objects or groups")), ("up", one_of("which axis is up in the file: usually Y in OBJ and Z in STL", crate::exchange::UPS)), ("scale", field("number", "for import and export: how many times larger it gets"))], &["do"]) },
             Tool { name: "undo", title: "Undo your own last step", reads: false, about: "Takes back your proposal, if one is waiting. Or else your last step, if the user changed nothing since: everything that you did under its name, in all calls. To mend one thing, change that thing instead.".to_string(), given: schema(Vec::new(), &[]) },
         ],
     }
 }
-pub fn bridge() -> u8 { run_bridge(&server(), FOLDER, "No BeeModel window lets an AI in. Ask the user to open BeeModel and to choose Look or Edit in its AI menu, at the top. Then try again.") }
+pub fn bridge(door: Option<&str>) -> u8 { run_bridge(&server(), FOLDER, door, "No BeeModel window lets an AI in. Ask the user to open BeeModel and to choose Look or Edit in its AI menu, at the top. Then try again.") }
 
 fn point(v: Vec3) -> Json { Json::List(vec![Json::short(v.x), Json::short(v.y), Json::short(v.z)]) }
 fn texts(j: Option<&Json>) -> Vec<String> { match j { Some(Json::Text(t)) => vec![t.clone()], Some(Json::List(l)) => l.iter().filter_map(|n| n.as_text()).map(|n| n.to_string()).collect(), _ => Vec::new() } }
 
 /// What an AI is told of one: in short, or all of it.
 fn told_of(s: &Scene, id: ObjectId, o: &Object, all: bool, f: Option<&Fact>) -> Json {
-    let (low, high) = reach(s, o);
+    let (low, high) = reach(s, id, o);
     let mut m = vec![("name", Json::text(&o.name)), ("low", point(low)), ("high", point(high))];
     if !o.group.is_empty() { m.push(("group", Json::text(&o.group))); }
     if all {
@@ -108,7 +108,14 @@ fn told_of(s: &Scene, id: ObjectId, o: &Object, all: bool, f: Option<&Fact>) -> 
         if o.turn != Vec3::zero() { m.push(("turn", point(o.turn))); }
         m.push(("scale", point(o.scale)));
         m.push(("color", Json::List(o.color.iter().map(|c| Json::short(*c)).collect())));
-        m.push(("faces", Json::Number(s.mesh(o).count() as f64)));
+        if o.metallic != 0.0 { m.push(("metallic", Json::short(o.metallic))); }
+        if o.roughness != 0.5 { m.push(("roughness", Json::short(o.roughness))); }
+        let looks = bee_ops::looks_of(o);
+        if !looks.is_empty() { m.push(("surface", Json::text(&looks))); }
+        if !o.is_mesh() { m.push(("is", Json::text(&bee_ops::seen_as(o)))); }
+        if !o.modifiers.is_empty() { m.push(("modifiers", Json::List(o.modifiers.iter().map(|k| Json::text(&bee_ops::told(s, k))).collect()))); }
+        for w in s.said(id).iter() { if let Some(w) = w { m.push(("modifierFailed", Json::text(w))); break; } }
+        m.push(("faces", Json::Number(s.shown(id).count() as f64)));
         if s.users(o.mesh()) > 1 { m.push(("sharesMeshWith", Json::Number(s.users(o.mesh()) as f64 - 1.0))); }
         if s.is_selected(id) { m.push(("selected", Json::Bool(true))); }
         if s.active() == Some(id) { m.push(("active", Json::Bool(true))); }
@@ -122,6 +129,8 @@ fn told_of(s: &Scene, id: ObjectId, o: &Object, all: bool, f: Option<&Fact>) -> 
         if f.unsure { m.push(("incomplete", Json::text("not all that it touches could be found"))); }
     }
     if !o.visible { m.push(("hidden", Json::Bool(true))); }
+    if o.unseen { m.push(("cameraSees", Json::Bool(false))); }
+    if o.shadowless { m.push(("shadow", Json::Bool(false))); }
     Json::map(m)
 }
 fn told_all(s: &Scene, ids: &[ObjectId], all: bool, with_facts: bool) -> Json {
@@ -139,7 +148,7 @@ fn groups_of(s: &Scene, ids: &[ObjectId]) -> Vec<Json> {
     for i in s.ids().iter() {
         let o = match s.get(*i) { Some(o) => o, None => continue };
         if let Some(b) = all.get_mut(o.group.as_str()) {
-            let (l, h) = reach(s, o);
+            let (l, h) = reach(s, *i, o);
             *b = Some(match b { None => (1, l, h), Some((n, a, c)) => (*n + 1, Vec3::new(a.x.min(l.x), a.y.min(l.y), a.z.min(l.z)), Vec3::new(c.x.max(h.x), c.y.max(h.y), c.z.max(h.z))) });
         }
     }
@@ -189,8 +198,9 @@ fn changes(now: &Scene, then: &Scene, ids: &[ObjectId]) -> Vec<(String, Vec<Obje
         if a.at != b.at { how.push("moves".to_string()); }
         if a.turn != b.turn { how.push("turns".to_string()); }
         if a.scale != b.scale { how.push("resizes".to_string()); }
-        if a.color != b.color { how.push("colours".to_string()); }
+        if !a.looks_as(b) || a.material != b.material { how.push("colours".to_string()); }
         if a.smooth != b.smooth { how.push("shades".to_string()); }
+        if (a.unseen, a.shadowless) != (b.unseen, b.shadowless) { how.push("changes how pictures show".to_string()); }
         if a.mesh() != b.mesh() || now.mesh(a).stamp() != then.mesh(b).stamp() { how.push("gives a shape of its own to".to_string()); }
         if a.name != b.name { how.push(format!("renames to {}:", b.name)); }
         let how = how.join(" and ");
@@ -203,19 +213,26 @@ fn changes(now: &Scene, then: &Scene, ids: &[ObjectId]) -> Vec<(String, Vec<Obje
     out
 }
 
+fn may_not(tool: &str, may: usize, files: bool) -> Option<String> {
+    if may < 2 && ["change", "undo", "file"].contains(&tool) { return Some("The user lets you look, and not change anything. If it is needed, ask the user to choose \"Look and edit\" in the AI menu of BeeModel, or at the top of the Assistant.".to_string()); }
+    if !files && tool == "file" { return Some("The user doesn't let you use files. If it is needed, ask the user to choose \"Files too\" in the AI menu of BeeModel, or \"Edit and files\" at the top of the Assistant.".to_string()); }
+    None
+}
 impl BeeModel {
     /// `files`: also those, if it may edit.
     pub fn let_ai(&mut self, may: &str, files: bool) -> Result<String, String> {
         let may = MAY.iter().position(|m| *m == may).unwrap_or(0);
-        if may == 0 { self.ai.door = None; self.ai.waits.clear(); self.ai.wrote.clear(); self.model.agent_leaves(); } else if self.ai.door.is_none() { self.ai.door = Some(Door::open(FOLDER)?); self.ai.asked = 0; }
-        if may == 1 { self.model.agent_looks(); }
+        if may == 0 { self.ai.door = None; self.ai.waits.retain(|w| w.own); if self.assistant.door.is_none() { self.ai.wrote.clear(); } self.model.as_agent(false); self.model.agent_leaves(); } else if self.ai.door.is_none() { self.ai.door = Some(Door::open(FOLDER)?); self.ai.asked = 0; }
+        if may == 1 { self.model.as_agent(false); self.model.agent_looks(); }
         self.ai.may = may;
         self.ai.files = files && may == 2;
         Ok(match may { 0 => "AI is off", 1 => "An AI may look at the scene, until you turn it off or close the window", _ if self.ai.files => "An AI may change the scene, and open and write files, until you turn it off or close the window", _ => "An AI may look and change the scene, until you turn it off or close the window" }.to_string())
     }
     pub fn ai_menu(&mut self, ui: &mut Ui) {
         if ui.menu(match (self.ai.may, self.ai.files) { (0, _) => "AI", (1, _) => "AI: looks", (_, false) => "AI: edits", _ => "AI: edits, files" }) {
-            ui.group("What may an AI on this computer do here?");
+            self.item(ui, "Assistant", "app.assistant");
+            ui.tip("A panel to talk with Claude in. What it may do here is set in that panel, and not below");
+            ui.group("What may other AI programs on this computer do here?");
             for (i, (label, about)) in [("Nothing", "No program can come in"), ("Look", "It sees the objects, and can take pictures of them"), ("Look and edit", "It can also add things, and turn the view. What it would change or delete that isn't its own you see first, and accept or reject.")].iter().enumerate() {
                 if ui.item_if(label, "", true, self.ai.may == i) { let files = i == 2 && self.ai.files; self.order(ui, &format!("app.ai may={} files={}", MAY[i], files)); }
                 ui.tip(about);
@@ -288,15 +305,23 @@ impl BeeModel {
         // Not for longer than a frame may take, if many ask at once.
         for _ in 0..4 {
             if self.model.transform.is_some() || self.model.tweaks() || ui.holds() || self.files.works() { return next; }
-            let a = match &self.ai.door { Some(d) => match d.next() { Some(a) => a, None => return next }, None => return next };
-            self.ai.asked += 1;
-            let no = self.may_not(&a.tool);
+            // It measures what is shown.
+            if !self.jobs.is_empty() || !self.model.is_worked_out() { return next; }
+            // The assistant of this window, and then programs from outside.
+            let own = match &self.assistant.door { Some(d) => d.next(), None => None };
+            let mine = own.is_some();
+            let (a, may, files) = match own {
+                Some(a) => { if self.assistant.is_stopping() { crate::assistant::no_more(a); continue; } let m = self.assistant.may; (a, m.min(1) + 1, m == 2) }
+                None => match &self.ai.door { Some(d) => match d.next() { Some(a) => { self.ai.asked += 1; (a, self.ai.may, self.ai.files) } None => return next }, None => return next },
+            };
+            self.model.as_agent(mine);
+            let no = may_not(&a.tool, may, files);
             if let Some(no) = no { a.reply(Answer::of(Err(no))); continue; }
             match a.tool.as_str() {
-                "proposal" => if let Some(v) = self.model.verdict() { a.reply(Answer::of(Ok(heard(&v)))); } else if self.model.proposal().is_none() { a.reply(Answer::of(Err("There is no proposal of yours.".to_string()))); } else { self.ai.waits.push(Waits { asked: a, since: Instant::now(), what: For::User }); },
+                "proposal" => if let Some(v) = self.model.verdict() { a.reply(Answer::of(Ok(heard(&v)))); } else if !self.model.has_proposal() { a.reply(Answer::of(Err("There is no proposal of yours.".to_string()))); } else { self.ai.waits.push(Waits { asked: a, own: mine, since: Instant::now(), what: For::User }); },
                 "file" => {
                     let _ = self.files.came();
-                    match self.ai_file(ui, &a.given) { Ok(what) => { self.ai.waits.push(Waits { asked: a, since: Instant::now(), what }); let _ = self.ai_waits(ui); } Err(e) => a.reply(Answer::of(Err(e))) }
+                    match self.ai_file(ui, &a.given) { Ok(what) => { self.ai.waits.push(Waits { asked: a, own: mine, since: Instant::now(), what }); let _ = self.ai_waits(ui); } Err(e) => a.reply(Answer::of(Err(e))) }
                 }
                 _ => { let r = self.answer(ui, &a); a.reply(r); }
             }
@@ -304,20 +329,16 @@ impl BeeModel {
         bee_shell::wake();
         next
     }
-    fn may_not(&self, tool: &str) -> Option<String> {
-        if self.ai.may < 2 && ["change", "undo", "file"].contains(&tool) { return Some("The user lets you look, and not change anything. If it is needed, ask the user to choose \"Look and edit\" in the AI menu of BeeModel.".to_string()); }
-        if !self.ai.files && tool == "file" { return Some("The user doesn't let you use files. If it is needed, ask the user to choose \"Files too\" in the AI menu of BeeModel.".to_string()); }
-        None
-    }
     /// Those whose answer is there now.
     fn ai_waits(&mut self, ui: &mut Ui) -> Option<f32> {
         let mut next: Option<f32> = None;
         for w in std::mem::take(&mut self.ai.waits).into_iter() {
             if w.asked.gone() { continue; }
+            self.model.as_agent(w.own);
             let r = match &w.what {
                 For::User => {
                     let left = WAIT - w.since.elapsed().as_secs_f32();
-                    if self.model.proposal().is_none() { match self.model.verdict() { Some(v) => Some(Ok(heard(&v))), None => Some(Err("There is no proposal of yours any more.".to_string())) } }
+                    if !self.model.has_proposal() { match self.model.verdict() { Some(v) => Some(Ok(heard(&v))), None => Some(Err("There is no proposal of yours any more.".to_string())) } }
                     else if left <= 0.0 { Some(Ok("The user hasn't answered yet. The proposal stays in the window. You can wait again, or ask the user in words and end your turn.".to_string())) }
                     else { next = Some(match next { Some(n) => n.min(left + 0.01), None => left + 0.01 }); None }
                 }
@@ -418,7 +439,7 @@ impl BeeModel {
         let mut m = vec![("objectsInScene", Json::Number(s.ids().len() as f64)), ("found", Json::Number(ids.len() as f64)), ("selectedByUser", Json::Number(s.selected().len() as f64))];
         if since { m.push(("note", Json::text("The user changed the scene since you were here last."))); }
         if ids.len() > skip.saturating_add(these.len()) { m.push(("more", Json::text("Not all of them are here: use skip, find or names."))); }
-        if self.model.proposal().is_some() { m.push(("proposal", Json::text("Your proposal still waits for the user's answer. What is here is the scene without it."))); }
+        if self.model.has_proposal() { m.push(("proposal", Json::text("Your proposal still waits for the user's answer. What is here is the scene without it."))); }
         if !groups.is_empty() { m.push(("groups", Json::List(groups))); }
         m.push(("objects", list));
         if let Some(v) = self.model.verdict() { m.push(("proposal", Json::text(&heard(&v)))); }
@@ -436,7 +457,7 @@ impl BeeModel {
         let d = match self.model.agent(&step, &orders) { Ok(d) => d, Err(e) => {
             // It wouldn't hear this again.
             let e = match &before { Some(v) => format!("{} {}", e, heard(v)), None => e };
-            if self.model.proposal().is_none() { self.model.said = (format!("AI: {}", e), true); } return Err(e); } };
+            if !self.model.has_proposal() { self.model.said = (format!("AI: {}", e), true); } return Err(e); } };
         let s = match self.model.proposal() { Some(p) if d.proposed => &p.scene, _ => self.model.scene() };
         let mut m = Vec::new();
         if d.proposed { m.push(("proposed", Json::text("This would change or delete what isn't yours, so nothing is done yet. The user sees it in the window, and accepts or rejects it. Wait for that with `proposal`, or say what you propose and end your turn. This is what would be:"))); }
@@ -461,7 +482,7 @@ impl BeeModel {
         let wide = given.get("wide").and_then(|v| v.as_number()).unwrap_or(960.0).max(64.0).min(1600.0) as u32 / 4 * 4;
         let high = wide / 4 * 3;
         let names = texts(given.get("of"));
-        let s = match (given.get("proposed"), self.model.proposal()) { (Some(Json::Bool(true)), Some(p)) => &p.scene, (Some(Json::Bool(true)), None) => return Err("there is no proposal of yours".to_string()), _ => self.model.scene() };
+        let s = match (given.get("proposed"), self.model.proposal().filter(|_| self.model.has_proposal())) { (Some(Json::Bool(true)), Some(p)) => &p.scene, (Some(Json::Bool(true)), None) => return Err("there is no proposal of yours".to_string()), _ => self.model.scene() };
         let of = named_all(s, &names)?;
         let mut eye = self.model.eye.clone();
         eye.aspect = 4.0 / 3.0;

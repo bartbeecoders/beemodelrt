@@ -1,0 +1,379 @@
+//! A scene made ready for rays: triangles in trees, one for each mesh and one over all objects, so that copies cost nothing.
+use crate::dice::Dice;
+use crate::lamps::Lit;
+use crate::matter::{bright, Matter, Tables};
+use crate::tree::{cross, Bounds, Later, Tree};
+use bee_scene::{Camera, Mat4, Mesh, ObjectId, Scene, Vec3};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Up to four triangles: a corner and two sides, and which they are.
+#[derive(Clone, Copy)]
+struct Pack { v: [[f32; 4]; 9], id: [u32; 4] }
+struct Body { tree: Tree, packs: Vec<Pack>, /** Of smooth ones: a direction for each point, and the points of each triangle. */ round: Option<(Vec<Vec3>, Vec<[u32; 3]>)>, /** Where the corners of each triangle are in a picture, if the mesh says so. */ map: Option<Vec<[[f32; 2]; 3]>> }
+struct Item { /** A picture on it, what that comes down to, and the object's scale. */ cover: Option<(bee_scene::Cover, [f32; 4], Vec3)>, body: u32, to: Mat4, back: Mat4, matter: u32, /** Which light it is, or `NONE`. */ lamp: u32, /** The rays that it is there for. */ rays: u32 }
+pub const NONE: u32 = u32::MAX;
+/// Of something with more triangles the light is only found by chance.
+const GLOWING: usize = 400_000;
+/// Where the picture is seen from.
+pub struct Lookout { pub eye: Vec3, pub right: Vec3, pub up: Vec3, pub back: Vec3, /** Half the picture, one metre away; or in metres, if it is flat. */ pub half: (f32, f32), pub flat: bool, pub lens: f32, pub focus: f32 }
+
+pub struct Stage {
+    bodies: Vec<Body>,
+    items: Vec<Item>,
+    top: Tree,
+    pub matters: Vec<Matter>,
+    pub tables: Tables,
+    /// Something lets light pass.
+    thin: bool,
+    pub lamps: Vec<Lit>,
+    pub sky: Vec3,
+    /// In place of that: a photograph.
+    pub around: Option<std::sync::Arc<crate::around::Around>>,
+    pub look: Lookout,
+    /// There was no light in the scene, so it got some.
+    pub lit: bool,
+    pub triangles: usize,
+}
+/// A place on a surface.
+pub struct Spot { pub at: Vec3, /** Where the triangle looks, and where it seems to if it is smooth: both to the side of the ray. */ pub flat: Vec3, pub looks: Vec3, /** Where light is asked from: a little off a smooth thing with few faces, whose own edges would throw steps of shadow. */ pub round: Vec3, pub matter: u32, /** By which its colour is multiplied, if a picture is on it; and how much is seen of it. */ pub tint: Option<Vec3>, pub alpha: f32, pub lamp: u32, /** The ray comes from the side where its faces look. */ pub out: bool, pub far: f32, /** What rounding may have moved it by. */ pub slack: f32 }
+/// What each thread needs for itself.
+pub struct Room { top: Later, low: Later }
+impl Room { pub fn new() -> Room { Room { top: Vec::with_capacity(128), low: Vec::with_capacity(128) } } }
+
+/// As light, from how a screen shows it.
+pub fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
+pub fn lights(c: [f32; 3]) -> Vec3 { Vec3::new(light(c[0]), light(c[1]), light(c[2])) }
+fn three(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+fn body(m: &Mesh, smooth: bool, stop: &AtomicBool) -> Body {
+    let p = m.points();
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(m.count() * 2);
+    cut(m, |t| tris.push(t));
+    let boxes: Vec<Bounds> = tris.iter().map(|t| { let mut b = Bounds::none(); for i in t.iter() { b.add(three(p[*i as usize])); } b }).collect();
+    let mut tree = Tree::of(&boxes, 4, stop);
+    let count = tris.len();
+    let mut packs: Vec<Pack> = Vec::with_capacity(count / 3 + 1);
+    let order = std::mem::replace(&mut tree.order, Vec::new());
+    tree.leaves(|first, count| {
+        let mut k = Pack { v: [[0.0; 4]; 9], id: [0; 4] };
+        for i in 0..count as usize {
+            let id = order[first as usize + i];
+            let t = tris[id as usize];
+            let a = p[t[0] as usize];
+            let (e, g) = (p[t[1] as usize].minus(a), p[t[2] as usize].minus(a));
+            for (j, v) in [a.x, a.y, a.z, e.x, e.y, e.z, g.x, g.y, g.z].iter().enumerate() { k.v[j][i] = *v; }
+            k.id[i] = id;
+        }
+        packs.push(k);
+        packs.len() as u32 - 1
+    });
+    let round = if smooth {
+        let mut sum = vec![Vec3::zero(); p.len()];
+        for f in 0..m.count() { let n = m.normal(f); for c in m.face(f).iter() { sum[*c as usize] = sum[*c as usize].plus(n); } }
+        for s in sum.iter_mut() { *s = s.unit(); }
+        Some((sum, tris))
+    } else { None };
+    let map = m.map().map(|u| {
+        let (mut out, mut cut) = (Vec::with_capacity(count), Vec::new());
+        for f in 0..m.count() {
+            let u = &u[m.faces().starts[f] as usize..m.faces().starts[f + 1] as usize];
+            if u.len() == 3 { out.push([u[0], u[1], u[2]]); } else { m.cut(f, &mut cut); for t in cut.iter() { out.push([u[t[0] as usize], u[t[1] as usize], u[t[2] as usize]]); } }
+        }
+        out
+    });
+    Body { tree, packs, round, map }
+}
+
+/// Rays from the camera; those that go on from a surface; and those that look whether light gets there. trace.comp has them too.
+pub const CAMERA: u32 = 1;
+pub const ONWARD: u32 = 2;
+pub const SHADOW: u32 = 4;
+/// What a tracer has to know of a scene, but for the triangles: on the processor they go in trees, and the GPU makes its own.
+pub struct Set { pub items: Vec<Placed>, pub matters: Vec<Matter>, pub lamps: Vec<Lit>, /** No lamp, not even one that is turned down to nothing. */ dark: bool }
+pub struct Placed { pub id: ObjectId, pub smooth: bool, cover: Option<(bee_scene::Cover, [f32; 4])>, size: Vec3, pub to: Mat4, pub back: Mat4, pub matter: u32, pub lamp: u32, pub rays: u32 }
+impl Placed { pub fn cover(&self) -> Option<&(bee_scene::Cover, [f32; 4])> { self.cover.as_ref() } pub fn size(&self) -> Vec3 { self.size } }
+/// Its triangles, by their points.
+fn cut(m: &Mesh, mut each: impl FnMut([u32; 3])) {
+    let mut cut = Vec::new();
+    for f in 0..m.count() { let c = m.face(f); if c.len() == 3 { each([c[0], c[1], c[2]]); } else { m.cut(f, &mut cut); for t in cut.iter() { each([c[t[0] as usize], c[t[1] as usize], c[t[2] as usize]]); } } }
+}
+impl Set {
+    pub fn of(s: &Scene) -> Set {
+        let mut painted: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut out = Set { items: Vec::new(), matters: Vec::new(), lamps: Vec::new(), dark: true };
+        let cutters = s.cutters();
+        for id in s.ids().iter() {
+            let o = match s.get(*id) { Some(o) if o.visible => o, _ => continue };
+            if o.light().is_some() { out.dark = false; if let Some(l) = Lit::of(o, lights(o.color)) { out.lamps.push(l); } continue; }
+            // What others are cut with is only a tool.
+            if s.shown(*id).count() == 0 || cutters.contains(&id.number()) { continue; }
+            // Squashed flat it is still seen: next to nothing is thick enough for a ray.
+            let most = o.scale.x.abs().max(o.scale.y.abs()).max(o.scale.z.abs()).max(1.0e-6);
+            let thick = |s: f32| if s.abs() < most * 1.0e-6 { most * 1.0e-6 } else { s };
+            let size = Vec3::new(thick(o.scale.x), thick(o.scale.y), thick(o.scale.z));
+            let to = Mat4::placed(o.at, o.turn, size);
+            let back = match to.inverse() { Some(b) => b, None => continue };
+            let key: Vec<u32> = o.color.iter().chain([o.metallic, o.roughness].iter()).chain(o.paint.glow.iter()).chain(o.paint.values().iter()).map(|v| v.to_bits()).collect();
+            let matters = &mut out.matters;
+            let matter = *painted.entry(key).or_insert_with(|| {
+                let p = &o.paint;
+                // So that there aren't too many tables.
+                let ior = (p.ior * 100.0).round() / 100.0;
+                // Without a bend it is no more than coloured air.
+                matters.push(Matter { base: lights(o.color), metallic: o.metallic, roughness: o.roughness, ior: ior.max(1.001), glass: p.glass, coat: p.coat, coat_roughness: p.coat_roughness, alpha: p.alpha, glow: lights(p.glow).times(p.strength) });
+                matters.len() as u32 - 1
+            });
+            out.items.push(Placed { id: *id, smooth: o.smooth, cover: o.cover.as_ref().map(|c| { let c = c.on(s.shown(*id)); let k = c.steps(); (c, k) }), size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()), to, back, matter, lamp: NONE, rays: if o.unseen { 0 } else { CAMERA } | ONWARD | if o.shadowless { 0 } else { SHADOW } });
+        }
+        for i in out.items.iter_mut() {
+            let m = &out.matters[i.matter as usize];
+            if bright(m.glow) <= 0.0 { continue; }
+            let mesh = s.shown(i.id);
+            if mesh.points().len() > GLOWING { continue; }
+            let p = mesh.points();
+            let mut tris = Vec::new();
+            cut(mesh, |t| {
+                let a = p[t[0] as usize];
+                let (e, g) = (i.to.direction(p[t[1] as usize].minus(a)), i.to.direction(p[t[2] as usize].minus(a)));
+                if e.cross(g).length() > 0.0 { tris.push([i.to.point(a), e, g]); }
+            });
+            if tris.len() > GLOWING { continue; }
+            let holes = match &i.cover { Some((c, _)) => c.picture.has_holes(), None => false };
+            if let Some(mut l) = Lit::glowing(tris, if holes { m.glow } else { m.glow.times(m.alpha) }) { l.holes = holes; i.lamp = out.lamps.len() as u32; out.lamps.push(l); }
+        }
+        out
+    }
+    /// Without any light the scene gets some: who chose a sky wants that to be the light. `true` if so.
+    pub fn light(&mut self, set: &bee_scene::Setup, back: Vec3, all: &Bounds) -> bool {
+        let usual = bee_scene::Setup::new();
+        let lit = self.dark && self.lamps.is_empty() && set.around.is_none() && set.sky == usual.sky && set.strength == usual.strength;
+        if lit { studio(back, all, &mut self.lamps); }
+        lit
+    }
+    pub fn iors(&self) -> Vec<f32> { let mut iors: Vec<f32> = vec![1.5]; for m in self.matters.iter() { if !iors.contains(&m.ior) { iors.push(m.ior); } } iors }
+    /// Something lets light pass.
+    pub fn thin(&self) -> bool {
+        let mut looked: Vec<u64> = Vec::new();
+        self.matters.iter().any(|m| m.alpha < 1.0) || self.items.iter().any(|i| match &i.cover { Some((c, _)) => { let k = c.picture.key(); !looked.contains(&k) && { looked.push(k); c.picture.has_holes() } } None => false })
+    }
+}
+impl Lookout {
+    /// Through a camera of the scene.
+    pub fn through(o: &bee_scene::Object, aspect: f32) -> Lookout {
+        let (right, up, back) = o.ways();
+        let l = match o.lens() { Some(l) => *l, None => bee_scene::Lens::new() };
+        let h = (l.fov(aspect) * 0.5 * 0.017453292).tan();
+        Lookout { eye: o.at, right, up, back, half: (h * aspect, h), flat: false, lens: if l.stop > 0.0 { l.length * 0.0005 / l.stop } else { 0.0 }, focus: l.focus }
+    }
+    /// As a view does. `all`: around everything that there is.
+    pub fn of(view: &Camera, aspect: f32, all: &Bounds) -> Lookout {
+        let (right, up, back) = view.axes();
+        let h = (view.fov * 0.5 * 0.017453292).tan() * if view.flat { view.distance } else { 1.0 };
+        Lookout { eye: if view.flat {
+            // Just before all that there is: from farther off, single precision would be too coarse for something small.
+            let far = (0..8).map(|k| corner(all, k).minus(view.target).dot(back)).fold(0.0f32, |a, b| if b.is_finite() { a.max(b) } else { a });
+            view.target.plus(back.times(far * 1.001 + view.distance * 0.01))
+        } else { view.eye() }, right, up, back, half: (h * aspect, h), flat: view.flat, lens: 0.0, focus: view.distance }
+    }
+}
+pub fn corner(b: &Bounds, k: usize) -> Vec3 { Vec3::new(if k & 1 == 0 { b.low[0] } else { b.high[0] }, if k & 2 == 0 { b.low[1] } else { b.high[1] }, if k & 4 == 0 { b.low[2] } else { b.high[2] }) }
+
+impl Stage {
+    /// `view`: how to look if there is no camera, and how wide the picture is for a height of 1. All that modifiers do has
+    /// to be done.
+    pub fn of(s: &Scene, view: &Camera, aspect: f32, stop: &AtomicBool) -> Option<Stage> {
+        let mut set = Set::of(s);
+        // Those that share a mesh share all of this too.
+        let mut which: HashMap<(u64, bool), u32> = HashMap::new();
+        let mut need: Vec<(ObjectId, bool)> = Vec::new();
+        let items: Vec<Item> = set.items.iter().map(|i| {
+            let next = need.len() as u32;
+            let b = *which.entry((s.shown(i.id).stamp(), i.smooth)).or_insert_with(|| { need.push((i.id, i.smooth)); next });
+            Item { cover: i.cover.as_ref().map(|c| (c.0.clone(), c.1, i.size)), body: b, to: i.to, back: i.back, matter: i.matter, lamp: i.lamp, rays: i.rays }
+        }).collect();
+        // The largest is worked at by many threads itself; the others several at a time.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let made: std::sync::Mutex<Vec<(usize, Body)>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|t| { for _ in 0..need.len().min(8) { t.spawn(|| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= need.len() || stop.load(Ordering::Relaxed) { break; }
+            let b = body(s.shown(need[i].0), need[i].1, stop);
+            if let Ok(mut m) = made.lock() { m.push((i, b)); }
+        }); } });
+        let mut made = match made.into_inner() { Ok(m) => m, Err(_) => Vec::new() };
+        made.sort_by_key(|b| b.0);
+        let bodies: Vec<Body> = made.into_iter().map(|b| b.1).collect();
+        if stop.load(Ordering::SeqCst) { return None; }
+        let mut triangles = 0;
+        let boxes: Vec<Bounds> = items.iter().map(|i| {
+            let mut b = Bounds::none();
+            if let Some(d) = bodies.get(i.body as usize) { triangles += d.packs.len() * 4; for k in 0..8 { b.add(three(i.to.point(corner(&d.tree.all, k)))); } }
+            b
+        }).collect();
+        let top = Tree::of(&boxes, 1, stop);
+        let setup = s.setup();
+        let look = match s.camera().and_then(|c| s.get(c)) { Some(o) if o.lens().is_some() => Lookout::through(o, aspect), _ => Lookout::of(view, aspect, &top.all) };
+        let around = setup.around.as_ref().map(|p| std::sync::Arc::new(crate::around::Around::of(p.clone(), setup.turn, setup.strength)));
+        let lit = set.light(setup, look.back, &top.all);
+        if let Some(a) = &around { if a.mean > 0.0 { set.lamps.push(Lit::all_around(a.clone())); } }
+        if stop.load(Ordering::SeqCst) { return None; }
+        let (tables, thin) = (Tables::new(&set.iors()), set.thin());
+        Some(Stage { bodies, items, top, tables, thin, matters: set.matters, lamps: set.lamps, sky: lights(setup.sky).times(setup.strength), around, look, lit, triangles })
+    }
+
+    /// The nearest surface before `far`.
+    pub fn meet(&self, from: Vec3, dir: Vec3, far: f32, rays: u32, room: &mut Room) -> Option<Spot> {
+        let mut best = (far, u32::MAX, 0u32, 0.0f32, 0.0f32);
+        let low = &mut room.low;
+        cross(&self.top.nodes, three(from), three(dir), far, &mut room.top, |first, _, _| {
+            let which = self.top.order[first as usize];
+            let item = &self.items[which as usize];
+            if item.rays & rays == 0 { return best.0; }
+            let b = &self.bodies[item.body as usize];
+            let (p, d) = (item.back.point(from), item.back.direction(dir));
+            cross(&b.tree.nodes, three(p), three(d), best.0, low, |pack, _, far| {
+                let (t, i, u, v) = b.packs[pack as usize].hit(p, d, far);
+                if t < far { best = (t, which, pack * 4 + i, u, v); }
+                best.0
+            });
+            best.0
+        });
+        if best.1 == u32::MAX { return None; }
+        let (item, k) = (&self.items[best.1 as usize], best.2 as usize);
+        let body = &self.bodies[item.body as usize];
+        let (pack, i) = (&body.packs[k / 4], k % 4);
+        let get = |j: usize| Vec3::new(pack.v[j][i], pack.v[j + 1][i], pack.v[j + 2][i]);
+        let (a, e, g) = (get(0), get(3), get(6));
+        let local = a.plus(e.times(best.3)).plus(g.times(best.4));
+        let at = item.to.point(local);
+        // Directions across a surface go with it by the way back, turned round.
+        let m = &item.back.m;
+        let turn = |n: Vec3| Vec3::new(m[0] * n.x + m[1] * n.y + m[2] * n.z, m[4] * n.x + m[5] * n.y + m[6] * n.z, m[8] * n.x + m[9] * n.y + m[10] * n.z).unit();
+        let mut flat = turn(e.cross(g));
+        let mut looks = match &body.round { Some((n, t)) => { let t = t[pack.id[i] as usize]; let l = turn(n[t[0] as usize].times(1.0 - best.3 - best.4).plus(n[t[1] as usize].times(best.3)).plus(n[t[2] as usize].times(best.4))); if l.dot(flat) < 0.0 { flat = flat.times(-1.0); } l } None => flat };
+        let mut out = true;
+        let mut off = Vec3::zero();
+        if let Some((n, t)) = &body.round {
+            // As high as the round surface would be here, by the tangent planes at its corners (Hanika).
+            let t = t[pack.id[i] as usize];
+            for (p, n, w) in [(a, n[t[0] as usize], 1.0 - best.3 - best.4), (a.plus(e), n[t[1] as usize], best.3), (a.plus(g), n[t[2] as usize], best.4)].iter() {
+                let d = local.minus(*p).dot(*n);
+                if d < 0.0 { off = off.minus(n.times(d * w)); }
+            }
+            off = item.to.direction(off);
+        }
+        if flat.dot(dir) > 0.0 { off = Vec3::zero(); out = false; flat = flat.times(-1.0); looks = looks.times(-1.0); }
+        // Seen from behind it isn't, even if it seems so at the rim of something smooth.
+        let c = -looks.dot(dir);
+        if c < 0.01 { looks = looks.plus(dir.times(c - 0.01)).unit(); if looks.dot(flat) <= 0.0 { looks = flat; } }
+        let most = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+        // What a step in the object's space is here, for one that is far from its own middle.
+        let big = most(Vec3::new(item.to.m[0], item.to.m[1], item.to.m[2])).max(most(Vec3::new(item.to.m[4], item.to.m[5], item.to.m[6]))).max(most(Vec3::new(item.to.m[8], item.to.m[9], item.to.m[10])));
+        let mut alpha = self.matters[item.matter as usize].alpha;
+        let tint = match &item.cover { Some((c, k, s)) => {
+            let n = e.cross(g);
+            let (u, v) = match &body.map {
+                Some(m) if c.wrap == bee_scene::Wrap::Map => { let [a, b, d] = m[pack.id[i] as usize]; let w = 1.0 - best.3 - best.4; (a[0] * w + b[0] * best.3 + d[0] * best.4, a[1] * w + b[1] * best.3 + d[1] * best.4) }
+                _ => c.place(Vec3::new(local.x * s.x, local.y * s.y, local.z * s.z), Vec3::new(n.x / s.x, n.y / s.y, n.z / s.z), k),
+            };
+            let ([r, g, b], a) = c.picture.between(u, v);
+            alpha *= a;
+            Some(Vec3::new(r.min(1.0), g.min(1.0), b.min(1.0)))
+        } None => None };
+        Some(Spot { tint, alpha, at, flat, looks, round: at.plus(off), matter: item.matter, lamp: item.lamp, out, far: best.0, slack: (most(at) + (most(a) + most(e) + most(g)) * big) * 1.0e-6 + 1.0e-9 })
+    }
+    /// The same, past what lets the ray pass this time. How far it is counts from where the ray began.
+    pub fn look(&self, from: Vec3, dir: Vec3, rays: u32, dice: &mut Dice, room: &mut Room) -> Option<Spot> {
+        let (mut at, mut gone) = (from, 0.0f32);
+        for _ in 0..64 {
+            let mut s = self.meet(at, dir, f32::INFINITY, rays, room)?;
+            let a = s.alpha;
+            if a >= 1.0 || dice.one() < a { s.far += gone; return Some(s); }
+            let next = s.at.minus(s.flat.times(s.slack * 4.0));
+            gone += next.minus(at).length();
+            at = next;
+        }
+        None
+    }
+    /// How much light comes through from there.
+    pub fn passes(&self, from: Vec3, dir: Vec3, far: f32, room: &mut Room) -> f32 {
+        if !self.thin { return if self.blocked(from, dir, far, room) { 0.0 } else { 1.0 }; }
+        let (mut at, mut left, mut k) = (from, far, 1.0f32);
+        for _ in 0..64 {
+            let s = match self.meet(at, dir, left, SHADOW, room) { Some(s) => s, None => return k };
+            k *= 1.0 - s.alpha;
+            if k <= 0.0 { return 0.0; }
+            let next = s.at.minus(s.flat.times(s.slack * 4.0));
+            left -= next.minus(at).length();
+            at = next;
+        }
+        0.0
+    }
+    /// Something is in the way.
+    fn blocked(&self, from: Vec3, dir: Vec3, far: f32, room: &mut Room) -> bool {
+        let mut found = false;
+        let low = &mut room.low;
+        cross(&self.top.nodes, three(from), three(dir), far, &mut room.top, |first, _, far| {
+            let item = &self.items[self.top.order[first as usize] as usize];
+            if item.rays & SHADOW == 0 { return far; }
+            let b = &self.bodies[item.body as usize];
+            let (p, d) = (item.back.point(from), item.back.direction(dir));
+            cross(&b.tree.nodes, three(p), three(d), far, low, |pack, _, far| if b.packs[pack as usize].hit(p, d, far).0 < far { found = true; -1.0 } else { far });
+            if found { -1.0 } else { far }
+        });
+        found
+    }
+}
+type Four = [f32; 4];
+#[inline]
+fn less4(a: &Four, b: &Four) -> Four { [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]] }
+#[inline]
+fn by4(a: &Four, b: &Four) -> Four { [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]] }
+#[inline]
+fn over4(a: &Four) -> Four { [1.0 / a[0], 1.0 / a[1], 1.0 / a[2], 1.0 / a[3]] }
+#[inline]
+fn dot4(a: &Four, b: &Four, c: &Four, d: &Four, e: &Four, f: &Four) -> Four { [a[0] * b[0] + c[0] * d[0] + e[0] * f[0], a[1] * b[1] + c[1] * d[1] + e[1] * f[1], a[2] * b[2] + c[2] * d[2] + e[2] * f[2], a[3] * b[3] + c[3] * d[3] + e[3] * f[3]] }
+impl Pack {
+    /// The nearest of them before `far`: how far, which, and where on it (Möller and Trumbore).
+    #[inline]
+    fn hit(&self, o: Vec3, d: Vec3, far: f32) -> (f32, u32, f32, f32) {
+        let v = &self.v;
+        let (dx, dy, dz) = ([d.x; 4], [d.y; 4], [d.z; 4]);
+        let px = less4(&by4(&dy, &v[8]), &by4(&dz, &v[7]));
+        let py = less4(&by4(&dz, &v[6]), &by4(&dx, &v[8]));
+        let pz = less4(&by4(&dx, &v[7]), &by4(&dy, &v[6]));
+        let k = over4(&dot4(&v[3], &px, &v[4], &py, &v[5], &pz));
+        let (sx, sy, sz) = (less4(&[o.x; 4], &v[0]), less4(&[o.y; 4], &v[1]), less4(&[o.z; 4], &v[2]));
+        let us = by4(&dot4(&sx, &px, &sy, &py, &sz, &pz), &k);
+        let qx = less4(&by4(&sy, &v[5]), &by4(&sz, &v[4]));
+        let qy = less4(&by4(&sz, &v[3]), &by4(&sx, &v[5]));
+        let qz = less4(&by4(&sx, &v[4]), &by4(&sy, &v[3]));
+        let vs = by4(&dot4(&dx, &qx, &dy, &qy, &dz, &qz), &k);
+        let ts = by4(&dot4(&v[6], &qx, &v[7], &qy, &v[8], &qz), &k);
+        let mut best = (far, 0, 0.0, 0.0);
+        // An empty place gives no number, and that is never more than anything.
+        for i in 0..4 { if us[i] >= -1.0e-6 && vs[i] >= -1.0e-6 && us[i] + vs[i] <= 1.000001 && ts[i] > 0.0 && ts[i] < best.0 { best = (ts[i], i as u32, us[i], vs[i]); } }
+        best
+    }
+}
+/// Three soft lights around what is seen, as in a photographer's studio.
+fn studio(back: Vec3, all: &Bounds, out: &mut Vec<Lit>) {
+    if !(all.low[0] <= all.high[0]) { return; }
+    let (a, b) = (Vec3::new(all.low[0], all.low[1], all.low[2]), Vec3::new(all.high[0], all.high[1], all.high[2]));
+    let (middle, r) = (a.plus(b).times(0.5), (b.minus(a).length() * 0.5).max(1.0e-3));
+    let to = Vec3::new(back.x, back.y, 0.0);
+    let to = if to.length() > 0.1 { to.unit() } else { Vec3::new(0.0, -1.0, 0.0) };
+    let side = Vec3::new(-to.y, to.x, 0.0);
+    for (x, y, z, wide, power) in [(-0.9f32, 0.9f32, 1.2f32, 1.2f32, 190.0f32), (1.3, 0.5, 0.5, 1.6, 60.0), (0.3, -1.3, 1.1, 1.0, 110.0)].iter() {
+        let way = side.times(*x).plus(to.times(*y)).plus(Vec3::new(0.0, 0.0, *z)).unit();
+        let at = middle.plus(way.times(r * 3.0));
+        let mut o = bee_scene::Object::new("", bee_scene::MeshId::none());
+        let mut l = bee_scene::Light::new(bee_scene::Lamp::Area);
+        l.size = wide * r; l.height = wide * r; l.power = power * r * r;
+        o.what = bee_scene::What::Light(l);
+        o.at = at;
+        o.turn = bee_scene::facing(way);
+        if let Some(l) = Lit::of(&o, Vec3::new(1.0, 1.0, 1.0)) { out.push(l); }
+    }
+}

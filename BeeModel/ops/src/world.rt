@@ -1,0 +1,388 @@
+//! What a Blender or glTF file holds, as things in the document.
+use crate::exchange::shown;
+use crate::model::Model;
+use bee_exchange::miss as lose;
+use bee_exchange::{By, Kind, Lie, Shape, Thing, World};
+use bee_scene::{Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A whole scene that comes in: with its pictures read.
+pub struct Guest { pub world: World, pub pictures: Vec<Option<Arc<Picture>>> }
+/// As lines to read, each with the first things that it is about.
+pub fn told(l: &bee_exchange::Losses) -> Vec<String> {
+    l.list.iter().map(|o| if o.names.is_empty() { o.what.to_string() } else { let more = o.count.saturating_sub(o.names.len()); format!("{}: {}{}", o.what, o.names.join(", "), if more > 0 { format!(" and {} more", more) } else { String::new() }) }).collect()
+}
+
+impl Guest {
+    pub fn new<F: Fn(&str) -> Option<Vec<u8>>>(mut world: World, beside: F) -> Guest {
+        let mut used: Vec<bool> = vec![false; world.photos.len()];
+        for s in world.stuffs.iter() { if let Some(p) = s.picture { if let Some(u) = used.get_mut(p) { *u = true; } } }
+        if let Some(p) = world.around { if let Some(u) = used.get_mut(p) { *u = true; } }
+        let mut pictures = Vec::new();
+        let photos = std::mem::take(&mut world.photos);
+        for (p, u) in photos.into_iter().zip(used.iter()) {
+            if !*u { pictures.push(None); continue; }
+            world.lost.now = p.name.clone();
+            let file = match p.data { Some(d) => Some(d), None => beside(&p.path) };
+            pictures.push(match file { None => { lose(&mut world.lost, "pictures that aren't beside it, or are larger than 600 MB"); None } Some(f) => match crate::read_picture(&p.name, f) { Ok(p) => Some(p), Err(_) => { lose(&mut world.lost, "pictures of a kind that can't be read"); None } } });
+        }
+        world.lost.now = String::new();
+        // What nodes do to the colours of a picture gives another picture; so does it if where it is clear doesn't count.
+        let mut jobs: Vec<(usize, Option<bee_exchange::Tone>, (bool, bool), String)> = Vec::new();
+        let base = pictures.len();
+        for s in world.stuffs.iter_mut() {
+            let (p, t) = match (s.picture, s.tone.take()) { (Some(p), t) => (p, t), _ => continue };
+            let solid = match pictures.get(p) { Some(Some(o)) => if o.light { if t.is_some() { world.lost.now = s.name.clone(); lose(&mut world.lost, "some of what nodes do to pictures"); } continue; } else { (s.solid && o.has_holes(), s.dims && o.has_holes()) }, _ => continue };
+            if t.is_none() && !solid.0 { continue; }
+            let i = match jobs.iter().position(|j| j.0 == p && j.1 == t && j.2 == solid) { Some(i) => i, None => { jobs.push((p, t, solid, s.name.clone())); jobs.len() - 1 } };
+            s.picture = Some(base + i);
+        }
+        // Many large ones would take all memory: then they are made smaller.
+        let much = |side: u32| jobs.iter().map(|j| match &pictures[j.0] { Some(p) => { let k = small(p, side); (p.w / k) as u64 * (p.h / k) as u64 } None => 0 }).sum::<u64>();
+        let mut side = 8192;
+        while side > 256 && much(side) > ROOM_FOR { side /= 2; }
+        for j in jobs.iter() { if let Some(p) = &pictures[j.0] { if small(p, side) > 1 { world.lost.now = j.3.clone(); lose(&mut world.lost, "the full size of pictures that nodes change (they would take too much memory)"); } } }
+        world.lost.now = String::new();
+        let made: Vec<std::sync::Mutex<Option<Arc<Picture>>>> = jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = match std::thread::available_parallelism() { Ok(n) => n.get().min(8), Err(_) => 4 };
+        std::thread::scope(|s| { for _ in 0..threads.min(jobs.len()) { s.spawn(|| loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= jobs.len() { break; }
+            let (p, t, solid, name) = &jobs[i];
+            let new = match &pictures[*p] { Some(p) => through(p, t.as_ref(), *solid, small(p, side), name), None => None };
+            if let Ok(mut m) = made[i].lock() { *m = new; }
+        }); } });
+        for (m, j) in made.into_iter().zip(jobs.iter()) { let new = match m.into_inner() { Ok(n) => n, Err(_) => None }; let old = pictures[j.0].clone(); pictures.push(if new.is_some() { new } else { old }); }
+        Guest { world, pictures }
+    }
+}
+
+/// So many pixels may all pictures have that nodes change: some 1 GB with their files.
+const ROOM_FOR: u64 = 160_000_000;
+/// How many of its pixels become one, along each side, so that it isn't longer than `side`.
+fn small(p: &Picture, side: u32) -> u32 { let mut k = 1; while p.w.max(p.h) / k > side { k *= 2; } k }
+/// Between two colours, as light mixes.
+fn fade(a: u8, b: u8, k: u8) -> u8 { let f = |v: u8| bee_exchange::unbent(v as f32 / 255.0); let (a, b) = (f(a), f(b)); (bee_exchange::bent(a + (b - a) * k as f32 / 255.0) * 255.0 + 0.5) as u8 }
+/// A picture with each of its colours made another; `solid`: and nothing of it clear.
+fn through(p: &Picture, t: Option<&bee_exchange::Tone>, (solid, dims): (bool, bool), k: u32, name: &str) -> Option<Arc<Picture>> {
+    let (w, h) = ((p.w / k).max(1), (p.h / k).max(1));
+    let holes = !solid && p.has_holes();
+    let mut out: Vec<[u8; 4]> = Vec::with_capacity(w as usize * h as usize);
+    let of = |c: [u8; 3]| match t { Some(t) => t.of(c), None => c };
+    let (mut last, mut is) = ([0u8; 3], of([0; 3]));
+    for y in 0..h { for x in 0..w {
+        let d = if k == 1 { p.dots[y as usize * p.w as usize + x as usize] } else {
+            let mut sum = [0u32; 4];
+            for j in 0..k { for i in 0..k { let d = p.dots[(y * k + j).min(p.h - 1) as usize * p.w as usize + (x * k + i).min(p.w - 1) as usize]; for n in 0..4 { sum[n] += d[n] as u32; } } }
+            [(sum[0] / (k * k)) as u8, (sum[1] / (k * k)) as u8, (sum[2] / (k * k)) as u8, (sum[3] / (k * k)) as u8]
+        };
+        let mut c = [d[0], d[1], d[2]];
+        if dims && d[3] < 255 { for v in c.iter_mut() { *v = fade(0, *v, d[3]); } }
+        if c != last { last = c; is = of(c); }
+        let mut is = is;
+        if let (Some(u), true) = (t.and_then(|t| t.clear.as_ref()), d[3] < 255) { let u = u.of(c); for (v, u) in is.iter_mut().zip(u.iter()) { *v = fade(*u, *v, d[3]); } }
+        out.push([is[0], is[1], is[2], if holes { d[3] } else { 255 }]);
+    } }
+    let file = if holes { bee_wire::png_clear(w, h, &out)? } else { let rgb: Vec<u8> = out.iter().flat_map(|c| [c[0], c[1], c[2]]).collect(); bee_wire::png(w, h, &rgb)? };
+    let short = p.name.rsplit_once('.').map(|n| n.0).unwrap_or(&p.name);
+    crate::read_picture(&format!("{} {}.png", short, name), file).ok()
+}
+type V3 = [f64; 3];
+fn dot(a: V3, b: V3) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn less(a: V3, b: V3, k: f64) -> V3 { [a[0] - b[0] * k, a[1] - b[1] * k, a[2] - b[2] * k] }
+fn one_long(a: V3) -> Option<V3> { let l = dot(a, a).sqrt(); if l > 1.0e-9 { Some([a[0] / l, a[1] / l, a[2] / l]) } else { None } }
+fn turn_of(x: V3, y: V3, z: V3) -> Vec3 {
+    let f = |v: V3| [v[0] as f32, v[1] as f32, v[2] as f32];
+    let (x, y, z) = (f(x), f(y), f(z));
+    Mat4 { m: [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, 0.0, 0.0, 0.0, 1.0] }.euler(Vec3::zero())
+}
+/// Something across `a`.
+fn across(a: V3) -> V3 { one_long(cross(a, if a[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })).unwrap_or([0.0, 1.0, 0.0]) }
+/// The turn of what looks along its own -Z, whatever was done to its other axes.
+fn looks(m: &[f64; 16]) -> Vec3 {
+    let z = one_long([m[8], m[9], m[10]]).or(one_long(cross([m[0], m[1], m[2]], [m[4], m[5], m[6]]))).unwrap_or([0.0, 0.0, 1.0]);
+    let up = [m[4], m[5], m[6]];
+    let y = one_long(less(up, z, dot(up, z))).unwrap_or(across(z));
+    turn_of(cross(y, z), y, z)
+}
+/// Its place, turn and scale; and what is to be done to the points themselves before that, for one that is skewed or flat.
+fn parts(m: &[f64; 16], scale: f64) -> (Vec3, Vec3, Vec3, Option<[f64; 16]>) {
+    let col = |i: usize| [m[i] * scale, m[i + 1] * scale, m[i + 2] * scale];
+    let (a, b, c) = (col(0), col(4), col(8));
+    let at = Vec3::new((m[12] * scale) as f32, (m[13] * scale) as f32, (m[14] * scale) as f32);
+    let len = |v: V3| dot(v, v).sqrt();
+    let (la, lb, lc) = (len(a), len(b), len(c));
+    if la > 1.0e-9 && lb > 1.0e-9 && lc > 1.0e-9 && dot(a, b).abs() <= 1.0e-4 * la * lb && dot(b, c).abs() <= 1.0e-4 * lb * lc && dot(a, c).abs() <= 1.0e-4 * la * lc {
+        // A mirrored one is so along X.
+        let sign = if dot(cross(a, b), c) < 0.0 { -1.0 } else { 1.0 };
+        let r = |v: V3, l: f64| [v[0] / l, v[1] / l, v[2] / l];
+        return (at, turn_of(r(a, la * sign), r(b, lb), r(c, lc)), Vec3::new((la * sign) as f32, lb as f32, lc as f32), None);
+    }
+    // Its own X stays that, Y is as near to its own as it can be, and what is left is a slant: modifiers go along those.
+    let x = one_long(a).unwrap_or_else(|| one_long(cross(b, c)).unwrap_or([1.0, 0.0, 0.0]));
+    let y = one_long(less(b, x, dot(b, x))).unwrap_or_else(|| one_long(cross(c, x)).unwrap_or(across(x)));
+    let z = cross(x, y);
+    let sign = if dot(z, c) < 0.0 { -1.0 } else { 1.0 };
+    let (x, z) = ([x[0] * sign, x[1] * sign, x[2] * sign], [z[0] * sign, z[1] * sign, z[2] * sign]);
+    let full = |v: f64| if v.abs() > 1.0e-6 { v } else { 1.0 };
+    let (sx, sy, sz) = (full(dot(x, a)), full(dot(y, b)), full(dot(z, c)));
+    let k = [dot(x, a) / sx, 0.0, 0.0, 0.0, dot(x, b) / sx, dot(y, b) / sy, 0.0, 0.0, dot(x, c) / sx, dot(y, c) / sy, dot(z, c) / sz, 0.0, 0.0, 0.0, 0.0, 1.0];
+    (at, turn_of(x, y, z), Vec3::new(sx as f32, sy as f32, sz as f32), Some(k))
+}
+/// Where each corner is in the picture, or nothing if it has no map to go by.
+fn laid(s: &Shape, lie: &Lie) -> Vec<[f32; 2]> {
+    if *lie == Lie::plain() { return s.uv.clone(); }
+    let map = match s.others.iter().find(|o| o.0 == lie.named && o.1.len() == s.corners.len()) { Some(o) if !lie.named.is_empty() => &o.1, _ => &s.uv };
+    if lie.from == By::Map && map.is_empty() { return Vec::new(); }
+    let first = s.points.first().copied().unwrap_or([0.0; 3]);
+    let (mut low, mut high) = (first, first);
+    for p in s.points.iter() { for i in 0..3 { low[i] = low[i].min(p[i]); high[i] = high[i].max(p[i]); } }
+    let mut out = Vec::with_capacity(s.corners.len());
+    for w in s.starts.windows(2) {
+        let face = w[0] as usize..w[1] as usize;
+        let mut side = [0.0f32; 3];
+        if lie.boxed { let mut a = s.points[s.corners[face.end - 1] as usize]; for c in s.corners[face.clone()].iter() { let b = s.points[*c as usize]; side = [side[0] + (a[1] - b[1]) * (a[2] + b[2]), side[1] + (a[2] - b[2]) * (a[0] + b[0]), side[2] + (a[0] - b[0]) * (a[1] + b[1])]; a = b; } }
+        for c in face {
+            let p = s.points[s.corners[c] as usize];
+            let q = match lie.from { By::Map => [map[c][0], map[c][1], 0.0], By::Space => p, By::Whole => { let k = |i: usize| if high[i] > low[i] { (p[i] - low[i]) / (high[i] - low[i]) } else { 0.5 }; [k(0), k(1), k(2)] } };
+            out.push(lie.place(q, side));
+        }
+    }
+    out
+}
+/// `slots`: only the faces of those. `by`: what is done to its points.
+fn mesh(s: &Shape, slots: Option<&[u16]>, by: Option<&[f64; 16]>, lie: &Lie) -> Option<Mesh> {
+    let mut points: Vec<Vec3> = s.points.iter().map(|p| match by {
+        None => Vec3::new(p[0], p[1], p[2]),
+        Some(m) => { let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64); Vec3::new((m[0] * x + m[4] * y + m[8] * z) as f32, (m[1] * x + m[5] * y + m[9] * z) as f32, (m[2] * x + m[6] * y + m[10] * z) as f32) }
+    }).collect();
+    if points.iter().any(|v| !(v.x.abs() <= LIMIT && v.y.abs() <= LIMIT && v.z.abs() <= LIMIT)) { return None; }
+    let (mut starts, mut corners) = (s.starts.clone(), s.corners.clone());
+    let all = laid(s, lie);
+    let mut map = all.clone();
+    if let Some(slots) = slots {
+        map.clear();
+        starts = vec![0];
+        corners = Vec::new();
+        for (f, w) in s.starts.windows(2).enumerate() { if slots.contains(&s.slots[f]) { corners.extend_from_slice(&s.corners[w[0] as usize..w[1] as usize]); if !all.is_empty() { map.extend_from_slice(&all[w[0] as usize..w[1] as usize]); } starts.push(corners.len() as u32); } }
+        let mut new = vec![u32::MAX; points.len()];
+        let mut kept = Vec::new();
+        for c in corners.iter_mut() { let i = *c as usize; if new[i] == u32::MAX { new[i] = kept.len() as u32; kept.push(points[i]); } *c = new[i]; }
+        points = kept;
+    }
+    Mesh::from_parts(points, starts, corners).map(|m| if map.is_empty() { m } else { m.with_map(Some(map)) })
+}
+fn size_of(s: &Shape) -> Vec3 {
+    let first = match s.points.first() { Some(p) => *p, None => return Vec3::zero() };
+    let (mut low, mut high) = (first, first);
+    for p in s.points.iter() { for i in 0..3 { low[i] = low[i].min(p[i]); high[i] = high[i].max(p[i]); } }
+    Vec3::new(high[0] - low[0], high[1] - low[1], high[2] - low[2])
+}
+/// How wide a picture is on it, going by the size of its map: for one that doesn't go by that.
+fn wide(s: &Shape, t: &Thing) -> f32 {
+    if s.uv.is_empty() { return 1.0; }
+    let (mut there, mut here) = (0.0f64, 0.0f64);
+    let m = &t.matrix;
+    let at = |c: usize| { let p = s.points[s.corners[c] as usize]; let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64); [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z] };
+    for w in s.starts.windows(2) {
+        for c in w[0] as usize + 1..w[1] as usize - 1 {
+            let (a, b, d) = (at(w[0] as usize), at(c), at(c + 1));
+            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [d[0] - a[0], d[1] - a[1], d[2] - a[2]]);
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            here += (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let (a, b, d) = (s.uv[w[0] as usize], s.uv[c], s.uv[c + 1]);
+            there += ((b[0] - a[0]) as f64 * (d[1] - a[1]) as f64 - (b[1] - a[1]) as f64 * (d[0] - a[0]) as f64).abs();
+        }
+    }
+    let k = (here / there.max(1.0e-12)).sqrt() as f32;
+    if k >= 1.0e-3 && k <= 1.0e5 { k } else { 1.0 }
+}
+
+impl Model {
+    /// Adds all of it, selected, as one step to undo. `split`: an object of several materials becomes several objects.
+    pub fn welcome(&mut self, g: Guest, scale: f32, split: bool, what: &str) -> Result<(String, Vec<String>), String> {
+        let Guest { world, pictures } = g;
+        let pictures: Vec<Option<Arc<Picture>>> = pictures.into_iter().map(|p| p.map(|p| self.known(p))).collect();
+        let mut lost = world.lost.clone();
+        // The scene that BeeModel starts with makes room, if nothing was done with it.
+        let start = self.history().is_fresh() && self.scene().ids().len() == 1 && self.starts == self.opened();
+        let says = self.edit(&format!("Import {}", what), |d, _| {
+            // In an empty scene its light, camera and picture size count too.
+            if start { let all = d.scene.ids().to_vec(); d.scene.remove(&all); }
+            let first = d.scene.ids().is_empty();
+            lost.now = String::new();
+            let mut names = Names::of(&d.scene);
+            let mut materials = Names::of(&Scene::new());
+            for m in d.scene.materials().iter() { materials.hold(m); }
+            // A plain object that looks as each material.
+            let nothing = MeshId::none();
+            let stuffs: Vec<Object> = world.stuffs.iter().map(|s| {
+                let mut o = Object::new("", nothing);
+                let c = |v: f32, l: f32, h: f32| if v >= l { v.min(h) } else { l };
+                o.color = [shown(c(s.color[0], 0.0, 1.0)), shown(c(s.color[1], 0.0, 1.0)), shown(c(s.color[2], 0.0, 1.0))];
+                o.metallic = c(s.metallic, 0.0, 1.0);
+                o.roughness = c(s.roughness, 0.0, 1.0);
+                // Colours that glow may be brighter than white.
+                let k = s.glow[0].max(s.glow[1]).max(s.glow[2]);
+                let (glow, strength) = if k > 0.0 && s.strength > 0.0 { let k2 = if k > 1.0 { k } else { 1.0 }; ([shown(c(s.glow[0] / k2, 0.0, 1.0)), shown(c(s.glow[1] / k2, 0.0, 1.0)), shown(c(s.glow[2] / k2, 0.0, 1.0))], c(s.strength * k2, 0.0, 1.0e6)) } else { ([1.0; 3], 0.0) };
+                o.paint = Paint { glow, strength, glass: c(s.glass, 0.0, 1.0), ior: c(s.ior, 1.0, 4.0), coat: c(s.coat, 0.0, 1.0), coat_roughness: c(s.coat_roughness, 0.0, 1.0), alpha: c(s.alpha, 0.0, 1.0) };
+                if let Some(Some(p)) = s.picture.map(|p| pictures.get(p).cloned().flatten()) { if !p.light { o.cover = Some(Cover::new(p)); } }
+                o.material = if s.name.is_empty() { String::new() } else { materials.take(&s.name) };
+                o
+            }).collect();
+            let mut lies: Vec<Lie> = vec![Lie::plain()];
+            let mut known: HashMap<(usize, Option<Vec<u16>>, usize), Option<MeshId>> = HashMap::new();
+            let mut new: Vec<ObjectId> = Vec::new();
+            // Of each thing the object that it is here, or the first of them.
+            let mut of: Vec<Option<ObjectId>> = Vec::new();
+            let mut slants: Vec<Option<[f64; 16]>> = Vec::new();
+            let mut groups = Names::of(&Scene::new());
+            for i in d.scene.ids().to_vec().iter() { if let Some(o) = d.scene.get(*i) { groups.hold(&o.group); } }
+            for t in world.things.iter() { groups.hold(&t.group); }
+            for t in world.things.iter() {
+                lost.now = t.name.clone();
+                let (at, turn, size, bent) = parts(&t.matrix, scale as f64);
+                slants.push(bent);
+                if !(at.x.abs() <= LIMIT && at.y.abs() <= LIMIT && at.z.abs() <= LIMIT) || !(size.x.abs() <= LIMIT && size.y.abs() <= LIMIT && size.z.abs() <= LIMIT) { return Err("it reaches farther than a million metres: import it smaller".to_string()); }
+                let put = |o: &mut Object| { o.at = at; o.turn = turn; o.scale = size; o.visible = t.shown; o.unseen = t.unseen; o.shadowless = t.shadowless; o.group = t.group.clone(); };
+                match &t.kind {
+                    Kind::Shape(n) => {
+                        let s = &world.shapes[*n];
+                        // Those that are of the same material needn't be apart. Blender takes the last one for a slot that isn't there.
+                        let stuff_of = |slot: u16| t.stuffs.get((slot as usize).min(t.stuffs.len().saturating_sub(1))).copied().flatten();
+                        let mut slots: Vec<u16> = s.slots.clone();
+                        slots.sort_unstable();
+                        slots.dedup();
+                        let mut same: Vec<(u16, u16)> = Vec::new();
+                        for (i, a) in slots.iter().enumerate() { let first = slots[..i].iter().find(|b| stuff_of(**b) == stuff_of(*a)); same.push((*a, first.copied().unwrap_or(*a))); }
+                        let mut slots: Vec<u16> = same.iter().filter(|s| s.0 == s.1).map(|s| s.0).collect();
+                        slots.sort_unstable();
+                        let first_of = |slot: u16| match same.binary_search_by(|s| s.0.cmp(&slot)) { Ok(i) => same[i].1, Err(_) => slot };
+                        let several = slots.len() > 1;
+                        if several && (!split || !t.changes.is_empty()) { lose(&mut lost, "second materials (an object has one here)"); }
+                        let pieces: Vec<Option<u16>> = if several && split && t.changes.is_empty() { slots.iter().map(|s| Some(*s)).collect() } else { vec![None] };
+                        let group = if pieces.len() > 1 { groups.take(&t.name) } else { t.group.clone() };
+                        let mut mine = None;
+                        for p in pieces.iter() {
+                            let slot = match p { Some(p) => *p as usize, None => {
+                                // The one that most of it has.
+                                let mut counts: HashMap<u16, usize> = HashMap::new();
+                                for f in s.slots.iter() { *counts.entry(first_of(*f)).or_insert(0) += 1; }
+                                counts.iter().max_by_key(|c| (*c.1, usize::MAX - *c.0 as usize)).map(|c| *c.0 as usize).unwrap_or(0)
+                            } };
+                            // Blender takes the last one for a slot that isn't there.
+                            let stuff = t.stuffs.get(slot.min(t.stuffs.len().saturating_sub(1))).cloned().flatten();
+                            let look = stuff.and_then(|i| stuffs.get(i));
+                            // Another material may have it lie elsewhere on the same mesh.
+                            let lie = match stuff.and_then(|i| world.stuffs.get(i)) { Some(s) if s.picture.is_some() => s.lie.clone(), _ => Lie::plain() };
+                            let has_map = lie.from != By::Map || !s.uv.is_empty();
+                            if lie.from == By::Space && !t.changes.is_empty() { lose(&mut lost, "pictures that lie by the object's own space, on what has modifiers"); }
+                            if lie.edge && laid(s, &lie).iter().flatten().any(|v| *v < -0.001 || *v > 1.001) { lose(&mut lost, "pictures that end at their edge, or turn back there (they begin again here)"); }
+                            let all: Option<Vec<u16>> = p.map(|p| same.iter().filter(|s| s.1 == p).map(|s| s.0).collect());
+                            let nth = match lies.iter().position(|l| *l == lie) { Some(i) => i, None => { lies.push(lie.clone()); lies.len() - 1 } };
+                            let id = if let Some(m) = &bent { mesh(s, all.as_deref(), Some(m), &lie).map(|m| d.scene.add_mesh(m)) } else { { let key = (*n, all.clone(), nth); let all = all.as_deref(); match known.get(&key) { Some(i) => *i, None => { let i = mesh(s, all, None, &lie).map(|m| d.scene.add_mesh(m)); known.insert(key, i); i } } } };
+                            let id = match id { Some(i) => i, None => { lose(&mut lost, "meshes that are damaged or too large"); continue; } };
+                            let called = match (p, look) { (Some(_), Some(l)) if !l.material.is_empty() => format!("{} {}", t.name, l.material), _ => t.name.clone() };
+                            let mut o = Object::new(&names.take(if called.is_empty() { "Object" } else { &called }), id);
+                            put(&mut o);
+                            o.group = group.clone();
+                            o.smooth = s.smooth;
+                            if let Some(l) = look { o.wear(l); if let Some(c) = &mut o.cover { c.size = (wide(s, t) * scale).max(1.0e-4);
+                                // By its own map, or one that was made for how it lies.
+                                if has_map { c.wrap = Wrap::Map; } } }
+                            else { o.color = [shown(0.8); 3]; }
+                            let id = d.scene.add(o);
+                            if mine.is_none() { mine = Some(id); }
+                            new.push(id);
+                        }
+                        of.push(mine);
+                        continue;
+                    }
+                    Kind::Light { lamp, color, power, size: wide, height, cone, soft } => {
+                        let turn = looks(&t.matrix);
+                        let lamp = [Lamp::Point, Lamp::Sun, Lamp::Spot, Lamp::Area][(*lamp).min(3)];
+                        let k = color[0].max(color[1]).max(color[2]);
+                        let k = if k > 1.0 { k } else { 1.0 };
+                        let s = if lamp == Lamp::Sun { 1.0 } else { scale };
+                        // An area's own scale is a part of its size.
+                        let long = |i: usize| { let m = &t.matrix; (m[i] * m[i] + m[i + 1] * m[i + 1] + m[i + 2] * m[i + 2]).sqrt() as f32 };
+                        let (sx, sy) = if lamp == Lamp::Area { (long(0), long(4)) } else { (1.0, 1.0) };
+                        let mut l = Light::new(lamp);
+                        l.power = (power * k * if lamp == Lamp::Sun { 1.0 } else { scale * scale }).max(0.0).min(1.0e9);
+                        l.size = (wide * s * sx).max(0.0).min(if lamp == Lamp::Sun { 180.0 } else { 1.0e4 });
+                        l.height = (height * s * sy).max(0.0).min(1.0e4);
+                        l.cone = cone.max(1.0).min(180.0);
+                        l.soft = soft.max(0.0).min(1.0);
+                        if !l.is_sound() { l = Light::new(lamp); }
+                        let mut o = Object::new(&names.take(&t.name), d.scene.add_mesh(Mesh::empty()));
+                        put(&mut o);
+                        o.scale = Vec3::new(1.0, 1.0, 1.0);
+                        o.turn = turn;
+                        o.color = [shown(color[0] / k), shown(color[1] / k), shown(color[2] / k)];
+                        o.what = What::Light(l);
+                        of.push(Some(d.scene.add(o)));
+                    }
+                    Kind::Camera { length, stop, focus } => {
+                        let turn = looks(&t.matrix);
+                        let mut l = Lens { length: length.max(1.0).min(5000.0), stop: *stop, focus: (focus * scale).max(0.001).min(1.0e6) };
+                        if !l.is_sound() { l = Lens::new(); }
+                        let mut o = Object::new(&names.take(&t.name), d.scene.add_mesh(Mesh::empty()));
+                        put(&mut o);
+                        o.scale = Vec3::new(1.0, 1.0, 1.0);
+                        o.turn = turn;
+                        o.what = What::Camera(l);
+                        of.push(Some(d.scene.add(o)));
+                    }
+                }
+                if let Some(Some(i)) = of.last() { new.push(*i); }
+            }
+            for (me, (t, id)) in world.things.iter().zip(of.iter()).enumerate() {
+                let id = match id { Some(i) if !t.changes.is_empty() => *i, _ => continue };
+                // Lengths in a modifier are of the mesh, which has its own scale.
+                let mut stack: Vec<Modifier> = Vec::new();
+                lost.now = t.name.clone();
+                for c in t.changes.iter() {
+                    let mut m = match Modifier::new(c.name) { Some(m) => m, None => continue };
+                    m.on = c.on;
+                    for (n, v) in c.values.iter() { if let Some(at) = m.place(n) { let long = m.params().iter().find(|p| p.name == *n).map(|p| p.long()).unwrap_or(1); for i in 0..long { if v[i].is_finite() { m.values[at + i] = v[i]; } } } }
+                    // Along a slanted thing's own axes a step isn't what it was: it is given as it is.
+                    if let Some(k) = slants.get(me).copied().flatten() {
+                        if c.name == "Array" {
+                            let dims = if let Kind::Shape(n) = t.kind { size_of(&world.shapes[n]) } else { Vec3::zero() };
+                            if let (Some(r), Some(o)) = (m.place("relative"), m.place("offset")) {
+                                let v = [(m.values[r] * dims.x + m.values[o]) as f64, (m.values[r + 1] * dims.y + m.values[o + 1]) as f64, (m.values[r + 2] * dims.z + m.values[o + 2]) as f64];
+                                for i in 0..3 { m.values[r + i] = 0.0; m.values[o + i] = (k[i] * v[0] + k[4 + i] * v[1] + k[8 + i] * v[2]) as f32; }
+                            }
+                        } else if c.name != "Boolean" { lose(&mut lost, "how modifiers work on what is slanted"); }
+                    }
+                    m.object = c.thing.and_then(|i| of.get(i).copied().flatten());
+                    m.bound();
+                    if stack.len() < STACK { stack.push(m); } else { lose(&mut lost, "modifiers beyond the 32nd"); }
+                }
+                if let Some(o) = d.scene.edit(id) { *o.modify() = stack; }
+            }
+            lost.now = String::new();
+            if new.is_empty() { return Err("nothing in it can be used".to_string()); }
+            if first {
+                let camera = world.camera.and_then(|c| of.get(c).copied().flatten());
+                let around = world.around.and_then(|a| pictures.get(a).cloned().flatten());
+                let (sky, strength, size, look, about) = (world.sky, world.strength, world.size, world.look, world.turn);
+                d.scene.edit_setup(|s| {
+                    s.camera = camera;
+                    if let Some(c) = sky { let k = c[0].max(c[1]).max(c[2]).max(1.0); s.sky = [shown(c[0] / k), shown(c[1] / k), shown(c[2] / k)]; s.strength = (strength * k).max(0.0).min(1.0e4); }
+                    if around.is_some() { s.around = around; s.turn = if about.is_finite() { about % 360.0 } else { 0.0 }; }
+                    if let Some((e, plain)) = look { s.exposure = if e.is_finite() { e.max(-10.0).min(10.0) } else { 0.0 }; s.film = if plain { bee_scene::Film::Standard } else { bee_scene::Film::Agx }; }
+                    if let Some((w, h)) = size { s.width = w.max(8).min(8192); s.height = h.max(8).min(8192); }
+                });
+            } else if world.sky.is_some() { lose(&mut lost, "its sky, camera choice and picture settings (the scene has its own)"); }
+            d.scene.set_editing(None);
+            d.scene.select_only(&new);
+            d.scene.set_active(new.first().map(|i| *i));
+            Ok(format!("Imported {} object{} from {}", new.len(), if new.len() == 1 { "" } else { "s" }, what))
+        })?;
+        Ok((says, told(&lost)))
+    }
+}

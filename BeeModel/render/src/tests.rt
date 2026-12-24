@@ -1,0 +1,172 @@
+//! Whole pictures of scenes for which it is known how bright they are.
+use crate::film::Making;
+use bee_scene::{facing, Camera, Film, Lamp, Lens, Light, Mesh, Object, Scene, Vec3, What};
+
+fn no() {}
+fn scene(w: u32, h: u32, rays: u32) -> Scene { let mut s = Scene::new(); s.edit_setup(|t| { t.width = w; t.height = h; t.samples = rays; t.film = Film::Standard; t.sky = [0.0; 3]; t.noise = 0.0; }); s }
+fn put(s: &mut Scene, m: Mesh, at: Vec3, color: f32) -> bee_scene::ObjectId { let m = s.add_mesh(m); let mut o = Object::new("", m); o.at = at; o.color = [color; 3]; o.roughness = 1.0; s.add(o) }
+fn lamp(s: &mut Scene, l: Light, at: Vec3, back: Vec3) { let m = s.add_mesh(Mesh::empty()); let mut o = Object::new("", m); o.what = What::Light(l); o.at = at; o.turn = facing(back); o.color = [1.0; 3]; s.add(o); }
+fn made(s: Scene, c: Camera) -> Vec<Vec3> { let m = Making::start(s, c, false, 4, no); while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); } assert!(m.progress().done); m.film().light() }
+fn above() -> Camera { let mut c = Camera::new(); c.pitch = 90.0; c.yaw = -90.0; c.distance = 10.0; c.fov = 1.0; c }
+fn mean(l: &[Vec3]) -> f32 { l.iter().map(|v| v.y).sum::<f32>() / l.len() as f32 }
+
+#[test]
+fn a_white_ball_in_even_light_is_not_to_be_seen() {
+    for (metal, rough) in [(0.0f32, 1.0f32), (0.0, 0.2), (1.0, 0.5), (1.0, 0.0)].iter() {
+        let mut s = scene(24, 24, 64);
+        let id = put(&mut s, Mesh::uv_sphere(1.0, 48, 24), Vec3::zero(), 1.0);
+        if let Some(o) = s.edit(id) { o.metallic = *metal; o.roughness = *rough; o.smooth = true; }
+        s.edit_setup(|t| { t.sky = [1.0; 3]; t.bounces = 16; });
+        let mut c = above(); c.fov = 15.0; c.pitch = 20.0;
+        let l = made(s, c);
+        assert!((mean(&l) - 1.0).abs() < 0.02, "{} {}: {}", metal, rough, mean(&l));
+        assert!(l.iter().all(|v| v.y > 0.8 && v.y < 1.15), "{} {}", metal, rough);
+    }
+}
+#[test]
+fn lights_are_as_bright_as_their_watts() {
+    // Under a light 2 m above a matt white floor: what falls in, over pi, for the matt part of it.
+    let cases = [(Lamp::Point, 0.0f32, 100.0 / (4.0 * 3.14159 * 4.0)), (Lamp::Point, 0.2, 100.0 / (4.0 * 3.14159 * 4.0)), (Lamp::Spot, 0.0, 100.0 / (4.0 * 3.14159 * 4.0)), (Lamp::Sun, 0.0, 100.0), (Lamp::Sun, 10.0, 100.0), (Lamp::Sun, 0.02, 100.0), (Lamp::Sun, 0.05, 100.0), (Lamp::Area, 0.02, 100.0 / (3.14159 * 4.0))];
+    let mut bare = Vec::new();
+    for (kind, size, falls) in cases.iter() {
+        let mut s = scene(16, 16, 64);
+        put(&mut s, Mesh::plane(100.0), Vec3::zero(), 1.0);
+        let mut l = Light::new(*kind); l.power = 100.0; l.size = *size; l.height = *size;
+        lamp(&mut s, l, Vec3::new(0.0, 0.0, 2.0), Vec3::axis(2));
+        // In a flat view the light above isn't in the way: it isn't seen.
+        let light = mean(&made(s, above()));
+        bare.push(light / (falls / 3.14159));
+    }
+    for b in bare.iter() { assert!((b - 1.0).abs() < 0.06 && (b - bare[0]).abs() < 0.03, "{:?}", bare); }
+}
+#[test]
+fn glass_glow_and_what_lets_light_pass() {
+    // Clear balls in even light aren't seen either.
+    for rough in [0.0f32, 0.5].iter() {
+        let mut s = scene(24, 24, 128);
+        let id = put(&mut s, Mesh::uv_sphere(1.0, 48, 24), Vec3::zero(), 1.0);
+        if let Some(o) = s.edit(id) { o.roughness = *rough; o.smooth = true; o.paint.glass = 1.0; }
+        s.edit_setup(|t| { t.sky = [1.0; 3]; t.bounces = 30; });
+        let mut c = above(); c.fov = 15.0; c.pitch = 20.0;
+        let l = mean(&made(s, c));
+        assert!((l - 1.0).abs() < 0.03, "{}: {}", rough, l);
+    }
+    // A glowing square of 1 m, 10 m above the floor: as much as an area light of pi watts for each square metre and its strength.
+    for (alpha, falls) in [(1.0f32, 4.0 / 100.0), (0.5, 2.0 / 100.0)].iter() {
+        let mut s = scene(16, 16, 256);
+        put(&mut s, Mesh::plane(100.0), Vec3::zero(), 1.0);
+        let id = put(&mut s, Mesh::plane(1.0), Vec3::new(3.0, 0.0, 10.0), 0.0);
+        if let Some(o) = s.edit(id) { o.paint.strength = 4.0; o.paint.alpha = *alpha; }
+        s.edit_setup(|t| t.bounces = 1);
+        let l = mean(&made(s, above()));
+        // The light is slanted by 3 in 10, at both ends.
+        let want = falls / 3.14159 / (1.09f32 * 1.09);
+        assert!((l / want - 1.0).abs() < 0.03, "{}: {} {}", alpha, l, want);
+    }
+    // A sheet that lets half of it pass, under a lamp.
+    let mut s = scene(16, 16, 128);
+    put(&mut s, Mesh::plane(100.0), Vec3::zero(), 1.0);
+    let id = put(&mut s, Mesh::plane(1.0), Vec3::new(0.0, 0.0, 1.0), 0.0);
+    if let Some(o) = s.edit(id) { o.paint.alpha = 0.5; }
+    let mut l = Light::new(Lamp::Point); l.power = 100.0; l.size = 0.0;
+    lamp(&mut s, l, Vec3::new(0.0, 0.0, 2.0), Vec3::axis(2));
+    s.edit_setup(|t| t.bounces = 1);
+    let l = mean(&made(s, above()));
+    // Seen through it once, and lit through it once.
+    let want = 100.0 / (4.0 * 3.14159 * 4.0) / 3.14159 * 0.25;
+    assert!(l > want * 0.9 && l < want * 1.4, "{} {}", l, want);
+}
+#[test]
+fn a_camera_with_a_lens_and_a_shadow() {
+    let mut s = scene(64, 32, 16);
+    put(&mut s, Mesh::plane(40.0), Vec3::zero(), 0.8);
+    put(&mut s, Mesh::cube(2.0), Vec3::new(0.0, 0.0, 1.0), 0.8);
+    let mut l = Light::new(Lamp::Sun); l.size = 0.0; l.power = 3.0;
+    lamp(&mut s, l, Vec3::zero(), Vec3::new(1.0, 0.0, 1.0));
+    let m = s.add_mesh(Mesh::empty());
+    let mut o = Object::new("Camera", m);
+    let mut lens = Lens::new(); lens.length = 18.0; lens.stop = 2.8; lens.focus = 8.0;
+    o.what = What::Camera(lens); o.at = Vec3::new(0.0, 0.0, 10.0);
+    let id = s.add(o);
+    s.edit_setup(|t| t.camera = Some(id));
+    let p = made(s, above());
+    // It looks down: 10 m high it sees 20 m by 10 m. The cube is 2 m high, and the light comes from the right.
+    let at = |x: f32, y: f32| p[((5.0 - y) / 10.0 * 32.0) as usize * 64 + ((x + 10.0) / 20.0 * 64.0) as usize].y;
+    assert!(at(-2.0, 0.0) < 0.1 && at(2.5, 0.0) > 0.4 && at(-5.0, 0.0) > 0.4, "{} {} {}", at(-2.0, 0.0), at(2.5, 0.0), at(-5.0, 0.0));
+}
+#[test]
+fn it_stops_when_it_is_dropped() {
+    let mut s = scene(400, 300, 5000);
+    s.edit_setup(|t| t.sky = bee_scene::Setup::new().sky);
+    put(&mut s, Mesh::torus(1.0, 0.4, 64, 32), Vec3::zero(), 0.8);
+    let m = Making::start(s, Camera::new(), false, 2, no);
+    while m.progress().rays < 1 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    assert!(m.progress().lit && m.progress().ready);
+    m.stop();
+    let t = std::time::Instant::now();
+    while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    assert!(!m.progress().done && t.elapsed().as_secs_f32() < 2.0);
+    let p = m.picture().unwrap();
+    assert!(p.rgb.len() == 400 * 300 * 3 && p.rgb.iter().any(|b| *b > 100));
+    let _ = m.film().develop(1.0, Film::Agx, false);
+}
+#[test]
+fn calm_tiles_stop_early_and_the_picture_stays_as_bright() {
+    let go = |noise: f32| {
+        let mut s = scene(200, 100, 1024);
+        put(&mut s, Mesh::plane(40.0), Vec3::zero(), 0.8);
+        put(&mut s, Mesh::cube(2.0), Vec3::new(0.0, 0.0, 1.0), 0.8);
+        let mut l = Light::new(Lamp::Point); l.size = 0.5; l.power = 400.0;
+        lamp(&mut s, l, Vec3::new(3.0, 0.0, 5.0), Vec3::axis(2));
+        s.edit_setup(|t| { t.noise = noise; t.bounces = 3; });
+        let mut c = Camera::new(); c.pitch = 40.0;
+        let t = std::time::Instant::now();
+        // Many threads for few tiles: they often have the same one.
+        let m = Making::start(s, c, false, 16, no);
+        while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        assert!(m.progress().done);
+        (mean(&m.film().light()), t.elapsed().as_secs_f32())
+    };
+    let (a, b) = (go(0.0), go(0.02));
+    assert!((a.0 / b.0 - 1.0).abs() < 0.01 && b.1 < a.1, "{:?} {:?}", a, b);
+}
+
+const PI: f32 = std::f32::consts::PI;
+#[test]
+fn a_photograph_all_around_lights_as_much_as_it_shows() {
+    // Grey, and in it a small very bright sun: a white floor gets what comes from above, by its cosine.
+    let (w, h) = (64usize, 32usize);
+    let mut dots = vec![[128u8, 128, 128, 128]; w * h];
+    dots[8 * w + 20] = [128, 128, 128, 138];
+    let p = bee_scene::Picture::new("Sky", (w as u32, h as u32), true, dots, vec![1]).unwrap();
+    let mut want = 0.0f32;
+    for y in 0..16 { for x in 0..w { let v = (y as f32 + 0.5) / h as f32 * PI; want += p.at(x, y)[0] * v.cos() * v.sin() * (PI / h as f32) * (2.0 * PI / w as f32); } }
+    let mut s = scene(16, 16, 4096);
+    put(&mut s, Mesh::plane(400.0), Vec3::zero(), 1.0);
+    s.edit_setup(|t| { t.around = Some(std::sync::Arc::new(p)); t.bounces = 0; });
+    let mut c = Camera::new(); c.pitch = 89.0; c.distance = 5.0;
+    for turn in [0.0f32, 77.0].iter() {
+        s.edit_setup(|t| t.turn = *turn);
+        let got = mean(&made(s.clone(), c));
+        assert!((got / (want / PI) - 1.0).abs() < 0.02, "{} {}", got, want / PI);
+    }
+}
+#[test]
+fn taking_out_the_grain_leaves_the_picture_and_brings_it_nearer() {
+    let go = |samples: u32| {
+        let mut s = scene(120, 80, samples);
+        put(&mut s, Mesh::plane(40.0), Vec3::zero(), 0.8);
+        put(&mut s, Mesh::cube(2.0), Vec3::new(0.0, 0.0, 1.0), 0.4);
+        let mut l = Light::new(Lamp::Area); l.size = 3.0; l.height = 3.0; l.power = 400.0;
+        lamp(&mut s, l, Vec3::new(3.0, 0.0, 6.0), Vec3::axis(2));
+        s.edit_setup(|t| { t.noise = 0.0; t.bounces = 3; t.denoise = true; });
+        let mut c = Camera::new(); c.pitch = 40.0;
+        let m = Making::start(s, c, false, 0, no);
+        while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        [m.film().develop(0.0, Film::Standard, false).rgb, m.film().develop(0.0, Film::Standard, true).rgb]
+    };
+    let far = |a: &[u8], b: &[u8]| { let (mut d, mut m) = (0.0f64, 0.0f64); for (x, y) in a.iter().zip(b.iter()) { let k = *x as f64 - *y as f64; d += k * k; m += k; } ((d / a.len() as f64).sqrt(), m / a.len() as f64) };
+    let (true_one, few) = (go(2048), go(16));
+    let (grain, clean) = (far(&few[0], &true_one[0]), far(&few[1], &true_one[0]));
+    assert!(clean.0 < grain.0 * 0.7 && clean.1.abs() < 1.0, "{:?} {:?}", grain, clean);
+}

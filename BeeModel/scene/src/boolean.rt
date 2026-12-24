@@ -1,0 +1,1622 @@
+//! Exact booleans, ported from the Zig version's (boolean.zig), stage for stage.
+//!
+//!  1. Both meshes go to a grid of whole numbers, 2^18 cells over their size together: noise such as that of a
+//!     quarter turn goes away, and what lies on each other does so exactly. On which side of a plane a point is, is
+//!     then exact in 128 bits. The second mesh is thought to be a little larger (or smaller, for the intersection),
+//!     by an amount that never appears in a number: so nothing ever lies exactly on anything, a cut that is flush
+//!     goes through, solids that touch become one, and A - A is nothing.
+//!  2. Pairs of triangles that cross come from a grid. Each gives a segment between two points. A point is an edge of
+//!     one mesh with a face of the other, so that neighbours share it. Points at the same place become one.
+//!  3. Every triangle that is cut is divided anew, with the segments as edges.
+//!  4. What the cuts enclose is inside or outside the other mesh, by an exact ray. The operation takes its pick.
+//!     Untouched polygons keep their shape.
+//!  5. What still isn't closed (slivers of earlier cuts) goes through the solid pass, that connects by the exact signs
+//!     alone and so can't come out open.
+//!
+//! Other than in the Zig version: corners that stay keep the very place they had, not the grid's; pieces of a flat face
+//! are joined to polygons again; and signs come from ordinary numbers where those are sure of them.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Boolean { Union, Difference, Intersection }
+
+type Whole = [i64; 3];
+type Real = [f64; 3];
+/// This attempt leads nowhere.
+#[derive(Debug)]
+struct Stuck;
+
+const NONE: u32 = u32::MAX;
+/// Points in one triangle: that part takes their number squared.
+const POINTS: usize = 4096;
+/// Pieces of one face that are joined to polygons.
+const JOINED: usize = 3000;
+
+/// To the nearest, and from halfway to the even one.
+fn near(x: f64) -> i64 {
+    let mut r = x.round();
+    if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 { r -= x.signum(); }
+    r as i64
+}
+fn sub(a: Real, b: Real) -> Real { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn dot(a: Real, b: Real) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross(a: Real, b: Real) -> Real { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn directed(a: u32, b: u32) -> u64 { (a as u64) << 32 | b as u64 }
+fn edge(a: u32, b: u32) -> u64 { if a <= b { directed(a, b) } else { directed(b, a) } }
+
+/// From a number to a number, in one piece of memory.
+pub(crate) struct Table { keys: Vec<u64>, pub values: Vec<u32>, used: usize }
+impl Table {
+    pub fn new(n: usize) -> Table { let mut size = 16; while size < n * 2 { size *= 2; } Table { keys: vec![0; size], values: vec![NONE; size], used: 0 } }
+    fn home(key: u64, mask: usize) -> usize { (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask }
+    fn grow(&mut self) {
+        let size = self.keys.len() * 2;
+        let keys = std::mem::replace(&mut self.keys, vec![0; size]);
+        let values = std::mem::replace(&mut self.values, vec![NONE; size]);
+        for i in 0..keys.len() {
+            if keys[i] == 0 { continue; }
+            let mut at = Table::home(keys[i], size - 1);
+            while self.keys[at] != 0 { at = (at + 1) & (size - 1); }
+            self.keys[at] = keys[i];
+            self.values[at] = values[i];
+        }
+    }
+    /// Where its value is, and whether it was there; a new one has NONE.
+    pub fn slot(&mut self, key: u64) -> (usize, bool) {
+        if self.used * 2 >= self.keys.len() { self.grow(); }
+        let k = key.wrapping_add(1);
+        let mask = self.keys.len() - 1;
+        let mut i = Table::home(k, mask);
+        while self.keys[i] != 0 { if self.keys[i] == k { return (i, true); } i = (i + 1) & mask; }
+        self.keys[i] = k;
+        self.used += 1;
+        (i, false)
+    }
+    pub fn get(&self, key: u64) -> Option<u32> {
+        let k = key.wrapping_add(1);
+        let mask = self.keys.len() - 1;
+        let mut i = Table::home(k, mask);
+        while self.keys[i] != 0 { if self.keys[i] == k { return Some(self.values[i]); } i = (i + 1) & mask; }
+        None
+    }
+    /// One use more of an edge, whichever way.
+    pub fn count(&mut self, a: u32, b: u32) { let (at, there) = self.slot(edge(a, b)); self.values[at] = if there { self.values[at] + 1 } else { 1 }; }
+    pub fn counted(&self, a: u32, b: u32) -> u32 { self.get(edge(a, b)).unwrap_or(0) }
+    fn has(&self, key: u64) -> bool { self.get(key).is_some() }
+}
+
+/// Every edge once in each direction: closed, and all faces the same way out.
+fn closed(starts: &[u32], corners: &[u32]) -> bool {
+    let mut t = Table::new(corners.len());
+    for pass in 0..2 {
+        for f in 1..starts.len() {
+            let c = &corners[starts[f - 1] as usize..starts[f] as usize];
+            for i in 0..c.len() {
+                let (u, v) = (c[i], c[if i + 1 < c.len() { i + 1 } else { 0 }]);
+                if pass == 0 { let (at, there) = t.slot(directed(u, v)); if there { return false; } t.values[at] = 0; } else if !t.has(directed(v, u)) { return false; }
+            }
+        }
+    }
+    true
+}
+
+// ---- which side
+
+fn cross_2(x1: i64, y1: i64, x2: i64, y2: i64) -> i128 { (x1 as i128 * y2 as i128).wrapping_sub(y1 as i128 * x2 as i128) }
+fn volume_of(x: &Whole, y: &Whole, z: &Whole) -> i128 {
+    let a = cross_2(y[1], y[2], z[1], z[2]).wrapping_mul(x[0] as i128);
+    let b = cross_2(y[2], y[0], z[2], z[0]).wrapping_mul(x[1] as i128);
+    let c = cross_2(y[0], y[1], z[0], z[1]).wrapping_mul(x[2] as i128);
+    a.wrapping_add(b).wrapping_add(c)
+}
+/// Its sign, from ordinary numbers where they are sure of it.
+fn side_of(x: &Whole, y: &Whole, z: &Whole) -> i32 {
+    let f = |v: &Whole| [v[0] as f64, v[1] as f64, v[2] as f64];
+    let (a, b, c) = (f(x), f(y), f(z));
+    let (p, q) = ([b[1] * c[2], b[2] * c[0], b[0] * c[1]], [b[2] * c[1], b[0] * c[2], b[1] * c[0]]);
+    let v = (p[0] - q[0]) * a[0] + (p[1] - q[1]) * a[1] + (p[2] - q[2]) * a[2];
+    let most = (p[0].abs() + q[0].abs()) * a[0].abs() + (p[1].abs() + q[1].abs()) * a[1].abs() + (p[2].abs() + q[2].abs()) * a[2].abs();
+    if v.abs() > most * 1.0e-14 { return if v > 0.0 { 1 } else { -1 }; }
+    sign(volume_of(x, y, z))
+}
+fn sign(x: i128) -> i32 { if x < 0 { -1 } else if x > 0 { 1 } else { 0 } }
+
+/// A point with how it is moved: p + e (n + d w), where d is far smaller than 1 and e than d.
+#[derive(Clone, Copy)]
+struct Moved { p: Whole, n: Whole, w: Whole }
+const TERM_E: [u32; 10] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3];
+const TERM_D: [u32; 10] = [0, 0, 1, 0, 1, 2, 0, 1, 2, 3];
+fn less(a: &Whole, b: &Whole) -> Whole { [a[0].wrapping_sub(b[0]), a[1].wrapping_sub(b[1]), a[2].wrapping_sub(b[2])] }
+
+/// On which side of the first three the fourth is: the first of the terms in e and d that isn't 0. With `out` all of them
+/// are worked out.
+fn orient(t: &[Moved; 4], mut out: Option<&mut [i128; 10]>) -> i32 {
+    let d = &t[3];
+    if out.is_none() {
+        let s = side_of(&less(&t[0].p, &d.p), &less(&t[1].p, &d.p), &less(&t[2].p, &d.p));
+        if s != 0 { return s; }
+    }
+    let mut rows = [[[0i64; 3]; 3]; 3];
+    let mut some = [0u32; 3];
+    for j in 0..3 {
+        rows[j] = [less(&t[j].p, &d.p), less(&t[j].n, &d.n), less(&t[j].w, &d.w)];
+        if rows[j][1] != [0; 3] { some[j] |= 1; }
+        if rows[j][2] != [0; 3] { some[j] |= 2; }
+    }
+    let mut found = 0;
+    for o in 0..10 {
+        let mut sum = 0i128;
+        for all in 0..27usize {
+            let g = [all % 3, (all / 3) % 3, (all / 9) % 3];
+            let (mut e, mut m, mut ok) = (0, 0, true);
+            for j in 0..3 { if g[j] != 0 { e += 1; if some[j] & (1 << (g[j] - 1)) == 0 { ok = false; } } if g[j] == 2 { m += 1; } }
+            if !ok || e != TERM_E[o] || m != TERM_D[o] { continue; }
+            sum = sum.wrapping_add(volume_of(&rows[0][g[0]], &rows[1][g[1]], &rows[2][g[2]]));
+        }
+        if let Some(c) = &mut out { c[o] = sum; }
+        let s = sign(sum);
+        if s != 0 && found == 0 { found = s; if out.is_none() { break; } }
+    }
+    found
+}
+
+// ---- the two meshes
+
+/// A mesh as triangles.
+struct Cut { tri: Vec<[u32; 3]>, /** Whose face each is a piece of. */ face: Vec<u32>, /** Of each face, and one more. */ first: Vec<u32>, low: Real, high: Real }
+fn cut(m: &Mesh) -> Cut {
+    let mut c = Cut { tri: Vec::with_capacity(m.faces().corners.len()), face: Vec::new(), first: Vec::with_capacity(m.count() + 1), low: [1.0e30; 3], high: [-1.0e30; 3] };
+    for p in m.points().iter() { for (k, v) in [p.x as f64, p.y as f64, p.z as f64].iter().enumerate() { c.low[k] = c.low[k].min(*v); c.high[k] = c.high[k].max(*v); } }
+    let mut parts = Vec::new();
+    for f in 0..m.count() {
+        c.first.push(c.tri.len() as u32);
+        let l = m.face(f);
+        if l.len() == 3 { c.tri.push([l[0], l[1], l[2]]); c.face.push(f as u32); continue; }
+        m.cut(f, &mut parts);
+        for t in parts.iter() { c.tri.push([l[t[0] as usize], l[t[1] as usize], l[t[2] as usize]]); c.face.push(f as u32); }
+    }
+    c.first.push(c.tri.len() as u32);
+    c
+}
+
+/// The division of one triangle, flat.
+struct Flat { id: Vec<u32>, at: Vec<[f64; 2]>, tri: Vec<[u32; 3]>, axes: [usize; 2], back: bool, area: f64, deep: u32, order: Vec<(f64, u32)> }
+#[derive(Clone, Copy)]
+struct Piece { v: [u32; 3], of: u32 }
+/// Triangles by where they are.
+struct Cells { n: usize, low: Real, by: f64, starts: Vec<u32>, tri: Vec<u32> }
+const RAYS: [Whole; 5] = [[397268980492, 548411791148, 738007750828], [-632880339924, 367344988844, 453830842372], [284920197524, -675288079484, 519101206532], [481353801116, 560948493844, -349641027932], [-532028582132, -388902471676, 604131778652]];
+const AXES: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
+/// The axis that a face looks along most.
+fn main_axis(n: &Real) -> usize { let mut a = 0; for k in 1..3 { if n[k].abs() > n[a].abs() { a = k; } } a }
+
+/// How often something is in each place becomes where each begins.
+fn add_up(l: &mut [u32]) { let mut sum = 0u32; for v in l.iter_mut() { sum += *v; *v = sum; } }
+
+/// One attempt.
+struct Try<'a> {
+    x: &'a Mesh, y: &'a Mesh, tx: &'a Cut, ty: &'a Cut,
+    op: Boolean,
+    /// How far the second is turned, to get away from what doesn't work.
+    turned: u32,
+    solid: bool,
+    /// The first is open and the second isn't: nothing is inside the first, so only it is left.
+    sheet: bool,
+    failed: bool,
+    /// The first ones are of `x`: points, triangles.
+    points_x: usize, tris_x: usize,
+    points: usize, tris: usize,
+    /// On the grid, as places and as whole numbers, and how each is moved.
+    vd: Vec<Real>, vi: Vec<Whole>, vw: Vec<Whole>, vn: Vec<Whole>,
+    tri: Vec<[u32; 3]>, face: Vec<u32>,
+    middle: Real, scale: f64, cell: f64,
+    /// How much larger each axis is made while it works, a power of two: for what is thin.
+    more: Real,
+    edges: usize, te: Vec<[u32; 3]>, ev: Vec<[u32; 2]>,
+    /// Points where an edge goes through a face: known by the two, their places, and the face.
+    known: Table, places: Vec<Real>, through: Vec<u32>,
+    /// Edge and point.
+    on: Vec<[u32; 2]>,
+    /// Triangle, and from which point to which.
+    segments: Vec<[u32; 3]>,
+    same: Vec<u32>,
+    ts: Vec<u32>, ts_of: Vec<u32>,
+    ep: Vec<u32>, ep_of: Vec<u32>,
+    fixed: Table,
+    flat: Flat,
+    pieces: Vec<Piece>,
+    part: Vec<i32>, inside: Vec<bool>,
+    cells: [Option<Cells>; 2],
+    stamps: Vec<u32>, stamp: u32,
+    ray: Moved, ray_to: Whole,
+    /// How often the start of the last ray is inside.
+    winds: i32,
+    /// Triangles that weren't cut and are kept other than once.
+    many: Vec<bool>,
+}
+
+impl<'a> Try<'a> {
+    fn new(x: &'a Mesh, y: &'a Mesh, tx: &'a Cut, ty: &'a Cut, op: Boolean, solid: bool, sheet: bool, turned: u32, more: Real) -> Try<'a> {
+        let (points_x, tris_x) = (x.points().len(), tx.tri.len());
+        let (points, tris) = (points_x + y.points().len(), tris_x + ty.tri.len());
+        Try {
+            x, y, tx, ty, op, more, turned, solid, sheet, failed: false, points_x, tris_x, points, tris, vd: Vec::new(), vi: Vec::new(), vw: Vec::new(), vn: Vec::new(), tri: Vec::new(), face: Vec::new(),
+            middle: [0.0; 3], scale: 1.0, cell: 1.0, edges: 0, te: Vec::new(), ev: Vec::new(), known: Table::new(0), places: Vec::new(), through: Vec::new(), on: Vec::new(), segments: Vec::new(), same: Vec::new(),
+            ts: Vec::new(), ts_of: Vec::new(), ep: Vec::new(), ep_of: Vec::new(), fixed: Table::new(0),
+            flat: Flat { id: Vec::new(), at: Vec::new(), tri: Vec::new(), axes: [0, 1], back: false, area: 0.0, deep: 0, order: Vec::new() },
+            pieces: Vec::new(), part: Vec::new(), inside: Vec::new(), cells: [None, None], stamps: Vec::new(), stamp: 0, ray: Moved { p: [0; 3], n: [0; 3], w: [0; 3] }, ray_to: [0; 3], winds: 0, many: Vec::new(),
+        }
+    }
+    fn at(&self, id: u32) -> Real { let i = id as usize; if i < self.points { self.vd[i] } else { self.places[i - self.points] } }
+    fn moved(&self, id: u32) -> Moved { let i = id as usize; Moved { p: self.vi[i], n: self.vn[i], w: self.vw[i] } }
+    fn is_second(&self, t: u32) -> bool { t as usize >= self.tris_x }
+
+    fn run(&mut self) -> Result<(Mesh, Vec<u32>), Stuck> {
+        self.load();
+        self.find_normals();
+        self.find_edges();
+        self.find_crossings()?;
+        if self.solid { self.solids()?; return self.put_together(); }
+        self.weld();
+        self.split()?;
+        self.classify()?;
+        self.put_together()
+    }
+
+    fn load(&mut self) {
+        self.vw = vec![[0; 3]; self.points];
+        // Odd, not 0, less than 2^20, and as if by chance. In the solid pass the first one's too: triangles without an
+        // area would make every test undecided.
+        let k = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (if self.solid { 0 } else { self.points_x })..self.points {
+            let mut h = (if i >= self.points_x { (i - self.points_x) as u64 + 1 } else { !(i as u64) }).wrapping_mul(k);
+            h ^= h >> 29;
+            h = h.wrapping_mul(k);
+            for j in 0..3 { self.vw[i][j] = ((h & 0xfffff) as i64 - 0x7ffff) | 1; h >>= 21; }
+        }
+        self.vd = self.x.points().iter().chain(self.y.points().iter()).map(|p| [p.x as f64, p.y as f64, p.z as f64]).collect();
+        if self.turned != 0 { self.turn(); }
+        for p in self.vd.iter_mut() { for k in 0..3 { p[k] *= self.more[k]; } }
+        let (mut low, mut high) = (self.vd[0], self.vd[0]);
+        for p in self.vd.iter() { for k in 0..3 { low[k] = low[k].min(p[k]); high[k] = high[k].max(p[k]); } }
+        let mut middle = [0.0; 3];
+        let mut h = 1.0e-9f64;
+        for k in 0..3 { middle[k] = (low[k] + high[k]) * 0.5; h = h.max(high[k] - middle[k]); }
+        // A power of two, so that what was exact stays so.
+        let e = (h.to_bits() >> 52) & 0x7ff;
+        let cell = f64::from_bits((e - 17) << 52);
+        let scale = 1.0 / cell;
+        for k in 0..3 { middle[k] = near(middle[k] * scale) as f64 * cell; }
+        self.vi = Vec::with_capacity(self.points);
+        for p in self.vd.iter_mut() {
+            let mut q = [0i64; 3];
+            for k in 0..3 { q[k] = near((p[k] - middle[k]) * scale); p[k] = q[k] as f64 * cell + middle[k]; }
+            self.vi.push(q);
+        }
+        self.middle = middle;
+        self.scale = scale;
+        self.cell = cell;
+        let more = self.points_x as u32;
+        self.tri = self.tx.tri.iter().map(|t| *t).chain(self.ty.tri.iter().map(|t| [t[0] + more, t[1] + more, t[2] + more])).collect();
+        self.face = self.tx.face.iter().chain(self.ty.face.iter()).map(|f| *f).collect();
+    }
+    /// Turns the second by a hair, about an axis along which nothing else lies.
+    fn turn(&mut self) {
+        let mut o = [0.0; 3];
+        for k in 0..3 { o[k] = self.tx.low[k] * 0.6180339887 + self.tx.high[k] * 0.3819660113; }
+        let by = self.turned as f64 * 1.0e-5;
+        let k = [0.4558423058 * by, 0.5698028822 * by, 0.6837634587 * by];
+        for p in self.vd[self.points_x..].iter_mut() { let t = cross(k, sub(*p, o)); for i in 0..3 { p[i] += t[i]; } }
+    }
+    /// Which way the second one grows: outward, or inward for what they share.
+    fn find_normals(&mut self) {
+        let mut sum = vec![[0.0f64; 3]; self.points];
+        for t in self.tri[self.tris_x..].iter() {
+            let a = self.vd[t[0] as usize];
+            let n = cross(sub(self.vd[t[1] as usize], a), sub(self.vd[t[2] as usize], a));
+            let l = dot(n, n).sqrt();
+            if l == 0.0 { continue; }
+            for v in t.iter() { for k in 0..3 { sum[*v as usize][k] += n[k] / l; } }
+        }
+        let s = if self.op == Boolean::Intersection { -1048576.0 } else { 1048576.0 };
+        self.vn = sum.iter().map(|v| { let l = dot(*v, *v).sqrt(); if l == 0.0 { [0; 3] } else { [near(v[0] * (s / l)), near(v[1] * (s / l)), near(v[2] * (s / l))] } }).collect();
+    }
+    /// 0 is for where even that decides nothing: then this attempt fails.
+    fn side(&mut self, a: u32, b: u32, c: u32, d: u32) -> i32 {
+        let s = orient(&[self.moved(a), self.moved(b), self.moved(c), self.moved(d)], None);
+        if s == 0 { self.failed = true; }
+        s
+    }
+    /// Where an edge goes through the plane of a triangle, from 0 to 1.
+    fn how_far(&self, t: &[u32; 3], low: u32, high: u32) -> f64 {
+        let mut p = [self.moved(t[0]), self.moved(t[1]), self.moved(t[2]), self.moved(low)];
+        let (mut l, mut h) = ([0i128; 10], [0i128; 10]);
+        orient(&p, Some(&mut l));
+        p[3] = self.moved(high);
+        orient(&p, Some(&mut h));
+        for k in 0..10 {
+            if l[k] == 0 && h[k] == 0 { continue; }
+            let (a, b) = (l[k] as f64, h[k] as f64);
+            return if a - b == 0.0 { 0.5 } else { a / (a - b) };
+        }
+        0.5
+    }
+    fn find_edges(&mut self) {
+        let mut t = Table::new(self.tris * 3 / 2 + 8);
+        self.te = vec![[0; 3]; self.tris];
+        for i in 0..self.tris {
+            for k in 0..3 {
+                let (u, v) = (self.tri[i][k], self.tri[i][(k + 1) % 3]);
+                let (at, there) = t.slot(edge(u, v));
+                if !there { t.values[at] = self.ev.len() as u32; self.ev.push([u.min(v), u.max(v)]); }
+                self.te[i][k] = t.values[at];
+            }
+        }
+        self.edges = self.ev.len();
+    }
+
+    // ---- what crosses
+    fn cells_of(&self, c: &Cells, t: u32, wide: f64) -> ([usize; 3], [usize; 3]) {
+        let v = self.tri[t as usize];
+        let (mut a, mut b) = ([0; 3], [0; 3]);
+        for k in 0..3 {
+            let (p, q, r) = (self.vd[v[0] as usize][k], self.vd[v[1] as usize][k], self.vd[v[2] as usize][k]);
+            let last = c.n as i64 - 1;
+            a[k] = (((p.min(q).min(r) - c.low[k]) * c.by - wide) as i64).max(0).min(last) as usize;
+            b[k] = (((p.max(q).max(r) - c.low[k]) * c.by + wide) as i64).max(0).min(last) as usize;
+        }
+        (a, b)
+    }
+    /// The triangles from `from` to `to` in a grid of `n` cells each way.
+    fn sorted(&self, from: usize, to: usize, n: usize) -> Cells {
+        let (mut low, mut high) = ([1.0e300f64; 3], [-1.0e300f64; 3]);
+        for t in self.tri[from..to].iter() { for v in t.iter() { let p = self.vd[*v as usize]; for k in 0..3 { low[k] = low[k].min(p[k]); high[k] = high[k].max(p[k]); } } }
+        let size = ((high[0] - low[0]).max(high[1] - low[1]).max(high[2] - low[2]) * 1.001).max(self.cell);
+        let mut c = Cells { n, low, by: n as f64 / size, starts: vec![0; n * n * n + 1], tri: Vec::new() };
+        for pass in 0..2 {
+            for t in from..to {
+                let (a, b) = self.cells_of(&c, t as u32, 0.01);
+                for z in a[2]..b[2] + 1 { for y in a[1]..b[1] + 1 { for x in a[0]..b[0] + 1 {
+                    let i = (z * n + y) * n + x;
+                    if pass == 0 { c.starts[i + 1] += 1; } else { let at = c.starts[i]; c.tri[at as usize] = t as u32; c.starts[i] = at + 1; }
+                } } }
+            }
+            if pass == 0 { add_up(&mut c.starts); c.tri = vec![0; c.starts[n * n * n] as usize]; } else { for i in (1..n * n * n + 1).rev() { c.starts[i] = c.starts[i - 1]; } c.starts[0] = 0; }
+        }
+        c
+    }
+    fn find_crossings(&mut self) -> Result<(), Stuck> {
+        let n = (((self.tris - self.tris_x) as f64).sqrt().sqrt() * 2.0) as usize;
+        let c = self.sorted(self.tris_x, self.tris, n.max(1).min(96));
+        self.known = Table::new(self.tris / 4);
+        let mut seen = vec![0u32; self.tris - self.tris_x];
+        let high = { let s = c.n as f64 / c.by; [c.low[0] + s, c.low[1] + s, c.low[2] + s] };
+        for t in 0..self.tris_x as u32 {
+            // Far from all of the second one.
+            let v = self.tri[t as usize];
+            let far = (0..3).any(|k| { let (p, q, r) = (self.vd[v[0] as usize][k], self.vd[v[1] as usize][k], self.vd[v[2] as usize][k]); p.max(q).max(r) < c.low[k] || p.min(q).min(r) > high[k] });
+            if far { continue; }
+            let (a, b) = self.cells_of(&c, t, 0.01);
+            for z in a[2]..b[2] + 1 { for y in a[1]..b[1] + 1 { for x in a[0]..b[0] + 1 {
+                let i = (z * c.n + y) * c.n + x;
+                for o in c.tri[c.starts[i] as usize..c.starts[i + 1] as usize].iter() {
+                    let s = &mut seen[*o as usize - self.tris_x];
+                    if *s == t + 1 { continue; }
+                    *s = t + 1;
+                    self.pair(t, *o)?;
+                }
+            } } }
+        }
+        if self.failed { Err(Stuck) } else { Ok(()) }
+    }
+    fn near_each_other(&self, a: &[u32; 3], b: &[u32; 3]) -> bool {
+        for k in 0..3 {
+            let l = |t: &[u32; 3]| { let (p, q, r) = (self.vi[t[0] as usize][k], self.vi[t[1] as usize][k], self.vi[t[2] as usize][k]); (p.min(q).min(r), p.max(q).max(r)) };
+            let (p, q) = (l(a), l(b));
+            if q.0 > p.1 || p.0 > q.1 { return false; }
+        }
+        true
+    }
+    /// Two triangles: the segment that they share, if they do.
+    fn pair(&mut self, ta: u32, tb: u32) -> Result<(), Stuck> {
+        let (a, b) = (self.tri[ta as usize], self.tri[tb as usize]);
+        if !self.near_each_other(&a, &b) { return Ok(()); }
+        let (mut sa, mut sb) = ([0; 3], [0; 3]);
+        for k in 0..3 { sa[k] = self.side(b[0], b[1], b[2], a[k]); }
+        if sa[0] == sa[1] && sa[0] == sa[2] && sa[0] != 0 { return Ok(()); }
+        for k in 0..3 { sb[k] = self.side(a[0], a[1], a[2], b[k]); }
+        if self.failed { return Err(Stuck); }
+        if sb[0] == sb[1] && sb[0] == sb[2] { return Ok(()); }
+        let mut n = 0;
+        let mut ends = [0u32; 2];
+        for second in 0..2 {
+            let (t, o, s, own, other) = if second == 0 { (a, b, sa, ta, tb) } else { (b, a, sb, tb, ta) };
+            for i in 0..3 {
+                let k = (i + 1) % 3;
+                if s[i] == s[k] || !self.goes_through(&o, t[i], t[k]) { continue; }
+                let p = self.point(own, i, other, &o);
+                if n >= 2 { return Err(Stuck); }
+                ends[n] = p;
+                n += 1;
+            }
+        }
+        if n == 0 { return Ok(()); }
+        if n != 2 { return Err(Stuck); }
+        self.segments.push([ta, ends[0], ends[1]]);
+        self.segments.push([tb, ends[0], ends[1]]);
+        Ok(())
+    }
+    fn goes_through(&mut self, t: &[u32; 3], p: u32, q: u32) -> bool {
+        let s = self.side(p, q, t[0], t[1]);
+        if self.side(p, q, t[1], t[2]) != s { return false; }
+        self.side(p, q, t[2], t[0]) == s && s != 0
+    }
+    /// The point of an edge and a face, once for each two.
+    fn point(&mut self, own: u32, corner: usize, face: u32, t: &[u32; 3]) -> u32 {
+        let e = self.te[own as usize][corner];
+        let (at, there) = self.known.slot(directed(e, face));
+        if there { return self.known.values[at] + self.points as u32; }
+        let id = self.places.len() as u32;
+        self.known.values[at] = id;
+        self.on.push([e, id]);
+        self.through.push(face);
+        let [low, high] = self.ev[e as usize];
+        let f = self.how_far(t, low, high);
+        let (a, b) = (self.vd[low as usize], self.vd[high as usize]);
+        self.places.push([(b[0] - a[0]) * f + a[0], (b[1] - a[1]) * f + a[1], (b[2] - a[2]) * f + a[2]]);
+        id + self.points as u32
+    }
+
+    // ---- points at the same place
+    /// On a grid 16 times finer; what is very near a corner of the wide grid, where every vertex is, is that.
+    fn spot(&self, p: Real) -> Whole {
+        let mut g = [0.0; 3];
+        let mut off = false;
+        for k in 0..3 { g[k] = (p[k] - self.middle[k]) * self.scale; if (near(g[k]) as f64 - g[k]).abs() >= 0.0625 { off = true; } }
+        let f = |x: f64| if off { near(x * 16.0) } else { near(x).wrapping_mul(16) };
+        [f(g[0]), f(g[1]), f(g[2])]
+    }
+    fn weld(&mut self) {
+        let n = self.points + self.places.len();
+        let mut size = 16;
+        while size < n * 2 { size *= 2; }
+        let mut table = vec![0u32; size];
+        let spots: Vec<Whole> = (0..n as u32).map(|i| self.spot(self.at(i))).collect();
+        self.same = Vec::with_capacity(n);
+        for i in 0..n {
+            let q = spots[i];
+            let mut h = (q[0].wrapping_mul(0x5bd1e995) as u64) ^ (q[1].wrapping_mul(0x27d4eb2f) as u64) ^ (q[2].wrapping_mul(0x165667b1) as u64);
+            h ^= h >> 29;
+            let mut s = h as usize & (size - 1);
+            loop {
+                let e = table[s];
+                if e == 0 { table[s] = i as u32 + 1; self.same.push(i as u32); break; }
+                if spots[e as usize - 1] == q { self.same.push(e - 1); break; }
+                s = (s + 1) & (size - 1);
+            }
+        }
+        for s in self.segments.iter_mut() { s[1] = self.same[s[1] as usize]; s[2] = self.same[s[2] as usize]; }
+    }
+
+    // ---- triangles in pieces
+    /// The segments of each triangle.
+    fn sort_segments(&mut self) {
+        self.ts = vec![0; self.tris + 1];
+        for s in self.segments.iter() { self.ts[s[0] as usize + 1] += 1; }
+        add_up(&mut self.ts);
+        let mut next = self.ts.clone();
+        self.ts_of = vec![0; self.segments.len()];
+        for (i, s) in self.segments.iter().enumerate() { let n = &mut next[s[0] as usize]; self.ts_of[*n as usize] = i as u32; *n += 1; }
+    }
+    /// The points of each edge.
+    fn sort_points(&mut self) {
+        self.ep = vec![0; self.edges + 1];
+        for e in self.on.iter() { self.ep[e[0] as usize + 1] += 1; }
+        add_up(&mut self.ep);
+        let mut next = self.ep.clone();
+        self.ep_of = vec![0; self.on.len()];
+        for e in self.on.iter() { let n = &mut next[e[0] as usize]; self.ep_of[*n as usize] = e[1]; *n += 1; }
+    }
+    fn split(&mut self) -> Result<(), Stuck> {
+        self.sort_segments();
+        self.share();
+        self.sort_points();
+        self.fixed = Table::new(self.segments.len() + 8);
+        for s in self.segments.iter() { let (at, _) = self.fixed.slot(edge(s[1], s[2])); self.fixed.values[at] = 1; }
+        for t in 0..self.tris {
+            if self.ts[t] == self.ts[t + 1] {
+                let v = self.tri[t];
+                self.add(self.same[v[0] as usize], self.same[v[1] as usize], self.same[v[2] as usize], t as u32);
+                continue;
+            }
+            // Many points nearly in line can fold a triangle, in one order and not in the other.
+            if self.divide(t, false).is_err() { self.divide(t, true)?; }
+            for i in 0..self.flat.tri.len() { let l = self.flat.tri[i]; let id = |k: usize| self.flat.id[l[k] as usize]; let (a, b, c) = (id(0), id(1), id(2)); self.add(a, b, c, t as u32); }
+        }
+        Ok(())
+    }
+    /// The end of a segment on an edge that the triangle on the other side uses too is a point of that edge.
+    fn share(&mut self) {
+        let mut sides = vec![[NONE; 2]; self.edges];
+        for (t, e) in self.te.iter().enumerate() { for e in e.iter() { let s = &mut sides[*e as usize]; if s[0] == NONE { s[0] = t as u32; } else { s[1] = t as u32; } } }
+        for t in 0..self.tris {
+            for i in self.ts[t]..self.ts[t + 1] {
+                for end in 1..3 {
+                    let p = self.segments[self.ts_of[i as usize] as usize][end];
+                    if (p as usize) < self.points { continue; }
+                    for k in 0..3 {
+                        let (u, v) = (self.tri[t][k], self.tri[t][(k + 1) % 3]);
+                        if self.same[u as usize] == p || self.same[v as usize] == p { break; }
+                        if !self.is_on(u, v, p) { continue; }
+                        let e = self.te[t][k];
+                        let s = sides[e as usize];
+                        let o = if s[0] == t as u32 { s[1] } else { s[0] };
+                        if o == NONE { continue; }
+                        let has = self.ts_of[self.ts[o as usize] as usize..self.ts[o as usize + 1] as usize].iter().any(|j| { let q = self.segments[*j as usize]; q[1] == p || q[2] == p });
+                        if has { self.on.push([e, p - self.points as u32]); }
+                    }
+                }
+            }
+        }
+    }
+    /// Between u and v, as near as makes points one.
+    fn is_on(&self, u: u32, v: u32, p: u32) -> bool {
+        let a = self.at(u);
+        let (d, w) = (sub(self.at(v), a), sub(self.at(p), a));
+        let (dd, dw) = (dot(d, d), dot(d, w));
+        if !(dw > 0.0 && dw < dd) { return false; }
+        let x = cross(w, d);
+        let t = self.cell * 0.125;
+        dot(x, x) <= t * t * dd
+    }
+    fn add(&mut self, a: u32, b: u32, c: u32, of: u32) { if a != b && b != c && c != a { self.pieces.push(Piece { v: [a, b, c], of }); } }
+
+    // ---- one triangle, flat
+    fn put(&mut self, g: u32) -> Result<(u32, bool), Stuck> {
+        if let Some(i) = self.flat.id.iter().position(|i| *i == g) { return Ok((i as u32, false)); }
+        if self.flat.id.len() >= POINTS { return Err(Stuck); }
+        let p = self.at(g);
+        self.flat.id.push(g);
+        self.flat.at.push([p[self.flat.axes[0]], p[self.flat.axes[1]]]);
+        Ok((self.flat.id.len() as u32 - 1, true))
+    }
+    /// Twice the area, positive if they go round to the left.
+    fn area(&self, i: u32, j: u32, k: u32) -> f64 {
+        let (a, b, c) = (self.flat.at[i as usize], self.flat.at[j as usize], self.flat.at[k as usize]);
+        let r = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if self.flat.back { -r } else { r }
+    }
+    fn divide(&mut self, t: usize, back: bool) -> Result<(), Stuck> {
+        self.flat.id.clear();
+        self.flat.at.clear();
+        self.flat.tri.clear();
+        self.flat.deep = 0;
+        let v = self.tri[t];
+        let a = self.at(v[0]);
+        let n = cross(sub(self.at(v[1]), a), sub(self.at(v[2]), a));
+        let axis = main_axis(&n);
+        self.flat.axes = AXES[axis];
+        self.flat.back = n[axis] < 0.0;
+        for i in v.iter() { self.put(self.same[*i as usize])?; }
+        if self.flat.id.len() < 3 { return Ok(()); }
+        self.flat.tri.push([0, 1, 2]);
+        self.flat.area = self.area(0, 1, 2).abs();
+        for k in 0..3 { self.along(t, k)?; }
+        let l: Vec<u32> = self.ts_of[self.ts[t] as usize..self.ts[t + 1] as usize].to_vec();
+        for i in 0..l.len() {
+            let s = self.segments[l[if back { l.len() - 1 - i } else { i }] as usize];
+            self.insert(s[1])?;
+            self.insert(s[2])?;
+        }
+        for i in l.iter() { let s = self.segments[*i as usize]; self.force(s[1], s[2])?; }
+        Ok(())
+    }
+    /// The points of an edge, in their order, each in the last piece of it.
+    fn along(&mut self, t: usize, k: usize) -> Result<(), Stuck> {
+        let last = (k as u32 + 1) % 3;
+        let from = self.at(self.tri[t][k]);
+        let d = sub(self.at(self.tri[t][last as usize]), from);
+        let e = self.te[t][k] as usize;
+        let mut order = std::mem::replace(&mut self.flat.order, Vec::new());
+        order.clear();
+        for p in self.ep_of[self.ep[e] as usize..self.ep[e + 1] as usize].iter() { let g = self.same[self.points + *p as usize]; order.push((dot(sub(self.at(g), from), d), g)); }
+        if order.len() > POINTS { return Err(Stuck); }
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut before = k as u32;
+        for (_, g) in order.iter() {
+            let (p, new) = self.put(*g)?;
+            if !new { continue; }
+            let (i, third) = match self.with_edge(before, last) { Some(f) => f, None => return Err(Stuck) };
+            self.flat.tri[i] = [before, p, third];
+            self.flat.tri.push([p, last, third]);
+            before = p;
+        }
+        self.flat.order = order;
+        Ok(())
+    }
+    /// The triangle that has this edge this way, and its third corner.
+    fn with_edge(&self, u: u32, v: u32) -> Option<(usize, u32)> {
+        for (i, t) in self.flat.tri.iter().enumerate() { for k in 0..3 { if t[k] == u && t[(k + 1) % 3] == v { return Some((i, t[(k + 2) % 3])); } } }
+        None
+    }
+    fn is_near(&self, a: u32, b: u32, p: u32, most: f64) -> bool {
+        let (s, e) = (self.flat.at[a as usize], self.flat.at[b as usize]);
+        let (x, y) = (e[0] - s[0], e[1] - s[1]);
+        self.area(a, b, p).abs() <= ((x * x + y * y) * 1.0e-7).max(most)
+    }
+    /// Divides the triangle, or the edge, that has the point.
+    fn insert(&mut self, g: u32) -> Result<(), Stuck> {
+        let (p, new) = self.put(g)?;
+        if !new { return Ok(()); }
+        // The one that it is deepest in; one without an area only if there is no other.
+        let (mut at, mut best) = (None, -1.0e300);
+        for (i, t) in self.flat.tri.iter().enumerate() {
+            let mut v = self.area(t[0], t[1], p).min(self.area(t[1], t[2], p)).min(self.area(t[2], t[0], p));
+            if !(self.area(t[0], t[1], t[2]).abs() > self.flat.area * 1.0e-13) { v -= 1.0e200; }
+            if v > best { best = v; at = Some(i); }
+        }
+        let i = match at { Some(i) => i, None => return Err(Stuck) };
+        let [a, b, c] = self.flat.tri[i];
+        let most = self.area(a, b, c).abs() * 1.0e-9;
+        let on = if self.is_near(a, b, p, most) { Some((a, b, c)) } else if self.is_near(b, c, p, most) { Some((b, c, a)) } else if self.is_near(c, a, p, most) { Some((c, a, b)) } else { None };
+        // What seems to be on the triangle's own edge is inside it: the neighbour doesn't know of it.
+        if let Some((u, v, w)) = on {
+            if let Some((j, third)) = self.with_edge(v, u) {
+                self.flat.tri[i] = [u, p, w];
+                self.flat.tri.push([p, v, w]);
+                self.flat.tri[j] = [v, p, third];
+                self.flat.tri.push([p, u, third]);
+                return Ok(());
+            }
+        }
+        self.flat.tri[i] = [a, b, p];
+        self.flat.tri.push([b, c, p]);
+        self.flat.tri.push([c, a, p]);
+        Ok(())
+    }
+    /// Makes an edge from one point to the other, by turning those that cross it.
+    fn force(&mut self, from: u32, to: u32) -> Result<(), Stuck> {
+        if from == to { return Ok(()); }
+        let place = |s: &Self, g: u32| s.flat.id.iter().position(|i| *i == g).map(|i| i as u32);
+        let (p, q) = match (place(self, from), place(self, to)) { (Some(p), Some(q)) => (p, q), _ => return Err(Stuck) };
+        let mut start = 0;
+        let mut left = 20000;
+        loop {
+            left -= 1;
+            if left == 0 { return Err(Stuck); }
+            if self.with_edge(p, q).is_some() || self.with_edge(q, p).is_some() { return Ok(()); }
+            match self.flip(p, q, start) { Some(s) => start = s, None => break }
+        }
+        // Nothing crosses it: it goes through a point.
+        if self.flat.deep >= 64 { return Err(Stuck); }
+        let (a, b) = (self.flat.at[p as usize], self.flat.at[q as usize]);
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let l = x * x + y * y;
+        if !(l > 0.0) { return Err(Stuck); }
+        let (mut best, mut t) = (None, 2.0);
+        for (i, v) in self.flat.at.iter().enumerate() {
+            if i as u32 == p || i as u32 == q { continue; }
+            let (vx, vy) = (v[0] - a[0], v[1] - a[1]);
+            let k = (vx * x + vy * y) / l;
+            if !(k > 1.0e-9 && k < 1.0 - 1.0e-9) { continue; }
+            let c = vx * y - vy * x;
+            if c * c > l * l * 1.0e-18 || k >= t { continue; }
+            t = k;
+            best = Some(i);
+        }
+        let g = match best { Some(i) => self.flat.id[i], None => return Err(Stuck) };
+        self.flat.deep += 1;
+        let r = match self.force(from, g) { Ok(()) => self.force(g, to), e => e };
+        self.flat.deep -= 1;
+        r
+    }
+    /// Turns one edge that crosses p-q; first one that then doesn't any more. Gives where to go on.
+    fn flip(&mut self, p: u32, q: u32, start: usize) -> Option<usize> {
+        let n = self.flat.tri.len();
+        for pass in 0..2 {
+            for s in 0..n {
+                let i = (s + start) % n;
+                let t = self.flat.tri[i];
+                for k in 0..3 {
+                    let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+                    if a == p || a == q || b == p || b == q { continue; }
+                    if !(self.area(p, q, a) * self.area(p, q, b) < 0.0 && self.area(a, b, p) * self.area(a, b, q) < 0.0) { continue; }
+                    if self.fixed.has(edge(self.flat.id[a as usize], self.flat.id[b as usize])) { continue; }
+                    let (j, d) = match self.with_edge(b, a) { Some(f) => f, None => continue };
+                    if !(self.area(c, d, a) * self.area(c, d, b) < 0.0) { continue; }
+                    if pass == 0 && c != p && c != q && d != p && d != q && self.area(p, q, c) * self.area(p, q, d) < 0.0 && self.area(c, d, p) * self.area(c, d, q) < 0.0 { continue; }
+                    self.flat.tri[i] = [a, d, c];
+                    self.flat.tri[j] = [d, b, c];
+                    return Some(i + 1);
+                }
+            }
+        }
+        None
+    }
+
+    // ---- inside or outside
+    fn classify(&mut self) -> Result<(), Stuck> {
+        let n = self.pieces.len();
+        self.part = vec![-1; n];
+        let mut t = Table::new(n * 3 / 2 + 8);
+        let mut pairs: Vec<[i32; 2]> = Vec::with_capacity(n * 3 / 2 + 8);
+        let second = 1u64 << 63;
+        for i in 0..n {
+            let f = self.pieces[i];
+            for k in 0..3 {
+                let key = edge(f.v[k], f.v[(k + 1) % 3]) | if self.is_second(f.of) { second } else { 0 };
+                let (at, there) = t.slot(key);
+                if !there { t.values[at] = pairs.len() as u32; pairs.push([-1; 2]); }
+                let q = &mut pairs[t.values[at] as usize];
+                // At a third one it isn't known which go on into each other: each side gets a test of its own.
+                if q[0] == -1 { q[0] = i as i32; } else if q[1] == -1 { q[1] = i as i32; } else { q[0] = -2; }
+            }
+        }
+        let mut parts = 0;
+        let mut stack: Vec<usize> = Vec::new();
+        for seed in 0..n {
+            if self.part[seed] != -1 { continue; }
+            self.part[seed] = parts;
+            stack.push(seed);
+            while let Some(i) = stack.pop() {
+                let f = self.pieces[i];
+                for k in 0..3 {
+                    let key = edge(f.v[k], f.v[(k + 1) % 3]);
+                    if self.fixed.has(key) { continue; }
+                    let q = match t.get(key | if self.is_second(f.of) { second } else { 0 }) { Some(s) => pairs[s as usize], None => continue };
+                    if q[0] == -2 { continue; }
+                    let o = if q[0] == i as i32 { q[1] } else { q[0] };
+                    if o < 0 || self.part[o as usize] != -1 { continue; }
+                    self.part[o as usize] = parts;
+                    stack.push(o as usize);
+                }
+            }
+            parts += 1;
+        }
+        // One test for each, from its largest piece.
+        let mut best: Vec<(f64, usize)> = vec![(-1.0, 0); parts as usize];
+        for i in 0..n {
+            let f = self.pieces[i];
+            let a = self.at(f.v[0]);
+            let c = cross(sub(self.at(f.v[1]), a), sub(self.at(f.v[2]), a));
+            let b = &mut best[self.part[i] as usize];
+            let area = dot(c, c);
+            if area > b.0 { *b = (area, i); }
+        }
+        self.inside = Vec::with_capacity(parts as usize);
+        for b in best.iter() { let i = self.is_inside(self.pieces[b.1])?; self.inside.push(i); }
+        Ok(())
+    }
+    /// Whether the middle of a piece is inside the other mesh. That is taken as a mix of its triangle's corners in
+    /// 65536ths, so that it is exactly on the triangle and moves with it.
+    fn is_inside(&mut self, f: Piece) -> Result<bool, Stuck> {
+        let t = self.tri[f.of as usize];
+        let mut o = [0.0; 3];
+        for v in f.v.iter() { let p = self.at(*v); for k in 0..3 { o[k] += p[k] / 3.0; } }
+        let a = self.at(t[0]);
+        let (e1, e2, d) = (sub(self.at(t[1]), a), sub(self.at(t[2]), a), sub(o, a));
+        let n = cross(e1, e2);
+        let nn = dot(n, n);
+        let (mut kb, mut kc) = (21845i64, 21845i64);
+        if nn > 0.0 {
+            kb = near(dot(cross(d, e2), n) / nn * 65536.0).max(0).min(65536);
+            kc = near(dot(cross(e1, d), n) / nn * 65536.0).max(0).min(65536 - kb);
+        }
+        let k = [65536 - kb - kc, kb, kc];
+        let mix = |l: &Vec<Whole>| { let mut r = [0i64; 3]; for i in 0..3 { for j in 0..3 { r[i] += l[t[j] as usize][i] * k[j]; } } r };
+        self.ray = Moved { p: mix(&self.vi), n: mix(&self.vn), w: mix(&self.vw) };
+        let side = if self.is_second(f.of) { 0 } else { 1 };
+        match self.shoot(side) { Some(n) => Ok(n % 2 == 1), None => Err(Stuck) }
+    }
+    /// How often a ray goes through a side's triangles. `None` if each direction meets an edge.
+    fn shoot(&mut self, side: usize) -> Option<u32> {
+        for d in RAYS.iter() {
+            for i in 0..3 { self.ray_to[i] = self.ray.p[i] + d[i] * 2; }
+            if let Some(n) = self.count(side) { return Some(n); }
+        }
+        None
+    }
+    fn count(&mut self, side: usize) -> Option<u32> {
+        if self.cells[side].is_none() {
+            let (from, to) = if side == 0 { (0, self.tris_x) } else { (self.tris_x, self.tris) };
+            let mut n = 1;
+            while n * n * n < to - from && n < 128 { n += 1; }
+            self.cells[side] = Some(self.sorted(from, to, n));
+        }
+        if self.stamps.is_empty() { self.stamps = vec![0; self.tris]; }
+        self.stamp += 1;
+        self.winds = 0;
+        let c = self.cells[side].take()?;
+        let r = self.walk(&c);
+        self.cells[side] = Some(c);
+        r
+    }
+    fn walk(&mut self, c: &Cells) -> Option<u32> {
+        let wide = c.n as f64;
+        let (mut o, mut d) = ([0.0; 3], [0.0; 3]);
+        for k in 0..3 {
+            let place = |v: i64| ((v as f64 / 65536.0) * self.cell + self.middle[k] - c.low[k]) * c.by;
+            o[k] = place(self.ray.p[k]);
+            d[k] = place(self.ray_to[k]) - o[k];
+        }
+        // Every ray goes along all three axes.
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for k in 0..3 { let (a, b) = ((-0.02 - o[k]) / d[k], (wide + 0.02 - o[k]) / d[k]); t0 = t0.max(a.min(b)); t1 = t1.min(a.max(b)); }
+        if t0 > t1 { return Some(0); }
+        let (mut cell, mut step, mut next, mut by) = ([0i64; 3], [0i64; 3], [0.0f64; 3], [0.0f64; 3]);
+        for k in 0..3 {
+            cell[k] = ((d[k] * t0 + o[k]) as i64).max(0).min(c.n as i64 - 1);
+            step[k] = if d[k] > 0.0 { 1 } else { -1 };
+            next[k] = ((cell[k] + if d[k] > 0.0 { 1 } else { 0 }) as f64 - o[k]) / d[k];
+            by[k] = 1.0 / d[k].abs();
+        }
+        let mut hits = 0;
+        loop {
+            let i = ((cell[2] * c.n as i64 + cell[1]) * c.n as i64 + cell[0]) as usize;
+            for t in c.tri[c.starts[i] as usize..c.starts[i + 1] as usize].iter() {
+                if self.stamps[*t as usize] == self.stamp { continue; }
+                self.stamps[*t as usize] = self.stamp;
+                if self.meets(*t)? { hits += 1; }
+            }
+            let mut a = 0;
+            for k in 1..3 { if next[k] < next[a] { a = k; } }
+            if next[a] > t1 { break; }
+            cell[a] += step[a];
+            if cell[a] < 0 || cell[a] >= c.n as i64 { break; }
+            next[a] += by[a];
+        }
+        Some(hits)
+    }
+    fn scaled(&self, v: u32) -> Moved { let m = self.moved(v); let s = |x: Whole| [x[0] << 16, x[1] << 16, x[2] << 16]; Moved { p: s(m.p), n: s(m.n), w: s(m.w) } }
+    /// `None` if it goes exactly through an edge.
+    fn meets(&mut self, t: u32) -> Option<bool> {
+        let v = self.tri[t as usize];
+        let (a, b, c) = (self.scaled(v[0]), self.scaled(v[1]), self.scaled(v[2]));
+        let p = self.ray;
+        let q = Moved { p: self.ray_to, n: p.n, w: p.w };
+        let (sp, sq) = (orient(&[a, b, c, p], None), orient(&[a, b, c, q], None));
+        if sp == 0 && sq == 0 { return Some(false); }
+        if sp == 0 || sq == 0 { return None; }
+        if sp == sq { return Some(false); }
+        let e0 = orient(&[p, q, a, b], None);
+        if e0 == 0 { return None; }
+        let e1 = orient(&[p, q, b, c], None);
+        if e1 == 0 { return None; }
+        if e1 != e0 { return Some(false); }
+        let e2 = orient(&[p, q, c, a], None);
+        if e2 == 0 { return None; }
+        if e2 != e0 { return Some(false); }
+        self.winds += if sp > 0 { 1 } else { -1 };
+        Some(true)
+    }
+
+    // ---- the solid pass
+    // Only the exact signs decide what connects to what, and rounding only where it lies: so the result is closed
+    // whatever the places are (the idea is J. Smith's, "Towards robust inexact geometric computation", as in Manifold).
+    //  1. Each vertex is inside the other mesh some number of times. Along an edge that goes up or down by one at each
+    //     crossing.
+    //  2. So it is kept some number of times. An edge keeps what is between crossings up and crossings down, the same
+    //     for both its triangles.
+    //  3. What a triangle keeps of its edges and its segments make loops, which are filled whatever their shape.
+
+    /// Whether what is kept of the first (or second) is inside the other.
+    fn keeps_inside(&self, second: bool) -> bool { match self.op { Boolean::Union => false, Boolean::Intersection => true, Boolean::Difference => second } }
+    /// Whether point `p` goes into the other mesh, along its edge as triangle `t` does.
+    fn enters(&self, into: &[bool], p: usize, t: u32) -> Option<bool> {
+        let e = self.on[p][0];
+        let mut r = None;
+        for k in 0..3 { if self.te[t as usize][k] == e { if r.is_some() { return None; } r = Some(into[p] == (self.tri[t as usize][k] == self.ev[e as usize][0])); } }
+        r
+    }
+    fn solids(&mut self) -> Result<(), Stuck> {
+        let np = self.places.len();
+        self.same = (0..(self.points + np) as u32).collect();
+        self.sort_segments();
+        let mut into = Vec::with_capacity(np);
+        for p in 0..np {
+            let f = self.tri[self.through[p] as usize];
+            let s = self.side(f[0], f[1], f[2], self.ev[self.on[p][0] as usize][0]);
+            if s == 0 { return Err(Stuck); }
+            into.push(s < 0);
+        }
+        self.sort_points();
+        let along: Vec<f64> = (0..np).map(|p| { let e = self.ev[self.on[p][0] as usize]; let o = self.vd[e[0] as usize]; dot(sub(self.places[p], o), sub(self.vd[e[1] as usize], o)) }).collect();
+        // How often each vertex is inside, from one ray for all that hang together.
+        let mut up: Vec<u32> = (0..self.points as u32).collect();
+        let mut more = vec![0i32; self.points];
+        for e in 0..self.edges {
+            let [a, b] = self.ev[e];
+            let (x, xm) = top(&mut up, &mut more, a);
+            let (y, ym) = top(&mut up, &mut more, b);
+            let crossed: i32 = self.ep_of[self.ep[e] as usize..self.ep[e + 1] as usize].iter().map(|p| if into[*p as usize] { 1 } else { -1 }).sum();
+            if x == y { if ym - xm != crossed { return Err(Stuck); } continue; }
+            up[x as usize] = y;
+            more[x as usize] = ym - crossed - xm;
+        }
+        let mut found: Vec<Option<i32>> = vec![None; self.points];
+        let mut kept = Vec::with_capacity(self.points);
+        for i in 0..self.points {
+            let (r, m) = top(&mut up, &mut more, i as u32);
+            let n = match found[r as usize] {
+                Some(n) => n,
+                None => {
+                    self.ray = self.scaled(r);
+                    if self.shoot(if (r as usize) < self.points_x { 1 } else { 0 }).is_none() { return Err(Stuck); }
+                    found[r as usize] = Some(self.winds);
+                    self.winds
+                }
+            };
+            kept.push(if self.keeps_inside(i >= self.points_x) { n + m } else { 1 - n - m });
+        }
+        // What is kept of each edge, from its lower vertex on.
+        let mut halves: Vec<[u32; 2]> = Vec::new();
+        let mut from = vec![0u32; self.edges + 1];
+        let (mut starts, mut ends): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        for e in 0..self.edges {
+            let [low, high] = self.ev[e];
+            let (kl, kh) = (kept[low as usize], kept[high as usize]);
+            let l = &mut self.ep_of[self.ep[e] as usize..self.ep[e + 1] as usize];
+            if l.is_empty() {
+                for _ in 0..kl.abs() { halves.push(if kl > 0 { [low, high] } else { [high, low] }); }
+            } else {
+                l.sort_by(|a, b| along[*a as usize].total_cmp(&along[*b as usize]).then(a.cmp(b)));
+                let inner = match self.op { Boolean::Union => false, Boolean::Intersection => true, Boolean::Difference => low as usize >= self.points_x };
+                starts.clear();
+                ends.clear();
+                for _ in 0..kl.abs() { if kl > 0 { starts.push(low); } else { ends.push(low); } }
+                for p in l.iter() { if into[*p as usize] == inner { starts.push(*p + self.points as u32); } else { ends.push(*p + self.points as u32); } }
+                for _ in 0..kh.abs() { if kh > 0 { ends.push(high); } else { starts.push(high); } }
+                if starts.len() != ends.len() { return Err(Stuck); }
+                for i in 0..starts.len() { halves.push([starts[i], ends[i]]); }
+            }
+            from[e + 1] = halves.len() as u32;
+        }
+        // The segments, with what is kept at their left. They come in twos: the first one's triangle, then the second's.
+        let mut lines = vec![[0u32; 2]; self.segments.len()];
+        let mut next = self.ts.clone();
+        for i in 0..self.segments.len() / 2 {
+            let (a, b) = (self.segments[i * 2], self.segments[i * 2 + 1]);
+            let mut first = [false; 2];
+            for k in 0..2 {
+                let p = a[1 + k] as usize - self.points;
+                let of_first = (self.ev[self.on[p][0] as usize][0] as usize) < self.points_x;
+                let i = match self.enters(&into, p, if of_first { a[0] } else { b[0] }) { Some(i) => i, None => return Err(Stuck) };
+                first[k] = i != of_first;
+            }
+            if first[0] == first[1] { return Err(Stuck); }
+            let d = if first[0] { [a[1], a[2]] } else { [a[2], a[1]] };
+            let back = [d[1], d[0]];
+            let n = &mut next[a[0] as usize];
+            lines[*n as usize] = if self.keeps_inside(false) { d } else { back };
+            *n += 1;
+            let n = &mut next[b[0] as usize];
+            lines[*n as usize] = if self.keeps_inside(true) { back } else { d };
+            *n += 1;
+        }
+        self.many = vec![false; self.tris];
+        let mut fill = Fill::new();
+        for t in 0..self.tris {
+            let v = self.tri[t];
+            let l = &lines[self.ts[t] as usize..self.ts[t + 1] as usize];
+            if l.is_empty() {
+                let k = kept[v[0] as usize];
+                self.many[t] = k != 1;
+                for _ in 0..k.abs() { if k > 0 { self.add(v[0], v[1], v[2], t as u32); } else { self.add(v[0], v[2], v[1], t as u32); } }
+                continue;
+            }
+            fill.edges.clear();
+            fill.edges.extend_from_slice(l);
+            for k in 0..3 {
+                let e = self.te[t][k] as usize;
+                for h in halves[from[e] as usize..from[e + 1] as usize].iter() { fill.edges.push(if v[k] == self.ev[e][0] { *h } else { [h[1], h[0]] }); }
+            }
+            fill.triangle(self, t)?;
+            for i in 0..fill.out.len() { let f = fill.out[i]; self.add(f[0], f[1], f[2], t as u32); }
+        }
+        // All of it is kept: one part for the first one's, one for the second's.
+        self.part = self.pieces.iter().map(|f| if f.of as usize >= self.tris_x { 1 } else { 0 }).collect();
+        self.inside = vec![self.keeps_inside(false), self.keeps_inside(true)];
+        Ok(())
+    }
+
+    // ---- the result
+    /// 1: it stays, 2: it stays, turned over, 0: it goes.
+    fn stays(&self, i: usize) -> u8 {
+        let inside = self.inside[self.part[i] as usize];
+        if self.sheet && self.op != Boolean::Union && self.is_second(self.pieces[i].of) { return 0; }
+        match self.op {
+            Boolean::Union => if inside { 0 } else { 1 },
+            Boolean::Intersection => if inside { 1 } else { 0 },
+            Boolean::Difference => if !self.is_second(self.pieces[i].of) { if inside { 0 } else { 1 } } else if inside { 2 } else { 0 },
+        }
+    }
+    fn put_together(&mut self) -> Result<(Mesh, Vec<u32>), Stuck> {
+        let mut whole = vec![0u8; self.tris];
+        for (i, f) in self.pieces.iter().enumerate() { let t = f.of as usize; if self.solid && self.many[t] { continue; } if self.ts[t] == self.ts[t + 1] { whole[t] = self.stays(i); } }
+        let faces_x = self.x.count();
+        let mut done = vec![false; faces_x + self.y.count()];
+        let mut l = Loops { starts: vec![0], corners: Vec::new(), of: Vec::new() };
+        for second in 0..2 {
+            let (m, c, points, tris, faces) = if second == 0 { (self.x, self.tx, 0, 0, 0) } else { (self.y, self.ty, self.points_x, self.tris_x, faces_x) };
+            for f in 0..m.count() {
+                let t = &whole[c.first[f] as usize + tris..c.first[f + 1] as usize + tris];
+                if t.is_empty() || t[0] == 0 || t.iter().any(|w| *w != t[0]) { continue; }
+                done[f + faces] = true;
+                let round = m.face(f).iter().map(|v| self.same[*v as usize + points]);
+                let mut n: Vec<u32> = Vec::new();
+                // Corners that became one are one.
+                for v in round { if n.last() != Some(&v) { n.push(v); } }
+                while n.len() > 1 && n.first() == n.last() { n.pop(); }
+                if n.len() < 3 { continue; }
+                if t[0] == 2 { n.reverse(); }
+                l.add(&n, (f + faces) as u32);
+            }
+        }
+        for i in 0..self.pieces.len() {
+            let f = self.pieces[i];
+            let g = self.face[f.of as usize] as usize + if self.is_second(f.of) { faces_x } else { 0 };
+            if done[g] { continue; }
+            match self.stays(i) { 0 => {} 1 => l.add(&f.v, g as u32), _ => l.add(&[f.v[2], f.v[1], f.v[0]], g as u32) }
+        }
+        l.drop_pairs();
+        if !(self.solid && self.part_edges(&mut l)?) { self.join(&mut l, &done); self.straighten(&mut l); }
+        Ok(self.pack(&l))
+    }
+    /// An edge that is used more than once each way: each two faces more get a corner of their own on it.
+    fn part_edges(&mut self, l: &mut Loops) -> Result<bool, Stuck> {
+        let mut uses: Vec<(u64, bool, u32, u32)> = Vec::with_capacity(l.corners.len());
+        for f in 0..l.count() {
+            let (s, e) = (l.starts[f] as usize, l.starts[f + 1] as usize);
+            for i in s..e { let (u, v) = (l.corners[i], l.corners[if i + 1 == e { s } else { i + 1 }]); uses.push((edge(u, v), u > v, i as u32, v)); }
+        }
+        uses.sort();
+        let mut extra = vec![NONE; l.corners.len()];
+        let mut any = false;
+        let mut i = 0;
+        while i < uses.len() {
+            let mut j = i;
+            let mut ahead = 0;
+            while j < uses.len() && uses[j].0 == uses[i].0 { if !uses[j].1 { ahead += 1; } j += 1; }
+            if j - i > 2 {
+                if ahead * 2 != j - i { return Err(Stuck); }
+                for k in 1..ahead {
+                    let (a, b) = (self.at(l.corners[uses[i].2 as usize]), self.at(uses[i].3));
+                    let g = k as f64 / ahead as f64;
+                    let id = (self.points + self.places.len()) as u32;
+                    self.places.push([a[0] + (b[0] - a[0]) * g, a[1] + (b[1] - a[1]) * g, a[2] + (b[2] - a[2]) * g]);
+                    extra[uses[i + k].2 as usize] = id;
+                    extra[uses[i + ahead + k].2 as usize] = id;
+                    any = true;
+                }
+            }
+            i = j;
+        }
+        if !any { return Ok(false); }
+        let mut new = Loops { starts: vec![0], corners: Vec::new(), of: Vec::new() };
+        let mut c = Vec::new();
+        for f in 0..l.count() {
+            c.clear();
+            for i in l.starts[f] as usize..l.starts[f + 1] as usize { c.push(l.corners[i]); if extra[i] != NONE { c.push(extra[i]); } }
+            new.add(&c, l.of[f]);
+        }
+        *l = new;
+        Ok(true)
+    }
+    /// Pieces of the same flat face become as few polygons as they can without one going around another.
+    fn join(&mut self, l: &mut Loops, done: &[bool]) {
+        let n = l.count();
+        let mut order: Vec<(u32, u32)> = (0..n).filter(|f| !done[l.of[*f] as usize]).map(|f| (l.of[f], f as u32)).collect();
+        order.sort();
+        let mut out = Loops { starts: vec![0], corners: Vec::with_capacity(l.corners.len()), of: Vec::new() };
+        for f in 0..n { if done[l.of[f] as usize] { out.add(l.face(f), l.of[f]); } }
+        let mut i = 0;
+        while i < order.len() {
+            let g = order[i].0;
+            let mut j = i;
+            while j < order.len() && order[j].0 == g { j += 1; }
+            let these: Vec<[u32; 3]> = order[i..j].iter().map(|o| { let c = l.face(o.1 as usize); [c[0], c[1], c[2]] }).collect();
+            if these.len() > 1 && these.len() <= JOINED && self.is_flat(g as usize) { grown(&these, |c| out.add(c, g)); } else { for t in these.iter() { out.add(t, g); } }
+            i = j;
+        }
+        *l = out;
+    }
+    /// A new point that only two faces have, and in line with those beside it, was where a face was cut in triangles.
+    fn straighten(&self, l: &mut Loops) {
+        let mut uses = vec![0u32; self.points + self.places.len()];
+        for v in l.corners.iter() { uses[*v as usize] += 1; }
+        let mut goes = vec![false; uses.len()];
+        // Of each two that meet there, what is left: a face keeps three corners.
+        let mut left: Vec<usize> = (0..l.count()).map(|f| l.face(f).len()).collect();
+        let mut first: Vec<u32> = vec![NONE; uses.len()];
+        for f in 0..l.count() {
+            let c = l.face(f);
+            for i in 0..c.len() {
+                let v = c[i] as usize;
+                if v < self.points || uses[v] != 2 { continue; }
+                if first[v] == NONE { first[v] = f as u32; continue; }
+                let g = first[v] as usize;
+                let (a, b, p) = (self.at(c[(i + c.len() - 1) % c.len()]), self.at(c[(i + 1) % c.len()]), self.at(c[i]));
+                let (d, w) = (sub(b, a), sub(p, a));
+                let x = cross(d, w);
+                let t = self.cell * 0.125;
+                if g == f || left[f] <= 3 || left[g] <= 3 || !(dot(d, w) > 0.0 && dot(d, w) < dot(d, d) && dot(x, x) <= t * t * dot(d, d)) { continue; }
+                // The other has the same two beside it.
+                let o = l.face(g);
+                let same = match o.iter().position(|q| *q == c[i]) { Some(k) => o[(k + 1) % o.len()] == c[(i + c.len() - 1) % c.len()] && o[(k + o.len() - 1) % o.len()] == c[(i + 1) % c.len()], None => false };
+                if !same { continue; }
+                goes[v] = true;
+                left[f] -= 1;
+                left[g] -= 1;
+            }
+        }
+        let mut new = Loops { starts: vec![0], corners: Vec::with_capacity(l.corners.len()), of: Vec::new() };
+        let mut c = Vec::new();
+        for f in 0..l.count() { c.clear(); for v in l.face(f).iter() { if !goes[*v as usize] { c.push(*v); } } new.add(&c, l.of[f]); }
+        *l = new;
+    }
+    fn is_flat(&self, g: usize) -> bool {
+        let (c, f, more) = if g < self.x.count() { (self.tx, g, 0) } else { (self.ty, g - self.x.count(), self.tris_x) };
+        let mut first: Option<Real> = None;
+        for t in c.first[f] as usize + more..c.first[f + 1] as usize + more {
+            let v = self.tri[t];
+            let a = self.at(v[0]);
+            let n = cross(sub(self.at(v[1]), a), sub(self.at(v[2]), a));
+            let l = dot(n, n).sqrt();
+            if !(l > self.cell * self.cell * 64.0) { continue; }
+            let n = [n[0] / l, n[1] / l, n[2] / l];
+            match first { None => first = Some(n), Some(o) => if dot(o, n) < 0.99999 { return false; } }
+        }
+        true
+    }
+    fn pack(&self, l: &Loops) -> (Mesh, Vec<u32>) {
+        let mut new = vec![NONE; self.points + self.places.len()];
+        for v in l.corners.iter() { new[*v as usize] = 0; }
+        let mut points = Vec::new();
+        for i in 0..new.len() {
+            if new[i] == NONE { continue; }
+            new[i] = points.len() as u32;
+            // What stays, stays where it was, also if it was turned a hair.
+            points.push(if i < self.points_x { self.x.points()[i] } else if i < self.points { self.y.points()[i - self.points_x] } else { let p = self.places[i - self.points]; Vec3::new((p[0] / self.more[0]) as f32, (p[1] / self.more[1]) as f32, (p[2] / self.more[2]) as f32) });
+        }
+        let corners = l.corners.iter().map(|v| new[*v as usize]).collect();
+        (Mesh::from_parts(points, l.starts.clone(), corners).unwrap_or(Mesh::empty()), l.of.clone())
+    }
+}
+
+/// The top of what hangs together, and how much more often `v` is inside than that.
+fn top(up: &mut [u32], more: &mut [i32], v: u32) -> (u32, i32) {
+    let mut r = v;
+    let mut sum = 0;
+    while up[r as usize] != r { sum += more[r as usize]; r = up[r as usize]; }
+    let (mut i, mut left) = (v, sum);
+    while i != r && up[i as usize] != r { let (n, o) = (up[i as usize], more[i as usize]); up[i as usize] = r; more[i as usize] = left; left -= o; i = n; }
+    (r, sum)
+}
+
+/// Faces while they are put together, and which face of the two meshes each was: the second one's after the first's.
+struct Loops { starts: Vec<u32>, corners: Vec<u32>, of: Vec<u32> }
+impl Loops {
+    fn count(&self) -> usize { self.of.len() }
+    fn face(&self, f: usize) -> &[u32] { &self.corners[self.starts[f] as usize..self.starts[f + 1] as usize] }
+    fn add(&mut self, c: &[u32], of: u32) { self.corners.extend_from_slice(c); self.starts.push(self.corners.len() as u32); self.of.push(of); }
+    /// Two faces with the same corners the other way round enclose nothing.
+    fn drop_pairs(&mut self) {
+        let mut t = Table::new(self.count());
+        let mut gone = vec![false; self.count()];
+        let mut any = false;
+        for f in 0..self.count() {
+            if let Some(g) = t.get(round(self.face(f), true)) {
+                if !gone[g as usize] && is_reverse(self.face(f), self.face(g as usize)) { gone[f] = true; gone[g as usize] = true; any = true; continue; }
+            }
+            let (at, _) = t.slot(round(self.face(f), false));
+            t.values[at] = f as u32;
+        }
+        if !any { return; }
+        let mut new = Loops { starts: vec![0], corners: Vec::with_capacity(self.corners.len()), of: Vec::new() };
+        for f in 0..self.count() { if !gone[f] { new.add(self.face(f), self.of[f]); } }
+        *self = new;
+    }
+}
+/// A number for the corners from the lowest on, one way or the other.
+fn round(c: &[u32], back: bool) -> u64 {
+    let n = c.len();
+    let mut s = 0;
+    for i in 1..n { if c[i] < c[s] { s = i; } }
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ n as u64;
+    for k in 0..n { h = (h ^ c[if back { (s + n - k) % n } else { (s + k) % n }] as u64).wrapping_mul(0x100_0000_01b3); }
+    h >> 1
+}
+fn is_reverse(p: &[u32], q: &[u32]) -> bool {
+    if p.len() != q.len() { return false; }
+    let n = q.len();
+    match q.iter().position(|v| *v == p[0]) { Some(j) => (0..n).all(|k| q[(j + n - k) % n] == p[k]), None => false }
+}
+
+/// Polygons from triangles that lie in one plane: each grows by a neighbour as long as it stays one simple ring.
+fn grown<F: FnMut(&[u32])>(all: &[[u32; 3]], mut give: F) {
+    let mut t = Table::new(all.len() * 3);
+    for (i, v) in all.iter().enumerate() {
+        for k in 0..3 {
+            let (at, there) = t.slot(directed(v[k], v[(k + 1) % 3]));
+            // Where it lies on itself it stays as it is.
+            if there { for v in all.iter() { give(v); } return; }
+            t.values[at] = i as u32;
+        }
+    }
+    let mut used = vec![false; all.len()];
+    for seed in 0..all.len() {
+        if used[seed] { continue; }
+        used[seed] = true;
+        let mut ring: Vec<u32> = all[seed].to_vec();
+        // Once around without a change, and it is done.
+        let (mut i, mut idle) = (0, 0);
+        while idle < ring.len() {
+            let n = ring.len();
+            i %= n;
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let o = match t.get(directed(b, a)) { Some(o) if !used[o as usize] => o as usize, _ => { i += 1; idle += 1; continue; } };
+            let v = all[o];
+            let c = if v[0] != a && v[0] != b { v[0] } else if v[1] != a && v[1] != b { v[1] } else { v[2] };
+            if n > 3 && ring[(i + 2) % n] == c { ring.remove((i + 1) % n); }
+            else if n > 3 && ring[(i + n - 1) % n] == c { ring.remove(i); }
+            else if ring.contains(&c) { i += 1; idle += 1; continue; }
+            else { ring.insert(i + 1, c); }
+            used[o] = true;
+            idle = 0;
+        }
+        give(&ring);
+    }
+}
+
+/// Fills the loops of one triangle after another.
+struct Fill { edges: Vec<[u32; 2]>, axes: [usize; 2], back: bool, ring: Vec<u32>, loops: Vec<Loop>, poly: Vec<u32>, at: Vec<[f64; 2]>, before: Vec<usize>, after: Vec<usize>, ear: Vec<f64>, out: Vec<[u32; 3]> }
+#[derive(Clone, Copy)]
+struct Loop { at: usize, len: usize, area: f64, right: f64, /** The loop that it is a hole in. */ of: Option<usize>, done: bool }
+fn turns(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 { (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) }
+fn crosses(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> bool { turns(a, b, p) * turns(a, b, q) < 0.0 && turns(p, q, a) * turns(p, q, b) < 0.0 }
+impl Fill {
+    fn new() -> Fill { Fill { edges: Vec::new(), axes: [0, 1], back: false, ring: Vec::new(), loops: Vec::new(), poly: Vec::new(), at: Vec::new(), before: Vec::new(), after: Vec::new(), ear: Vec::new(), out: Vec::new() } }
+    fn point(&self, c: &Try, v: u32) -> [f64; 2] { let p = c.at(v); [p[self.axes[0]], if self.back { -p[self.axes[1]] } else { p[self.axes[1]] }] }
+    fn triangle(&mut self, c: &Try, t: usize) -> Result<(), Stuck> {
+        self.out.clear();
+        let v = c.tri[t];
+        let o = c.at(v[0]);
+        let n = cross(sub(c.at(v[1]), o), sub(c.at(v[2]), o));
+        let axis = main_axis(&n);
+        self.axes = AXES[axis];
+        self.back = n[axis] < 0.0;
+        self.trace(c)?;
+        // One the other way round is a hole in the smallest around it; one in none is a sliver that turned over.
+        for i in 0..self.loops.len() {
+            let h = self.loops[i];
+            if !(h.area < 0.0) { continue; }
+            let p = self.point(c, self.ring[h.at]);
+            let mut of: Option<usize> = None;
+            for (j, g) in self.loops.iter().enumerate() {
+                if !(g.area > -h.area) || !self.holds(c, g, p) { continue; }
+                if of.map(|o| g.area < self.loops[o].area) != Some(false) { of = Some(j); }
+            }
+            self.loops[i].of = of;
+        }
+        for i in 0..self.loops.len() {
+            let g = self.loops[i];
+            if g.of.is_some() { continue; }
+            self.poly = self.ring[g.at..g.at + g.len].to_vec();
+            // Its holes, from the right.
+            loop {
+                let mut b: Option<usize> = None;
+                for (j, h) in self.loops.iter().enumerate() { if h.of == Some(i) && !h.done && b.map(|b| h.right > self.loops[b].right) != Some(false) { b = Some(j); } }
+                match b { Some(j) => { self.bridge(c, j, i); self.loops[j].done = true; } None => break }
+            }
+            self.clip(c, g.area < 0.0);
+        }
+        Ok(())
+    }
+    /// The edges as loops. One of two edges encloses nothing.
+    fn trace(&mut self, c: &Try) -> Result<(), Stuck> {
+        self.edges.sort();
+        self.ring.clear();
+        self.loops.clear();
+        for s in 0..self.edges.len() {
+            if self.edges[s][1] == NONE { continue; }
+            let at = self.ring.len();
+            let home = self.edges[s][0];
+            let mut i = s;
+            loop {
+                let [from, to] = self.edges[i];
+                self.ring.push(from);
+                self.edges[i][1] = NONE;
+                if to == home { break; }
+                let (mut low, mut high) = (0, self.edges.len());
+                while low < high { let mid = (low + high) / 2; if self.edges[mid][0] < to { low = mid + 1; } else { high = mid; } }
+                while low < self.edges.len() && self.edges[low][0] == to && self.edges[low][1] == NONE { low += 1; }
+                if low == self.edges.len() || self.edges[low][0] != to { return Err(Stuck); }
+                i = low;
+            }
+            let n = self.ring.len() - at;
+            if n < 3 { self.ring.truncate(at); continue; }
+            let mut l = Loop { at, len: n, area: 0.0, right: -1.0e300, of: None, done: false };
+            let o = self.point(c, self.ring[at]);
+            let mut first = 0;
+            for k in 0..n {
+                let p = self.point(c, self.ring[at + k]);
+                l.area += turns(o, p, self.point(c, self.ring[at + (k + 1) % n]));
+                if p[0] > l.right { l.right = p[0]; first = k; }
+            }
+            self.ring[at..].rotate_left(first);
+            self.loops.push(l);
+        }
+        Ok(())
+    }
+    fn holds(&self, c: &Try, g: &Loop, p: [f64; 2]) -> bool {
+        let r = &self.ring[g.at..g.at + g.len];
+        let mut inside = false;
+        let mut a = self.point(c, r[r.len() - 1]);
+        for v in r.iter() {
+            let b = self.point(c, *v);
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { inside = !inside; }
+            a = b;
+        }
+        inside
+    }
+    /// Joins a hole to the polygon, at the nearest corner that its rightmost one sees; the nearest, if it sees none.
+    fn bridge(&mut self, c: &Try, hole: usize, of: usize) {
+        let h = self.loops[hole];
+        let ring: Vec<u32> = self.ring[h.at..h.at + h.len].to_vec();
+        let p = self.point(c, ring[0]);
+        let round: Vec<[f64; 2]> = self.poly.iter().map(|v| self.point(c, *v)).collect();
+        let (mut best, mut far, mut seen) = (0, f64::INFINITY, false);
+        for i in 0..round.len() {
+            let q = round[i];
+            let d = (q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]);
+            if seen && d >= far { continue; }
+            let mut clear = !(0..round.len()).any(|k| crosses(p, q, round[k], round[(k + 1) % round.len()]));
+            if clear {
+                for g in self.loops.iter() {
+                    if g.of != Some(of) || g.done { continue; }
+                    let r = &self.ring[g.at..g.at + g.len];
+                    if (0..r.len()).any(|k| crosses(p, q, self.point(c, r[k]), self.point(c, r[(k + 1) % r.len()]))) { clear = false; break; }
+                }
+            }
+            if clear && !seen || clear == seen && d < far { seen = clear; far = d; best = i; }
+        }
+        let v = self.poly[best];
+        let mut new = self.poly[..best + 1].to_vec();
+        new.extend_from_slice(&ring);
+        new.push(ring[0]);
+        new.push(v);
+        new.extend_from_slice(&self.poly[best + 1..]);
+        self.poly = new;
+    }
+    /// How good a corner is to cut off: its area for its longest side; 0 or less if another corner is in it.
+    fn worth(&self, i: usize) -> f64 {
+        let (ip, n) = (self.before[i], self.after[i]);
+        let (a, b, c) = (self.at[ip], self.at[i], self.at[n]);
+        let long = |p: [f64; 2], q: [f64; 2]| (q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]);
+        let q = turns(a, b, c) / long(a, b).max(long(b, c)).max(long(c, a)).max(1.0e-300);
+        if !(q > 1.0e-12) { return q.min(0.0); }
+        let mut k = self.after[n];
+        while k != ip {
+            let id = self.poly[k];
+            if id != self.poly[ip] && id != self.poly[i] && id != self.poly[n] { let p = self.at[k]; if turns(a, b, p) >= 0.0 && turns(b, c, p) >= 0.0 && turns(c, a, p) >= 0.0 { return 0.0; } }
+            k = self.after[k];
+        }
+        q
+    }
+    /// The best corner first, until a triangle is left. If rounding leaves none that is good, the least bad one goes.
+    fn clip(&mut self, c: &Try, turned: bool) {
+        let n = self.poly.len();
+        self.at = self.poly.iter().map(|v| { let p = self.point(c, *v); if turned { [p[0], -p[1]] } else { p } }).collect();
+        self.before = (0..n).map(|i| (i + n - 1) % n).collect();
+        self.after = (0..n).map(|i| (i + 1) % n).collect();
+        self.ear = (0..n).map(|i| self.worth(i)).collect();
+        let (mut left, mut at, mut fresh) = (n, 0, true);
+        while left > 3 {
+            let mut b = at;
+            let mut k = self.after[at];
+            while k != at { if self.ear[k] > self.ear[b] { b = k; } k = self.after[k]; }
+            if !(self.ear[b] > 0.0) && !fresh {
+                // What was in the way may be gone.
+                loop { self.ear[k] = self.worth(k); k = self.after[k]; if k == at { break; } }
+                fresh = true;
+                continue;
+            }
+            let (ip, i) = (self.before[b], self.after[b]);
+            self.out.push([self.poly[ip], self.poly[b], self.poly[i]]);
+            self.after[ip] = i;
+            self.before[i] = ip;
+            self.ear[ip] = self.worth(ip);
+            self.ear[i] = self.worth(i);
+            fresh = false;
+            at = i;
+            left -= 1;
+        }
+        self.out.push([self.poly[self.before[at]], self.poly[at], self.poly[self.after[at]]]);
+    }
+}
+
+fn volume(m: &Mesh) -> f64 {
+    let mut s = 0.0;
+    let at = |i: u32| { let p = m.points()[i as usize]; [p.x as f64, p.y as f64, p.z as f64] };
+    for f in 0..m.count() { let c = m.face(f); for i in 2..c.len() { s += dot(at(c[0]), cross(at(c[i - 1]), at(c[i]))); } }
+    s / 6.0
+}
+
+/// Two meshes in the same space, as one, and which face of the two each of its faces is a part of: the second one's
+/// come after the first's. If both are closed, so is the result; or it is an error, never an open mesh. If one is open
+/// it is as good as it gets.
+pub fn boolean(x: &Mesh, y: &Mesh, op: Boolean) -> Result<(Mesh, Vec<u32>), String> { with(x, y, op, false, [0.0; 3]) }
+/// `loose`: how far out the second one reached along each axis before it was rounded.
+pub fn boolean_loose(x: &Mesh, y: &Mesh, op: Boolean, loose: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> { with(x, y, op, false, loose) }
+/// How much larger each axis can be made: as large as the largest, but not so that rounding is taken for shape. And whether
+/// one of the two, as they are `whole`, would then be nothing on the grid.
+fn thin(x: &Mesh, y: &Mesh, loose: [f64; 3], whole: (bool, bool)) -> (Real, bool) {
+    let reach = |m: &Mesh| { let (mut a, mut b) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); for p in m.points().iter() { for k in 0..3 { let v = p.get(k) as f64; a[k] = a[k].min(v); b[k] = b[k].max(v); } } (a, b) };
+    let (p, q) = (reach(x), reach(y));
+    let mut long = [0.0f64; 3];
+    let mut most = [0.0f64; 3];
+    for k in 0..3 {
+        long[k] = p.1[k].max(q.1[k]) - p.0[k].min(q.0[k]);
+        most[k] = p.0[k].abs().max(p.1[k].abs()).max(q.0[k].abs()).max(q.1[k].abs()).max(loose[k]);
+    }
+    let all = long[0].max(long[1]).max(long[2]).max(1.0e-9);
+    let mut more = [1.0f64; 3];
+    for k in 0..3 {
+        let times = (all / long[k].max(1.0e-30)).min(all / 262144.0 / (most[k] / 4194304.0).max(1.0e-30));
+        // Those that are much alike stay as they are.
+        if times >= 16.0 { while more[k] * 2.0 <= times && more[k] < 1.0e12 { more[k] *= 2.0; } }
+    }
+    let cell = all / 131072.0;
+    let small = |r: &(Real, Real)| (0..3).any(|k| { let d = (r.1[k] - r.0[k]) * more[k]; d > 0.0 && d < cell * 2.0 });
+    (more, whole.0 && small(&p) || whole.1 && small(&q))
+}
+fn with(x: &Mesh, y: &Mesh, op: Boolean, solid_only: bool, loose: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> {
+    if x.points().iter().chain(y.points().iter()).any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) { return Err("it is too large".to_string()); }
+    let (tx, ty) = (cut(x), cut(y));
+    // Without the other there is nothing to work out.
+    if tx.tri.is_empty() || ty.tri.is_empty() {
+        let n = x.count() as u32;
+        return Ok(match op {
+            Boolean::Intersection => (Mesh::empty(), Vec::new()),
+            Boolean::Union if tx.tri.is_empty() => (y.clone(), (0..y.count() as u32).map(|f| f + n).collect()),
+            _ => (x.clone(), (0..n).collect()),
+        });
+    }
+    let whole = (closed(&x.faces().starts, &x.faces().corners), closed(&y.faces().starts, &y.faces().corners));
+    let (both, sheet) = (whole.0 && whole.1, !whole.0 && whole.1);
+    let (more, small) = thin(x, y, loose, whole);
+    if small { return Err("one of the two is too thin or too small beside the other".to_string()); }
+    // Gives the result if it is as closed as it should be, and else whether it was open.
+    let attempt = |solid: bool, turned: u32| match Try::new(x, y, &tx, &ty, op, solid, sheet, turned, more).run() {
+        Ok(r) => if !both || closed(&r.0.faces().starts, &r.0.faces().corners) { Ok(r) } else { Err(true) },
+        Err(_) => Err(false),
+    };
+    let mut open = false;
+    if !solid_only { match attempt(false, 0) { Ok(r) => return Ok(r), Err(o) => open = o } }
+    if both {
+        // Turned by a hair it is tidier where solids touch along a line, but it may close around the wrong parts: only if
+        // the solid pass agrees on the volume.
+        for turned in 0..3 {
+            let r = match attempt(true, turned) { Ok(r) => r, Err(_) => continue };
+            if solid_only || !open { return Ok(r); }
+            let (want, all) = (volume(&r.0), volume(x).abs() + volume(y).abs());
+            for turned in 1..3 { if let Ok(t) = attempt(false, turned) { if (volume(&t.0) - want).abs() <= 1.0e-4 * all { return Ok(t); } } }
+            return Ok(r);
+        }
+    } else {
+        for turned in 1..3 { if let Ok(r) = attempt(false, turned) { return Ok(r); } }
+    }
+    Err("the two couldn't be combined; moving one a little may help".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn at(m: &Mesh, x: f32, y: f32, z: f32) -> Mesh { let mut m = m.clone(); for p in m.points_mut().iter_mut() { *p = p.plus(Vec3::new(x, y, z)); } m }
+    fn turned(m: &Mesh, a: f32, b: f32, c: f32) -> Mesh {
+        let mut m = m.clone();
+        let t = crate::math::Mat4::placed(Vec3::zero(), Vec3::new(a, b, c), Vec3::new(1.0, 1.0, 1.0));
+        for p in m.points_mut().iter_mut() { *p = t.point(*p); }
+        m
+    }
+    struct Three { u: f64, i: f64, d: f64 }
+    /// All three, each closed.
+    fn three(a: &Mesh, b: &Mesh, solid: bool) -> Three {
+        let f = |op| { let r = with(a, b, op, solid, [0.0; 3]).unwrap().0; assert!(r.count() == 0 || r.is_closed()); volume(&r) };
+        Three { u: f(Boolean::Union), i: f(Boolean::Intersection), d: f(Boolean::Difference) }
+    }
+    fn close(a: f64, b: f64, by: f64) { assert!((a - b).abs() <= by, "{} {}", a, b); }
+
+    #[test]
+    fn boxes_give_exact_volumes() {
+        let c = Mesh::cube(2.0);
+        for solid in [false, true].iter() {
+            let v = three(&c, &at(&c, 1.0, 1.0, 1.0), *solid);
+            close(v.u, 15.0, 1.0e-6); close(v.i, 1.0, 1.0e-6); close(v.d, 7.0, 1.0e-6);
+            // Apart, inside each other, touching, flush, the same.
+            let v = three(&c, &at(&c, 5.0, 0.0, 0.0), *solid); close(v.u, 16.0, 1.0e-6); close(v.i, 0.0, 1.0e-6); close(v.d, 8.0, 1.0e-6);
+            let v = three(&c, &Mesh::cube(1.0), *solid); close(v.u, 8.0, 1.0e-6); close(v.i, 1.0, 1.0e-6); close(v.d, 7.0, 1.0e-6);
+            let v = three(&c, &at(&c, 2.0, 0.0, 0.0), *solid); close(v.u, 16.0, 1.0e-6); close(v.i, 0.0, 1.0e-6); close(v.d, 8.0, 1.0e-6);
+            let v = three(&c, &at(&c, 1.0, 0.0, 0.0), *solid); close(v.u, 12.0, 1.0e-6); close(v.i, 4.0, 1.0e-6); close(v.d, 4.0, 1.0e-6);
+            let v = three(&c, &c, *solid); close(v.u, 8.0, 1.0e-6); close(v.i, 8.0, 1.0e-6); close(v.d, 0.0, 1.0e-6);
+        }
+        // Flush through: a hole with four sides, and faces that were cut are polygons again.
+        let mut bar = Mesh::cube(1.0);
+        for p in bar.points_mut().iter_mut() { p.z *= 2.0; }
+        let (r, of) = boolean(&c, &bar, Boolean::Difference).unwrap();
+        assert!(r.is_closed() && r.points().len() == 16 && of.len() == r.count());
+        assert_eq!(r.count(), 4 + 4 + 2 * 2);
+        close(volume(&r), 6.0, 1.0e-6);
+        // A corner taken off: three squares lost a quarter and are one polygon each.
+        let (r, of) = boolean(&c, &at(&c, 1.0, 1.0, 1.0), Boolean::Difference).unwrap();
+        assert!(r.count() == 9 && r.points().len() == 14 && of.iter().filter(|f| **f >= 6).count() == 3);
+    }
+    #[test]
+    fn what_stays_keeps_its_place() {
+        let a = at(&Mesh::cube(1.0), 0.1, 0.2, 0.3);
+        let far = at(&Mesh::cube(1000.0), 500.2, 0.0, 0.0);
+        let r = boolean(&a, &far, Boolean::Difference).unwrap().0;
+        for p in a.points().iter().filter(|p| p.x < 0.0) { assert!(r.points().iter().any(|q| q == p)); }
+        assert!(r.is_closed());
+    }
+    #[test]
+    fn round_things_add_up() {
+        let (s, t, c) = (Mesh::uv_sphere(1.0, 32, 16), Mesh::torus(1.0, 0.4, 32, 16), Mesh::cylinder(32, 1.0));
+        let all = [Mesh::cube(1.6), s, t, c];
+        let mut seed = 7u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+        for i in 0..60usize {
+            let (a, b) = (&all[i % 4], &all[(i / 4) % 4]);
+            // Some by whole quarters and steps, where much lies on each other.
+            let b = if i % 3 == 0 { at(&turned(b, 90.0 * (next() * 4.0).floor(), 0.0, 90.0 * (next() * 4.0).floor()), (next() * 5.0).floor() * 0.4 - 0.8, 0.0, 0.4) } else { at(&turned(b, next() * 360.0, next() * 360.0, next() * 360.0), next() * 1.6 - 0.8, next() * 1.6 - 0.8, next() * 1.6 - 0.8) };
+            let v = three(a, &b, i % 5 == 4);
+            let (x, y) = (volume(a), volume(&b));
+            close(v.u + v.i, x + y, 1.0e-3);
+            close(v.d + v.i, x, 1.0e-3);
+        }
+    }
+    #[test]
+    fn thin_ones_are_cut_as_round_as_others() {
+        // A sheet of 20 m that is 1 mm thick, in its own space, with a hole of 1 m.
+        let a = Mesh::cube(2.0);
+        let mut b = Mesh::cylinder(64, 1.0);
+        let r = b.points().iter().map(|p| (p.x * p.x + p.y * p.y).sqrt()).fold(0.0f32, |a, b| a.max(b));
+        for p in b.points_mut().iter_mut() { *p = Vec3::new((p.x * 0.5 / r + 0.1) / 10.0, (p.y * 0.5 / r + 0.2) / 10.0, p.z / 0.0005); }
+        let r = boolean(&a, &b, Boolean::Difference).unwrap().0;
+        let mut n = 0;
+        for p in r.points().iter() { let q = ((p.x * 10.0 - 0.1).powi(2) + (p.y * 10.0 - 0.2).powi(2)).sqrt(); if q < 2.0 { n += 1; assert!(q > 0.4993 && q < 0.5001, "{}", q); } }
+        assert!(n >= 128 && closed(&r.faces().starts, &r.faces().corners), "{}", n);
+        // Too small to be anything: that is said.
+        let mut c = Mesh::cylinder(16, 1.0);
+        for p in c.points_mut().iter_mut() { *p = Vec3::new(p.x * 1.0e-6, p.y * 1.0e-6, p.z * 1.0e-6 + 1.0); }
+        assert!(boolean(&a, &c, Boolean::Difference).is_err());
+    }
+    #[test]
+    fn a_result_can_be_cut_again() {
+        let mut m = Mesh::cube(4.0);
+        let mut want = 64.0;
+        for i in 0..24 {
+            let a = i as f32 * 1.7;
+            let b = at(&turned(&Mesh::uv_sphere(0.7, 16, 8), a * 40.0, a * 9.0, 0.0), 2.0 * a.sin(), 2.0 * a.cos(), 2.0);
+            let inside = volume(&boolean(&m, &b, Boolean::Intersection).unwrap().0);
+            m = boolean(&m, &b, Boolean::Difference).unwrap().0;
+            want -= inside;
+            assert!(m.is_closed());
+            close(volume(&m), want, 1.0e-2);
+        }
+    }
+    #[test]
+    fn open_and_empty_ones_do_no_harm() {
+        let (c, p) = (Mesh::cube(2.0), Mesh::plane(4.0));
+        for op in [Boolean::Union, Boolean::Difference, Boolean::Intersection].iter() {
+            for (a, b) in [(&c, &p), (&p, &c), (&c, &Mesh::empty()), (&Mesh::empty(), &c), (&p, &p)].iter() { let _ = boolean(a, b, *op); }
+        }
+        // A plane that a cube takes a square from.
+        let r = boolean(&p, &c, Boolean::Difference).unwrap().0;
+        // Around the square in a few pieces, each of them simple.
+        let area: f32 = (0..r.count()).map(|f| { let c = r.face(f); let a = r.points()[c[0] as usize]; (2..c.len()).map(|i| r.points()[c[i - 1] as usize].minus(a).cross(r.points()[c[i] as usize].minus(a)).z).sum::<f32>() * 0.5 }).sum();
+        assert!(r.count() <= 4 && (area.abs() - 12.0).abs() < 1.0e-4, "{} {}", r.count(), area);
+        assert_eq!(boolean(&c, &Mesh::empty(), Boolean::Difference).unwrap().0.count(), 6);
+    }
+}

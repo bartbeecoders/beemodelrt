@@ -1,0 +1,531 @@
+//! Modifiers: what an object goes through before it is shown, while its mesh stays what it was. Each takes a mesh and
+//! gives another one, and says why if it can't: then the mesh goes on as it came.
+use crate::boolean::{boolean_loose, Boolean};
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::reduce::{decimate, remesh};
+use crate::scene::{ObjectId, LIMIT};
+use crate::tools::{bevel, Made};
+use crate::topo::{flip, Sets, Topo};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// What a value of a modifier is. A vector takes three places, everything else one; an object none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sort { Number, Whole, Flag, Vector, OneOf(&'static [&'static str]) }
+#[derive(Clone, Copy, Debug)]
+pub struct Param { pub name: &'static str, pub label: &'static str, pub sort: Sort, pub low: f32, pub high: f32, pub usual: [f32; 3], /** For dragging. */ pub step: f32, pub about: &'static str }
+impl Param { pub fn long(&self) -> usize { if self.sort == Sort::Vector { 3 } else { 1 } } }
+pub struct Sorted { pub name: &'static str, pub about: &'static str, pub params: &'static [Param], /** It needs another object. */ pub object: bool }
+
+const fn number(name: &'static str, label: &'static str, low: f32, high: f32, usual: f32, step: f32, about: &'static str) -> Param { Param { name, label, sort: Sort::Number, low, high, usual: [usual, 0.0, 0.0], step, about } }
+const fn whole(name: &'static str, label: &'static str, low: f32, high: f32, usual: f32, about: &'static str) -> Param { Param { name, label, sort: Sort::Whole, low, high, usual: [usual, 0.0, 0.0], step: 0.1, about } }
+const fn flag(name: &'static str, label: &'static str, usual: bool, about: &'static str) -> Param { Param { name, label, sort: Sort::Flag, low: 0.0, high: 1.0, usual: [if usual { 1.0 } else { 0.0 }, 0.0, 0.0], step: 1.0, about } }
+const fn vector(name: &'static str, label: &'static str, usual: [f32; 3], about: &'static str) -> Param { Param { name, label, sort: Sort::Vector, low: -10000.0, high: 10000.0, usual, step: 0.02, about } }
+
+/// In the order of their numbers in a file: new ones come last.
+pub static MODIFIERS: &[Sorted] = &[
+    Sorted { name: "Mirror", object: false, about: "Adds the other half, on the other side of the object's origin.", params: &[
+        flag("x", "Across X", true, "mirrors from left to right"), flag("y", "Across Y", false, "mirrors from front to back"), flag("z", "Across Z", false, "mirrors from top to bottom"),
+        number("merge", "Merge within", 0.0, 10.0, 0.001, 0.001, "vertices this close to the middle become one with their mirror image, in metres; 0: none do")] },
+    Sorted { name: "Array", object: false, about: "Repeats it in a row.", params: &[
+        whole("count", "Count", 1.0, 1000.0, 2.0, "how many there are, with the first"), vector("relative", "Relative", [1.0, 0.0, 0.0], "how far the next one is, times its own size"),
+        vector("offset", "Offset", [0.0, 0.0, 0.0], "how much farther, in metres"), number("merge", "Merge within", 0.0, 10.0, 0.0, 0.001, "vertices of neighbours this close become one, in metres; 0: none do")] },
+    Sorted { name: "Solidify", object: false, about: "Gives a surface a thickness.", params: &[
+        number("thickness", "Thickness", -1000.0, 1000.0, 0.1, 0.005, "in metres, before the object's own scale"), number("side", "Side", -1.0, 1.0, -1.0, 0.01, "-1: all of it inward, 1: outward, 0: both"),
+        flag("even", "Even thickness", true, "keeps the thickness at corners too")] },
+    Sorted { name: "Subdivision", object: false, about: "Rounds it, by cutting each face in four again and again.", params: &[
+        whole("levels", "Levels", 0.0, 6.0, 1.0, "how many times"), flag("simple", "Simple", false, "only cuts, and rounds nothing")] },
+    Sorted { name: "Bevel", object: false, about: "Cuts off sharp edges, in a slant or rounded.", params: &[
+        number("width", "Width", 0.0, 1000.0, 0.1, 0.005, "in metres, before the object's own scale"), whole("segments", "Segments", 1.0, 64.0, 1.0, "faces across; more is rounder"),
+        number("angle", "Angle", 0.0, 180.0, 30.0, 0.5, "only edges sharper than this, in degrees")] },
+    Sorted { name: "Boolean", object: true, about: "Takes another object away from it, joins it, or leaves what they share. Both should be closed.", params: &[
+        Param { name: "how", label: "Operation", sort: Sort::OneOf(&["Difference", "Union", "Intersect"]), low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away" }] },
+    Sorted { name: "Decimate", object: false, about: "Leaves fewer faces for about the same shape. They become triangles.", params: &[
+        number("ratio", "Ratio", 0.0, 1.0, 0.5, 0.005, "how much of the triangles is left")] },
+    Sorted { name: "Remesh", object: false, about: "Makes a new surface of even squares around it, closed and in one piece.", params: &[
+        number("size", "Size", 0.0001, 1000.0, 0.1, 0.002, "of the squares, in metres, before the object's own scale"), flag("sharp", "Sharp", true, "keeps edges and corners")] },
+];
+/// Places for values.
+pub const ROOM: usize = 8;
+/// A stack isn't longer than this.
+pub const STACK: usize = 32;
+/// Corners of faces that a result may have: some 2 GB while it is made.
+const MOST: usize = 24_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Modifier { /** Its place in `MODIFIERS`. */ pub kind: usize, pub on: bool, pub values: [f32; ROOM], pub object: Option<ObjectId> }
+impl Modifier {
+    pub fn new(name: &str) -> Option<Modifier> {
+        let kind = MODIFIERS.iter().position(|k| k.name == name)?;
+        let mut m = Modifier { kind, on: true, values: [0.0; ROOM], object: None };
+        let mut at = 0;
+        for p in MODIFIERS[kind].params.iter() { for i in 0..p.long() { m.values[at + i] = p.usual[i]; } at += p.long(); }
+        Some(m)
+    }
+    /// From a file: `None` if there is no such kind. Values that can't be are the nearest that can.
+    pub fn from_values(kind: usize, on: bool, given: &[f32], object: Option<ObjectId>) -> Option<Modifier> {
+        let k = MODIFIERS.get(kind)?;
+        let mut m = Modifier::new(k.name)?;
+        m.on = on;
+        m.object = object;
+        for (i, v) in given.iter().enumerate() { if i < ROOM && v.is_finite() { m.values[i] = *v; } }
+        m.bound();
+        Some(m)
+    }
+    /// Its values as they can be.
+    pub fn bound(&mut self) {
+        let mut at = 0;
+        for p in self.params().iter() {
+            for i in at..at + p.long() {
+                let v = self.values[i].max(p.low).min(p.high);
+                self.values[i] = match p.sort { Sort::Whole | Sort::OneOf(_) => v.round(), Sort::Flag => if v >= 0.5 { 1.0 } else { 0.0 }, _ => v };
+            }
+            at += p.long();
+        }
+    }
+    pub fn name(&self) -> &'static str { MODIFIERS[self.kind].name }
+    pub fn params(&self) -> &'static [Param] { MODIFIERS[self.kind].params }
+    /// Where its value of this name is.
+    pub fn place(&self, name: &str) -> Option<usize> { let mut at = 0; for p in self.params().iter() { if p.name == name { return Some(at); } at += p.long(); } None }
+    fn get(&self, name: &str) -> f32 { match self.place(name) { Some(i) => self.values[i], None => 0.0 } }
+    fn is(&self, name: &str) -> bool { self.get(name) >= 0.5 }
+    fn three(&self, name: &str) -> Vec3 { match self.place(name) { Some(i) => Vec3::new(self.values[i], self.values[i + 1], self.values[i + 2]), None => Vec3::zero() } }
+
+    /// About how many corners the faces have after it, of `n` before.
+    pub fn grows(&self, n: usize) -> usize {
+        let times = match self.name() {
+            "Mirror" => (0..3).map(|i| if self.values[i] >= 0.5 { 2 } else { 1 }).product::<usize>(),
+            "Array" => self.get("count") as usize,
+            "Solidify" => 2,
+            "Subdivision" => if self.get("levels") >= 1.0 { 1usize << (2 * self.get("levels") as usize) } else { 1 },
+            // Mostly in the corners, where three edges meet.
+            "Bevel" => { let s = self.get("segments") as usize; 3 + 4 * s + s * s * 2 / 3 }
+            _ => 1,
+        };
+        n.saturating_mul(times)
+    }
+    /// `other`: the object it needs, and from that one's space to this one's.
+    pub fn run(&self, m: &Mesh, other: Option<&(Mesh, Mat4)>) -> Result<Mesh, String> {
+        if m.count() == 0 { return Ok(m.clone()); }
+        if self.grows(m.faces().corners.len()) > MOST { return Err("the result would be too large".to_string()); }
+        let r = match self.name() {
+            "Mirror" => { let mut r = m.clone(); for i in 0..3 { if self.values[i] >= 0.5 { r = mirror(&r, i, self.get("merge")); } } r }
+            "Array" => array(m, self.get("count") as usize, self.three("relative"), self.three("offset"), self.get("merge")),
+            "Solidify" => solidify(m, self.get("thickness"), self.get("side"), self.is("even"))?,
+            "Subdivision" => subdivide(m, self.get("levels") as usize, self.is("simple")),
+            "Bevel" => sharp(m, self.get("width"), self.get("segments") as usize, self.get("angle"))?,
+            "Boolean" => {
+                let (o, t) = match other { Some(o) => o, None => return Err(if self.object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" }.to_string()) };
+                let mut o = o.clone().bare();
+                for p in o.points_mut().iter_mut() { *p = t.point(*p); }
+                // Seen from a mirrored one, everything is inside out.
+                let x = |i: usize| t.direction(Vec3::axis(i));
+                if x(0).cross(x(1)).dot(x(2)) < 0.0 { o = flip(&o, &vec![true; o.count()]); }
+                // What rounding may have done to the other one, along each axis: that grows with how far it reaches there.
+                let far = other.map(|o| o.0.points().iter().map(|p| p.length()).fold(0.0f32, |a, b| a.max(b))).unwrap_or(0.0);
+                let mut loose = [0.0f64; 3];
+                let origin = t.point(Vec3::zero());
+                for k in 0..3 { let row = Vec3::new(x(0).get(k), x(1).get(k), x(2).get(k)); loose[k] = (row.length() * far + origin.get(k).abs()) as f64; }
+                boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose)?.0
+            }
+            "Decimate" => decimate(m, self.get("ratio")),
+            "Remesh" => remesh(m, self.get("size"), self.is("sharp"))?,
+            _ => return Err("this version can't do that".to_string()),
+        };
+        if r.points().iter().any(|p| !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) { return Err("the result would be too far away".to_string()); }
+        Ok(match self.name() { "Decimate" | "Remesh" => r, _ => r.mapped_as(m) })
+    }
+}
+
+/// Without pairs of faces that lie on each other, back to back: what is between two parts that were joined.
+fn unpaired(made: Made) -> Mesh {
+    let m = made.whole();
+    let mut seen: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
+    let mut gone = vec![false; m.count()];
+    let mut any = false;
+    // From its lowest corner on, one way or the other.
+    let round = |c: &[u32], back: bool| {
+        let n = c.len();
+        let k = (0..n).min_by_key(|i| c[*i]).unwrap_or(0);
+        (0..n).map(|i| if back { c[(k + n - i) % n] } else { c[(k + i) % n] }).collect::<Vec<u32>>()
+    };
+    for f in 0..m.count() {
+        let c = m.face(f);
+        if let Some(l) = seen.get_mut(&round(c, true)) { if let Some(g) = l.pop() { gone[f] = true; gone[g] = true; any = true; continue; } }
+        seen.entry(round(c, false)).or_insert_with(Vec::new).push(f);
+    }
+    let mut out = Made::of(&m);
+    for f in 0..m.count() { if !gone[f] { out.face(m.face(f)); } }
+    if any { out.done().0 } else { m }
+}
+
+fn mirror(m: &Mesh, axis: usize, merge: f32) -> Mesh {
+    let mut made = Made::of(m);
+    let mut to: Vec<u32> = Vec::with_capacity(m.points().len());
+    for (i, p) in m.points().iter().enumerate() {
+        if merge > 0.0 && p.get(axis).abs() <= merge { made.points[i] = p.with(axis, 0.0); to.push(i as u32); } else { let n = made.point(p.with(axis, -p.get(axis))); to.push(n); }
+    }
+    // What lies in the mirror would be a wall inside.
+    let flat: Vec<bool> = (0..m.count()).map(|f| m.face(f).iter().all(|c| to[*c as usize] == *c)).collect();
+    let all = flat.iter().all(|f| *f);
+    for f in 0..m.count() { if !flat[f] || all { made.face(m.face(f)); } }
+    if all { return made.done().0; }
+    let mut back: Vec<u32> = Vec::new();
+    for f in 0..m.count() {
+        if flat[f] { continue; }
+        back.clear();
+        for c in m.face(f).iter().rev() { back.push(to[*c as usize]); }
+        made.face(&back);
+    }
+    let made = made.done().0;
+    if !flat.iter().any(|f| *f) { let map = crate::lay::repeated(m, &made, true); return made.with_map(map); }
+    made
+}
+
+fn array(m: &Mesh, count: usize, relative: Vec3, offset: Vec3, merge: f32) -> Mesh {
+    let (mut a, mut b) = (m.points()[0], m.points()[0]);
+    for p in m.points().iter() { for i in 0..3 { a = a.with(i, a.get(i).min(p.get(i))); b = b.with(i, b.get(i).max(p.get(i))); } }
+    let size = b.minus(a);
+    let by = Vec3::new(size.x * relative.x + offset.x, size.y * relative.y + offset.y, size.z * relative.z + offset.z);
+    let n = m.points().len();
+    // Which point of the one before each point of the next lies on.
+    let mut on: Vec<Option<u32>> = vec![None; n];
+    // Nearer than a hair is the same as not at all, and one of a few hundred candidates is as good as the nearest.
+    if count < 2 { return m.clone(); }
+    if merge > 0.0 {
+        let wide = merge.max(1.0e-4);
+        let cell = |v: f32| (v / wide).floor() as i64;
+        let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+        for (i, p) in m.points().iter().enumerate() { grid.entry((cell(p.x), cell(p.y), cell(p.z))).or_insert_with(Vec::new).push(i as u32); }
+        let mut taken = vec![false; n];
+        for i in 0..n {
+            let p = m.points()[i].plus(by);
+            let mut best: Option<(f32, u32)> = None;
+            for x in -1..2i64 { for y in -1..2i64 { for z in -1..2i64 {
+                if let Some(l) = grid.get(&(cell(p.x) + x, cell(p.y) + y, cell(p.z) + z)) { for q in l.iter().filter(|q| !taken[**q as usize]).take(64) { let d = m.points()[*q as usize].minus(p).length(); if d <= merge && !taken[*q as usize] && *q != i as u32 && match best { Some(b) => d < b.0, None => true } { best = Some((d, *q)); } } }
+            } } }
+            if let Some((_, q)) = best { taken[q as usize] = true; on[i] = Some(q); }
+        }
+    }
+    let mut made = Made::of(m);
+    for f in 0..m.count() { made.face(m.face(f)); }
+    let mut last: Vec<u32> = (0..n as u32).collect();
+    let mut c: Vec<u32> = Vec::new();
+    for k in 1..count {
+        let far = by.times(k as f32);
+        let next: Vec<u32> = (0..n).map(|i| match on[i] { Some(q) => last[q as usize], None => made.point(m.points()[i].plus(far)) }).collect();
+        for f in 0..m.count() { c.clear(); for i in m.face(f).iter() { c.push(next[*i as usize]); } made.face(&c); }
+        last = next;
+    }
+    if merge > 0.0 { return unpaired(made); }
+    let made = made.whole();
+    let map = crate::lay::repeated(m, &made, false);
+    made.with_map(map)
+}
+
+/// For each point, how it moves when all of its faces move out by 1: exact where up to three of them meet.
+fn outward(m: &Mesh, even: bool) -> Vec<Vec3> {
+    let n = m.points().len();
+    let mut sum = vec![[0.0f64; 9]; n];
+    for f in 0..m.count() {
+        let (c, u) = (m.face(f), m.normal(f));
+        for i in 0..c.len() {
+            let p = m.points()[c[i] as usize];
+            let (a, b) = (m.points()[c[(i + 1) % c.len()] as usize].minus(p).unit(), m.points()[c[(i + c.len() - 1) % c.len()] as usize].minus(p).unit());
+            let w = a.dot(b).max(-1.0).min(1.0).acos() as f64;
+            let (x, y, z) = (u.x as f64, u.y as f64, u.z as f64);
+            for (k, v) in [x * x, y * y, z * z, x * y, x * z, y * z, x, y, z].iter().enumerate() { sum[c[i] as usize][k] += w * v; }
+        }
+    }
+    sum.iter().map(|s| {
+        let u = Vec3::new(s[6] as f32, s[7] as f32, s[8] as f32).unit();
+        if !even || u == Vec3::zero() { return u; }
+        // The least that moves every plane by 1. The small part more decides where the planes leave it open.
+        let e = (s[0] + s[1] + s[2]) * 1.0e-5;
+        let (a, b, c, d, f, g) = (s[0] + e, s[1] + e, s[2] + e, s[3], s[4], s[5]);
+        let (p, q, r) = (b * c - g * g, f * g - d * c, d * g - b * f);
+        let det = a * p + d * q + f * r;
+        if !(det.abs() > 0.0) { return u; }
+        let (x, y, z) = (s[6], s[7], s[8]);
+        let v = Vec3::new(((p * x + q * y + r * z) / det) as f32, ((q * x + (a * c - f * f) * y + (d * f - a * g) * z) / det) as f32, ((r * x + (d * f - a * g) * y + (a * b - d * d) * z) / det) as f32);
+        let long = v.length();
+        // A needle's point would go very far.
+        if !v.is_finite() { u } else if long > 5.0 { v.times(5.0 / long) } else { v }
+    }).collect()
+}
+
+fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, String> {
+    if thickness == 0.0 { return Err("the thickness is 0".to_string()); }
+    let n = m.points().len();
+    let out = outward(m, even);
+    let (mut high, mut low) = (thickness * (side + 1.0) * 0.5, thickness * (side - 1.0) * 0.5);
+    if low > high { std::mem::swap(&mut low, &mut high); }
+    let mut made = Made::of(m);
+    for i in 0..n { made.points[i] = m.points()[i].plus(out[i].times(high)); }
+    for i in 0..n { made.point(m.points()[i].plus(out[i].times(low))); }
+    let mut c: Vec<u32> = Vec::new();
+    for f in 0..m.count() {
+        made.face(m.face(f));
+        c.clear();
+        for p in m.face(f).iter().rev() { c.push(*p + n as u32); }
+        made.face(&c);
+    }
+    // A wall where the surface ends.
+    let t = Topo::of(m);
+    for e in 0..t.edges.len() as u32 {
+        if t.uses(e).len() != 1 { continue; }
+        let (a, b) = t.ends(t.uses(e)[0]);
+        made.face(&[b, a, a + n as u32, b + n as u32]);
+    }
+    Ok(made.done().0)
+}
+
+/// Catmull and Clark's, and at the end each point goes to where it would be after cutting for ever.
+fn subdivide(m: &Mesh, levels: usize, simple: bool) -> Mesh {
+    let mut now = m.clone();
+    for _ in 0..levels { now = cut_in_four(&now, simple); }
+    if levels > 0 && !simple { settle(&mut now); }
+    now
+}
+/// Each point's edges at a border: two, if a line passes through it.
+fn borders(t: &Topo, n: usize) -> Vec<(u8, [u32; 2])> {
+    let mut out = vec![(0u8, [0u32; 2]); n];
+    for e in 0..t.edges.len() {
+        if t.uses(e as u32).len() == 2 { continue; }
+        let [a, b] = t.edges[e];
+        for (p, q) in [(a, b), (b, a)].iter() { let o = &mut out[*p as usize]; if o.0 < 2 { o.1[o.0 as usize] = *q; } o.0 = o.0.saturating_add(1); }
+    }
+    out
+}
+fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
+    let t = Topo::of(m);
+    let (n, e) = (m.points().len(), t.edges.len());
+    let mut points: Vec<Vec3> = Vec::with_capacity(n + e + m.count());
+    let faces: Vec<Vec3> = (0..m.count()).map(|f| { let c = m.face(f); let mut s = Vec3::zero(); for p in c.iter() { s = s.plus(m.points()[*p as usize]); } s.times(1.0 / c.len() as f32) }).collect();
+    let mids: Vec<Vec3> = t.edges.iter().map(|e| m.points()[e[0] as usize].plus(m.points()[e[1] as usize]).times(0.5)).collect();
+    if simple { points.extend_from_slice(m.points()); } else {
+        let edge = borders(&t, n);
+        let mut sum = vec![(Vec3::zero(), Vec3::zero(), 0u32); n];
+        for f in 0..m.count() { for p in m.face(f).iter() { let s = &mut sum[*p as usize]; s.0 = s.0.plus(faces[f]); s.2 += 1; } }
+        for (i, e) in t.edges.iter().enumerate() { for p in e.iter() { let s = &mut sum[*p as usize]; s.1 = s.1.plus(mids[i]); } }
+        for i in 0..n {
+            let (p, (f, r, k)) = (m.points()[i], sum[i]);
+            points.push(match edge[i] {
+                (0, _) if k > 0 => { let k = k as f32; f.times(1.0 / k).plus(r.times(2.0 / k)).plus(p.times(k - 3.0)).times(1.0 / k) }
+                (2, [a, b]) => p.times(0.75).plus(m.points()[a as usize].plus(m.points()[b as usize]).times(0.125)),
+                _ => p,
+            });
+        }
+    }
+    for i in 0..e {
+        let u = t.uses(i as u32);
+        points.push(if simple || u.len() != 2 { mids[i] } else { mids[i].times(0.5).plus(faces[t.face[u[0] as usize] as usize].plus(faces[t.face[u[1] as usize] as usize]).times(0.25)) });
+    }
+    points.extend_from_slice(&faces);
+    let corners = m.faces().corners.len();
+    let mut c: Vec<u32> = Vec::with_capacity(corners * 4);
+    for k in 0..corners as u32 {
+        c.push(m.faces().corners[k as usize]);
+        c.push(n as u32 + t.of[k as usize]);
+        c.push((n + e) as u32 + t.face[k as usize]);
+        c.push(n as u32 + t.of[t.last(k) as usize]);
+    }
+    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c) {
+        Some(new) => match m.map() {
+            None => new,
+            Some(u) => {
+                let mid = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let mut map = Vec::with_capacity(corners * 4);
+                for f in 0..m.count() {
+                    let u = &u[m.faces().starts[f] as usize..m.faces().starts[f + 1] as usize];
+                    let mut s = [0.0f32; 2];
+                    for v in u.iter() { s = [s[0] + v[0], s[1] + v[1]]; }
+                    let (k, s) = (u.len(), [s[0] / u.len() as f32, s[1] / u.len() as f32]);
+                    for i in 0..k { map.extend_from_slice(&[u[i], mid(u[i], u[(i + 1) % k]), s, mid(u[(i + k - 1) % k], u[i])]); }
+                }
+                new.with_map(Some(map))
+            }
+        },
+        None => m.clone(),
+    }
+}
+/// Its faces have four corners each.
+fn settle(m: &mut Mesh) {
+    let t = Topo::of(m);
+    let n = m.points().len();
+    let edge = borders(&t, n);
+    let mut sum = vec![(Vec3::zero(), 0u32); n];
+    for e in t.edges.iter() { let (a, b) = (e[0] as usize, e[1] as usize); sum[a].0 = sum[a].0.plus(m.points()[b].times(4.0)); sum[b].0 = sum[b].0.plus(m.points()[a].times(4.0)); }
+    for f in 0..m.count() { let c = m.face(f); if c.len() == 4 { for i in 0..4 { let s = &mut sum[c[i] as usize]; s.0 = s.0.plus(m.points()[c[(i + 2) % 4] as usize]); s.1 += 1; } } }
+    let points: Vec<Vec3> = (0..n).map(|i| {
+        let (p, (s, k)) = (m.points()[i], sum[i]);
+        match edge[i] {
+            (0, _) if k > 0 => { let k = k as f32; p.times(k * k).plus(s).times(1.0 / (k * (k + 5.0))) }
+            (2, [a, b]) => p.times(4.0).plus(m.points()[a as usize]).plus(m.points()[b as usize]).times(1.0 / 6.0),
+            _ => p,
+        }
+    }).collect();
+    *m.points_mut() = points;
+}
+
+/// Edges sharper than `angle` are bevelled.
+fn sharp(m: &Mesh, width: f32, segments: usize, angle: f32) -> Result<Mesh, String> {
+    if width <= 0.0 { return Ok(m.clone()); }
+    let t = Topo::of(m);
+    let least = (angle * 0.017453292).cos() - 1.0e-5;
+    let ups: Vec<Vec3> = (0..m.count()).map(|f| m.normal(f)).collect();
+    let on: Vec<bool> = (0..t.edges.len()).map(|e| { let u = t.uses(e as u32); u.len() == 2 && ups[t.face[u[0] as usize] as usize].dot(ups[t.face[u[1] as usize] as usize]) < least }).collect();
+    let r = match bevel(m, &t, &Mat4::identity(), &on, segments) { Some(r) => r, None => return Ok(m.clone()) };
+    let mut out = r.mesh;
+    let points = out.points_mut();
+    for s in r.slid.iter() { if let Some(p) = points.get_mut(s.point as usize) { *p = s.from.plus(s.along.times(width.min(s.most))); } }
+    Ok(out.bare())
+}
+
+/// The result of a stack, and what it was made from: it is the object's as long as that is the same.
+#[derive(Clone, Debug)]
+pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3, f32), /** Of each modifier: why it did nothing. */ pub said: Vec<Option<String>> }
+/// The stamps of its own mesh and of what others showed, with where those were.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, pub others: Vec<Option<(u64, Mat4)>> }
+/// What has to be done for a result. It can be done on any thread.
+pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4)>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
+impl Work {
+    /// About how many corners of faces it handles.
+    pub fn cost(&self) -> usize {
+        // How large it is, for those that work by that.
+        let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in self.mesh.points().iter() { for i in 0..3 { low[i] = low[i].min(p.get(i)); high[i] = high[i].max(p.get(i)); } }
+        let (mut n, mut sum) = (self.mesh.faces().corners.len(), 0usize);
+        for (i, m) in self.from.mods.iter().enumerate() {
+            if !m.on { continue; }
+            if let Some(Some(o)) = self.others.get(i) { n = n.saturating_add(o.0.faces().corners.len()); }
+            let g = m.grows(n);
+            if g <= MOST { n = g; }
+            sum = sum.saturating_add(match m.name() {
+                // Far more than to go through them; and two rough cuts may cross everywhere.
+                "Boolean" => n.saturating_mul(4),
+                "Remesh" => { let s = m.get("size").max(1.0e-6); let d: Vec<f32> = (0..3).map(|i| ((high[i] - low[i]) / s).max(1.0)).collect(); n = ((d[0] * d[1] + d[1] * d[2] + d[2] * d[0]) * 8.0) as usize; n.saturating_add((d[0] * d[1] * d[2] * 0.05) as usize) }
+                _ => n,
+            });
+        }
+        sum
+    }
+    /// The objects that it is for.
+    pub fn ids(&self) -> &[ObjectId] { &self.ids }
+    pub fn run(self) -> (Vec<ObjectId>, Shown) {
+        let mut mesh = self.mesh.bare();
+        let mut said = Vec::new();
+        let mut sum = 0usize;
+        for (i, m) in self.from.mods.iter().enumerate() {
+            if !m.on { said.push(None); continue; }
+            sum = sum.saturating_add(m.grows(mesh.faces().corners.len()));
+            if sum > MOST * 3 { said.push(Some("with this one it would take too long".to_string())); continue; }
+            let other = match self.others.get(i) { Some(Some(o)) => Some(o), _ => None };
+            match m.run(&mesh, other) { Ok(r) => { mesh = r; said.push(None); } Err(w) => said.push(Some(w)) }
+        }
+        let ball = mesh.bounds();
+        // It isn't the mesh that it began as, also if nothing was done.
+        (self.ids, Shown { from: self.from, mesh, ball, said })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plainly_cut(m: &Mesh, levels: usize) -> Mesh { subdivide(m, levels, true) }
+#[cfg(test)]
+pub(crate) fn twice(m: &Mesh, by: Vec3) -> Mesh { array(m, 2, Vec3::zero(), by, 0.0) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn does(name: &str, set: &[(&str, f32)], m: &Mesh) -> Mesh {
+        let mut k = Modifier::new(name).unwrap();
+        for (n, v) in set.iter() { let i = k.place(n).unwrap(); k.values[i] = *v; }
+        k.run(m, None).unwrap()
+    }
+    fn close(a: f32, b: f32) { assert!((a - b).abs() < 1.0e-3 * b.abs().max(1.0), "{} {}", a, b); }
+    fn moved(m: Mesh, by: Vec3) -> Mesh { let mut m = m; for p in m.points_mut().iter_mut() { *p = p.plus(by); } m }
+
+    #[test]
+    fn a_half_and_its_mirror_image_are_one() {
+        // A cube from 0 to 2 along X, whose side lies in the mirror.
+        let half = moved(Mesh::cube(2.0), Vec3::new(1.0, 0.0, 0.0));
+        let m = does("Mirror", &[], &half);
+        assert!(m.is_closed() && m.count() == 10 && m.points().len() == 12);
+        close(m.volume(), 16.0);
+        // Apart if nothing merges.
+        let m = does("Mirror", &[("merge", 0.0)], &half);
+        assert!(m.is_closed() && m.count() == 12 && m.points().len() == 16);
+        close(m.volume(), 16.0);
+        let m = does("Mirror", &[("y", 1.0), ("z", 1.0)], &moved(Mesh::uv_sphere(1.0, 16, 8), Vec3::new(3.0, 3.0, 3.0)));
+        assert!(m.is_closed() && m.volume() > 0.0 && m.count() == 8 * 16 * 8);
+        // All of it in the mirror: nothing to add.
+        let mut wall = Mesh::plane(2.0);
+        for p in wall.points_mut().iter_mut() { *p = Vec3::new(0.0, p.x, p.y); }
+        assert_eq!(does("Mirror", &[], &wall).count(), 1);
+    }
+    #[test]
+    fn a_row_can_be_one_piece() {
+        let m = does("Array", &[("count", 5.0)], &Mesh::cube(2.0));
+        assert!(m.count() == 30 && m.points().len() == 40 && m.is_closed());
+        close(m.bounds().0.x, 8.0 - 4.0 + 0.0);
+        let m = does("Array", &[("count", 5.0), ("merge", 0.01)], &Mesh::cube(2.0));
+        assert!(m.count() == 22 && m.points().len() == 24 && m.is_closed(), "{} {}", m.count(), m.points().len());
+        close(m.volume(), 40.0);
+        let m = does("Array", &[("count", 3.0), ("offset", 1.0)], &Mesh::cube(2.0));
+        close(m.points().iter().fold(0.0, |a, p| a.max(p.x)), 7.0);
+    }
+    #[test]
+    fn a_wall_is_as_thick_everywhere() {
+        // A cube hollowed out: 2^3 - 1.8^3.
+        let m = does("Solidify", &[], &Mesh::cube(2.0));
+        assert!(m.is_closed() && m.count() == 12);
+        close(m.volume(), 8.0 - 1.8 * 1.8 * 1.8);
+        close(does("Solidify", &[("side", 1.0)], &Mesh::cube(2.0)).volume(), 2.2 * 2.2 * 2.2 - 8.0);
+        close(does("Solidify", &[("side", 0.0)], &Mesh::cube(2.0)).volume(), 2.1 * 2.1 * 2.1 - 1.9 * 1.9 * 1.9);
+        // The other way is as if the side were the other.
+        close(does("Solidify", &[("thickness", -0.1)], &Mesh::cube(2.0)).volume(), 2.2 * 2.2 * 2.2 - 8.0);
+        let m = does("Solidify", &[("thickness", 0.5)], &Mesh::plane(2.0));
+        assert!(m.is_closed() && m.count() == 6);
+        close(m.volume(), 2.0);
+        for (name, m) in [("ball", Mesh::uv_sphere(1.0, 32, 16)), ("ring", Mesh::torus(1.0, 0.3, 24, 12)), ("can", Mesh::cylinder(12, 1.0))].iter() { let s = does("Solidify", &[("even", 0.0)], m); assert!(s.is_closed() && s.volume() > 0.0, "{}", name); }
+    }
+    #[test]
+    fn a_cube_becomes_round() {
+        for levels in 1..5 {
+            let m = does("Subdivision", &[("levels", levels as f32)], &Mesh::cube(2.0));
+            assert!(m.is_closed() && m.count() == 6 << (2 * levels));
+            // Its corners end halfway, however often it is cut.
+            let p = m.points()[0];
+            close(p.x.abs(), 0.5); close(p.y.abs(), 0.5); close(p.z.abs(), 0.5);
+        }
+        let m = does("Subdivision", &[("levels", 2.0), ("simple", 1.0)], &Mesh::cube(2.0));
+        assert!(m.count() == 96);
+        close(m.volume(), 8.0);
+        // A flat one stays flat, and its border a line through its own corners' middle.
+        let m = does("Subdivision", &[("levels", 3.0)], &Mesh::plane(2.0));
+        assert!(m.count() == 64 && m.points().iter().all(|p| p.z == 0.0));
+        close(m.points()[0].x.abs(), 2.0 / 3.0);
+        assert_eq!(does("Subdivision", &[("levels", 0.0)], &Mesh::cube(2.0)), Mesh::cube(2.0));
+    }
+    #[test]
+    fn only_sharp_edges_are_cut_off() {
+        let m = does("Bevel", &[], &Mesh::cube(2.0));
+        assert!(m.is_closed() && m.count() == 6 + 12 + 8 && m.chosen().is_none());
+        let m = does("Bevel", &[("width", 0.05)], &Mesh::cylinder(32, 1.0));
+        assert!(m.is_closed() && m.count() == 34 + 64);
+        assert_eq!(does("Bevel", &[("angle", 120.0)], &Mesh::cube(2.0)), Mesh::cube(2.0));
+    }
+    #[test]
+    fn what_cant_be_says_so() {
+        let mut k = Modifier::new("Subdivision").unwrap();
+        k.values[0] = 6.0;
+        assert!(k.run(&Mesh::uv_sphere(1.0, 512, 256), None).is_err());
+        let k = Modifier::new("Array").map(|mut k| { k.values[0] = 1000.0; k.values[4] = 9000.0; k }).unwrap();
+        assert!(k.run(&Mesh::cube(2.0), None).is_err());
+        assert!(Modifier::new("Nothing").is_none() && Modifier::from_values(99, true, &[], None).is_none());
+        let k = Modifier::from_values(1, true, &[1.0e9, f32::NAN], None).unwrap();
+        assert!(k.values[0] == 1000.0 && k.values[1] == 1.0);
+        for k in MODIFIERS.iter() { assert!(k.params.iter().map(|p| p.long()).sum::<usize>() <= ROOM); }
+    }
+}

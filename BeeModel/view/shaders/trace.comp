@@ -1,0 +1,466 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "trace.glsl"
+#define PICTURE_SET 0
+#include "pictures.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push { uvec2 job, grains; uint first, count, row, rows, step_, wide, high, fresh; } go;
+Job job;
+const float PI = 3.14159265, FAR = 1e30;
+const uint NONE = 0xffffffffu, SOFT = 256, BACK = 257, ALL = BACK + 1024, VARNISHED = ALL + 32, N = 32;
+const float VARNISH = 1.5, MOST = 10.0;
+const uint MANY = 64;
+
+// ---- dice.rt
+struct Dice { uint index, seed, turn; } dice;
+uint mix_(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ x >> 16; }
+uint both(uint a, uint b) { return mix_(a ^ (b * 0x9e3779b9u + 0x7f4a7c15u)); }
+uint shuffled(uint x, uint seed) { x += seed; x ^= x * 0x6c50b47cu; x ^= x * 0xb82f1e52u; x ^= x * 0xc7afe638u; x ^= x * 0x8d22f6e6u; return x; }
+// The table there, folded: a bit of it is the sum of all bits whose place has that place in it.
+uint second(uint x) { x ^= x >> 1 & 0x55555555u; x ^= x >> 2 & 0x33333333u; x ^= x >> 4 & 0x0f0f0f0fu; x ^= x >> 8 & 0x00ff00ffu; return x ^ x >> 16; }
+float part_of(uint x) { return float(x >> 8) * (1.0 / 16777216.0); }
+vec2 two() {
+    uint s = both(dice.seed, ++dice.turn), i = bitfieldReverse(shuffled(dice.index, s));
+    return vec2(part_of(bitfieldReverse(shuffled(i, both(s, 1)))), part_of(bitfieldReverse(shuffled(second(i), both(s, 2)))));
+}
+float one() { uint s = both(dice.seed, ++dice.turn); return part_of(bitfieldReverse(shuffled(bitfieldReverse(shuffled(dice.index, s)), both(s, 1)))); }
+
+float bright(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+float most(vec3 v) { v = abs(v); return max(v.x, max(v.y, v.z)); }
+float part(float a, float b) { a *= a; b *= b; return a + b > 0.0 ? a / (a + b) : 0.0; }
+void frame(vec3 n, out vec3 x, out vec3 y) { float s = n.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n.z), b = n.x * n.y * a; x = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x); y = vec3(b, s + n.y * n.y * a, -n.y); }
+float number(uint i) { return Numbers(job.numbers).v[i]; }
+
+// ---- matter.rt
+float look(uint t, float z, float r) {
+    float x = clamp(z, 0.0, 1.0) * float(N - 1), y = clamp(r, 0.0, 1.0) * float(N - 1);
+    uint i = min(uint(x), N - 2), j = min(uint(y), N - 2), k = t + j * N + i;
+    float a = x - float(i), b = y - float(j);
+    return mix(mix(number(k), number(k + 1), a), mix(number(k + N), number(k + N + 1), a), b);
+}
+vec3 again(float z, float r, vec3 f) {
+    float e = look(BACK, z, r), y = clamp(r, 0.0, 1.0) * float(N - 1);
+    uint j = min(uint(y), N - 2);
+    float all = mix(number(ALL + j), number(ALL + j + 1), y - float(j));
+    return 1.0 + f * all / (1.0 - f * (1.0 - all)) * (1.0 - e) / e;
+}
+float alpha(float r) { return max(r * r, 0.0005); }
+float clear(float c, float ior) {
+    float g = ior * ior - 1.0 + c * c;
+    if (g <= 0.0) return 1.0;
+    g = sqrt(g);
+    float a = (g - c) / (g + c), b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * a * a * (1.0 + b * b);
+}
+float clear_all(float ior) { return ior >= 1.0 ? (ior - 1.0) / (4.08567 + 1.00071 * ior) : 0.997118 + ior * (0.1014 - ior * (0.965241 + ior * 0.130607)); }
+float many(vec3 h, float a) { float k = h.x * h.x + h.y * h.y + h.z * h.z * a * a; return a * a / (PI * k * k); }
+float lambda(vec3 v, float a) { float t = (v.x * v.x + v.y * v.y) / max(v.z * v.z, 1e-12); return (sqrt(1.0 + a * a * t) - 1.0) * 0.5; }
+float shade_one(vec3 v, float a) { return 1.0 / (1.0 + lambda(v, a)); }
+float shade(vec3 v, vec3 w, float a) { return 1.0 / (1.0 + lambda(v, a) + lambda(w, a)); }
+vec3 facet(vec3 v, float a, vec2 u) {
+    vec3 s = normalize(vec3(v.xy * a, v.z));
+    float z = (1.0 - u.y) * (1.0 + s.z) - s.z, r = sqrt(max(1.0 - z * z, 0.0)), t = u.x * 2.0 * PI;
+    vec3 h = vec3(r * cos(t), r * sin(t), z) + s;
+    h = vec3(h.xy * a, max(h.z, 0.0));
+    return dot(h, h) > 0.0 ? normalize(h) : vec3(0, 0, 1);
+}
+bool bent(vec3 v, vec3 h, float e, out vec3 to) { float c = dot(v, h), k = 1.0 - (1.0 - c * c) / (e * e); if (k <= 0.0) return false; to = normalize(h * (c / e - sqrt(k)) - v / e); return true; }
+struct Skin { vec3 from, matt, base, metal_more, tint, odds; float a, metal, clear_more, ior, solid, glass, under, e, more, coat, coat_a, coat_more; } skin;
+void skin_of(Matter m, vec3 base, vec3 from, float blur, bool outside) {
+    from.z = max(from.z, 1e-4);
+    float a = max(alpha(m.glow.w), blur), r = sqrt(a), metal = m.base.w, glass = (1.0 - metal) * m.clear.y, solid = 1.0 - metal - glass, coat = m.clear.z, coat_a = 1.0, coat_back = 0.0;
+    if (coat > 0.0) { coat_a = max(alpha(m.clear.w), blur); coat_back = coat * look(VARNISHED, from.z, sqrt(coat_a)); }
+    float under = 1.0 - coat_back, clear_part = solid > 0.0 ? look(uint(m.more.y), from.z, r) : 0.0;
+    skin.matt = base * (max(solid, 0.0) * (1.0 - clear_part) * under);
+    skin.metal_more = metal > 0.0 ? again(from.z, r, base + (1.0 - base) / 21.0) : vec3(0);
+    float edge = pow(max(1.0 - from.z, 0.0), 5.0), s = under * (metal * (bright(base) * (1.0 - edge) + edge) + max(solid, 0.0) * clear_part), d = bright(skin.matt), g = under * glass, sum = s + d + g + coat_back;
+    vec4 v = vec4(coat_back, g, s, d), odds = mix(sum <= 0.0 ? vec4(0.1) : max(v / sum, 0.1), vec4(0), lessThanEqual(v, vec4(0)));
+    float all = dot(odds, vec4(1));
+    skin.odds = all > 0.0 ? odds.xyz / all : vec3(0, 0, 1);
+    skin.from = from; skin.a = a; skin.metal = metal; skin.base = base; skin.clear_more = solid > 0.0 ? again(from.z, r, vec3(clear_all(m.clear.x))).x : 1.0; skin.ior = m.clear.x; skin.solid = max(solid, 0.0); skin.glass = glass; skin.under = under;
+    skin.e = outside ? m.clear.x : 1.0 / m.clear.x; skin.tint = sqrt(base); skin.more = glass > 0.0 ? 1.0 / look(uint(outside ? m.more.z : m.more.w), from.z, r) : 1.0;
+    skin.coat = coat; skin.coat_a = coat_a; skin.coat_more = coat > 0.0 ? again(from.z, sqrt(coat_a), vec3(clear_all(VARNISH))).x : 1.0;
+}
+vec3 shine(float c) {
+    float e = pow(max(1.0 - c, 0.0), 5.0);
+    vec3 m = skin.metal > 0.0 ? (skin.base + (1.0 - skin.base) * e) * skin.metal_more * skin.metal : vec3(0);
+    return m + (skin.solid > 0.0 ? skin.solid * clear(c, skin.ior) * skin.clear_more : 0.0);
+}
+vec3 eval(vec3 to, out float often) {
+    float coat = skin.odds.x, glass = skin.odds.y, shiny = skin.odds.z;
+    vec3 from = skin.from;
+    often = 0.0;
+    if (to.z < 0.0) {
+        if (skin.glass <= 0.0) return vec3(0);
+        vec3 h = from + to * skin.e;
+        if (dot(h, h) <= 1e-12) return vec3(0);
+        h = normalize(h);
+        if (h.z < 0.0) h = -h;
+        float i = dot(from, h), o = dot(to, h);
+        if (i <= 0.0 || o >= 0.0) return vec3(0);
+        float k = i + skin.e * o;
+        k = i * -o * skin.e * skin.e / (from.z * max(k * k, 1e-12)) * many(h, skin.a) * (1.0 - clear(i, skin.e));
+        often = glass * k * shade_one(from, skin.a);
+        return skin.tint * (skin.glass * skin.under * skin.more * k * shade(from, to, skin.a));
+    }
+    if (!(to.z > 0.0)) return vec3(0);
+    vec3 f = skin.matt * (to.z / PI);
+    often = max(1.0 - coat - glass - shiny, 0.0) * to.z / PI;
+    vec3 h = normalize(from + to);
+    float c = max(dot(from, h), 0.0), d = many(h, skin.a) / (4.0 * from.z), s = d * shade(from, to, skin.a), o = d * shade_one(from, skin.a);
+    if (shiny > 0.0) { f += shine(c) * (s * skin.under); often += shiny * o; }
+    if (glass > 0.0) { float k = clear(c, skin.e); f += skin.glass * skin.under * skin.more * k * s; often += glass * k * o; }
+    if (coat > 0.0) { d = many(h, skin.coat_a) / (4.0 * from.z); f += skin.coat * clear(c, VARNISH) * skin.coat_more * d * shade(from, to, skin.coat_a); often += coat * d * shade_one(from, skin.coat_a); }
+    return f;
+}
+bool skin_sample(vec2 u, float pick, out vec3 to, out vec3 w, out float often) {
+    float coat = skin.odds.x, glass = skin.odds.y, shiny = skin.odds.z;
+    vec3 from = skin.from, h;
+    if (pick < coat) { h = facet(from, skin.coat_a, u); to = reflect(-from, h); }
+    else if (pick < coat + glass) {
+        h = facet(from, skin.a, u);
+        if ((pick - coat) / glass < clear(dot(from, h), skin.e)) { to = reflect(-from, h); if (to.z <= 0.0) return false; } else { if (!bent(from, h, skin.e, to)) return false; if (to.z >= 0.0) return false; }
+    } else if (pick < coat + glass + shiny) { h = facet(from, skin.a, u); to = reflect(-from, h); }
+    else { float r = sqrt(u.x), t = u.y * 2.0 * PI; to = vec3(r * cos(t), r * sin(t), sqrt(max(1.0 - u.x, 0.0))); }
+    vec3 f = eval(to, often);
+    if (!(often > 0.0) || isinf(often)) return false;
+    w = f / often;
+    return true;
+}
+
+// ---- around.rt
+vec3 sky_dot(uint i, uint j) {
+    uint b = Words(job.sky).v[j * job.grid.x + i];
+    vec3 c = vec3(b & 255u, b >> 8 & 255u, b >> 16 & 255u);
+    if (job.flags.y != 0u) { uint e = b >> 24; return e == 0u ? vec3(0) : c * exp2(float(e) - 136.0); }
+    c /= 255.0;
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+}
+vec2 sky_place(vec3 d) { float s = job.turn.x, c = job.turn.y, u = 0.5 - atan(d.y * c - d.x * s, d.x * c + d.y * s) / (2.0 * PI); return vec2(u >= 1.0 ? u - 1.0 : u, acos(clamp(d.z, -1.0, 1.0)) / PI); }
+vec3 sky_light(vec3 d) {
+    vec2 p = sky_place(d);
+    uint w = job.grid.x, h = job.grid.y;
+    float x = p.x * float(w) - 0.5, y = max(p.y * float(h) - 0.5, 0.0);
+    if (x < 0.0) x += float(w);
+    uint i = min(uint(x), w - 1), j = min(uint(y), h - 1), i2 = i + 1 < w ? i + 1 : 0, j2 = min(j + 1, h - 1);
+    return mix(mix(sky_dot(i, j), sky_dot(i2, j), x - float(i)), mix(sky_dot(i, j2), sky_dot(i2, j2), x - float(i)), y - float(j)) * job.turn.z;
+}
+float sky_chance(uint i, uint j, float v) {
+    uint gw = job.grid.z, k = j * gw + i;
+    Numbers rows = Numbers(job.rows), parts = Numbers(job.parts);
+    float row = rows.v[j] - (j > 0 ? rows.v[j - 1] : 0.0), p = parts.v[k] - (i > 0 ? parts.v[k - 1] : 0.0);
+    return row * p * float(gw * job.grid.w) / (2.0 * PI * PI * max(sin(v * PI), 1e-6));
+}
+float sky_often(vec3 d) { vec2 p = sky_place(d); return sky_chance(min(uint(p.x * float(job.grid.z)), job.grid.z - 1), min(uint(p.y * float(job.grid.w)), job.grid.w - 1), p.y); }
+// Which of n rising sums is the first above u, and how far u is between it and the one before.
+uint within(Numbers list, uint first, uint n, inout float u) {
+    uint a = 0, b = n;
+    while (a < b) { uint m = (a + b) / 2; if (list.v[first + m] <= u) a = m + 1; else b = m; }
+    a = min(a, n - 1);
+    float before = a > 0 ? list.v[first + a - 1] : 0.0;
+    u = clamp((u - before) / max(list.v[first + a] - before, 1e-30), 0.0, 1.0);
+    return a;
+}
+
+// ---- lamps.rt
+struct Way { vec3 dir, light; float far, often; };
+vec3 cap_of(vec3 to, float less, vec2 u) {
+    float k = u.x * less, z = 1.0 - k, r = sqrt(max(k * (2.0 - k), 0.0)), t = u.y * 2.0 * PI;
+    vec3 x, y; frame(to, x, y);
+    return normalize(x * (r * cos(t)) + y * (r * sin(t)) + to * z);
+}
+float in_cone(Lamp l, uint kind, vec3 to) { if (kind != 2u) return 1.0; float t = clamp((-dot(to, l.dir.xyz) - l.cone.x) * l.cone.y, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+float leaves(Lamp l, vec3 p, vec3 dir) { vec3 d = l.at.xyz - p; float b = dot(d, dir); return b + sqrt(max(b * b + l.x.w * l.x.w - dot(d, d), 0.0)); }
+bool meets(Lamp l, vec3 p, vec3 dir, out float t) {
+    vec3 d = l.at.xyz - p; float b = dot(d, dir); vec3 off = d - dir * b; float k = l.x.w * l.x.w - dot(off, off);
+    t = 0.0;
+    if (k < 0.0 || b <= 0.0) return false;
+    t = b - sqrt(k);
+    return t > 0.0;
+}
+float guess(Lamp l, vec3 p) {
+    uint kind = uint(l.at.w);
+    float c = max(l.color.x, max(l.color.y, l.color.z)), size = l.x.w, glow = l.y.w;
+    vec3 d = l.at.xyz - p;
+    float far = max(max(dot(d, d), size * size), 1e-8);
+    if (kind == 4u) return c * l.dir.w * 0.5 / far;
+    if (kind == 5u) return c * glow;
+    if (kind == 1u) return c * (size > 0.0 ? glow * PI * size * (2.0 - size) : glow);
+    if (kind == 3u) { float k = -dot(d, l.dir.xyz); return k > -size ? c * glow * l.dir.w / far * max(k / sqrt(far), 0.05) : 0.0; }
+    float g = c * (size > 0.0 ? glow * PI * size * size / far : glow / far);
+    if (kind == 0u) return g;
+    float k = -dot(d, l.dir.xyz) / max(length(d), 1e-9);
+    return k > l.cone.x - size / sqrt(far) ? g : g * 1e-3;
+}
+bool lamp_sample(Lamp l, vec3 p, vec2 u, out Way w) {
+    uint kind = uint(l.at.w);
+    float size = l.x.w, glow = l.y.w;
+    if (kind == 4u) {
+        uint first = floatBitsToUint(l.color.w), n = floatBitsToUint(l.cone.z);
+        float all = l.dir.w, a = u.x * all, b = u.y;
+        uint t = first + within(Numbers(job.numbers), first + n * 9, n, a) * 9;
+        if (a + b > 1.0) { a = 1.0 - a; b = 1.0 - b; }
+        vec3 e = vec3(number(t + 3), number(t + 4), number(t + 5)), g = vec3(number(t + 6), number(t + 7), number(t + 8)), q = vec3(number(t), number(t + 1), number(t + 2)) + e * a + g * b - p;
+        w.far = length(q);
+        if (!(w.far > 1e-6)) return false;
+        w.dir = q / w.far;
+        float c = abs(dot(w.dir, normalize(cross(e, g))));
+        if (c <= 1e-5) return false;
+        w.light = l.color.xyz; w.often = w.far * w.far / (c * all);
+        return true;
+    }
+    if (kind == 5u) {
+        float a = u.x, b = u.y;
+        uint j = within(Numbers(job.rows), 0, job.grid.w, b), i = within(Numbers(job.parts), j * job.grid.z, job.grid.z, a);
+        a = min(a, 0.9999); b = min(b, 0.9999);
+        float v = (float(j) + b) / float(job.grid.w), t = (0.5 - (float(i) + a) / float(job.grid.z)) * 2.0 * PI, r = sin(v * PI), x = cos(t) * r, y = sin(t) * r;
+        w.dir = vec3(x * job.turn.y - y * job.turn.x, y * job.turn.y + x * job.turn.x, cos(v * PI));
+        w.far = FAR; w.light = sky_light(w.dir); w.often = sky_chance(i, j, v);
+        return true;
+    }
+    w.light = l.color.xyz * glow;
+    if (kind == 1u) {
+        w.far = FAR; w.dir = -l.dir.xyz; w.often = 0.0;
+        if (size > 0.0) { w.dir = cap_of(w.dir, size, u); w.often = 1.0 / (2.0 * PI * size); }
+        return true;
+    }
+    if (kind == 3u) {
+        vec3 q = l.at.xyz + l.x.xyz * (u.x * 2.0 - 1.0) + l.y.xyz * (u.y * 2.0 - 1.0) - p;
+        w.far = length(q);
+        if (!(w.far > 1e-6)) return false;
+        w.dir = q / w.far;
+        float c = -dot(w.dir, l.dir.xyz);
+        if (c <= 1e-6) return false;
+        w.often = w.far * w.far / (c * l.dir.w);
+        return true;
+    }
+    vec3 d = l.at.xyz - p;
+    float far = length(d);
+    if (!(far > 1e-6)) return false;
+    vec3 to = d / far;
+    if (size <= 0.0) { float k = in_cone(l, kind, to); w.dir = to; w.far = far; w.light *= k / (far * far); w.often = 0.0; return k > 0.0; }
+    if (far <= size) { w.dir = cap_of(to, 2.0, u); w.far = leaves(l, p, w.dir); w.often = 1.0 / (4.0 * PI); }
+    else {
+        float s = size / far, c = sqrt(max(1.0 - s * s, 0.0)), less = s < 0.01 ? s * s * 0.5 : 1.0 - c;
+        w.dir = cap_of(to, less, u);
+        if (!meets(l, p, w.dir, w.far)) w.far = far * c;
+        w.often = 1.0 / (2.0 * PI * less);
+    }
+    w.light *= in_cone(l, kind, w.dir);
+    return true;
+}
+// What a ray meets of it before `far`, and how often lamp_sample goes there.
+bool lamp_hit(Lamp l, vec3 p, vec3 dir, float far, out vec3 light, out float often) {
+    uint kind = uint(l.at.w);
+    float size = l.x.w, t;
+    light = l.color.xyz * l.y.w;
+    often = 0.0;
+    if (kind == 4u) return false;
+    if (kind == 5u) { if (far < FAR) return false; light = sky_light(dir); often = sky_often(dir); return true; }
+    if (kind == 1u) { vec3 d = dir + l.dir.xyz; often = 1.0 / (2.0 * PI * size); return size > 0.0 && far == FAR && dot(d, d) <= 2.0 * size; }
+    if (kind == 3u) {
+        float c = -dot(dir, l.dir.xyz);
+        if (c <= 1e-6) return false;
+        t = -dot(l.at.xyz - p, l.dir.xyz) / c;
+        if (!(t > 1e-5) || t >= far) return false;
+        vec3 q = p + dir * t - l.at.xyz;
+        often = t * t / (c * l.dir.w);
+        return abs(dot(q, l.x.xyz)) <= dot(l.x.xyz, l.x.xyz) && abs(dot(q, l.y.xyz)) <= dot(l.y.xyz, l.y.xyz);
+    }
+    if (size <= 0.0) return false;
+    vec3 d = l.at.xyz - p;
+    light *= in_cone(l, kind, dir);
+    if (dot(d, d) <= size * size) { often = 1.0 / (4.0 * PI); return leaves(l, p, dir) < far; }
+    if (!meets(l, p, dir, t) || t >= far) return false;
+    float s = size / length(d);
+    if (s >= 1.0) return false;
+    often = 1.0 / (2.0 * PI * (s < 0.01 ? s * s * 0.5 : 1.0 - sqrt(1.0 - s * s)));
+    return true;
+}
+// How likely each is asked from a place: the sum of all guesses, and what each counts at least.
+struct Odds { vec3 at; float sum, least; };
+Odds odds_at(vec3 p) {
+    Odds o = Odds(p, 0.0, 0.0);
+    uint n = job.size.w;
+    if (n > MANY) return o;
+    Lamps l = Lamps(job.lamps);
+    for (uint i = 0; i < n; i++) o.sum += guess(l.v[i], p);
+    o.least = o.sum * 0.02 / float(max(n, 1));
+    o.sum = 0.0;
+    for (uint i = 0; i < n; i++) o.sum += max(guess(l.v[i], p), o.least);
+    return o;
+}
+float odds_of(Odds o, uint i) { return job.size.w > MANY ? 1.0 / float(job.size.w) : o.sum > 0.0 ? max(guess(Lamps(job.lamps).v[i], o.at), o.least) / o.sum : 0.0; }
+uint odds_pick(Odds o, float u) {
+    uint n = job.size.w;
+    if (n > MANY) return min(uint(u * float(n)), n - 1);
+    float k = u * o.sum;
+    for (uint i = 0; i < n; i++) { k -= max(guess(Lamps(job.lamps).v[i], o.at), o.least); if (k < 0.0) return i; }
+    return n - 1;
+}
+
+// ---- stage.rt
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vertices { vec4 v[]; };
+struct Spot { vec3 at, flat_, looks, round, tint; uint matter, lamp; bool outside; float far, slack, alpha; };
+rayQueryEXT q;
+// Which rays, as in stage.rt: from the camera, on from a surface, to a light.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Places { vec2 v[]; };
+const uint CAMERA = 1u, ONWARD = 2u, SHADOW = 4u;
+bool meet(vec3 from, vec3 dir, float far, uint rays, out Spot s) {
+    rayQueryInitializeEXT(q, accelerationStructureEXT(job.tree), gl_RayFlagsOpaqueEXT, rays, from, 0.0, dir, far);
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
+    Thing o = Things(job.things).v[rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)];
+    uint t = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) * 3;
+    vec2 uv = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    Words tri = Words(o.triangles); Vertices v = Vertices(o.vertices);
+    vec4 a = v.v[tri.v[t]], b = v.v[tri.v[t + 1]], c = v.v[tri.v[t + 2]];
+    vec3 e = b.xyz - a.xyz, g = c.xyz - a.xyz, local = a.xyz + e * uv.x + g * uv.y, n = cross(e, g), off = vec3(0);
+    s.at = vec3(dot(o.to0, vec4(local, 1)), dot(o.to1, vec4(local, 1)), dot(o.to2, vec4(local, 1)));
+    s.flat_ = normalize(o.back0.xyz * n.x + o.back1.xyz * n.y + o.back2.xyz * n.z);
+    s.looks = s.flat_;
+    if (o.round != 0u) {
+        vec3 na = unfolded(floatBitsToUint(a.w)), nb = unfolded(floatBitsToUint(b.w)), nc = unfolded(floatBitsToUint(c.w)), m = na * (1.0 - uv.x - uv.y) + nb * uv.x + nc * uv.y;
+        s.looks = normalize(o.back0.xyz * m.x + o.back1.xyz * m.y + o.back2.xyz * m.z);
+        if (dot(s.looks, s.flat_) < 0.0) s.flat_ = -s.flat_;
+        off -= na * (min(dot(local - a.xyz, na), 0.0) * (1.0 - uv.x - uv.y)) + nb * (min(dot(local - b.xyz, nb), 0.0) * uv.x) + nc * (min(dot(local - c.xyz, nc), 0.0) * uv.y);
+        off = vec3(dot(o.to0.xyz, off), dot(o.to1.xyz, off), dot(o.to2.xyz, off));
+    }
+    s.outside = true;
+    if (dot(s.flat_, dir) > 0.0) { off = vec3(0); s.outside = false; s.flat_ = -s.flat_; s.looks = -s.looks; }
+    float k = -dot(s.looks, dir);
+    if (k < 0.01) { s.looks = normalize(s.looks + dir * (k - 0.01)); if (dot(s.looks, s.flat_) <= 0.0) s.looks = s.flat_; }
+    float big = max(max(most(o.to0.xyz), most(o.to1.xyz)), most(o.to2.xyz));
+    s.matter = o.matter; s.lamp = o.lamp; s.round = s.at + off; s.far = rayQueryGetIntersectionTEXT(q, true);
+    s.slack = (most(s.at) + (most(a.xyz) + most(e) + most(g)) * big) * 1e-6 + 1e-9;
+    s.alpha = Matters(job.matters).v[o.matter].more.x;
+    s.tint = vec3(1);
+    if (cover_picture(o.cover) != 0u) {
+        vec2 p;
+        if (floatBitsToUint(o.cover.x) >> 16 == 3u) { Places w = Places(floatBitsToUint(o.cover.yz)); p = w.v[tri.v[t]] * (1.0 - uv.x - uv.y) + w.v[tri.v[t + 1]] * uv.x + w.v[tri.v[t + 2]] * uv.y; }
+        else p = cover_place(o.cover, local * o.size.xyz, n / o.size.xyz);
+        vec4 t = textureLod(pictures[nonuniformEXT(cover_picture(o.cover) - 1u)], vec2(p.x, 1.0 - p.y), 0.0);
+        s.tint = t.rgb; s.alpha *= t.a;
+    }
+    return true;
+}
+bool sees(vec3 from, vec3 dir, uint rays, out Spot s) {
+    vec3 at = from; float gone = 0.0;
+    for (int i = 0; i < 64; i++) {
+        if (!meet(at, dir, FAR, rays, s)) return false;
+        if (s.alpha >= 1.0 || one() < s.alpha) { s.far += gone; return true; }
+        vec3 next = s.at - s.flat_ * (s.slack * 4.0);
+        gone += length(next - at); at = next;
+    }
+    return false;
+}
+float passes(vec3 from, vec3 dir, float far) {
+    if (job.flags.z == 0u) {
+        rayQueryInitializeEXT(q, accelerationStructureEXT(job.tree), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, SHADOW, from, 0.0, dir, max(far, 0.0));
+        while (rayQueryProceedEXT(q)) {}
+        return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    }
+    vec3 at = from; float left = far, k = 1.0;
+    for (int i = 0; i < 64; i++) {
+        Spot s;
+        if (!meet(at, dir, max(left, 0.0), SHADOW, s)) return k;
+        k *= 1.0 - s.alpha;
+        if (k <= 0.0) return 0.0;
+        vec3 next = s.at - s.flat_ * (s.slack * 4.0);
+        left -= length(next - at); at = next;
+    }
+    return 0.0;
+}
+
+// ---- trace.rt
+float soft(float u) { float k = u * float(SOFT); uint i = min(uint(k), SOFT - 1); return mix(number(i), number(i + 1), k - float(i)); }
+vec3 sum;
+void add(vec3 l, bool deep) { float m = max(l.x, max(l.y, l.z)); if (isnan(m) || isinf(m)) return; sum += deep && m > MOST ? l * (MOST / m) : l; }
+// `pixel`, of a picture of `size` as if each were `step_` wide.
+void ray(vec2 pixel, vec2 size, out vec3 base, out vec3 looks, out float away) {
+    vec2 a = two();
+    float u = (pixel.x + (0.5 + soft(a.x)) * float(go.step_)) / size.x * 2.0 - 1.0, v = 1.0 - (pixel.y + (0.5 + soft(a.y)) * float(go.step_)) / size.y * 2.0;
+    vec3 on = job.right.xyz * (u * job.right.w) + job.up.xyz * (v * job.up.w), from = job.eye.xyz, dir = on - job.back.xyz;
+    if (job.eye.w > 0.5) { from += on; dir = -job.back.xyz; }
+    else if (job.back.w > 0.0) { vec2 b = two(); float r = sqrt(b.x) * job.back.w, t = b.y * 6.2831853; vec3 m = job.right.xyz * (r * cos(t)) + job.up.xyz * (r * sin(t)); from += m; dir = dir * job.plain.w - m; }
+    dir = normalize(dir);
+    vec3 left = vec3(1);
+    float often = 0.0, least = FAR;
+    bool first = true, open = true;
+    Odds last;
+    base = vec3(1); looks = vec3(0); away = 0.0; sum = vec3(0);
+    const uint bounces = job.size.z, lamps = job.size.w;
+    Lamps lamp = Lamps(job.lamps);
+    for (uint bounce = 0; bounce < bounces + 2; bounce++) {
+        Spot h;
+        bool met = sees(from, dir, bounce == 0u ? CAMERA : ONWARD, h);
+        float far = met ? h.far : FAR;
+        if (!first) for (uint i = 0; i < lamps; i++) { vec3 c; float p; if (lamp_hit(lamp.v[i], from, dir, far, c, p)) add(left * c * part(often, p * odds_of(last, i)), bounce > 1); }
+        if (!met) {
+            vec3 sky = job.flags.x != 0u ? (first || open ? sky_light(dir) : vec3(0)) : job.plain.xyz;
+            if (open) base *= min(sky, vec3(1));
+            if (job.flags.x == 0u || first) add(left * sky, bounce > 1);
+            break;
+        }
+        Matter m = Matters(job.matters).v[h.matter];
+        vec3 color = m.base.xyz * h.tint;
+        bool glows = m.glow.x + m.glow.y + m.glow.z > 0.0;
+        if (first) away = min(h.far, 6e4);
+        if (open) { base *= glows ? vec3(1) : color; looks = h.looks; open = bounce < 4 && m.glow.w < 0.2 && max(m.base.w, m.clear.y) > 0.5; }
+        if (glows) add(left * m.glow.xyz * (!first && h.lamp != NONE ? part(often, h.far * h.far / (max(abs(dot(h.flat_, dir)), 1e-6) * lamp.v[h.lamp].dir.w) * odds_of(last, h.lamp)) : 1.0), bounce > 1);
+        if (bounce > bounces) break;
+        vec3 x, y; frame(h.looks, x, y);
+        skin_of(m, color, vec3(-dot(dir, x), -dot(dir, y), -dot(dir, h.looks)), least < 1.0 ? sqrt(1.0 - least) * 0.5 : 0.0, h.outside);
+        vec3 start = h.at + h.flat_ * (h.slack * 4.0), behind = h.at - h.flat_ * (h.slack * 4.0);
+        Odds odds = odds_at(h.at);
+        vec2 light = two(), more = two();
+        if (lamps > 0 && (odds.sum > 0.0 || lamps > MANY)) {
+            uint i = odds_pick(odds, more.x);
+            float chance = odds_of(odds, i), p;
+            Way w;
+            if (lamp_sample(lamp.v[i], start, light, w)) {
+                vec3 to = vec3(dot(w.dir, x), dot(w.dir, y), dot(w.dir, h.looks));
+                bool above = dot(w.dir, h.flat_) > 0.0;
+                if (above == (to.z > 0.0) && (above || skin.glass > 0.0) && chance > 0.0) {
+                    vec3 f = eval(to, p), c = left * f * w.light * (w.often > 0.0 ? part(w.often * chance, p) / (w.often * chance) : 1.0 / chance);
+                    if (c.x + c.y + c.z > 0.0) {
+                        vec3 from = above ? h.round + h.flat_ * (h.slack * 4.0) : behind; float less = h.slack * 8.0 + (above ? length(h.round - h.at) : 0.0);
+                        float k = passes(from, w.dir, w.far * 0.9999 - less);
+                        // What glows and has holes: how much of it is there.
+                        if (k > 0.0 && lamp.v[i].cone.w > 0.5) k -= passes(from, w.dir, w.far * 1.0001 + less);
+                        if (k > 0.0) add(c * k, bounce > 0); }
+                }
+            }
+        }
+        vec3 way, w; float p;
+        vec2 u = two();
+        if (!skin_sample(u, more.y, way, w, p)) break;
+        vec3 to = normalize(x * way.x + y * way.y + h.looks * way.z);
+        bool above = dot(to, h.flat_) > 0.0;
+        if (above != (way.z > 0.0)) break;
+        left *= w;
+        if (bounce >= 3) { float k = clamp(bright(left), 0.05, 0.95); if (one() >= k) break; left /= k; }
+        from = above ? start : behind; dir = to; often = p; least = min(least, p); last = odds; first = false;
+    }
+}
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy; at.y += go.row;
+    if (at.x >= go.wide || at.y >= min(go.high, go.row + go.rows)) return;
+    job = Job(go.job);
+    Grains to = Grains(go.grains);
+    const uint k = at.y * go.wide + at.x, pixel = at.y * go.step_ * job.size.x + at.x * go.step_;
+    Grain g = to.v[k];
+    vec3 b = vec3(0), l = vec3(0); float lum = 0.0, far = 0.0;
+    vec4 light = vec4(0);
+    if (go.fresh == 0u) { light = g.light; b = vec3(unpackHalf2x16(g.hint.x), unpackHalf2x16(g.hint.y).x); l = vec3(unpackHalf2x16(g.hint.z), unpackHalf2x16(g.hint.y).y); vec2 w = unpackHalf2x16(g.hint.w); lum = w.x; far = w.y; }
+    for (uint i = go.first; i < go.first + go.count; i++) {
+        dice = Dice(bitfieldReverse(i), both(pixel, 0), 0);
+        vec3 base, looks; float away;
+        ray(vec2(at * go.step_), vec2(job.size.xy), base, looks, away);
+        light += vec4(sum, 1);
+        float n = 1.0 / light.w, y = bright(sum);
+        b += (base - b) * n; l += (looks - l) * n; lum += (min(y * y, 6e4) - lum) * n; far += (away - far) * n;
+    }
+    to.v[k] = Grain(light, uvec4(packHalf2x16(b.xy), packHalf2x16(vec2(b.z, l.z)), packHalf2x16(l.xy), packHalf2x16(vec2(lum, far))));
+}

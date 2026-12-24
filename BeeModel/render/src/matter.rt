@@ -1,0 +1,291 @@
+//! How a surface throws light on: Blender's Principled material, as far as BeeModel's materials go. A matt body under a
+//! clear, rough or shiny skin, or metal, or glass; and a coat of varnish over that. Directions here are in the surface's own frame, with Z where it looks.
+use bee_scene::Vec3;
+use std::f32::consts::PI;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matter { pub base: Vec3, pub metallic: f32, pub roughness: f32, pub ior: f32, pub glass: f32, pub coat: f32, pub coat_roughness: f32, pub alpha: f32, /** What it shines with by itself. */ pub glow: Vec3 }
+impl Matter { pub fn plain(base: Vec3, metallic: f32, roughness: f32) -> Matter { Matter { base, metallic, roughness, ior: 1.5, glass: 0.0, coat: 0.0, coat_roughness: 0.03, alpha: 1.0, glow: Vec3::zero() } } }
+/// Of a coat.
+const VARNISH: f32 = 1.5;
+
+/// Steps in a table, for the angle and for the roughness.
+const N: usize = 32;
+/// What a rough mirror throws back at once, by angle and roughness: the rest bounces between its tiny facets.
+pub struct Tables { back: Vec<f32>, all: Vec<f32>, /** The same for the skin of something clear, by its index. */ skins: Vec<(f32, Vec<f32>)>, /** All that glass throws back or lets through, from outside and from inside. */ glass: Vec<(f32, Vec<f32>)> }
+
+fn along(z: f32) -> f32 { z.max(0.0).min(1.0) * (N - 1) as f32 }
+fn look(t: &[f32], z: f32, r: f32) -> f32 {
+    let (x, y) = (along(z), along(r));
+    let (i, j) = ((x as usize).min(N - 2), (y as usize).min(N - 2));
+    let (a, b) = (x - i as f32, y - j as f32);
+    let at = |i: usize, j: usize| t[j * N + i];
+    (at(i, j) * (1.0 - a) + at(i + 1, j) * a) * (1.0 - b) + (at(i, j + 1) * (1.0 - a) + at(i + 1, j + 1) * a) * b
+}
+impl Tables {
+    /// For clear things with these indices.
+    pub fn new(iors: &[f32]) -> Tables {
+        let mut t = Tables { back: vec![0.0; N * N], all: vec![0.0; N], skins: Vec::new(), glass: Vec::new() };
+        for i in iors.iter() { if !t.skins.iter().any(|s| s.0 == *i) { t.skins.push((*i, vec![0.0; N * N])); } }
+        for j in 0..N {
+            let a = alpha(j as f32 / (N - 1) as f32);
+            for i in 0..N {
+                let z = (i as f32 / (N - 1) as f32).max(0.002);
+                let from = Vec3::new((1.0 - z * z).sqrt(), 0.0, z);
+                let many = 512;
+                let (mut sum, mut skin) = (0.0, vec![0.0f32; t.skins.len()]);
+                for k in 0..many {
+                    let u = ((k as f32 + 0.5) / many as f32, (k as u32).reverse_bits() as f32 / 4294967296.0);
+                    let h = facet(from, a, u);
+                    let to = h.times(2.0 * from.dot(h)).minus(from);
+                    if to.z <= 0.0 { continue; }
+                    let w = shade(from, to, a) / shade_one(from, a) / many as f32;
+                    sum += w;
+                    for (s, o) in skin.iter_mut().zip(t.skins.iter()) { *s += w * clear(from.dot(h), o.0); }
+                }
+                t.back[j * N + i] = sum.max(1.0e-3).min(1.0);
+                for (s, o) in skin.iter().zip(t.skins.iter_mut()) { o.1[j * N + i] = *s; }
+            }
+            // Over all angles, each by how much falls in from there.
+            let mut sum = 0.0;
+            for i in 0..N - 1 { let (p, q) = (i as f32 / (N - 1) as f32, (i + 1) as f32 / (N - 1) as f32); sum += (t.back[j * N + i] * p + t.back[j * N + i + 1] * q) * (q - p); }
+            t.all[j] = sum.min(1.0);
+            for s in 0..t.skins.len() { for i in 0..N { let z = i as f32 / (N - 1) as f32; let k = t.again(z, j as f32 / (N - 1) as f32, clear_all(t.skins[s].0)); t.skins[s].1[j * N + i] = (t.skins[s].1[j * N + i] * k).min(1.0); } }
+        }
+        for i in iors.iter() { for e in [*i, 1.0 / *i].iter() {
+            if t.glass.iter().any(|g| g.0 == *e) { continue; }
+            let mut all = vec![1.0f32; N * N];
+            for j in 0..N { for i in 0..N {
+                let (z, a) = ((i as f32 / (N - 1) as f32).max(0.002), alpha(j as f32 / (N - 1) as f32));
+                let from = Vec3::new((1.0 - z * z).sqrt(), 0.0, z);
+                let mut sum = 0.0;
+                for k in 0..256u32 {
+                    let h = facet(from, a, ((k as f32 + 0.5) / 256.0, k.reverse_bits() as f32 / 4294967296.0));
+                    let f = clear(from.dot(h), *e);
+                    let to = h.times(2.0 * from.dot(h)).minus(from);
+                    if to.z > 0.0 { sum += f * shade(from, to, a) / shade_one(from, a); }
+                    if let Some(to) = bent(from, h, *e) { if to.z < 0.0 { sum += (1.0 - f) * shade(from, to, a) / shade_one(from, a); } }
+                }
+                all[j * N + i] = (sum / 256.0).max(0.1).min(1.0);
+            } }
+            t.glass.push((*e, all));
+        } }
+        t
+    }
+    /// All in a row: what a mirror throws back, the same over all angles, the skins, and glass.
+    pub fn flat(&self, out: &mut Vec<f32>) {
+        out.extend_from_slice(&self.back);
+        out.extend_from_slice(&self.all);
+        for s in self.skins.iter() { out.extend_from_slice(&s.1); }
+        for g in self.glass.iter() { out.extend_from_slice(&g.1); }
+    }
+    /// Where in that row those for this index begin: its skin, glass from outside, and from inside.
+    pub fn places(&self, ior: f32) -> [usize; 3] {
+        let (first, each) = (N * N + N, N * N);
+        let of = |list: &[(f32, Vec<f32>)], e: f32| list.iter().position(|s| s.0 == e).unwrap_or(0);
+        let glass = first + self.skins.len() * each;
+        [first + of(&self.skins, ior) * each, glass + of(&self.glass, ior) * each, glass + of(&self.glass, 1.0 / ior) * each]
+    }
+    fn through(&self, e: f32, z: f32, r: f32) -> f32 { match self.glass.iter().find(|s| s.0 == e) { Some(s) => look(&s.1, z, r), None => 1.0 } }
+    fn skin(&self, ior: f32, z: f32, r: f32) -> f32 { match self.skins.iter().find(|s| s.0 == ior) { Some(s) => look(&s.1, z, r), None => 0.0 } }
+    /// What comes back after more than one bounce between the facets, on top of 1; `f`: the part that a facet throws back
+    /// over all angles.
+    fn again(&self, z: f32, r: f32, f: f32) -> f32 {
+        let e = look(&self.back, z, r);
+        let y = r.max(0.0).min(1.0) * (N - 1) as f32;
+        let j = (y as usize).min(N - 2);
+        let all = self.all[j] * (1.0 - y + j as f32) + self.all[j + 1] * (y - j as f32);
+        1.0 + f * all / (1.0 - f * (1.0 - all)) * (1.0 - e) / e
+    }
+}
+fn alpha(roughness: f32) -> f32 { (roughness * roughness).max(0.0005) }
+/// How much something clear throws back, seen at this angle from straight on (1).
+pub fn clear(c: f32, ior: f32) -> f32 {
+    let g = ior * ior - 1.0 + c * c;
+    if g <= 0.0 { return 1.0; }
+    let g = g.sqrt();
+    let (a, b) = ((g - c) / (g + c), (c * (g + c) - 1.0) / (c * (g - c) + 1.0));
+    0.5 * a * a * (1.0 + b * b)
+}
+/// The same over all angles.
+fn clear_all(ior: f32) -> f32 { if ior >= 1.0 { (ior - 1.0) / (4.08567 + 1.00071 * ior) } else { 0.997118 + ior * (0.1014 - ior * (0.965241 + ior * 0.130607)) } }
+/// GGX: how many of the tiny facets look along `h`.
+fn many(h: Vec3, a: f32) -> f32 { let k = h.x * h.x + h.y * h.y + h.z * h.z * a * a; a * a / (PI * k * k) }
+fn lambda(v: Vec3, a: f32) -> f32 { let t = (v.x * v.x + v.y * v.y) / (v.z * v.z).max(1.0e-12); ((1.0 + a * a * t).sqrt() - 1.0) * 0.5 }
+fn shade_one(v: Vec3, a: f32) -> f32 { 1.0 / (1.0 + lambda(v, a)) }
+fn shade(v: Vec3, w: Vec3, a: f32) -> f32 { 1.0 / (1.0 + lambda(v, a) + lambda(w, a)) }
+/// One of the facets that are seen from `v` (Dupuy and Benyoub).
+fn facet(v: Vec3, a: f32, u: (f32, f32)) -> Vec3 {
+    let s = Vec3::new(v.x * a, v.y * a, v.z).unit();
+    let z = (1.0 - u.1) * (1.0 + s.z) - s.z;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let (y, x) = (u.0 * 2.0 * PI).sin_cos();
+    let h = Vec3::new(r * x, r * y, z).plus(s);
+    let h = Vec3::new(h.x * a, h.y * a, h.z.max(0.0));
+    if h.dot(h) > 0.0 { h.unit() } else { Vec3::new(0.0, 0.0, 1.0) }
+}
+
+/// Which way light goes on behind a facet; `None` if all of it is thrown back. `e`: how much slower it is there.
+fn bent(v: Vec3, h: Vec3, e: f32) -> Option<Vec3> {
+    let c = v.dot(h);
+    let k = 1.0 - (1.0 - c * c) / (e * e);
+    if k <= 0.0 { return None; }
+    Some(h.times(c / e - k.sqrt()).minus(v.times(1.0 / e)).unit())
+}
+
+/// A material seen from `from`.
+pub struct Skin {
+    from: Vec3, a: f32, matt: Vec3, metal: f32, base: Vec3,
+    /// What its bounces between facets add.
+    metal_more: Vec3, clear_more: f32, ior: f32,
+    /// How much of it is an ordinary body with a skin, and glass; and how much light gets through the coat.
+    solid: f32, glass: f32, under: f32,
+    /// Glass: how much slower light is on the other side, its colour for what goes through, and what makes good for its roughness.
+    e: f32, tint: Vec3, more: f32,
+    coat: f32, coat_a: f32, coat_more: f32,
+    /// How often the coat is asked, the glass, the shine, and else the body.
+    odds: [f32; 3],
+}
+fn mul(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z) }
+pub fn bright(c: Vec3) -> f32 { c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722 }
+impl Skin {
+    /// `blur`: it is at least so rough, so that light by way of mirrors isn't a rain of single dots. `out`: seen from outside.
+    pub fn new(m: &Matter, from: Vec3, blur: f32, out: bool, t: &Tables) -> Skin {
+        let from = Vec3::new(from.x, from.y, from.z.max(1.0e-4));
+        let a = alpha(m.roughness).max(blur);
+        let r = a.sqrt();
+        let glass = (1.0 - m.metallic) * m.glass;
+        let solid = 1.0 - m.metallic - glass;
+        // Without any of it that costs nothing.
+        let (coat_a, coat_back) = if m.coat > 0.0 { let a = alpha(m.coat_roughness).max(blur); (a, m.coat * t.skin(VARNISH, from.z, a.sqrt())) } else { (1.0, 0.0) };
+        let under = 1.0 - coat_back;
+        let clear_part = if solid > 0.0 { t.skin(m.ior, from.z, r) } else { 0.0 };
+        let matt = m.base.times(solid.max(0.0) * (1.0 - clear_part) * under);
+        let all = |f: f32| f + (1.0 - f) / 21.0;
+        let metal_more = if m.metallic > 0.0 { Vec3::new(t.again(from.z, r, all(m.base.x)), t.again(from.z, r, all(m.base.y)), t.again(from.z, r, all(m.base.z))) } else { Vec3::zero() };
+        let edge = (1.0 - from.z).powi(5);
+        let (s, d, g) = (under * (m.metallic * (bright(m.base) * (1.0 - edge) + edge) + solid.max(0.0) * clear_part), bright(matt), under * glass);
+        let sum = s + d + g + coat_back;
+        let part = |v: f32, least: f32| if v <= 0.0 { 0.0 } else if sum <= 0.0 { least } else { (v / sum).max(least) };
+        let mut odds = [part(coat_back, 0.1), part(g, 0.1), part(s, 0.1)];
+        let body = part(d, 0.1);
+        let all_odds = odds[0] + odds[1] + odds[2] + body;
+        if all_odds > 0.0 { for o in odds.iter_mut() { *o /= all_odds; } } else { odds = [0.0, 0.0, 1.0]; }
+        let e = if out { m.ior } else { 1.0 / m.ior };
+        Skin { from, a, matt, metal: m.metallic, base: m.base, metal_more, clear_more: if solid > 0.0 { t.again(from.z, r, clear_all(m.ior)) } else { 1.0 }, ior: m.ior, solid: solid.max(0.0), glass, under,
+            e, tint: Vec3::new(m.base.x.sqrt(), m.base.y.sqrt(), m.base.z.sqrt()), more: if glass > 0.0 { 1.0 / t.through(e, from.z, r) } else { 1.0 },
+            coat: m.coat, coat_a, coat_more: if m.coat > 0.0 { t.again(from.z, coat_a.sqrt(), clear_all(VARNISH)) } else { 1.0 }, odds }
+    }
+    /// Light from the other side counts too.
+    pub fn is_clear(&self) -> bool { self.glass > 0.0 }
+    /// How much of the light from `to` goes on, with the slant in it, and how often `sample` goes there.
+    pub fn eval(&self, to: Vec3) -> (Vec3, f32) {
+        let [coat, glass, shiny] = self.odds;
+        let from = self.from;
+        if to.z < 0.0 {
+            if self.glass <= 0.0 { return (Vec3::zero(), 0.0); }
+            let h = from.plus(to.times(self.e));
+            let h = if h.dot(h) > 1.0e-12 { h.unit() } else { return (Vec3::zero(), 0.0) };
+            let h = if h.z < 0.0 { h.times(-1.0) } else { h };
+            let (i, o) = (from.dot(h), to.dot(h));
+            if i <= 0.0 || o >= 0.0 { return (Vec3::zero(), 0.0); }
+            let k = i + self.e * o;
+            let k = i * -o * self.e * self.e / (from.z * (k * k).max(1.0e-12)) * many(h, self.a) * (1.0 - clear(i, self.e));
+            return (self.tint.times(self.glass * self.under * self.more * k * shade(from, to, self.a)), glass * k * shade_one(from, self.a));
+        }
+        if !(to.z > 0.0) { return (Vec3::zero(), 0.0); }
+        let mut f = self.matt.times(to.z / PI);
+        let mut often = (1.0 - coat - glass - shiny).max(0.0) * to.z / PI;
+        let h = from.plus(to).unit();
+        let c = from.dot(h).max(0.0);
+        let d = many(h, self.a) / (4.0 * from.z);
+        let (s, one) = (d * shade(from, to, self.a), d * shade_one(from, self.a));
+        if shiny > 0.0 { f = f.plus(self.shine(c).times(s * self.under)); often += shiny * one; }
+        if glass > 0.0 { let k = clear(c, self.e); let v = self.glass * self.under * self.more * k * s; f = f.plus(Vec3::new(v, v, v)); often += glass * k * one; }
+        if coat > 0.0 {
+            let d = many(h, self.coat_a) / (4.0 * from.z);
+            let v = self.coat * clear(c, VARNISH) * self.coat_more * d * shade(from, to, self.coat_a);
+            f = f.plus(Vec3::new(v, v, v));
+            often += coat * d * shade_one(from, self.coat_a);
+        }
+        (f, often)
+    }
+    fn shine(&self, c: f32) -> Vec3 {
+        let e = (1.0 - c).max(0.0).powi(5);
+        let metal = |b: f32| b + (1.0 - b) * e;
+        let m = if self.metal > 0.0 { mul(Vec3::new(metal(self.base.x), metal(self.base.y), metal(self.base.z)), self.metal_more).times(self.metal) } else { Vec3::zero() };
+        let k = if self.solid > 0.0 { self.solid * clear(c, self.ior) * self.clear_more } else { 0.0 };
+        Vec3::new(m.x + k, m.y + k, m.z + k)
+    }
+    /// A way for the light to go on: where to, how much of it, and how often it goes there.
+    pub fn sample(&self, u: (f32, f32), pick: f32) -> Option<(Vec3, Vec3, f32)> {
+        let [coat, glass, shiny] = self.odds;
+        let from = self.from;
+        let back = |h: Vec3| h.times(2.0 * from.dot(h)).minus(from);
+        let to = if pick < coat { back(facet(from, self.coat_a, u)) }
+        else if pick < coat + glass {
+            let h = facet(from, self.a, u);
+            // What is left of that number says whether it goes through.
+            if (pick - coat) / glass < clear(from.dot(h), self.e) { let to = back(h); if to.z <= 0.0 { return None; } to } else { let to = bent(from, h, self.e)?; if to.z >= 0.0 { return None; } to }
+        } else if pick < coat + glass + shiny { back(facet(from, self.a, u)) }
+        else {
+            let (r, (y, x)) = (u.0.sqrt(), (u.1 * 2.0 * PI).sin_cos());
+            Vec3::new(r * x, r * y, (1.0 - u.0).max(0.0).sqrt())
+        };
+        let (f, often) = self.eval(to);
+        if often > 0.0 && often.is_finite() { Some((to, f.times(1.0 / often), often)) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dice::Dice;
+    #[test]
+    fn a_white_thing_throws_all_of_it_back() {
+        let t = Tables::new(&[1.5]);
+        for metallic in [0.0f32, 0.5, 1.0].iter() {
+            for roughness in [0.0f32, 0.2, 0.5, 1.0].iter() {
+                for z in [0.15f32, 0.5, 1.0].iter() {
+                    let m = Matter::plain(Vec3::new(1.0, 1.0, 1.0), *metallic, *roughness);
+                    let s = Skin::new(&m, Vec3::new((1.0 - z * z).sqrt(), 0.0, *z), 0.0, true, &t);
+                    let (mut sum, mut even) = (0.0, 0.0);
+                    let n = 4096;
+                    for i in 0..n {
+                        let mut d = Dice::new(1, i, 5);
+                        if let Some((_, w, _)) = s.sample(d.two(), d.one()) { sum += w.x / n as f32; }
+                        // The same without choosing where to look: `eval` and `sample` have to agree.
+                        let (a, b) = d.two();
+                        let (r, (y, x)) = ((1.0 - a * a).sqrt(), (b * 2.0 * PI).sin_cos());
+                        even += s.eval(Vec3::new(r * x, r * y, a)).0.x * 2.0 * PI / n as f32;
+                    }
+                    assert!((sum - 1.0).abs() < 0.03, "metallic {} roughness {} angle {}: {}", metallic, roughness, z, sum);
+                    if *roughness >= 0.5 { assert!((even - sum).abs() < 0.05, "{} {} {}: {} {}", metallic, roughness, z, even, sum); }
+                }
+            }
+        }
+    }
+    #[test]
+    fn glass_and_varnish_lose_nothing() {
+        let t = Tables::new(&[1.5]);
+        for (glass, coat) in [(1.0f32, 0.0f32), (0.5, 0.5), (0.0, 1.0), (1.0, 1.0)].iter() { for roughness in [0.0f32, 0.3, 0.8].iter() { for out in [true, false].iter() { for z in [0.2f32, 0.6, 1.0].iter() {
+            let mut m = Matter::plain(Vec3::new(1.0, 1.0, 1.0), 0.0, *roughness);
+            m.glass = *glass; m.coat = *coat; m.coat_roughness = 0.2;
+            let s = Skin::new(&m, Vec3::new((1.0 - z * z).sqrt(), 0.0, *z), 0.0, *out, &t);
+            let (mut sum, mut even) = (0.0, 0.0);
+            let n = 8192;
+            for i in 0..n {
+                let mut d = Dice::new(1, i, 5);
+                if let Some((_, w, _)) = s.sample(d.two(), d.one()) { sum += w.x / n as f32; }
+                let (a, b) = d.two();
+                let a = a * 2.0 - 1.0;
+                let (r, (y, x)) = ((1.0 - a * a).max(0.0).sqrt(), (b * 2.0 * PI).sin_cos());
+                even += s.eval(Vec3::new(r * x, r * y, a)).0.x * 4.0 * PI / n as f32;
+            }
+            assert!((sum - 1.0).abs() < 0.04, "glass {} coat {} roughness {} {} {}: {}", glass, coat, roughness, out, z, sum);
+            if *roughness >= 0.8 { assert!((even - sum).abs() < 0.06, "glass {} coat {} roughness {} {} {}: {} {}", glass, coat, roughness, out, z, even, sum); }
+        } } } }
+    }
+    #[test]
+    fn glass_straight_on() { assert!((clear(1.0, 1.5) - 0.04).abs() < 1.0e-5 && clear(0.0, 1.5) > 0.999); }
+}

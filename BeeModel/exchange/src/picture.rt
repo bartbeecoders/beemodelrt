@@ -1,0 +1,95 @@
+//! Pictures from files: HDR (Radiance), PNG and JPEG.
+use crate::jpeg::read_jpeg;
+use crate::png::read_png;
+use crate::words::{line, word};
+
+/// Row by row from the top. `light`: of an HDR, where the fourth of each is the exponent of the other three, less 136.
+/// Else it is how opaque that one is, and the three are bent for a screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image { pub w: u32, pub h: u32, pub light: bool, pub dots: Vec<[u8; 4]> }
+
+/// The most pixels on a side, and in all.
+pub const SIDE: u32 = 16384;
+pub const MOST: usize = 134_217_728;
+
+pub(crate) fn fits(w: u32, h: u32) -> bool { w >= 1 && h >= 1 && w <= SIDE && h <= SIDE && (w as usize).saturating_mul(h as usize) <= MOST }
+
+/// What it isn't is told by its first bytes, whatever its name.
+pub fn read_picture(d: &[u8]) -> Result<Image, &'static str> {
+    match d {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, rest @ ..] => read_png(rest),
+        [0xff, 0xd8, rest @ ..] => read_jpeg(rest),
+        [b'#', b'?', ..] => hdr(d),
+        [0x76, 0x2f, 0x31, 0x01, ..] => Err("it is an EXR, which can't be read yet: save it as .hdr"),
+        _ => Err("it is no HDR, PNG or JPEG"),
+    }
+}
+fn whole(d: &[u8]) -> Option<u32> {
+    let mut n = 0u32;
+    if d.is_empty() { return None; }
+    for b in d.iter() { if *b < b'0' || *b > b'9' { return None; } n = n.checked_mul(10)?.checked_add((*b).saturating_sub(b'0') as u32)?; }
+    Some(n)
+}
+const CUT: &str = "it was cut off, or changed";
+fn hdr(d: &[u8]) -> Result<Image, &'static str> {
+    let mut rest = d;
+    loop {
+        let (l, more) = line(rest);
+        if more.is_empty() { return Err(CUT); }
+        rest = more;
+        if l.is_empty() { break; }
+        if l.starts_with(b"FORMAT=") && l.trim_ascii_end() != b"FORMAT=32-bit_rle_rgbe" { return Err("its colours are in a form that isn't read"); }
+    }
+    let (l, more) = line(rest);
+    let (a, l) = word(l);
+    let (h, l) = word(l);
+    let (b, l) = word(l);
+    let (w, _) = word(l);
+    if a != b"-Y" || b != b"+X" { return Err("it is turned in a way that isn't read"); }
+    let (w, h) = match (whole(w), whole(h)) { (Some(w), Some(h)) => (w, h), _ => return Err(CUT) };
+    if !fits(w, h) { return Err("it is too large"); }
+    let mut dots: Vec<[u8; 4]> = Vec::new();
+    let mut d = more;
+    let wide = w as usize;
+    let mut lines = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for _ in 0..h {
+        match d {
+            [2, 2, hi, lo, rest @ ..] if *hi < 128 && (*hi as u32).saturating_mul(256).saturating_add(*lo as u32) == w && w >= 8 => {
+                d = rest;
+                for l in lines.iter_mut() {
+                    l.clear();
+                    while l.len() < wide {
+                        match d {
+                            [n, v, rest @ ..] if *n > 128 => { let n = (*n).saturating_sub(128) as usize; if l.len().saturating_add(n) > wide { return Err(CUT); } for _ in 0..n { l.push(*v); } d = rest; }
+                            [n, rest @ ..] if *n > 0 => { let n = *n as usize; if l.len().saturating_add(n) > wide { return Err(CUT); } match (rest.get(..n), rest.get(n..)) { (Some(a), Some(b)) => { l.extend_from_slice(a); d = b; } _ => return Err(CUT) } }
+                            _ => return Err(CUT),
+                        }
+                    }
+                }
+                let [r, g, b, e] = &lines;
+                for (((r, g), b), e) in r.iter().zip(g.iter()).zip(b.iter()).zip(e.iter()) { dots.push([*r, *g, *b, *e]); }
+            }
+            _ => {
+                // One after the other; 1, 1, 1, n is so many more of the last.
+                let mut have = 0usize;
+                let mut step = 0u32;
+                while have < wide {
+                    match d {
+                        [1, 1, 1, n, rest @ ..] => {
+                            let n = (*n as usize).wrapping_shl(step);
+                            step = step.saturating_add(8).min(24);
+                            let last = match dots.last() { Some(l) => *l, None => return Err(CUT) };
+                            if have.saturating_add(n) > wide { return Err(CUT); }
+                            for _ in 0..n { dots.push(last); }
+                            have = have.saturating_add(n);
+                            d = rest;
+                        }
+                        [r, g, b, e, rest @ ..] => { dots.push([*r, *g, *b, *e]); have = have.saturating_add(1); step = 0; d = rest; }
+                        _ => return Err(CUT),
+                    }
+                }
+            }
+        }
+    }
+    Ok(Image { w, h, light: true, dots })
+}

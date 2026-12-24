@@ -1,0 +1,251 @@
+//! Takes the grain out of a picture. Each pixel becomes what similar places near it say about it: how the light there goes
+//! with colour and direction of the surface, by weights from how alike the surroundings are. After Bitterli and others,
+//! "Nonlinearly Weighted First-order Regression for Denoising Monte Carlo Renderings" (2016). The rays are in two halves:
+//! one says what is alike, the other how bright it is, so that grain doesn't take itself for a pattern.
+use bee_scene::Vec3;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// How far it looks each way, and how large the surroundings are that have to be alike.
+const FAR: usize = 8;
+const NEAR: usize = 3;
+const EDGE: usize = FAR + NEAR + 1;
+/// Pixels on a side of what one thread does at a time.
+const TILE: usize = 40;
+/// Colour and direction of the surface.
+pub const HINTS: usize = 6;
+/// What goes into the fit for each pixel: products of one and the hints with each other, and with the light.
+const ONES: usize = HINTS + 1;
+const PAIRS: usize = ONES * (ONES + 1) / 2;
+const ALL: usize = PAIRS + ONES * 3;
+/// More counts more alike.
+const LOOSE: f32 = 0.5;
+/// How much the place itself counts, against all 49.
+const OWN: f32 = 6.0;
+
+/// Both halves are means; `rays` says how many each pixel had in them.
+pub struct Grainy { pub w: usize, pub h: usize, pub half: [Vec<Vec3>; 2], pub rays: Vec<(f32, f32)>, pub base: Vec<Vec3>, pub looks: Vec<Vec3> }
+
+/// A picture with its edges mirrored outwards, each number on its own.
+struct Sheet { wide: usize, v: Vec<f32> }
+impl Sheet {
+    fn of<F: Fn(usize) -> f32>(w: usize, h: usize, f: F) -> Sheet {
+        let wide = w + 2 * EDGE;
+        let mut v = Vec::with_capacity(wide * (h + 2 * EDGE));
+        let back = |i: usize, n: usize| { let k = if i < EDGE { EDGE - i } else { i - EDGE }; let k = if n < 2 { 0 } else { k % (2 * n - 2) }; if k < n { k } else { 2 * n - 2 - k } };
+        for y in 0..h + 2 * EDGE { let r = back(y, h) * w; for x in 0..wide { v.push(f(r + back(x, w))); } }
+        Sheet { wide, v }
+    }
+    fn row(&self, x: usize, y: usize, n: usize) -> &[f32] { let i = y * self.wide + x; &self.v[i..i + n] }
+}
+fn bright(c: Vec3) -> f32 { c.x + c.y + c.z }
+fn three(c: Vec3, k: usize) -> f32 { match k { 0 => c.x, 1 => c.y, _ => c.z } }
+
+/// Single dots in one half, that neither the other half nor their neighbours know of, are made as bright as those.
+fn dots(a: &[Vec3], b: &[Vec3], w: usize, h: usize) -> Vec<Vec3> {
+    let mut out = a.to_vec();
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x;
+        let l = bright(a[i]);
+        let (mut one, mut two) = (0.0f32, 0.0f32);
+        for r in y.saturating_sub(1)..(y + 2).min(h) { for c in x.saturating_sub(1)..(x + 2).min(w) {
+            let j = r * w + c;
+            if j == i { continue; }
+            let n = bright(a[j]).max(bright(b[j]));
+            if n > one { two = one; one = n; } else if n > two { two = n; }
+        } }
+        let most = two.max(bright(b[i])) * 1.5 + 0.01;
+        if l > most { out[i] = a[i].times(most / l); }
+    } }
+    out
+}
+/// The mean of the 5 by 5 around each.
+fn spread(v: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let one = |v: &[f32], n: usize, m: usize, step: usize, over: usize| {
+        let mut out = vec![0.0f32; v.len()];
+        for j in 0..m { for i in 0..n {
+            let (a, b) = (i.saturating_sub(2), (i + 3).min(n));
+            let mut s = 0.0;
+            for k in a..b { s += v[j * over + k * step]; }
+            out[j * over + i * step] = s / (b - a) as f32;
+        } }
+        out
+    };
+    let across = one(v, w, h, 1, w);
+    one(&across, h, w, w, 1)
+}
+
+struct Sheets { light: [[Sheet; 3]; 2], /** How far off each half is, squared. */ off: [[Sheet; 3]; 2], hints: Vec<Sheet> }
+
+/// Rows at a time: all that it needs for each pixel is much, for a very large picture.
+const ROWS: usize = 1024;
+/// `None` if it was stopped.
+pub fn clean(g: &Grainy, threads: usize, stop: &AtomicBool) -> Option<Vec<Vec3>> {
+    if g.h <= ROWS + ROWS / 2 { return part(g, threads, stop); }
+    let mut out = Vec::with_capacity(g.w * g.h);
+    let mut y = 0;
+    while y < g.h {
+        let end = if g.h - y <= ROWS + ROWS / 2 { g.h } else { y + ROWS };
+        // With so many around them that they come out the same.
+        let (a, b) = (y.saturating_sub(EDGE + 3) * g.w, (end + EDGE + 3).min(g.h) * g.w);
+        let some = Grainy { w: g.w, h: (b - a) / g.w, half: [g.half[0][a..b].to_vec(), g.half[1][a..b].to_vec()], rays: g.rays[a..b].to_vec(), base: g.base[a..b].to_vec(), looks: g.looks[a..b].to_vec() };
+        out.extend_from_slice(&part(&some, threads, stop)?[y * g.w - a..end * g.w - a]);
+        y = end;
+    }
+    Some(out)
+}
+fn part(g: &Grainy, threads: usize, stop: &AtomicBool) -> Option<Vec<Vec3>> {
+    let (w, h) = (g.w, g.h);
+    let half = [dots(&g.half[0], &g.half[1], w, h), dots(&g.half[1], &g.half[0], w, h)];
+    let sheets = {
+        let half = &half;
+        let light = |s: usize, k: usize| Sheet::of(w, h, |i| three(half[s][i], k));
+        let grain: Vec<Vec<f32>> = (0..3).map(|k| { let v: Vec<f32> = (0..w * h).map(|i| { let d = three(half[0][i], k) - three(half[1][i], k); let (a, b) = g.rays[i]; d * d / (1.0 / a + 1.0 / b) }).collect(); spread(&v, w, h) }).collect();
+        let off = |s: usize, k: usize| Sheet::of(w, h, |i| grain[k][i] / (if s == 0 { g.rays[i].0 } else { g.rays[i].1 }));
+        let hints = (0..HINTS).map(|k| Sheet::of(w, h, |i| if k < 3 { three(g.base[i], k) } else { three(g.looks[i], k - 3) })).collect();
+        Sheets { light: [[light(0, 0), light(0, 1), light(0, 2)], [light(1, 0), light(1, 1), light(1, 2)]], off: [[off(0, 0), off(0, 1), off(0, 2)], [off(1, 0), off(1, 1), off(1, 2)]], hints }
+    };
+    let across = (w + TILE - 1) / TILE;
+    let down = (h + TILE - 1) / TILE;
+    let next = AtomicUsize::new(0);
+    let done: Vec<Mutex<Vec<Vec3>>> = (0..across * down).map(|_| Mutex::new(Vec::new())).collect();
+    std::thread::scope(|t| { for _ in 0..threads.max(1).min(across * down) { t.spawn(|| {
+        let mut desk = Desk::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= across * down || stop.load(Ordering::Relaxed) { return; }
+            let (x, y) = (i % across * TILE, i / across * TILE);
+            let (n, m) = (TILE.min(w - x), TILE.min(h - y));
+            let a = desk.tile(&sheets, x, y, n, m, 0);
+            let b = desk.tile(&sheets, x, y, n, m, 1);
+            let mut out = Vec::with_capacity(n * m);
+            for r in 0..m { for c in 0..n { let (p, q) = g.rays[(y + r) * w + x + c]; let k = p / (p + q); out.push(a[r * n + c].times(k).plus(b[r * n + c].times(1.0 - k))); } }
+            if let Ok(mut d) = done[i].lock() { *d = out; }
+        }
+    }); } });
+    if stop.load(Ordering::Relaxed) { return None; }
+    let mut out = vec![Vec3::zero(); w * h];
+    for (i, d) in done.iter().enumerate() {
+        let (x, y) = (i % across * TILE, i / across * TILE);
+        let n = TILE.min(w - x);
+        if let Ok(d) = d.lock() { for (r, row) in d.chunks(n).enumerate() { let at = (y + r) * w + x; out[at..at + n].copy_from_slice(row); } }
+    }
+    Some(out)
+}
+
+const WIDE: usize = TILE + 2 * NEAR;
+/// What a thread works on.
+struct Desk { /** How unlike two places are, and its sums down and across. */ unlike: Vec<f32>, sums: Vec<f32>, weight: Vec<f32>, /** For each row all products, each for the whole row. */ fit: Vec<f32> }
+impl Desk {
+    fn new() -> Desk { Desk { unlike: vec![0.0; WIDE * WIDE], sums: vec![0.0; WIDE], weight: vec![0.0; TILE], fit: vec![0.0; ALL * TILE * TILE] } }
+    /// Half `s` gives the light, the other says what is alike.
+    fn tile(&mut self, all: &Sheets, x: usize, y: usize, n: usize, m: usize, s: usize) -> Vec<Vec3> {
+        for v in self.fit.iter_mut() { *v = 0.0; }
+        let (light, off) = (&all.light[1 - s], &all.off[1 - s]);
+        let (wide, high) = (n + 2 * NEAR, m + 2 * NEAR);
+        let (left, top) = (x + EDGE - NEAR, y + EDGE - NEAR);
+        let patch = 1.0 / (3 * (2 * NEAR + 1) * (2 * NEAR + 1)) as f32;
+        for dy in 0..2 * FAR + 1 { for dx in 0..2 * FAR + 1 {
+            for r in 0..high {
+                let out = &mut self.unlike[r * WIDE..r * WIDE + wide];
+                for v in out.iter_mut() { *v = 0.0; }
+                for k in 0..3 {
+                    let (p, q) = (light[k].row(left, top + r, wide), light[k].row(left + dx - FAR, top + r + dy - FAR, wide));
+                    let (a, b) = (off[k].row(left, top + r, wide), off[k].row(left + dx - FAR, top + r + dy - FAR, wide));
+                    for i in 0..wide {
+                        let d = p[i] - q[i];
+                        let less = if a[i] < b[i] { a[i] } else { b[i] };
+                        out[i] += (d * d - a[i] - less) / (1.0e-8 + LOOSE * LOOSE * (a[i] + less));
+                    }
+                }
+            }
+            for v in self.sums[..wide].iter_mut() { *v = 0.0; }
+            for r in 0..2 * NEAR { for i in 0..wide { self.sums[i] += self.unlike[r * WIDE + i]; } }
+            for r in 0..m {
+                let (new, old) = (&self.unlike[(r + 2 * NEAR) * WIDE..(r + 2 * NEAR) * WIDE + wide], &self.unlike[r * WIDE..r * WIDE + wide]);
+                for i in 0..wide { self.sums[i] += new[i]; }
+                let sums = &self.sums[..wide];
+                let weight = &mut self.weight[..n];
+                let own = &self.unlike[(r + NEAR) * WIDE + NEAR..(r + NEAR) * WIDE + NEAR + n];
+                for i in 0..n {
+                    let mut d = 0.0f32;
+                    for j in 0..2 * NEAR + 1 { d += sums[i + j]; }
+                    // The place itself counts more: something small and bright isn't like what is around it, only because that is.
+                    let own = own[i] * OWN;
+                    if own > d { d = own; }
+                    // About e to the power of -d, and nothing from 8 on.
+                    let t = 1.0 - d * patch * 0.125;
+                    let t = if t > 1.0 { 1.0 } else if t > 0.0 { t } else { 0.0 };
+                    let t = t * t;
+                    let t = t * t;
+                    weight[i] = t * t;
+                }
+                for i in 0..wide { self.sums[i] -= old[i]; }
+                let mut some = 0.0f32;
+                for w in weight.iter() { some += *w; }
+                if some < 1.0e-6 { continue; }
+                gather(all, s, (x + EDGE, y + EDGE + r), (dx, dy), weight, &mut self.fit[r * ALL * TILE..(r + 1) * ALL * TILE]);
+            }
+        } }
+        let mut out = Vec::with_capacity(n * m);
+        for r in 0..m { for c in 0..n {
+            let mut v = [0.0f32; ALL];
+            for (k, v) in v.iter_mut().enumerate() { *v = self.fit[(r * ALL + k) * TILE + c]; }
+            out.push(solve(&v));
+        } }
+        out
+    }
+}
+/// Adds the pixels that are (dx, dy) further to the fits of a row.
+fn gather(all: &Sheets, s: usize, (x, y): (usize, usize), (dx, dy): (usize, usize), weight: &[f32], fit: &mut [f32]) {
+    let n = weight.len();
+    let mut have = [[0.0f32; TILE]; ONES];
+    have[0][..n].copy_from_slice(weight);
+    let mut by = [[1.0f32; TILE]; ONES];
+    for k in 0..HINTS {
+        let (p, q) = (all.hints[k].row(x, y, n), all.hints[k].row(x + dx - FAR, y + dy - FAR, n));
+        let to = &mut by[k + 1][..n];
+        for i in 0..n { to[i] = q[i] - p[i]; }
+        let to = &by[k + 1][..n];
+        let with = &mut have[k + 1][..n];
+        for i in 0..n { with[i] = weight[i] * to[i]; }
+    }
+    let mut e = 0;
+    for a in 0..ONES {
+        let p = &have[a][..n];
+        for b in 0..a + 1 {
+            let (q, to) = (&by[b][..n], &mut fit[e * TILE..e * TILE + n]);
+            for i in 0..n { to[i] += p[i] * q[i]; }
+            e += 1;
+        }
+    }
+    for k in 0..3 {
+        let q = all.light[s][k].row(x + dx - FAR, y + dy - FAR, n);
+        for a in 0..ONES {
+            let (p, to) = (&have[a][..n], &mut fit[e * TILE..e * TILE + n]);
+            for i in 0..n { to[i] += p[i] * q[i]; }
+            e += 1;
+        }
+    }
+}
+/// The light where all differences are nothing: by Cholesky. Hints that say little are held down.
+fn solve(v: &[f32; ALL]) -> Vec3 {
+    let mut l = [[0.0f64; ONES]; ONES];
+    let hold = v[0] as f64 * HOLD + 1.0e-9;
+    let mut e = 0;
+    for a in 0..ONES { for b in 0..a + 1 {
+        let mut s = v[e] as f64 + if a == b && a > 0 { hold } else { 0.0 };
+        for k in 0..b { s -= l[a][k] * l[b][k]; }
+        l[a][b] = if a == b { s.max(1.0e-12).sqrt() } else { s / l[b][b] };
+        e += 1;
+    } }
+    let mut out = [0.0f32; 3];
+    for k in 0..3 {
+        let mut z = [0.0f64; ONES];
+        for a in 0..ONES { let mut s = v[PAIRS + k * ONES + a] as f64; for b in 0..a { s -= l[a][b] * z[b]; } z[a] = s / l[a][a]; }
+        for a in (0..ONES).rev() { let mut s = z[a]; for b in a + 1..ONES { s -= l[b][a] * z[b]; } z[a] = s / l[a][a]; }
+        out[k] = (z[0] as f32).max(0.0);
+    }
+    Vec3::new(out[0], out[1], out[2])
+}
+const HOLD: f64 = 1.0e-2;

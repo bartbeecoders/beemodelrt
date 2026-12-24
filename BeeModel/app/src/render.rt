@@ -1,0 +1,285 @@
+//! The picture that is made of the scene: starting it, looking at it while it grows, and saving it.
+use crate::exchange::Traded;
+use crate::{BeeModel, HEAD, TOP};
+use bee_render::{Making, Progress};
+use bee_scene::{Film, Picture as Photo};
+use bee_shell::{full, image, look, png, short, wake, write_whole, Area, Asks, Color, Event, Given, Look, Rect, Ui};
+use std::path::{Path, PathBuf};
+
+/// What the browser is asked for; 0 and 1 are import and export.
+pub const SAVE: usize = 2;
+pub const SKY: usize = 3;
+pub const TEXTURE: usize = 4;
+pub const SHOWN: usize = 5;
+const PHOTOS: &[(&str, &str)] = &[("HDR", ".hdr"), ("PNG", ".png"), ("JPEG", ".jpg"), ("JPEG", ".jpeg")];
+
+pub struct Render {
+    making: Option<Making>,
+    pub progress: Option<Progress>,
+    /// In pixels, once there is something to see.
+    size: Option<(u32, u32)>,
+    /// The size of the file; what is shown of a very large one is smaller.
+    full: (u32, u32),
+    /// Which document it is of.
+    of: u64,
+    /// Where photographs were last taken from.
+    photos: Option<PathBuf>,
+    /// It fills the window.
+    pub open: bool,
+    /// A script waits for it.
+    waits: bool,
+    /// Pixels of the screen for one of the picture; 0: as large as fits. And where its middle is, from that of the area.
+    zoom: f32,
+    at: (f32, f32),
+    drags: bool,
+    /// What it was last developed with.
+    film: (f32, Film, bool),
+    folder: Option<PathBuf>,
+    /// Who makes it, if the user said so.
+    pub device: Option<bool>,
+    /// The GPU is at it; and when it was last asked for what it has, and how long to wait with that.
+    gpu: bool, asked: (f32, f32),
+    /// What has come of it so far, and how much that is.
+    taking: Option<(Vec<f32>, usize)>,
+    /// What it is a picture of: for the processor, if the GPU can't after all.
+    scene: Option<(bee_scene::Scene, bee_scene::Camera)>,
+}
+
+impl Render {
+    pub fn new() -> Render { Render { making: None, progress: None, size: None, full: (0, 0), of: 0, photos: None, open: false, waits: false, zoom: 0.0, at: (0.0, 0.0), drags: false, film: (0.0, Film::Agx, true), folder: None, device: None, gpu: false, asked: (0.0, 0.0), taking: None, scene: None } }
+    pub fn works(&self) -> bool { match &self.making { Some(m) => !m.is_over(), None => false } }
+    pub fn hurries(&self) -> bool { self.gpu && self.works() }
+    /// Something that a script waits for.
+    pub fn holds(&self) -> bool { self.waits && (self.works() || self.size.is_none() && self.making.is_some()) }
+    /// For the line at the bottom.
+    pub fn says(&self) -> String { match &self.progress { Some(p) if p.cleaning => "Taking out the grain".to_string(), Some(p) if self.works() => format!("Rendering {} %", p.rays * 100 / p.of.max(1)), _ => String::new() } }
+    fn told(&self) -> String {
+        let p = match &self.progress { Some(p) => p, None => return "F12 makes a picture of the scene".to_string() };
+        let (w, h) = if self.size.is_some() { self.full } else { (0, 0) };
+        let time = if p.seconds < 60.0 { format!("{:.1} s", p.seconds) } else { format!("{} min {:02} s", p.seconds as u32 / 60, p.seconds as u32 % 60) };
+        let how = if !self.works() { if p.done { if p.rays < p.of { ", clear enough".to_string() } else { String::new() } } else { ", stopped".to_string() } } else if p.cleaning { ", taking out the grain".to_string() } else if p.ready { String::new() } else { ", getting ready".to_string() };
+        format!("{}{} of {} samples, {}{}{}", if w > 0 { format!("{} × {}    ", w, h) } else { String::new() }, p.rays, p.of, time, how, if p.lit { "    No lights in the scene: lit as in a studio" } else { "" })
+    }
+    /// Where the picture is within `r`, in points.
+    fn place(&self, r: Rect, scale: f32) -> Option<Rect> {
+        let (w, h) = self.size?;
+        let k = if self.zoom > 0.0 { self.zoom / scale } else { (r.w / w as f32).min(r.h / h as f32).min(1.0 / scale) };
+        let (w, h) = (w as f32 * k, h as f32 * k);
+        Some(Rect::new(r.x + (r.w - w) * 0.5 + self.at.0, r.y + (r.h - h) * 0.5 + self.at.1, w, h))
+    }
+}
+
+/// At most half a gigabyte.
+fn photo(path: &Path, name: &str) -> Result<std::sync::Arc<Photo>, String> {
+    match std::fs::metadata(path) { Ok(m) if m.is_file() && m.len() < 500_000_000 => {} Ok(m) if m.is_file() => return Err("it is too large".to_string()), Ok(_) => return Err("it isn't a file".to_string()), Err(e) => return Err(e.to_string()) }
+    bee_ops::read_picture(name, std::fs::read(path).map_err(|e| e.to_string())?)
+}
+impl BeeModel {
+    pub fn render_start(&mut self, g: &Given) -> Result<String, String> {
+        let s = self.model.scene().before();
+        let set = s.setup().clone();
+        // The last one stops.
+        self.render.making = None;
+        self.render.size = None;
+        self.render.full = (set.width, set.height);
+        self.render.of = self.model.opened();
+        self.render.film = (set.exposure, set.film, set.denoise);
+        self.render.waits = g.flag("background") != Some(true);
+        self.sight();
+        self.render_let_go();
+        let gpu = match g.text("device") { Some(d) => { if d == "GPU" { self.need_rays()?; } d == "GPU" } None => self.render_gpu() };
+        self.render.scene = if gpu { Some((s.before(), self.model.eye.camera)) } else { None };
+        self.render.making = Some(Making::start(s, self.model.eye.camera, gpu, 0, wake));
+        self.render.progress = self.render.making.as_ref().map(|m| m.progress());
+        // Where one is in sight already, that will do.
+        self.render.open = !self.shown.iter().any(|a| a.kind == 5);
+        Ok(String::new())
+    }
+    fn need_rays(&self) -> Result<(), String> { if self.view.as_ref().map(|v| v.can_trace()) == Some(true) { Ok(()) } else { Err("this GPU can't follow rays: the processor makes the pictures".to_string()) } }
+    /// Whether pictures are made by the GPU: without being told, if that is faster.
+    pub fn render_gpu(&self) -> bool { match &self.view { Some(v) => v.can_trace() && self.render.device.unwrap_or(v.traces_fast()), None => false } }
+    pub fn render_device(&mut self, g: &Given) -> Result<String, String> {
+        self.sight();
+        let gpu = g.text("use") == Some("GPU");
+        if gpu { self.need_rays()?; }
+        self.render.device = Some(gpu);
+        Ok(format!("The {} makes pictures now", if gpu { "graphics card" } else { "processor" }))
+    }
+    fn render_let_go(&mut self) { self.render.taking = None; self.render.scene = None; if self.render.gpu { self.render.gpu = false; if let Some(v) = &mut self.view { v.picture_end(); } } }
+    /// Gives the GPU the scene, and takes what it has.
+    fn render_feed(&mut self) {
+        let (m, v) = match (&self.render.making, &mut self.view) { (Some(m), Some(v)) => (m, v), _ => return };
+        if let Some((s, eye)) = m.handed() {
+            let r = v.picture_start(&s, &eye);
+            match r { Some((lit, n)) => m.takes(true, lit, n), None => m.takes(false, false, 0) }
+            self.render.gpu = r.is_some();
+            self.render.taking = None;
+            self.render.asked = (0.0, 0.05);
+            return;
+        }
+        if !self.render.gpu { return; }
+        if m.is_over() { self.render_let_go(); return; }
+        let (w, h) = self.render.full;
+        let p = m.progress();
+        match v.picture_goes() {
+            None => {
+                // It ran out of room on the way: the processor begins anew.
+                if let Some((s, eye)) = self.render.scene.take() {
+                    self.render_let_go();
+                    self.render.making = Some(Making::start(s, eye, false, 0, wake));
+                    self.model.said = ("The graphics card has no room for this picture: the processor makes it".to_string(), false);
+                }
+            }
+            Some(n) => {
+                m.goes(n);
+                // Seldom later on, when little changes.
+                let last = n >= p.of;
+                if v.picture_is_read() {
+                    // A piece each frame, or the window would stand still.
+                    if self.render.taking.is_some() || m.is_hungry() {
+                        let (mut g, from) = match self.render.taking.take() { Some(t) => t, None => (vec![0.0f32; w as usize * h as usize * 16], 0) };
+                        if let Some((to, rays)) = v.picture_take(&mut g, from) {
+                            if to < g.len() { self.render.taking = Some((g, to)); } else { m.feed(g, rays, rays.0 + rays.1 >= p.of); self.render.asked = (p.seconds, (self.render.asked.1 * 1.4).min(1.5)); }
+                        }
+                    }
+                } else if last || p.seconds - self.render.asked.0 >= self.render.asked.1 { v.picture_ask(); }
+            }
+        }
+    }
+    pub fn render_stop(&mut self) -> Result<String, String> { match &self.render.making { Some(m) if !m.is_over() => { m.stop(); Ok("Stopped: what there is of it can be saved".to_string()) } _ => Err("nothing is being rendered".to_string()) } }
+    pub fn render_save(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        if self.render.size.is_none() { return Err("there is no picture yet: F12 makes one".to_string()); }
+        self.files.free(ui)?;
+        if let Some(p) = g.text("path") {
+            let p = full(p);
+            if look(&p) != Look::Nothing && g.flag("replace") != Some(true) { return Err(format!("{} is there already: replace=true writes over it", short(&p))); }
+            return self.start_picture(p).map(|_| String::new());
+        }
+        let n = match (&self.files.path, self.files.was()) { (Some(p), _) | (None, Some(p)) => match p.file_stem() { Some(s) => format!("{}.png", s.to_string_lossy()), None => String::new() }, _ => String::new() };
+        let d = match &self.render.folder { Some(d) if look(d) == Look::Folder => d.clone(), _ => self.files.folder_of() };
+        self.files.ask(ui, SAVE, Asks::new("Save picture", true, "PNG", ".png"), &d, &n);
+        Ok(String::new())
+    }
+    /// A photograph all around, for its light.
+    pub fn sky_open(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        if g.flag("none") == Some(true) { return self.model.surround(None); }
+        self.photo_open(ui, g, SKY)
+    }
+    /// A picture on what is selected.
+    pub fn texture_open(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        if g.flag("none") == Some(true) { return self.model.cover(None); }
+        if self.model.scene().selected().is_empty() { return Err("select what it is for first".to_string()); }
+        self.photo_open(ui, g, TEXTURE)
+    }
+    pub fn assistant_picture(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> { self.photo_open(ui, g, SHOWN) }
+    fn photo_open(&mut self, ui: &mut Ui, g: &Given, what: usize) -> Result<String, String> {
+        self.files.free(ui)?;
+        if let Some(p) = g.text("path") { return self.start_photo(full(p), what).map(|_| String::new()); }
+        let d = match &self.render.photos { Some(d) if look(d) == Look::Folder => d.clone(), _ => self.files.folder_of() };
+        let asks = Asks { verb: match what { SKY => "Use as sky", TEXTURE => "Put on it", _ => "Show it" }, saving: false, forms: PHOTOS[if what == SKY { 0 } else { 1 }..].to_vec(), form: 0, backups: false, choices: Vec::new() };
+        self.files.ask(ui, what, asks, &d, "");
+        Ok(String::new())
+    }
+    pub fn start_photo(&mut self, path: PathBuf, what: usize) -> Result<(), String> {
+        self.render.photos = path.parent().map(|d| d.to_path_buf());
+        let name = match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() };
+        self.files.begin_other(format!("Reading {}", name), false, move |_| { let r = photo(&path, &name); Traded::Photo(path, what, r) })
+    }
+    pub fn start_picture(&mut self, path: PathBuf) -> Result<(), String> {
+        if !path.to_string_lossy().to_lowercase().ends_with(".png") { return Err("its name has to end with .png".to_string()); }
+        let kept = match &self.render.making { Some(m) => m.kept(), None => return Err("there is no picture yet".to_string()) };
+        let (exposure, film, denoise) = self.render.film;
+        self.render.folder = path.parent().map(|d| d.to_path_buf());
+        let name = match path.file_name() { Some(n) => n.to_string_lossy().into_owned(), None => String::new() };
+        self.files.begin_other(format!("Saving {}", name), true, move |_| {
+            let p = kept.develop(exposure, film, denoise);
+            let r = match png(p.w, p.h, &p.rgb) { Some(d) => write_whole(&path, &d, true).map_err(|e| e.to_string()), None => Err("it is too large".to_string()) };
+            Traded::Drawn(path, r)
+        })
+    }
+    /// Takes what the threads have. `true`: there is something new to see.
+    pub fn render_tick(&mut self) -> bool {
+        self.render_feed();
+        let r = &mut self.render;
+        let m = match &r.making { Some(m) => m, None => return false };
+        let p = m.progress();
+        let mut new = r.progress != Some(p);
+        r.progress = Some(p);
+        if let Some(p) = m.picture() { if !image(p.w, p.h, &p.rgb) { self.model.said = ("The GPU has no room to show the picture; it can be saved".to_string(), true); } r.size = Some((p.w, p.h)); new = true; }
+        let s = self.model.scene().setup();
+        // Another file's settings aren't for this picture.
+        if self.model.opened() == r.of && (s.exposure, s.film, s.denoise) != r.film { r.film = (s.exposure, s.film, s.denoise); m.develop(s.exposure, s.film, s.denoise, wake); }
+        new
+    }
+
+    /// The buttons over a picture.
+    fn render_bar(&mut self, ui: &mut Ui) {
+        let mut order = "";
+        let works = self.render.works();
+        let mut say = |ui: &mut Ui, label: &str, tip: &str| { let wide = ui.text_width(label) + 20.0; let r = ui.slot(wide); let hit = ui.button_in(r, label); ui.tip(tip); hit };
+        if self.render.open && say(ui, "Back", "To the editors: it goes on meanwhile. Esc") { order = "render.show"; }
+        if works { if say(ui, "Stop", "Ends it: what there is stays") { order = "render.stop"; } } else if say(ui, "Render", "Makes a picture of the scene as it is now: F12") { order = "render.start"; }
+        if self.render.size.is_some() {
+            if say(ui, "Save…", "Writes the picture to a PNG file") { order = "render.save"; }
+            if say(ui, "Fit", "All of it in sight: Home. The wheel zooms, a drag moves it") { order = "render.fit"; }
+        }
+        ui.space(8.0);
+        let (text, dim) = (self.render.told(), ui.theme.dim);
+        let wide = ui.text_width(&text) + 4.0;
+        let r = ui.slot(wide);
+        ui.text_fit(r, &text, dim);
+        if !order.is_empty() { self.order(ui, order); }
+    }
+    fn render_view(&mut self, ui: &mut Ui, r: Rect) {
+        ui.draw.push_clip(r);
+        ui.draw.rect(r, 0.0, Color::hex(0x202020));
+        if let Some(p) = self.render.place(r, self.scale) { ui.draw.image(p); }
+        if let Some(p) = &self.render.progress { if self.render.works() { let k = p.rays as f32 / p.of.max(1) as f32; let c = ui.theme.accent; ui.draw.rect(Rect::new(r.x, r.y + r.h - 3.0, r.w * k, 3.0), 0.0, c); } }
+        if self.render.size.is_none() { let text = self.render.told(); let c = ui.theme.dim; ui.text_middle(r, &text, c); }
+        ui.draw.pop_clip();
+    }
+    /// In place of all the editors.
+    pub fn render_page(&mut self, ui: &mut Ui, r: Rect) {
+        self.render_view(ui, Rect::new(r.x, r.y + TOP, r.w, (r.h - TOP).max(0.0)));
+        ui.bar("render", Rect::new(r.x, r.y, r.w, TOP));
+        ui.space(6.0);
+        self.render_bar(ui);
+        ui.end_panel();
+    }
+    /// As one of the editors.
+    pub fn render_area(&mut self, ui: &mut Ui, a: &Area) { self.render_view(ui, BeeModel::inner(a)); }
+    pub fn render_head(&mut self, ui: &mut Ui) { self.render_bar(ui); }
+    /// Where the picture is that the pointer is over.
+    fn render_rect(&self, ui: &Ui) -> Option<Rect> {
+        if self.render.open { let s = ui.draw.screen(); return Some(Rect::new(0.0, TOP, s.w, (s.h - TOP - 23.0).max(0.0))); }
+        self.shown.iter().find(|a| a.kind == 5 && a.rect.has(self.x, self.y) && self.y > a.rect.y + HEAD).map(|a| BeeModel::inner(a))
+    }
+    /// `true` if it was for the picture.
+    pub fn render_event(&mut self, event: &Event, ui: &mut Ui) -> bool {
+        if let Event::Move(x, y) = event {
+            let (dx, dy) = (*x - self.x, *y - self.y);
+            if self.render.drags { self.render.at.0 += dx; self.render.at.1 += dy; self.x = *x; self.y = *y; return true; }
+            if self.render.open { self.x = *x; self.y = *y; }
+            return self.render.open;
+        }
+        if let Event::Button(_, false, _) = event { let was = self.render.drags; self.render.drags = false; return was || self.render.open; }
+        let r = match self.render_rect(ui) { Some(r) => r, None => return false };
+        match event {
+            Event::Button(b, true, _) => { self.render.drags = *b != 1; true }
+            Event::Scroll(dy, _, _) => {
+                let (p, (w, _)) = match (self.render.place(r, self.scale), self.render.size) { (Some(p), Some(s)) => (p, s), _ => return true };
+                let was = p.w / w as f32;
+                let new = (was * 1.15f32.powf(-dy / 15.0)).max(0.02).min(40.0);
+                // What is under the pointer stays there.
+                let k = new / was;
+                let (cx, cy) = (p.x + p.w * 0.5, p.y + p.h * 0.5);
+                self.render.at.0 += (self.x - cx) * (1.0 - k);
+                self.render.at.1 += (self.y - cy) * (1.0 - k);
+                self.render.zoom = new * self.scale;
+                true
+            }
+            _ => self.render.open,
+        }
+    }
+    pub fn render_fit(&mut self) -> Result<String, String> { self.render.zoom = 0.0; self.render.at = (0.0, 0.0); Ok(String::new()) }
+}

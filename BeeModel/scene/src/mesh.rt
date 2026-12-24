@@ -1,6 +1,7 @@
 //! Meshes of polygons: points, and faces as runs of corners.
 use crate::math::Vec3;
 use crate::topo::Chosen;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Its points and its faces are shared with copies and with the history, each until it is changed:
@@ -9,6 +10,8 @@ use std::sync::Arc;
 pub struct Mesh {
     pub(crate) points: Arc<Vec<Vec3>>,
     pub(crate) faces: Arc<Faces>,
+    /// Where each corner of a face is in a picture that lies on it by its own map: to the right and up, from 0 to 1 and again.
+    pub(crate) map: Option<Arc<Vec<[f32; 2]>>>,
     /// The same only for meshes that are the same. 0 until a scene has it.
     pub(crate) stamp: u64,
     /// What is chosen of it in edit mode; `None` if it was never there. It is no part of its shape.
@@ -22,7 +25,7 @@ pub struct Faces {
 }
 impl PartialEq for Mesh {
     fn eq(&self, o: &Mesh) -> bool {
-        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces)
+        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map
     }
 }
 
@@ -34,15 +37,21 @@ impl Build {
         self.corners.extend_from_slice(corners);
         self.starts.push(self.corners.len() as u32);
     }
-    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), stamp: 0, chosen: None } }
+    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, stamp: 0, chosen: None } }
 }
 
-/// A normal's parts take 10 bits each, which is finer than 8 bits of colour can show.
-fn vertex(out: &mut Vec<u32>, p: Vec3, n: Vec3) {
-    let part = |v: f32| ((v * 511.0).round() as i32 & 1023) as u32;
-    out.push(p.x.to_bits()); out.push(p.y.to_bits()); out.push(p.z.to_bits());
-    out.push(part(n.x) | part(n.y) << 10 | part(n.z) << 20);
+/// A direction in 32 bits: folded onto a square of 65535 steps each way, so that a mirror shows no steps either (octahedral,
+/// by Meyer and others). mesh.vert and trace.comp unfold it.
+pub fn folded(n: Vec3) -> u32 {
+    let k = n.x.abs() + n.y.abs() + n.z.abs();
+    if !(k > 0.0) || !k.is_finite() { return folded(Vec3::new(0.0, 0.0, 1.0)); }
+    let (x, y) = (n.x / k, n.y / k);
+    let one = |v: f32| if v < 0.0 { -1.0f32 } else { 1.0 };
+    let (x, y) = if n.z < 0.0 { ((1.0 - y.abs()) * one(x), (1.0 - x.abs()) * one(y)) } else { (x, y) };
+    let part = |v: f32| ((v * 32767.0).round() as i32 & 0xffff) as u32;
+    part(x) | part(y) << 16
 }
+fn vertex(out: &mut Vec<u32>, p: Vec3, n: Vec3) { out.push(p.x.to_bits()); out.push(p.y.to_bits()); out.push(p.z.to_bits()); out.push(folded(n)); }
 
 impl Mesh {
     pub fn empty() -> Mesh { Build::new().done() }
@@ -52,17 +61,34 @@ impl Mesh {
         for w in starts.windows(2) { if w[1] < w[0] || w[1] - w[0] < 3 { return None; } }
         let n = points.len() as u32;
         if corners.iter().any(|c| *c >= n) { return None; }
-        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), stamp: 0, chosen: None })
+        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, stamp: 0, chosen: None })
     }
     pub fn stamp(&self) -> u64 { self.stamp }
+    pub fn map(&self) -> Option<&[[f32; 2]]> { match &self.map { Some(m) => Some(m.as_slice()), None => None } }
+    /// With this map, if it has a place for each corner that can be; or without one.
+    pub fn with_map(mut self, map: Option<Vec<[f32; 2]>>) -> Mesh {
+        self.stamp = 0;
+        self.map = match map { Some(m) if m.len() == self.faces.corners.len() && m.iter().all(|u| u[0].abs() < 1.0e6 && u[1].abs() < 1.0e6) => Some(Arc::new(m)), _ => None };
+        self
+    }
+    /// With what `old` had of a map, from which it was made.
+    pub fn mapped_as(self, old: &Mesh) -> Mesh { if old.map.is_none() || self.map.is_some() { return self; } let m = crate::lay::carried(old, &self); self.with_map(m) }
+    /// Each corner of a face is a vertex of its own for the GPU: a smooth one's points can't have the places of all.
+    fn is_split(&self, smooth: bool) -> bool { !smooth || self.map.is_some() }
+    /// Its shape alone, for a mesh of its own.
+    pub fn bare(mut self) -> Mesh { self.stamp = 0; self.chosen = None; self }
     pub fn chosen(&self) -> Option<&Arc<Chosen>> { self.chosen.as_ref() }
     /// Nothing else is different, not even the choice.
     pub(crate) fn is_same(&self, o: &Mesh) -> bool { self.stamp == o.stamp && match (&self.chosen, &o.chosen) { (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b, (None, None) => true, _ => false } }
     pub fn points(&self) -> &[Vec3] { &self.points }
+    /// Of all its faces together.
+    pub fn corners(&self) -> usize { self.faces.corners.len() }
     pub fn faces(&self) -> &Faces { &self.faces }
+    /// The same one as long as only points were moved.
+    pub fn faces_kept(&self) -> &Arc<Faces> { &self.faces }
     /// To change them. It isn't the mesh that it was, so its stamp goes.
     pub fn points_mut(&mut self) -> &mut Vec<Vec3> { self.stamp = 0; Arc::make_mut(&mut self.points) }
-    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; Arc::make_mut(&mut self.faces) }
+    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; Arc::make_mut(&mut self.faces) }
     pub fn count(&self) -> usize { self.faces.starts.len().saturating_sub(1) }
     pub fn face(&self, f: usize) -> &[u32] { &self.faces.corners[self.faces.starts[f] as usize..self.faces.starts[f + 1] as usize] }
 
@@ -205,9 +231,10 @@ impl Mesh {
     }
 
     /// What the GPU draws: vertices of 4 words (position, normal), and triangles. Smooth vertices are
-    /// the mesh's points, and flat ones its corners, in the same order.
+    /// the mesh's points, and flat ones its corners, in the same order. So are smooth ones if it has a map.
     pub fn triangles(&self, smooth: bool) -> (Vec<u32>, Vec<u32>) {
-        let count = if smooth { self.points.len() } else { self.faces.corners.len() };
+        let split = self.is_split(smooth);
+        let count = if !split { self.points.len() } else { self.faces.corners.len() };
         let mut v: Vec<u32> = Vec::with_capacity(count * 4);
         let mut t: Vec<u32> = Vec::with_capacity(self.faces.corners.len() * 3);
         if smooth {
@@ -216,7 +243,7 @@ impl Mesh {
                 let n = self.normal(f);
                 for c in self.face(f).iter() { sum[*c as usize] = sum[*c as usize].plus(n); }
             }
-            for i in 0..self.points.len() { vertex(&mut v, self.points[i], sum[i].unit()); }
+            if split { for c in self.faces.corners.iter() { vertex(&mut v, self.points[*c as usize], sum[*c as usize].unit()); } } else { for i in 0..self.points.len() { vertex(&mut v, self.points[i], sum[i].unit()); } }
         } else {
             for f in 0..self.count() {
                 let n = self.normal(f);
@@ -227,57 +254,113 @@ impl Mesh {
         let mut cut = Vec::new();
         for f in 0..self.count() {
             let c = self.face(f);
-            if c.len() == 3 { if smooth { t.extend_from_slice(c); } else { t.push(at); t.push(at + 1); t.push(at + 2); } }
+            if c.len() == 3 { if !split { t.extend_from_slice(c); } else { t.push(at); t.push(at + 1); t.push(at + 2); } }
             else {
                 self.cut(f, &mut cut);
-                for k in cut.iter() { for i in k.iter() { t.push(if smooth { c[*i as usize] } else { at + *i }); } }
+                for k in cut.iter() { for i in k.iter() { t.push(if !split { c[*i as usize] } else { at + *i }); } }
             }
             at += c.len() as u32;
         }
         (v, t)
     }
-    /// After `points` moved: the runs of vertices that differ in what `triangles` gives, each with its
-    /// first. It looks through the corners, so it needs no list of which faces meet where.
-    pub fn moved(&self, points: &[u32], smooth: bool) -> Vec<(u32, Vec<u32>)> {
-        let mut out = Vec::new();
+    /// What the GPU must get if these points have moved: pairs of the first word and how many, in the vertices
+    /// and then the triangles that `triangles` gives; and the words themselves. A face can be cut otherwise now.
+    pub fn moved(&self, points: &[u32], smooth: bool) -> (Vec<u32>, Vec<u32>) {
+        let (mut parts, mut words): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         let near = self.faces_at(points);
+        let split = self.is_split(smooth);
+        let vertices = if !split { self.points.len() } else { self.faces.corners.len() } as u32;
         if !smooth {
             for f in near.iter() {
                 let n = self.normal(*f);
-                let mut v = Vec::new();
-                for i in self.face(*f).iter() { vertex(&mut v, self.points[*i as usize], n); }
-                out.push((self.faces.starts[*f], v));
+                let c = self.face(*f);
+                part(&mut parts, self.faces.starts[*f] * 4, c.len() as u32 * 4);
+                for i in c.iter() { vertex(&mut words, self.points[*i as usize], n); }
             }
-            return out;
+        } else {
+            let mut turned: Vec<u32> = Vec::new();
+            for f in near.iter() { turned.extend_from_slice(self.face(*f)); }
+            turned.sort();
+            turned.dedup();
+            let mut sum = vec![Vec3::zero(); turned.len()];
+            for f in self.faces_at(&turned).iter() {
+                let n = self.normal(*f);
+                for c in self.face(*f).iter() { if let Ok(k) = turned.binary_search(c) { sum[k] = sum[k].plus(n); } }
+            }
+            if split { for f in self.faces_at(&turned).iter() {
+                let from = self.faces.starts[*f];
+                for (i, c) in self.face(*f).iter().enumerate() { if let Ok(k) = turned.binary_search(c) { part(&mut parts, (from + i as u32) * 4, 4); vertex(&mut words, self.points[*c as usize], sum[k].unit()); } }
+            } } else { for k in 0..turned.len() {
+                part(&mut parts, turned[k] * 4, 4);
+                vertex(&mut words, self.points[turned[k] as usize], sum[k].unit());
+            } }
         }
-        let mut turned: Vec<u32> = Vec::new();
-        for f in near.iter() { turned.extend_from_slice(self.face(*f)); }
-        turned.sort();
-        turned.dedup();
-        let mut sum = vec![Vec3::zero(); turned.len()];
-        for f in self.faces_at(&turned).iter() {
-            let n = self.normal(*f);
-            for c in self.face(*f).iter() { if let Ok(k) = turned.binary_search(c) { sum[k] = sum[k].plus(n); } }
+        // On their own: the last vertex and the first triangle follow each other, but no part may have both.
+        let (mut cut, mut turned) = (Vec::new(), Vec::new());
+        for f in near.iter() {
+            let c = self.face(*f);
+            if c.len() < 4 { continue; }
+            self.cut(*f, &mut cut);
+            // Each face before it has two triangles fewer than corners.
+            let at = self.faces.starts[*f];
+            part(&mut turned, vertices * 4 + (at - 2 * *f as u32) * 3, cut.len() as u32 * 3);
+            for t in cut.iter() { for i in t.iter() { words.push(if !split { c[*i as usize] } else { at + *i }); } }
         }
-        for k in 0..turned.len() {
-            let mut v = Vec::new();
-            vertex(&mut v, self.points[turned[k] as usize], sum[k].unit());
-            out.push((turned[k], v));
+        parts.extend_from_slice(&turned);
+        (parts, words)
+    }
+    /// Each edge once, as two of the vertices that `triangles` gives.
+    pub fn lines(&self, smooth: bool) -> Vec<u32> {
+        // The edges from each point to those after it, one place for every corner.
+        let mut first = vec![0u32; self.points.len() + 1];
+        let c = &self.faces.corners;
+        for f in 0..self.count() {
+            let (a, b) = (self.faces.starts[f] as usize, self.faces.starts[f + 1] as usize);
+            for i in a..b { let n = if i + 1 < b { i + 1 } else { a }; first[c[i].min(c[n]) as usize + 1] += 1; }
+        }
+        for i in 0..self.points.len() { first[i + 1] += first[i]; }
+        let mut to = vec![u32::MAX; c.len()];
+        // Of points with many edges, such as the middle of a disc, where looking through all of them takes too long.
+        let mut many: HashMap<(u32, u32), ()> = HashMap::new();
+        let mut out = Vec::with_capacity(c.len() + 8);
+        for f in 0..self.count() {
+            let (a, b) = (self.faces.starts[f] as usize, self.faces.starts[f + 1] as usize);
+            for i in a..b {
+                let n = if i + 1 < b { i + 1 } else { a };
+                let (low, high) = (c[i].min(c[n]) as usize, c[i].max(c[n]));
+                if first[low + 1] - first[low] > 64 {
+                    if many.insert((low as u32, high), ()).is_some() { continue; }
+                } else {
+                    let mut k = first[low] as usize;
+                    while to[k] != u32::MAX && to[k] != high { k += 1; }
+                    if to[k] == high { continue; }
+                    to[k] = high;
+                }
+                if !self.is_split(smooth) { out.push(c[i]); out.push(c[n]); } else { out.push(i as u32); out.push(n as u32); }
+            }
         }
         out
     }
-    fn faces_at(&self, points: &[u32]) -> Vec<usize> {
+    /// The faces that have one of these points.
+    pub fn faces_at(&self, points: &[u32]) -> Vec<usize> {
         let mut is = vec![false; self.points.len()];
         for p in points.iter() { if (*p as usize) < is.len() { is[*p as usize] = true; } }
-        let mut out = Vec::new();
-        for f in 0..self.count() { if self.face(f).iter().any(|c| is[*c as usize]) { out.push(f); } }
+        let mut out: Vec<usize> = Vec::new();
+        // Corner by corner, as most faces have none of them; the face is only looked up for one that does.
+        for (i, c) in self.faces.corners.iter().enumerate() {
+            if !is[*c as usize] { continue; }
+            let next = match out.last() { Some(f) => self.faces.starts[*f + 1] as usize, None => 0 };
+            if i < next { continue; }
+            out.push(self.faces.starts.partition_point(|s| *s as usize <= i) - 1);
+        }
         out
     }
     /// What it takes that `o`, if there is one, doesn't share.
     pub fn bytes(&self, o: Option<&Mesh>) -> usize {
         let (p, f) = match o { Some(o) => (Arc::ptr_eq(&self.points, &o.points), Arc::ptr_eq(&self.faces, &o.faces)), None => (false, false) };
         let c = match (&self.chosen, o) { (Some(a), Some(Mesh { chosen: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.on.len() * 4, _ => 0 };
-        c + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
+        let m = match (&self.map, o) { (Some(a), Some(Mesh { map: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 8, _ => 0 };
+        c + m + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
     }
 
     /// Every edge is between two faces that run along it in opposite directions.
@@ -316,6 +399,12 @@ impl Mesh {
         }
         v as f32
     }
+}
+
+/// Another part to send, or more of the last one if it follows that.
+fn part(parts: &mut Vec<u32>, first: u32, count: u32) {
+    let n = parts.len();
+    if n >= 2 && parts[n - 2] + parts[n - 1] == first { parts[n - 1] += count; } else { parts.push(first); parts.push(count); }
 }
 
 /// Cuts off one ear after another: a corner that sticks out, with no other corner in its triangle. Only
@@ -424,6 +513,25 @@ fn ears(p: &[(f64, f64)], out: &mut Vec<[u32; 3]>) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn no_part_has_vertices_and_triangles() {
+        let m = Mesh::torus(1.0, 0.3, 40, 20);
+        for smooth in [false, true].iter() {
+            let border = m.triangles(*smooth).0.len() as u32;
+            let all: Vec<u32> = (0..m.points().len() as u32).collect();
+            let parts = m.moved(&all, *smooth).0;
+            assert_eq!(parts.len(), 4);
+            for i in 0..parts.len() / 2 { assert!(parts[2 * i] >= border || parts[2 * i] + parts[2 * i + 1] <= border); }
+        }
+    }
+    #[test]
+    fn a_disc_has_each_edge_once() {
+        let points: Vec<Vec3> = (0..301).map(|i| if i == 0 { Vec3::zero() } else { let a = i as f32 * 0.02; Vec3::new(a.cos(), a.sin(), 0.0) }).collect();
+        let mut corners = Vec::new();
+        for i in 1..301u32 { corners.extend_from_slice(&[0, i, if i == 300 { 1 } else { i + 1 }]); }
+        let m = Mesh::from_parts(points, (0..301u32).map(|i| 3 * i).collect(), corners).unwrap();
+        for smooth in [false, true].iter() { assert_eq!(m.lines(*smooth).len(), 2 * 600); }
+    }
+    #[test]
     fn small_and_far_away_is_still_right() {
         for far in [0.0f32, 10.0, 100.0].iter() {
             let mut m = Mesh::cube(0.125);
@@ -480,14 +588,21 @@ mod tests {
     fn a_moved_point_changes_what_it_should() {
         for smooth in [false, true].iter() {
             let mut m = Mesh::torus(1.0, 0.3, 12, 8);
-            let (mut v, _) = m.triangles(*smooth);
-            let p = Arc::make_mut(&mut m.points);
-            p[17] = Vec3::new(0.4, 0.5, 0.6);
-            p[40] = Vec3::new(-0.4, 0.5, 0.6);
-            for (first, part) in m.moved(&[17, 40], *smooth).iter() {
-                for i in 0..part.len() { v[*first as usize * 4 + i] = part[i]; }
+            let sent = |m: &Mesh| { let (mut v, t) = m.triangles(*smooth); v.extend_from_slice(&t); v };
+            // Faces of many corners before it, whose triangles count too; and one that gets a dent.
+            for (i, to) in [(17usize, Vec3::new(0.4, 0.5, 0.6)), (40, Vec3::new(-0.4, 0.5, 0.6)), (41, Vec3::new(9.0, 0.0, 0.0))].iter() {
+                for mesh in [m.clone(), Mesh::cylinder(24, 1.0)].iter() {
+                    let mut n = mesh.clone();
+                    let mut had = sent(&n);
+                    Arc::make_mut(&mut n.points)[*i] = *to;
+                    let (parts, words) = n.moved(&[*i as u32], *smooth);
+                    let mut k = 0;
+                    for p in parts.chunks_exact(2) { for w in 0..p[1] as usize { had[p[0] as usize + w] = words[k]; k += 1; } }
+                    assert!(k == words.len() && had == sent(&n));
+                }
             }
-            assert!(v == m.triangles(*smooth).0);
+            m = Mesh::cube(1.0);
+            assert_eq!((m.lines(*smooth).len(), Mesh::plane(1.0).lines(*smooth).len(), Mesh::torus(1.0, 0.3, 12, 8).lines(*smooth).len()), (24, 8, 384));
         }
     }
     #[test]

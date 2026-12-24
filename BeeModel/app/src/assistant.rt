@@ -1,0 +1,381 @@
+//! The assistant: Claude Code of the user, started by BeeModel, to talk with in a panel. It has BeeModel's tools and
+//! nothing else: no files, no shell, no web. What it may do here the panel says.
+use crate::{BeeModel, FOLDER};
+use bee_shell::claude::{asks, heard, interrupts, Heard};
+use bee_shell::{home, png, Area, Asked, Given, Color, Door, Helper, Json, Rect, Ui};
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub const MAY: &[&str] = &["Look", "Edit", "Files"];
+const SHOWN: &[&str] = &["Look", "Look and edit", "Look, edit and files"];
+/// As the menu has them.
+const MODELS_SHOWN: &[&str] = &["As Claude Code is set", "Opus", "Sonnet", "Haiku"];
+pub const MODELS: &[&str] = &["Usual", "Opus", "Sonnet", "Haiku"];
+/// After so long it is ended, if it doesn't stop by itself.
+const PATIENCE: f32 = 4.0;
+/// A picture for it is made this small: it sees no more.
+const SIDE: usize = 1568;
+/// So much of the talk is kept to be read.
+const ITEMS: usize = 400;
+/// So much of what it says at once is shown.
+const MUCH: usize = 200_000;
+/// So long the text of the user may be.
+const LONG: usize = 20_000;
+
+const HOW: &str = "You are the assistant inside BeeModel, a 3D modeller. The user talks with you in a narrow panel beside the 3D view, and sees at once what you do there.\n\
+    - Do the work with the tools of the server beemodelrt. You have no others: no files of your own, no shell, no web.\n\
+    - Write little, in the user's language: a sentence or two. Plain text only: no headings, tables or code, and no Markdown but short lists with \"- \".\n\
+    - If something isn't said, choose what makes sense and say what you chose, instead of asking. Ask only if a wrong guess would cost much work.\n\
+    - \"This\", \"it\" and \"these\" mean what the user has selected. What is selected comes with the message, in square brackets at its end.\n\
+    - If the user gives a picture to model after, look at it well first: which parts there are, how they meet, and their proportions. Build it from simple parts in metres, in one group, and compare a picture of the scene with it at the end.\n\
+    - If something becomes a proposal, wait for the answer with the tool, once.\n\
+    - Look at your result with `picture` before you say that it is done, if its shape matters.";
+
+#[derive(Clone, Copy, PartialEq)]
+enum By { You, It, Did, Wrong }
+struct Item { by: By, text: String, /** As it was wrapped last: how wide, how long the text was then, and its lines. */ lines: (f32, usize, Vec<String>), /** Which use of a tool. */ tool: String }
+
+pub struct Assistant {
+    helper: Option<Helper>,
+    pub door: Option<Door>,
+    /// The number of the talk, by which it can be taken up again.
+    talk: String,
+    items: Vec<Item>,
+    draft: String,
+    pub may: usize,
+    model: usize,
+    /// It hears what is selected.
+    about: bool,
+    /// Since when it works; since when it should stop.
+    since: Option<Instant>,
+    stops: Option<Instant>,
+    stopped: u32,
+    /// For the next message: its name, its kind and its file.
+    picture: Option<(String, &'static str, Vec<u8>)>,
+    /// The next message is typed.
+    typing: bool,
+    /// A script waits until it is done.
+    pub holds: bool,
+}
+impl Assistant {
+    pub fn new() -> Assistant { Assistant { helper: None, door: None, talk: String::new(), items: Vec::new(), draft: String::new(), may: 1, model: 0, about: true, since: None, stops: None, stopped: 0, picture: None, typing: false, holds: false } }
+    pub fn works(&self) -> bool { self.since.is_some() }
+    pub fn is_waited_for(&self) -> bool { self.holds && self.works() }
+    /// It is to do nothing more.
+    pub fn is_stopping(&self) -> bool { self.stops.is_some() || self.since.is_none() }
+    pub fn write(&self) -> String { if self.may == 1 && self.model == 0 && self.about { String::new() } else { format!("assistant {} {} {}\n", self.may.min(1), self.model, self.about) } }
+    pub fn read(&mut self, line: &str) -> bool {
+        let w: Vec<&str> = match line.strip_prefix("assistant ") { Some(l) => l.split(' ').collect(), None => return false };
+        if let (Some(Ok(a)), Some(Ok(b)), Some(c)) = (w.get(0).map(|w| w.parse::<usize>()), w.get(1).map(|w| w.parse::<usize>()), w.get(2)) { if a < 2 && b < MODELS.len() { self.may = a; self.model = b; self.about = *c == "true"; } }
+        true
+    }
+    fn add(&mut self, by: By, text: String, tool: String) {
+        self.items.push(Item { by, text, lines: (0.0, 0, Vec::new()), tool });
+        if self.items.len() > ITEMS { self.items.remove(0); }
+    }
+    /// If Claude Code doesn't know the talk any more, the next message begins another.
+    fn lost(&mut self, why: String) -> String { if self.talk.is_empty() || !why.contains("No conversation found") { return why; } self.talk.clear(); "Claude Code doesn't have this talk any more. Send it again: that begins a new one, which doesn't know what was said here.".to_string() }
+    /// It is ended, with its door.
+    fn end(&mut self) { self.helper = None; self.close(); self.since = None; self.stops = None; }
+    fn close(&mut self) {
+        if self.door.take().is_some() { if let Some(p) = bee_shell::place(FOLDER, &format!("{}.lock", door_name())) { let _ = std::fs::remove_file(p); } }
+    }
+}
+impl Drop for Assistant { fn drop(&mut self) { self.end(); } }
+/// Each window has its own.
+fn door_name() -> String { format!("assistant-{}.sock", std::process::id()) }
+
+/// Takes away the doors of windows that are gone.
+fn tidy() {
+    let d = match bee_shell::place(FOLDER, "") { Some(d) => d, None => return };
+    let l = match std::fs::read_dir(&d) { Ok(l) => l, Err(_) => return };
+    for e in l.filter_map(|e| e.ok()) {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let pid = match n.strip_prefix("assistant-").and_then(|n| n.split('.').next()).and_then(|n| n.parse::<u32>().ok()) { Some(p) => p, None => continue };
+        if pid != std::process::id() && !std::path::Path::new(&format!("/proc/{}", pid)).exists() { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+/// Where Claude Code is. A program that the desktop started doesn't always know all of the user's folders.
+fn claude() -> PathBuf {
+    if let Ok(p) = std::env::var("BEEMODEL_CLAUDE") { if !p.is_empty() { return PathBuf::from(p); } }
+    let mut folders: Vec<PathBuf> = match std::env::var("PATH") { Ok(p) => p.split(':').filter(|d| d.starts_with("/")).map(|d| PathBuf::from(d)).collect(), Err(_) => Vec::new() };
+    if let Some(h) = home() { for d in [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin"].iter() { folders.push(h.join(d)); } }
+    folders.push(PathBuf::from("/usr/local/bin"));
+    for d in folders.iter() { let p = d.join("claude"); if let Ok(m) = std::fs::metadata(&p) { if m.is_file() { return p; } } }
+    PathBuf::from("claude")
+}
+/// A folder of ours with nothing in it: it reads no instructions that lie about.
+fn folder() -> Result<PathBuf, String> {
+    let base = match std::env::var("XDG_STATE_HOME") { Ok(d) if d.starts_with("/") => PathBuf::from(d), _ => match home() { Some(h) => h.join(".local/state"), None => return Err("HOME isn't set".to_string()) } };
+    let d = base.join(FOLDER).join("assistant");
+    match std::fs::create_dir_all(&d) { Ok(()) => Ok(d), Err(e) => Err(format!("{} can't be made: {}", d.to_string_lossy(), e)) }
+}
+/// What a tool does, for the user.
+fn tells(tool: &str, given: &Json) -> String {
+    let t = |n: &str| match given.get(n) { Some(Json::Text(t)) => t.chars().map(|c| if c < ' ' { ' ' } else { c }).filter(|c| bee_ops::can_show(*c)).take(80).collect::<String>(), _ => String::new() };
+    match tool.rsplit("__").next().unwrap_or(tool) {
+        "look" => "Looks at the scene".to_string(),
+        "picture" => { let f = t("from"); if f.is_empty() || f == "here" { "Takes a picture".to_string() } else { format!("Takes a picture from: {}", f) } }
+        "change" => format!("Changes: {}", t("step")),
+        // The panel says so itself, while it does.
+        "proposal" => String::new(),
+        "undo" => "Takes back its last step".to_string(),
+        "file" => format!("File: {} {}", t("do"), t("path")).trim().to_string(),
+        "" => "Uses a tool without a name".to_string(),
+        o => format!("Uses {}", o),
+    }
+}
+/// Without the marks that a text for a page would have.
+fn plain(text: &str) -> String { text.replace("**", "").replace("`", "") }
+
+impl BeeModel {
+    /// Shows the panel, if it isn't there, and types in it.
+    pub fn assistant_show(&mut self) -> Result<String, String> {
+        if self.render.open { self.render.open = false; }
+        if !self.shown.iter().any(|a| a.kind == crate::ASSISTANT) {
+            let largest = self.shown.iter().filter(|a| a.kind == 0).fold(None, |b: Option<Area>, a| match b { Some(b) if b.rect.w * b.rect.h >= a.rect.w * a.rect.h => Some(b), _ => Some(*a) });
+            let a = match largest { Some(a) => a, None => match self.shown.first() { Some(a) => *a, None => return Err("there is no room for it".to_string()) } };
+            let at = (1.0 - 330.0 / a.rect.w.max(1.0)).max(0.5).min(0.85);
+            match self.areas.split(a.id, false, at) { Some(id) => self.areas.set_kind(id, crate::ASSISTANT), None => self.areas.set_kind(a.id, crate::ASSISTANT) }
+        }
+        self.assistant.typing = true;
+        Ok(String::new())
+    }
+    /// Starts it, if it isn't there.
+    fn assistant_start(&mut self) -> Result<(), String> {
+        if let Some(h) = &mut self.assistant.helper { if !h.ended() { return Ok(()); } }
+        self.assistant.end();
+        let me = match std::env::current_exe() { Ok(p) => p.to_string_lossy().into_owned(), Err(e) => return Err(e.to_string()) };
+        let dir = folder()?;
+        let door = door_name();
+        // Those of windows that didn't end well.
+        tidy();
+        self.assistant.door = Some(Door::named(FOLDER, &door)?);
+        let servers = Json::map(vec![("mcpServers", Json::map(vec![("beemodelrt", Json::map(vec![("command", Json::text(&me)), ("args", Json::List(vec![Json::text("--mcp"), Json::text(&door)]))]))]))]).write();
+        let at = claude().to_string_lossy().into_owned();
+        // No tools but ours, none of the user's settings, servers and hooks, and nobody to ask for more.
+        let mut words: Vec<&str> = vec![&at, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--restricted", "--strict-mcp-config", "--mcp-config", &servers,
+            "--allowedTools", "mcp__beemodelrt__*", "--permission-prompts", "none", "--disable-slash-commands", "--no-chrome", "--system-prompt", HOW];
+        let model = MODELS[self.assistant.model].to_lowercase();
+        if self.assistant.model > 0 { words.push("--model"); words.push(&model); }
+        let talk = self.assistant.talk.clone();
+        if !talk.is_empty() { words.push("--resume"); words.push(&talk); }
+        match Helper::start(&words, &dir) {
+            Ok(h) => { if let Some(d) = &self.assistant.door { d.only(h.number()); } self.assistant.helper = Some(h); Ok(()) }
+            Err(e) => { self.assistant.end(); Err(format!("Claude Code can't be started: {}. The assistant works with it: install it from claude.com/claude-code, run `claude` once in a terminal to sign in, and try again.", e)) }
+        }
+    }
+    pub fn assistant_say(&mut self, g: &Given) -> Result<String, String> { let t = g.text("text").unwrap_or("").to_string(); let r = self.assistant_asks(&t); self.assistant.holds = r.is_ok() && g.flag("background") != Some(true); r }
+    fn assistant_asks(&mut self, text: &str) -> Result<String, String> {
+        let text = text.trim();
+        if text.is_empty() && self.assistant.picture.is_none() { return Err("say what it should do".to_string()); }
+        if text.len() > LONG { return Err("that is too long for one message".to_string()); }
+        if self.assistant.works() { return Err("it is still at the last one: wait, or stop it".to_string()); }
+        let text = if text.is_empty() { "Model this." } else { text };
+        // What was typed stays there if this fails.
+        if let Err(e) = self.assistant_start() { self.assistant.add(By::Wrong, e.clone(), String::new()); return Err(e); }
+        let picture = self.assistant.picture.take();
+        self.assistant.add(By::You, match &picture { Some(p) => format!("{}\n({})", text, p.0), None => text.to_string() }, String::new());
+        let mut all = text.to_string();
+        if self.assistant.about {
+            let s = self.model.scene();
+            let ids = s.selected();
+            let names: Vec<String> = ids.iter().take(30).filter_map(|i| s.get(*i).map(|o| format!("\"{}\"", o.name))).collect();
+            all.push_str(&if ids.is_empty() { "\n\n[Nothing is selected.]".to_string() } else { format!("\n\n[Selected now: {}{}{}.]", names.join(", "), if ids.len() > names.len() { format!(" and {} more", ids.len() - names.len()) } else { String::new() }, if self.model.editing() { ", in edit mode" } else { "" }) });
+        }
+        if let Some(h) = &self.assistant.helper { h.say(&asks(&all, picture.as_ref().map(|p| (p.1, p.2.as_slice())))); }
+        self.assistant.since = Some(Instant::now());
+        self.assistant.stops = None;
+        Ok(String::new())
+    }
+    pub fn assistant_stop(&mut self) -> Result<String, String> {
+        if !self.assistant.works() { return Err("it isn't doing anything".to_string()); }
+        if self.assistant.stops.is_none() {
+            self.assistant.stopped += 1;
+            let n = self.assistant.stopped;
+            if let Some(h) = &self.assistant.helper { h.say(&interrupts(n)); }
+            self.assistant.stops = Some(Instant::now());
+            // What it asked for and isn't done yet isn't wanted any more.
+            if let Some(d) = &self.assistant.door { while let Some(a) = d.next() { no_more(a); } }
+            self.model.as_agent(true);
+            self.model.agent_stops();
+        }
+        Ok(String::new())
+    }
+    /// Another talk, that knows nothing of this one.
+    pub fn assistant_new(&mut self) -> Result<String, String> {
+        self.assistant.end();
+        // The next one owns nothing, and what this one proposed is gone.
+        self.model.as_agent(true);
+        self.model.agent_leaves();
+        self.assistant.items.clear();
+        self.assistant.talk.clear();
+        self.assistant.picture = None;
+        self.assistant.typing = true;
+        Ok(String::new())
+    }
+    pub fn assistant_sets(&mut self, g: &Given) -> Result<String, String> {
+        if let Some(i) = g.text("may").and_then(|m| MAY.iter().position(|n| *n == m)) { self.assistant.may = i; if i == 0 { self.model.as_agent(true); self.model.agent_looks(); } }
+        if let Some(i) = g.text("model").and_then(|m| MODELS.iter().position(|n| *n == m)) {
+            if i != self.assistant.model {
+                if self.assistant.works() { return Err("it is still working: wait, or stop it".to_string()); }
+                self.assistant.model = i;
+                // With the next message it is started again, and goes on with this talk.
+                self.assistant.end();
+            }
+        }
+        if let Some(a) = g.flag("selection") { self.assistant.about = a; }
+        Ok(String::new())
+    }
+    /// A picture that was read, for the next message.
+    pub fn assistant_sees(&mut self, name: &str, r: Result<std::sync::Arc<bee_scene::Picture>, String>) -> Result<String, String> {
+        let p = r?;
+        let n = ((p.w as usize).max(p.h as usize) + SIDE - 1) / SIDE;
+        let small = p.file.len() < 3_000_000 && n == 1 && !p.light;
+        let kind = if p.file.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+        let file = if small { p.file.clone() } else {
+            // The mean of all that becomes one.
+            let (w, h) = ((p.w as usize / n).max(1), (p.h as usize / n).max(1));
+            let mut out = Vec::with_capacity(w * h * 3);
+            for y in 0..h { for x in 0..w {
+                let mut c = [0.0f32; 3];
+                for j in 0..n { for i in 0..n { let v = p.at((x * n + i).min(p.w as usize - 1), (y * n + j).min(p.h as usize - 1)); for (c, v) in c.iter_mut().zip(v.iter()) { *c += v.min(1.0); } } }
+                for c in c.iter() { let c = *c / (n * n) as f32; out.push((if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 } * 255.0 + 0.5) as u8); }
+            } }
+            match png(w as u32, h as u32, &out) { Some(f) => f, None => return Err("it can't be made smaller".to_string()) }
+        };
+        self.assistant.picture = Some((name.to_string(), if small { kind } else { "image/png" }, file));
+        self.assistant.typing = true;
+        Ok(format!("{} goes with your next message to the assistant", name))
+    }
+    /// Takes in what it said. `true`: something is new. And in how many seconds this wants to be called again.
+    pub fn assistant_tick(&mut self) -> (bool, Option<f32>) {
+        let mut new = false;
+        let began = Instant::now();
+        // Not for longer than a frame may take: Stop has to work whatever it says.
+        let mut more = false;
+        loop {
+            if began.elapsed().as_secs_f32() > 0.006 { more = true; break; }
+            let l = match self.assistant.helper.as_ref().and_then(|h| h.hear()) { Some(l) => l, None => break };
+            let a = &mut self.assistant;
+            for h in heard(&l).into_iter() {
+                match h {
+                    Heard::Ready(talk, _) => a.talk = talk,
+                    Heard::Thinks => {}
+                    Heard::Begins => a.add(By::It, String::new(), String::new()),
+                    Heard::Text(t) => match a.items.last_mut() { Some(i) if i.by == By::It => if i.text.len() < MUCH { i.text.push_str(&t) }, _ => a.add(By::It, t, String::new()) },
+                    Heard::Uses(id, tool, given) => a.add(By::Did, tells(&tool, &given), id),
+                    Heard::Used(id, Some(e)) => if let Some(i) = a.items.iter_mut().rev().find(|i| i.by == By::Did && i.tool == id) { let e: String = e.lines().next().unwrap_or("").chars().take(160).collect(); i.text.push_str(&format!(": {}", if e.is_empty() { "failed" } else { &e })); },
+                    Heard::Used(_, None) => {}
+                    Heard::Over(e) => {
+                        if a.stops.is_some() { a.add(By::Did, "Stopped".to_string(), String::new()); } else if let Some(e) = e { let e = a.lost(e); a.add(By::Wrong, if e.is_empty() { "It ended with an error".to_string() } else { e }, String::new()); }
+                        a.since = None;
+                        a.stops = None;
+                    }
+                }
+                new = true;
+            }
+        }
+        let a = &mut self.assistant;
+        let gone = match &mut a.helper { Some(h) => h.ended(), None => false };
+        if gone {
+            let why = a.helper.as_ref().map(|h| h.wrong()).unwrap_or_default();
+            if a.stops.is_some() { a.add(By::Did, "Stopped".to_string(), String::new()); }
+            else if a.works() { let why: String = why.lines().last().unwrap_or("").chars().take(300).collect(); let why = a.lost(why); a.add(By::Wrong, if why.is_empty() { "Claude Code ended before it was done".to_string() } else if why.starts_with("Claude Code") { why } else { format!("Claude Code ended: {}", why) }, String::new()); }
+            a.end();
+            new = true;
+        }
+        if let Some(t) = a.stops {
+            let left = PATIENCE - t.elapsed().as_secs_f32();
+            if left <= 0.0 { a.end(); a.add(By::Did, "Stopped".to_string(), String::new()); return (true, None); }
+            return (new, Some(if more { 0.0 } else { left + 0.01 }));
+        }
+        (new, if more { Some(0.0) } else { None })
+    }
+
+    // ---- the panel
+    pub fn assistant_head(&mut self, ui: &mut Ui, a: &Area) {
+        {
+            if ui.chooser("May", SHOWN[self.assistant.may]) {
+                ui.group("What may the assistant do here?");
+                for (i, about) in ["It sees the objects, and can take pictures of them", "It can also add things. What it would change or delete that isn't its own you see first, and accept or reject.", "It can also open, save, import and export. It can't write over files that it didn't write itself, but for the file of this scene."].iter().enumerate() {
+                    if ui.item_if(SHOWN[i], "", true, i == self.assistant.may) { self.order(ui, &format!("assistant.set may={}", MAY[i])); }
+                    ui.tip(about);
+                }
+                ui.group("Model");
+                for (i, m) in MODELS.iter().enumerate() { if ui.item_if(MODELS_SHOWN[i], "", !self.assistant.works() || i == self.assistant.model, i == self.assistant.model) { self.order(ui, &format!("assistant.set model={}", m)); } }
+                ui.group("");
+                if ui.item_if("New talk##menu", "", !self.assistant.items.is_empty(), false) { self.order(ui, "assistant.new"); }
+                ui.end_menu();
+            }
+        }
+        if !self.assistant.items.is_empty() && a.rect.w > 280.0 { if ui.button("New talk") { self.order(ui, "assistant.new"); } ui.tip("Begins again: it forgets this talk. The scene stays."); }
+    }
+    pub fn assistant_area(&mut self, ui: &mut Ui, a: &Area) {
+        let r = crate::editors::body(a);
+        let t = ui.theme;
+        // In a narrow one each thing has a row of its own.
+        let narrow = r.w < 250.0;
+        let low = ((t.row + 3.0) * if narrow { 4.0 } else { 2.0 } + t.pad * 2.0).min(r.h);
+        let top = Rect::new(r.x, r.y, r.w, (r.h - low).max(0.0));
+        ui.panel(&format!("talk{}", a.id), top);
+        ui.stay_at_end();
+        let wide = (r.w - t.pad * 2.0 - 8.0).max(20.0);
+        if self.assistant.items.is_empty() {
+            for (text, c) in [("Ask for something to build or change, or about what you see.", t.text), ("\"Build a small wooden stool.\"\n\"Make these three the same height.\"\n\"How large is this room?\"", t.dim),
+                ("It is Claude Code on this computer, with your own account. What you write, and what it sees of the scene, goes to Anthropic. Nothing starts before you send something.", t.dim)].iter() { let l = ui.wrap(text, wide); ui.lines(&l, 0.0, *c, None); ui.space(8.0); }
+        }
+        let warn = Color::hex(0xff9a6b);
+        for i in self.assistant.items.iter_mut() {
+            if i.text.trim().is_empty() { continue; }
+            let inset = match i.by { By::You => 26.0, By::Did => 10.0, _ => 0.0 };
+            if i.lines.0 != wide || i.lines.1 != i.text.len() || i.lines.2.is_empty() { i.lines = (wide, i.text.len(), ui.wrap(plain(&i.text).trim(), wide - inset)); }
+            match i.by { By::You => { ui.space(4.0); ui.lines(&i.lines.2, inset, t.text, Some(t.widget)); ui.space(4.0); } By::It => ui.lines(&i.lines.2, 0.0, t.text, None), By::Did => ui.lines(&i.lines.2, inset, t.dim, None), By::Wrong => ui.lines(&i.lines.2, 0.0, warn, None) }
+        }
+        if let Some(s) = self.assistant.since {
+            let s = s.elapsed().as_secs();
+            let l = vec![if self.assistant.stops.is_some() { "Stopping…".to_string() } else if self.asks_user() { "Waits for your answer: Accept or Reject, below".to_string() } else { format!("Working… {} s", s) }];
+            ui.lines(&l, 0.0, t.dim, None);
+            ui.wake_in(0.5);
+        }
+        ui.end_panel();
+        ui.panel(&format!("say{}", a.id), Rect::new(r.x, top.y + top.h, r.w, r.h - top.h));
+        ui.draw.rect(Rect::new(r.x, top.y + top.h, r.w, 1.0), 0.0, t.outline);
+        let line = ui.row(t.row);
+        let button = if narrow { line.w } else { 58.0 };
+        let field = if narrow { line } else { Rect::new(line.x, line.y, (line.w - button - 4.0).max(10.0), line.h) };
+        if self.assistant.typing { self.assistant.typing = false; ui.type_into("Say"); }
+        let enters = ui.types_in("Say") && (ui.input.key == 0xff0d || ui.input.key == 0xff8d);
+        let mut draft = std::mem::take(&mut self.assistant.draft);
+        ui.field_in(field, "Say", &mut draft, if self.assistant.picture.is_some() { "What about the picture? Or just: Send" } else { "Say what to do" }, true);
+        self.assistant.draft = draft;
+        let at = if narrow { ui.row(t.row) } else { Rect::new(line.x + line.w - button, line.y, button, line.h) };
+        if self.assistant.works() {
+            if ui.button_in(at, "Stop") { self.order(ui, "assistant.stop"); }
+            ui.tip("It leaves what it is at. What it did already stays, and can be undone.");
+        } else {
+            let can = !self.assistant.draft.trim().is_empty() || self.assistant.picture.is_some();
+            if ui.main_button_in(at, "Send", can) || (enters && can) {
+                let text = self.assistant.draft.clone();
+                self.assistant.holds = false;
+                match self.assistant_asks(&text) { Ok(_) => {} Err(e) => self.model.said = (e, true) }
+                if self.assistant.works() { self.assistant.draft.clear(); }
+                self.assistant.typing = true;
+                ui.again = true;
+            }
+            ui.tip("Your text and picture, the names of what is selected, and what it looks at of the scene go to Anthropic, with your own account");
+        }
+        let n = self.model.scene().selected().len();
+        if !narrow { ui.split(2); }
+        let mut about = self.assistant.about;
+        if ui.checkbox(&if n == 0 { "Tell what is selected".to_string() } else { format!("Tell what is selected ({})", n) }, &mut about) { self.order(ui, &format!("assistant.set selection={}", about)); }
+        ui.tip("The names of the objects that you have selected go with your message, so that \"this\" is clear");
+        let label = match &self.assistant.picture { Some(p) => format!("× {}##picture", p.0), None => "Picture…##picture".to_string() };
+        if ui.button(&label) { if self.assistant.picture.is_some() { self.assistant.picture = None; } else { self.order(ui, "assistant.picture"); } }
+        ui.tip("A photograph or drawing that it should model, or look at");
+        ui.end_panel();
+    }
+}
+impl BeeModel { fn asks_user(&self) -> bool { self.model.proposal().is_some() && self.model.proposes(true) } }
+/// For what it still asks once it should have stopped.
+pub fn no_more(a: Asked) { a.reply(bee_shell::Answer::of(Err("The user stopped you. Nothing was done.".to_string()))); }

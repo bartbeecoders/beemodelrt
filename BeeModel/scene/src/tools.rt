@@ -21,7 +21,7 @@ impl Made {
         Some(self.starts.len() as u32 - 2)
     }
     /// As it is, every point with its number.
-    pub fn whole(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), stamp: 0, chosen: None } }
+    pub fn whole(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, stamp: 0, chosen: None } }
     /// Without the points that no face has; and the new number of each.
     pub fn done(mut self) -> (Mesh, Vec<u32>) {
         let mut to = vec![u32::MAX; self.points.len()];
@@ -254,14 +254,12 @@ pub fn bevel(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool], segments: usize) -> Opt
 }
 
 // ---- loop cut
-/// Cuts the faces with four corners in a row through edge `e`, `cuts` times. In `slid`, `along` is all the way to one
-/// side and `up` to the other; those of `e` itself come first. The new edges are chosen. `None` if there is no such row.
-pub fn loop_cut(m: &Mesh, t: &Topo, to: &Mat4, e: u32, cuts: usize) -> Option<Raised> {
+/// The faces with four corners in a row through an edge.
+struct Row { /** Its edges, from the first one. */ order: Vec<u32>, /** Of each: its end on the one side. */ left: HashMap<u32, u32>, /** Each face, and its corner where the row comes in. */ cut: HashMap<u32, u32> }
+fn row(t: &Topo, e: u32) -> Option<Row> {
     if e as usize >= t.edges.len() { return None; }
-    let cuts = cuts.max(1).min(64);
     let square = |c: u32| t.corners(t.face[c as usize] as usize).len() == 4;
     let u = t.uses(e);
-    // Of each edge in the row: its end on the one side.
     let mut left: HashMap<u32, u32> = HashMap::new();
     let mut order = vec![e];
     let mut cut: HashMap<u32, u32> = HashMap::new();
@@ -282,7 +280,36 @@ pub fn loop_cut(m: &Mesh, t: &Topo, to: &Mat4, e: u32, cuts: usize) -> Option<Ra
             match t.across(o) { Some(d) => c = d, None => break }
         }
     }
-    if cut.is_empty() { return None; }
+    if cut.is_empty() { None } else { Some(Row { order, left, cut }) }
+}
+/// Where `loop_cut` would cut, without cutting: its lines.
+pub fn loop_lines(m: &Mesh, t: &Topo, e: u32, cuts: usize) -> Option<Vec<(Vec3, Vec3)>> {
+    let r = row(t, e)?;
+    let cuts = cuts.max(1).min(64);
+    let place = |c: u32, k: usize| {
+        let i = t.of[c as usize];
+        let ends = t.edges[i as usize];
+        let a = match r.left.get(&i) { Some(a) => *a, None => ends[0] };
+        let (p, q) = (m.points[a as usize], m.points[if ends[0] == a { ends[1] } else { ends[0] } as usize]);
+        p.plus(q.minus(p).times(k as f32 / (cuts + 1) as f32))
+    };
+    let mut out = Vec::new();
+    let mut faces: Vec<(u32, u32)> = r.cut.iter().map(|f| (*f.0, *f.1)).collect();
+    faces.sort();
+    for (_, c) in faces.iter() {
+        let o = t.next(t.next(*c));
+        // A row that comes back turned over, as on a Moebius strip, meets itself from the other side.
+        let same = r.left.get(&t.of[*c as usize]) == Some(&t.ends(*c).0);
+        let over = r.left.get(&t.of[o as usize]) == Some(&t.ends(o).0);
+        for k in 1..=cuts { out.push((place(*c, k), place(o, if same != over { k } else { cuts + 1 - k }))); }
+    }
+    Some(out)
+}
+/// Cuts the faces with four corners in a row through edge `e`, `cuts` times. In `slid`, `along` is all the way to one
+/// side and `up` to the other; those of `e` itself come first. The new edges are chosen. `None` if there is no such row.
+pub fn loop_cut(m: &Mesh, t: &Topo, to: &Mat4, e: u32, cuts: usize) -> Option<Raised> {
+    let Row { order, left, cut } = row(t, e)?;
+    let cuts = cuts.max(1).min(64);
     let mut made = Made::of(m);
     let mut slid = Vec::new();
     let mut new: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -662,6 +689,22 @@ mod tests {
     fn one() -> Mat4 { Mat4::identity() }
     fn slide(r: &Raised, along: f32, up: f32) -> Mesh { let mut m = r.mesh.clone(); for s in r.slid.iter() { m.points_mut()[s.point as usize] = s.from.plus(s.along.times(along.min(s.most))).plus(s.up.times(up)); } m }
     fn edges<F: Fn(Vec3, Vec3) -> bool>(m: &Mesh, t: &Topo, f: F) -> Vec<bool> { t.edges.iter().map(|e| f(m.points[e[0] as usize], m.points[e[1] as usize])).collect() }
+    #[test]
+    fn a_cut_is_shown_where_it_comes() {
+        for m in [Mesh::cube(2.0), Mesh::torus(1.0, 0.3, 12, 8), Mesh::cylinder(9, 1.0), Mesh::plane(1.0)].iter() {
+            let t = Topo::of(m);
+            for e in 0..t.edges.len() as u32 { for cuts in [1usize, 3].iter() {
+                let (shown, made) = (loop_lines(m, &t, e, *cuts), loop_cut(m, &t, &Mat4::identity(), e, *cuts));
+                assert_eq!(shown.is_some(), made.is_some());
+                let (shown, made) = match (shown, made) { (Some(s), Some(r)) => (s, r.mesh), _ => continue };
+                let u = Topo::of(&made);
+                let chosen = made.chosen().unwrap();
+                assert_eq!(shown.len(), chosen.on.len());
+                let near = |a: Vec3, b: Vec3| a.minus(b).length() < 1.0e-5;
+                for e in chosen.on.iter() { let [a, b] = u.edges[*e as usize]; let (a, b) = (made.points()[a as usize], made.points()[b as usize]); assert!(shown.iter().any(|s| near(s.0, a) && near(s.1, b) || near(s.0, b) && near(s.1, a))); }
+            } }
+        }
+    }
     #[test]
     fn a_cube_gets_bevelled() {
         let m = Mesh::cube(2.0);

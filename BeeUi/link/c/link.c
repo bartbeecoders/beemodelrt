@@ -57,6 +57,8 @@ int32_t bee_link_accept(int32_t f) {
     patience(c, 5); // it has its line ready
     return c;
 }
+// Which process is at the other side; 0 if that isn't known.
+int32_t bee_link_peer(int32_t f) { struct ucred who; socklen_t n = sizeof who; return getsockopt(f, SOL_SOCKET, SO_PEERCRED, &who, &n) ? 0 : who.pid; }
 int32_t bee_link_connect(const uint8_t *path, size_t n) {
     struct sockaddr_un a;
     if (!named(&a, path, n)) return -1;

@@ -21,7 +21,7 @@ static VkQueryPool queries; static float ns_per_tick; static uint64_t tick_mask;
 static char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 typedef BeeBuf Buf; typedef BeeImg Img;
 static const BeeContent *content;
-static Buf ui_buf[FRAMES], shot; static Img target, atlas; static int tw, th;
+static Buf ui_buf[FRAMES], shot; static Img target, atlas, image; static uint32_t image_w, image_h; static VkSampler smooth; static int tw, th;
 static unsigned frame_no; // frames submitted
 static VkDescriptorSetLayout dsl; static VkDescriptorPool dpool; static VkDescriptorSet dset; static VkSampler sampler;
 static VkPipelineLayout layout; static VkPipeline ui_pipe;
@@ -53,7 +53,7 @@ bool bee_buf_new(Buf *b, VkDeviceSize size, VkBufferUsageFlags use, bool read) {
     int first = mem_type(q.memoryTypeBits, host | (read ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)), then = mem_type(q.memoryTypeBits, host);
     int types[2] = {first, then};
     for (int k = 0; k < 2 && !b->m; k++)
-        if (types[k] >= 0) vkAllocateMemory(dev, &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = q.size, .memoryTypeIndex = (uint32_t)types[k]}, 0, &b->m);
+        if (types[k] >= 0) vkAllocateMemory(dev, &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = use & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT ? &(VkMemoryAllocateFlagsInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT} : 0, .allocationSize = q.size, .memoryTypeIndex = (uint32_t)types[k]}, 0, &b->m);
     if (!b->m || !OK(vkBindBufferMemory(dev, b->b, b->m, 0)) || !OK(vkMapMemory(dev, b->m, 0, size, 0, &b->p))) { bee_buf_free(b); return false; }
     return true;
 }
@@ -138,8 +138,9 @@ static bool resize(void) {
     return true;
 }
 
+int32_t bee_image(const uint8_t *rgb, size_t n, uint32_t w, uint32_t h);
 bool gpu_open(void) {
-    const char *ie[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME}, *de[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char *ie[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME}, *de[4]; uint32_t den = 0;
     const char *layer = "VK_LAYER_KHRONOS_validation"; uint32_t layers = 0;
     if (getenv("BEE_VALIDATE")) { VkLayerProperties l[64]; uint32_t n = 64; vkEnumerateInstanceLayerProperties(&n, l); for (uint32_t i = 0; i < n; i++) if (!strcmp(l[i].layerName, layer)) layers = 1; if (!layers) fprintf(stderr, "beeui: BEE_VALIDATE is set, but the validation layer isn't installed\n"); }
     TRY(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "BeeUi", .apiVersion = VK_API_VERSION_1_3}, .enabledLayerCount = layers, .ppEnabledLayerNames = &layer, .enabledExtensionCount = bee_headless ? 0 : 2, .ppEnabledExtensionNames = ie}, 0, &inst));
@@ -149,28 +150,50 @@ bool gpu_open(void) {
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(all[i], &p);
         if (p.apiVersion < VK_API_VERSION_1_3) continue;
-        VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &f12};
         VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13}; vkGetPhysicalDeviceFeatures2(all[i], &f2);
         if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation) continue;
+        // So that content can have many pictures at once. Every GPU for a desktop with Vulkan 1.3 has it.
+        if (!f12.shaderSampledImageArrayNonUniformIndexing || !f12.descriptorBindingPartiallyBound || !f12.descriptorBindingSampledImageUpdateAfterBind) continue;
         VkQueueFamilyProperties q[16]; uint32_t qn = 16; vkGetPhysicalDeviceQueueFamilyProperties(all[i], &qn, q);
         for (uint32_t k = 0; k < qn; k++) {
             VkBool32 can = bee_headless; if (!bee_headless) vkGetPhysicalDeviceSurfaceSupportKHR(all[i], k, surface, &can);
-            if (!(q[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !can) continue;
+            if ((q[k].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT) || !can) continue;
             int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
             const char *want = getenv("BEE_GPU"); if (want && strstr(p.deviceName, want)) score += 10;
             if (score > best) { best = score; phys = all[i]; family = k; ns_per_tick = q[k].timestampValidBits ? p.limits.timestampPeriod : 0; tick_mask = q[k].timestampValidBits >= 64 ? UINT64_MAX : (1ull << q[k].timestampValidBits) - 1; memcpy(device_name, p.deviceName, sizeof device_name); }
             break;
         }
     }
+    gpu.card = best % 10 == 3;
     if (best < 0) { fprintf(stderr, "beeui: no GPU with Vulkan 1.3\n"); return false; }
     vkGetPhysicalDeviceMemoryProperties(phys, &mem);
     float one = 1;
     // What content may use, wherever the GPU has it: bee_gpu() says what was turned on.
     VkPhysicalDeviceFeatures have; vkGetPhysicalDeviceFeatures(phys, &have);
-    VkPhysicalDeviceFeatures want_features = {.robustBufferAccess = VK_TRUE, .multiDrawIndirect = have.multiDrawIndirect, .drawIndirectFirstInstance = have.drawIndirectFirstInstance, .geometryShader = have.geometryShader};
+    VkPhysicalDeviceFeatures want_features = {.robustBufferAccess = VK_TRUE, .multiDrawIndirect = have.multiDrawIndirect, .drawIndirectFirstInstance = have.drawIndirectFirstInstance, .geometryShader = have.geometryShader, .wideLines = have.wideLines};
     gpu.features = want_features;
-    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE, .shaderDemoteToHelperInvocation = VK_TRUE};
-    TRY(vkCreateDevice(phys, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &one}, .enabledExtensionCount = bee_headless ? 0 : 1, .ppEnabledExtensionNames = de, .pEnabledFeatures = &want_features}, 0, &dev));
+    if (!bee_headless) de[den++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    // Ray hardware, where there is any.
+    const char *re[3] = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME}; int found = 0;
+    uint32_t en = 0; vkEnumerateDeviceExtensionProperties(phys, 0, &en, 0);
+    VkExtensionProperties *ep = calloc(en + 1, sizeof *ep);
+    if (ep && vkEnumerateDeviceExtensionProperties(phys, 0, &en, ep) >= 0) for (uint32_t i = 0; i < en; i++) for (int k = 0; k < 3; k++) found += !strcmp(ep[i].extensionName, re[k]);
+    free(ep);
+    VkPhysicalDeviceRayQueryFeaturesKHR rq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &rq};
+    if (found == 3) {
+        VkPhysicalDeviceVulkan12Features h12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &as};
+        vkGetPhysicalDeviceFeatures2(phys, &(VkPhysicalDeviceFeatures2){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &h12});
+        gpu.rays = rq.rayQuery && as.accelerationStructure && h12.bufferDeviceAddress && !getenv("BEE_NO_RAYS");
+        rq = (VkPhysicalDeviceRayQueryFeaturesKHR){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = VK_TRUE};
+        as = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &rq, .accelerationStructure = VK_TRUE};
+    }
+    if (gpu.rays) for (int k = 0; k < 3; k++) de[den++] = re[k];
+    VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = gpu.rays ? &as : 0, .bufferDeviceAddress = gpu.rays, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE, .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE};
+    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE, .shaderDemoteToHelperInvocation = VK_TRUE, .pNext = &f12};
+    TRY(vkCreateDevice(phys, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &one}, .enabledExtensionCount = den, .ppEnabledExtensionNames = de, .pEnabledFeatures = &want_features}, 0, &dev));
     vkGetDeviceQueue(dev, family, 0, &queue);
     TRY(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family}, 0, &pool));
     TRY(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FRAMES}, cmd));
@@ -181,14 +204,16 @@ bool gpu_open(void) {
     }
     TRY(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * FRAMES}, 0, &queries));
     TRY(vkCreateSampler(dev, &(VkSamplerCreateInfo){.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE}, 0, &sampler)); // nearest: glyphs sit on whole pixels
-    TRY(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &(VkDescriptorSetLayoutBinding){.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}}, 0, &dsl));
-    TRY(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}}, 0, &dpool));
+    TRY(vkCreateSampler(dev, &(VkSamplerCreateInfo){.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE}, 0, &smooth));
+    TRY(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = (VkDescriptorSetLayoutBinding[]){{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}}}, 0, &dsl));
+    TRY(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}}, 0, &dpool));
     TRY(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl}, &dset));
     TRY(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128}}, 0, &layout));
     VkVertexInputAttributeDescription ua[5]; for (uint32_t i = 0; i < 5; i++) ua[i] = (VkVertexInputAttributeDescription){i, 0, VK_FORMAT_R32G32B32A32_SFLOAT, i * 16};
     VkPipelineVertexInputStateCreateInfo none = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}, ui = none;
     ui.vertexBindingDescriptionCount = 1;
     ui.pVertexBindingDescriptions = &(VkVertexInputBindingDescription){0, UI_STRIDE, VK_VERTEX_INPUT_RATE_INSTANCE}; ui.vertexAttributeDescriptionCount = 5; ui.pVertexAttributeDescriptions = ua;
+    if (bee_image((uint8_t[3]){0}, 3, 1, 1) != 1) return false; // so that there is always one
     return pipeline(&ui_pipe, ui_vs, sizeof ui_vs, ui_fs, sizeof ui_fs, &ui, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
 }
 
@@ -223,6 +248,33 @@ int32_t bee_atlas(const uint8_t *px, size_t n, uint32_t w, uint32_t h) {
     }
     bee_buf_free(&s);
     if (!r) bee_img_free(&atlas); // and bee_draw draws nothing until there is one
+    return lost ? -1 : r;
+}
+
+// The one image that the UI can show (mode 3): w * h * 3 bytes of RGB, as a screen has them. As bee_atlas.
+int32_t bee_image(const uint8_t *rgb, size_t n, uint32_t w, uint32_t h) {
+    if (!dev || !w || !h || w > 16384 || h > 16384 || n != (size_t)w * h * 3) return 0;
+    Buf s; VkCommandBuffer c;
+    if (!bee_buf_new(&s, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) return 0;
+    uint32_t *p = s.p;
+    for (size_t i = 0; i < (size_t)w * h; i++) p[i] = rgb[i * 3] | (uint32_t)rgb[i * 3 + 1] << 8 | (uint32_t)rgb[i * 3 + 2] << 16 | 0xff000000u;
+    const VkImageAspectFlags a = VK_IMAGE_ASPECT_COLOR_BIT; const VkPipelineStageFlags2 fs = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+    bool new = !image.v || image_w != w || image_h != h, r = true;
+    if (new) { // the one that is shown stays until there is another
+        Img i;
+        r = bee_img_new(&i, (int)w, (int)h, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT);
+        if (!r) bee_img_free(&i);
+        if (r) { vkDeviceWaitIdle(dev); bee_img_free(&image); image = i; image_w = w; image_h = h; }
+    }
+    if (r) r = now_begin(&c);
+    if (r) {
+        bee_barrier(c, image.i, a, new ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, new ? 0 : fs, 0, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(c, s.b, image.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){.imageSubresource = {a, 0, 0, 1}, .imageExtent = {w, h, 1}});
+        bee_barrier(c, image.i, a, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, fs, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        r = now_end(c);
+        if (new) vkUpdateDescriptorSets(dev, 1, &(VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &(VkDescriptorImageInfo){smooth, image.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}, 0, 0);
+    }
+    bee_buf_free(&s);
     return lost ? -1 : r;
 }
 
@@ -295,6 +347,23 @@ int32_t bee_draw(const float *clear, size_t clear_n, const float *ui, size_t ui_
     return 1;
 }
 
+// Between frames, when none can be shown: only what the content works at. As bee_draw.
+int32_t bee_work(void) {
+    if (lost || !dev) return -1;
+    if (!content || !content->work) return 0;
+    const unsigned f = turn;
+    VkResult waited = vkWaitForFences(dev, 1, &fence[f], VK_TRUE, 1000000000ull);
+    if (waited == VK_TIMEOUT) return 0;
+    if (!bee_ok(waited, "waiting for the GPU")) return -1;
+    vkResetCommandBuffer(cmd[f], 0);
+    if (!OK(vkBeginCommandBuffer(cmd[f], &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}))) return -1;
+    content->work(cmd[f], f);
+    if (!OK(vkEndCommandBuffer(cmd[f]))) return -1;
+    vkResetFences(dev, 1, &fence[f]);
+    if (!OK(vkQueueSubmit2(queue, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd[f]}}, fence[f]))) return -1;
+    timed[f] = false; frame_no++; turn = (turn + 1) % FRAMES;
+    return 1;
+}
 // The last frame as RGB bytes, row by row from the top. Its size in bytes; filled only if it fits.
 size_t bee_pixels(uint8_t *out, size_t n) {
     size_t want = (size_t)tw * (size_t)th * 3;
@@ -340,7 +409,7 @@ void gpu_close(void) {
         if (content) { content->close(); content = 0; }
         for (int i = 0; i < FRAMES; i++) { bee_buf_free(&ui_buf[i]); vkDestroyFence(dev, fence[i], 0); vkDestroySemaphore(dev, got_sem[i], 0); }
         for (int i = 0; i < 8; i++) vkDestroySemaphore(dev, done_sem[i], 0);
-        bee_img_free(&target); bee_img_free(&atlas);
+        bee_img_free(&target); bee_img_free(&atlas); bee_img_free(&image); vkDestroySampler(dev, smooth, 0);
         vkDestroyPipeline(dev, ui_pipe, 0);
         vkDestroyPipelineLayout(dev, layout, 0); vkDestroyDescriptorPool(dev, dpool, 0); vkDestroyDescriptorSetLayout(dev, dsl, 0);
         vkDestroySampler(dev, sampler, 0); vkDestroyQueryPool(dev, queries, 0); vkDestroyCommandPool(dev, pool, 0);

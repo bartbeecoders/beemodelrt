@@ -1,0 +1,244 @@
+//! What Blender runs to make a .blend: Python, for Blender 4.2 and newer. It gets the folder where `table.json`, `numbers.bin`
+//! and the pictures are, and leaves `out.blend` there. All that comes from the document is read as numbers and names, never run.
+
+pub const SCRIPT: &[&str] = &[r#"
+import bpy, json, math, os, sys
+import numpy as np
+
+print("BEE here", flush=True)
+
+if bpy.app.version < (4, 2, 0):
+    print("BEE wrong Blender 4.2 or newer is needed; this is " + bpy.app.version_string, flush=True)
+    sys.exit(3)
+D = sys.argv[-1]
+with open(os.path.join(D, "table.json"), encoding="utf-8") as f: T = json.load(f)
+N = np.memmap(os.path.join(D, "numbers.bin"), dtype=np.uint8, mode="r") if os.path.getsize(os.path.join(D, "numbers.bin")) else np.zeros(0, np.uint8)
+bpy.ops.wm.read_factory_settings(use_empty=True)
+S = bpy.context.scene
+missed = set()
+
+def put(o, name, value):
+    # A setting that this version doesn't have is left alone.
+    try: setattr(o, name, value)
+    except (AttributeError, TypeError, ValueError): missed.add(name)
+
+def picture(i, light=False):
+    p = T["pictures"][i]
+    if len(p) == 2:
+        m = bpy.data.images.load(os.path.join(D, p[0]))
+        m.name = p[1]
+        m.pack()
+        m.filepath = "//" + bpy.path.clean_name(os.path.splitext(p[1])[0]) + os.path.splitext(p[0])[1]
+        p.append(m)
+    return p[2]
+"#, r#"
+def stuff(d):
+    m = bpy.data.materials.new(d["name"])
+    m.use_nodes = True
+    t = m.node_tree
+    b = next(n for n in t.nodes if n.type == "BSDF_PRINCIPLED")
+    strength, glass, ior, coat, coat_roughness, alpha = d["values"]
+    color = d["color"] + [1.0]
+    b.inputs["Base Color"].default_value = color
+    b.inputs["Metallic"].default_value = d["metallic"]
+    b.inputs["Roughness"].default_value = d["roughness"]
+    b.inputs["IOR"].default_value = ior
+    b.inputs["Transmission Weight"].default_value = glass
+    b.inputs["Coat Weight"].default_value = coat
+    b.inputs["Coat Roughness"].default_value = coat_roughness
+    b.inputs["Emission Color"].default_value = d["glow"] + [1.0]
+    b.inputs["Emission Strength"].default_value = strength
+    b.inputs["Alpha"].default_value = alpha
+    if d["picture"] is not None:
+        i = t.nodes.new("ShaderNodeTexImage")
+        i.image = picture(d["picture"])
+        i.location = (-620, 300)
+        out = i.outputs["Color"]
+        if min(d["color"]) < 0.9999:
+            x = t.nodes.new("ShaderNodeMix")
+            x.data_type = "RGBA"
+            x.blend_type = "MULTIPLY"
+            x.location = (-260, 300)
+            x.inputs[0].default_value = 1.0
+            t.links.new(out, x.inputs[6])
+            x.inputs[7].default_value = color
+            out = x.outputs[2]
+        t.links.new(out, b.inputs["Base Color"])
+        if d["holes"]:
+            out = i.outputs["Alpha"]
+            if alpha < 1.0:
+                x = t.nodes.new("ShaderNodeMath")
+                x.operation = "MULTIPLY"
+                x.location = (-260, 60)
+                t.links.new(out, x.inputs[0])
+                x.inputs[1].default_value = alpha
+                out = x.outputs[0]
+            t.links.new(out, b.inputs["Alpha"])
+    # As it looks where nothing is rendered.
+    m.diffuse_color = d["color"] + [alpha]
+    m.metallic = d["metallic"]
+    m.roughness = d["roughness"]
+    return m
+
+def mesh(d):
+    m = bpy.data.meshes.new(d["name"])
+    at, n, f, c = d["at"], d["points"], d["faces"], d["corners"]
+    def take(kind, many):
+        nonlocal at
+        a = np.frombuffer(N[at:at + many * 4].tobytes(), dtype=kind)
+        at += many * 4
+        return a
+    points, starts, corners = take("<f4", n * 3), take("<u4", f + 1), take("<u4", c)
+    m.vertices.add(n)
+    m.vertices.foreach_set("co", points)
+    if f:
+        m.loops.add(c)
+        m.loops.foreach_set("vertex_index", corners.astype(np.int32))
+        m.polygons.add(f)
+        m.polygons.foreach_set("loop_start", starts[:-1].astype(np.int32))
+        m.polygons.foreach_set("loop_total", np.diff(starts.astype(np.int64)).astype(np.int32))
+        m.polygons.foreach_set("use_smooth", np.full(f, d["smooth"], dtype=bool))
+        if d["map"]:
+            u = m.uv_layers.new(name="UVMap")
+            u.data.foreach_set("uv", take("<f4", c * 2))
+    m.update(calc_edges=True)
+    m.validate()
+    return m
+"#, r#"
+def change(o, d, all):
+    k = d["kind"]
+    kinds = {"Mirror": "MIRROR", "Array": "ARRAY", "Solidify": "SOLIDIFY", "Subdivision": "SUBSURF", "Bevel": "BEVEL", "Boolean": "BOOLEAN", "Decimate": "DECIMATE", "Remesh": "REMESH"}
+    m = o.modifiers.new(k, kinds[k])
+    if m is None: missed.add(k); return
+    m.show_viewport = m.show_render = d["on"]
+    if k == "Mirror":
+        m.use_axis = (d["x"] > 0.5, d["y"] > 0.5, d["z"] > 0.5)
+        m.use_mirror_merge = d["merge"] > 0
+        m.merge_threshold = d["merge"]
+    elif k == "Array":
+        m.count = int(d["count"])
+        m.use_relative_offset = any(d["relative"])
+        m.relative_offset_displace = d["relative"]
+        m.use_constant_offset = any(d["offset"])
+        m.constant_offset_displace = d["offset"]
+        m.use_merge_vertices = d["merge"] > 0
+        m.merge_threshold = d["merge"]
+    elif k == "Solidify":
+        m.thickness = d["thickness"]
+        m.offset = d["side"]
+        m.use_even_offset = d["even"] > 0.5
+    elif k == "Subdivision":
+        m.levels = m.render_levels = int(d["levels"])
+        m.subdivision_type = "SIMPLE" if d["simple"] > 0.5 else "CATMULL_CLARK"
+    elif k == "Bevel":
+        m.width = d["width"]
+        m.segments = int(d["segments"])
+        m.limit_method = "ANGLE" if d["angle"] > 0 else "NONE"
+        m.angle_limit = math.radians(d["angle"])
+        m.use_clamp_overlap = True
+    elif k == "Boolean":
+        m.operation = ("DIFFERENCE", "UNION", "INTERSECT")[int(d["how"])]
+        m.solver = "EXACT"
+        if d["with"] is None: m.show_viewport = m.show_render = False
+        else: m.object = all[d["with"]]
+    elif k == "Decimate":
+        m.ratio = d["ratio"]
+    elif k == "Remesh":
+        m.mode = "VOXEL"
+        m.voxel_size = d["size"]
+
+def light(d):
+    l = bpy.data.lights.new("Light", d["kind"])
+    l.color = d["color"]
+    l.energy = d["power"]
+    if d["kind"] == "SUN": l.angle = math.radians(d["size"])
+    elif d["kind"] == "AREA":
+        l.shape = "RECTANGLE"
+        l.size = d["size"]
+        l.size_y = d["height"]
+    else: l.shadow_soft_size = d["size"]
+    if d["kind"] == "SPOT":
+        l.spot_size = math.radians(d["cone"])
+        l.spot_blend = d["soft"]
+    return l
+
+def lens(d):
+    c = bpy.data.cameras.new("Camera")
+    c.lens = d[0]
+    c.sensor_width = 36
+    c.dof.use_dof = d[1] > 0
+    if d[1] > 0: c.dof.aperture_fstop = d[1]
+    c.dof.focus_distance = d[2]
+    c.clip_start = 0.01
+    c.clip_end = 10000
+    return c
+"#, r#"
+def world(u):
+    w = bpy.data.worlds.new("World")
+    S.world = w
+    w.use_nodes = True
+    t = w.node_tree
+    b = next(n for n in t.nodes if n.type == "BACKGROUND")
+    b.inputs["Color"].default_value = u["sky"] + [1.0]
+    b.inputs["Strength"].default_value = u["strength"]
+    if u["around"] is None: return
+    e = t.nodes.new("ShaderNodeTexEnvironment")
+    e.image = picture(u["around"])
+    e.location = (-300, 300)
+    m = t.nodes.new("ShaderNodeMapping")
+    m.location = (-500, 300)
+    m.inputs["Rotation"].default_value = (0, 0, -math.radians(u["turn"]))
+    c = t.nodes.new("ShaderNodeTexCoord")
+    c.location = (-700, 300)
+    t.links.new(c.outputs["Generated"], m.inputs["Vector"])
+    t.links.new(m.outputs["Vector"], e.inputs["Vector"])
+    t.links.new(e.outputs["Color"], b.inputs["Color"])
+
+stuffs = [stuff(d) for d in T["stuffs"]]
+meshes = [mesh(d) for d in T["meshes"]]
+groups, all = {}, []
+for d in T["objects"]:
+    what = light(d["light"]) if "light" in d else lens(d["lens"]) if "lens" in d else meshes[d["mesh"]]
+    if "mesh" not in d: what.name = d["name"]
+    o = bpy.data.objects.new(d["name"], what)
+    all.append(o)
+    o.location = d["at"]
+    o.rotation_euler = [math.radians(v) for v in d["turn"]]
+    if "mesh" in d:
+        o.scale = d["scale"]
+        m = stuffs[d["stuff"]]
+        if not what.materials: what.materials.append(m)
+        elif what.materials[0] != m:
+            o.material_slots[0].link = "OBJECT"
+            o.material_slots[0].material = m
+    g = d["group"]
+    if g and g not in groups:
+        groups[g] = bpy.data.collections.new(g)
+        S.collection.children.link(groups[g])
+    (groups[g] if g else S.collection).objects.link(o)
+    if d["unseen"]: o.visible_camera = False
+    if d["shadowless"]: o.visible_shadow = False
+    if d["cutter"] or d["hidden"]:
+        o.hide_render = True
+        o.display_type = "WIRE"
+    o.select_set(d["selected"])
+for o, d in zip(all, T["objects"]):
+    for c in d.get("changes", []): change(o, c, all)
+u = T["setup"]
+if u["camera"] is not None: S.camera = all[u["camera"]]
+world(u)
+r = S.render
+r.engine = "CYCLES"
+r.resolution_x, r.resolution_y, r.resolution_percentage = u["width"], u["height"], 100
+S.cycles.samples = u["samples"]
+S.cycles.max_bounces = u["bounces"]
+S.cycles.use_adaptive_sampling = u["noise"] > 0
+if u["noise"] > 0: S.cycles.adaptive_threshold = u["noise"]
+put(S.cycles, "use_denoising", u["denoise"])
+S.view_settings.view_transform = u["film"]
+S.view_settings.exposure = u["exposure"]
+S.unit_settings.system = "METRIC"
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(D, "out.blend"), compress=True, relative_remap=False)
+for m in sorted(missed): print("BEE missed " + m)
+print("BEE done " + bpy.app.version_string, flush=True)
+"#];

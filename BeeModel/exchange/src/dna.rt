@@ -1,0 +1,242 @@
+//! The outside of a .blend file: blocks of bytes, each as it was in Blender's memory, and a list that says what lies where in
+//! them. That list is in every file, so values are found by their names, whichever version wrote them.
+
+const CUT: &str = "it was cut off, or changed";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sort { I8, U8, I16, U16, I32, U32, I64, F32, F64, Other }
+struct Field { name: String, sort: Sort, /** Its place in the names of types. */ kind: usize, at: usize, size: usize, count: usize, pointer: bool }
+struct Layout { name: String, size: usize, fields: Vec<Field> }
+struct Block { old: u64, at: usize, len: usize, layout: usize, count: usize, /** The block of the thing that it belongs to. */ owner: usize }
+pub struct Blend<'a> { d: &'a [u8], /** Where it is, as the first file sees it: "" for that one. */ pub path: String, /** By the names of their things, sorted. */ named: Vec<(Vec<u8>, usize)>, /** As 402 or 503. */ pub version: u32, layouts: Vec<Layout>, /** Of each type its layout. */ of: Vec<usize>, blocks: Vec<Block>, codes: Vec<[u8; 4]>, /** By where they were, and whose they are. */ order: Vec<(u64, usize, usize)>, /** Those that are things of their own. */ heads: Vec<(u64, usize)> }
+
+fn u32_at(d: &[u8], at: usize) -> Option<u32> { match d.get(at..at.checked_add(4)?)? { [a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d])), _ => None } }
+fn u64_at(d: &[u8], at: usize) -> Option<u64> { match d.get(at..at.checked_add(8)?)? { [a, b, c, d, e, f, g, h] => Some(u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h])), _ => None } }
+fn u16_at(d: &[u8], at: usize) -> Option<u16> { match d.get(at..at.checked_add(2)?)? { [a, b] => Some(u16::from_le_bytes([*a, *b])), _ => None } }
+/// Up to the first 0.
+fn word(d: &[u8]) -> &[u8] { let mut n = 0usize; for b in d.iter() { if *b == 0 { break; } n = n.saturating_add(1); } match d.get(..n) { Some(w) => w, None => d } }
+fn text(d: &[u8]) -> String { String::from_utf8_lossy(word(d)).into_owned() }
+fn even(n: usize) -> usize { n.saturating_add(3) & !3 }
+fn names(d: &[u8], at: usize, mark: &[u8]) -> Option<(Vec<String>, usize)> {
+    if d.get(at..at.checked_add(4)?)? != mark { return None; }
+    let n = u32_at(d, at.saturating_add(4))?;
+    let mut at = at.saturating_add(8);
+    let mut out = Vec::new();
+    for _ in 0..n { let w = word(d.get(at..)?); at = at.saturating_add(w.len()).saturating_add(1); if at > d.len() { return None; } out.push(String::from_utf8_lossy(w).into_owned()); }
+    Some((out, even(at)))
+}
+/// `*mat[3][2]` is a pointer called mat, six times.
+fn split(n: &str) -> (String, usize, bool) {
+    let pointer = n.starts_with("*") || n.starts_with("(");
+    let (mut name, mut count, mut now) = (String::new(), 1usize, None);
+    for c in n.chars() {
+        match c { '[' => now = Some(0usize), ']' => { if let Some(v) = now { count = count.saturating_mul(v); } now = None; } '*' | '(' | ')' => {}
+            c => match (&mut now, c.to_digit(10)) { (Some(v), Some(k)) => *v = v.saturating_mul(10).saturating_add(k as usize), (None, _) => name.push(c), _ => {} } }
+    }
+    (name, count, pointer)
+}
+
+impl<'a> Blend<'a> {
+    pub fn read(d: &'a [u8], path: String) -> Result<Blend<'a>, &'static str> {
+        let digits = |r: std::ops::Range<usize>| -> Option<u32> { let mut v = 0u32; for b in d.get(r)?.iter() { v = v.saturating_mul(10).saturating_add((*b as char).to_digit(10)?); } Some(v) };
+        // "BLENDER-v402", and since 5.0 "BLENDER17-01v0503" with larger blocks.
+        let (head, new, version) = match (d.get(7), d.get(8)) {
+            (Some(b'-'), Some(b'v')) => (12usize, false, digits(9..12)),
+            (Some(b'-' | b'_'), Some(_)) => return Err("it is from a computer of another kind, long ago"),
+            _ => (17, true, if d.get(7..13) == Some(&b"17-01v"[..]) { digits(13..17) } else { None }),
+        };
+        let version = match version { Some(v) => v, None => return Err("it is from a newer Blender than BeeModel knows") };
+        match Blend::parse(d, head, new, version, path) { Some(b) => Ok(b), None => Err(CUT) }
+    }
+    fn parse(d: &'a [u8], head: usize, new: bool, version: u32, path: String) -> Option<Blend<'a>> {
+        let mut at = head;
+        let (mut blocks, mut codes, mut list): (Vec<Block>, Vec<[u8; 4]>, Option<&'a [u8]>) = (Vec::new(), Vec::new(), None);
+        let mut owner = 0usize;
+        loop {
+            let code = match d.get(at..at.checked_add(4)?)? { [a, b, c, e] => [*a, *b, *c, *e], _ => return None };
+            if code == *b"ENDB" { break; }
+            let (layout, old, len, count, from) = if new { (u32_at(d, at.saturating_add(4))? as u64, u64_at(d, at.saturating_add(8))?, u64_at(d, at.saturating_add(16))?, u64_at(d, at.saturating_add(24))?, at.saturating_add(32)) }
+                else { (u32_at(d, at.saturating_add(16))? as u64, u64_at(d, at.saturating_add(8))?, u32_at(d, at.saturating_add(4))? as u64, u32_at(d, at.saturating_add(20))? as u64, at.saturating_add(24)) };
+            let to = from.checked_add(len as usize)?;
+            let body = d.get(from..to)?;
+            if code == *b"DNA1" { list = Some(body); }
+            if code != *b"DATA" { owner = blocks.len(); }
+            blocks.push(Block { old, at: from, len: len as usize, layout: layout as usize, count: count as usize, owner });
+            codes.push(code);
+            at = to;
+        }
+        let list = list?;
+        let (fields, at) = names(list, 4, b"NAME")?;
+        let (types, at) = names(list, at, b"TYPE")?;
+        if list.get(at..at.checked_add(4)?)? != b"TLEN" { return None; }
+        let at = at.saturating_add(4);
+        let size = |t: usize| match u16_at(list, at.saturating_add(t.saturating_mul(2))) { Some(n) => n as usize, None => 0 };
+        let mut at = even(at.saturating_add(types.len().saturating_mul(2)));
+        if list.get(at..at.checked_add(4)?)? != b"STRC" { return None; }
+        let n = u32_at(list, at.saturating_add(4))?;
+        at = at.saturating_add(8);
+        let split: Vec<(String, usize, bool)> = fields.iter().map(|f| split(f)).collect();
+        let sorts: Vec<Sort> = types.iter().map(|t| match t.as_str() { "char" | "int8_t" => Sort::I8, "uchar" | "uint8_t" | "bool" => Sort::U8, "short" | "int16_t" => Sort::I16, "ushort" | "uint16_t" => Sort::U16, "int" | "int32_t" => Sort::I32, "uint" | "uint32_t" => Sort::U32, "int64_t" | "uint64_t" => Sort::I64, "float" => Sort::F32, "double" => Sort::F64, _ => Sort::Other }).collect();
+        let mut layouts: Vec<Layout> = Vec::new();
+        let mut of = vec![usize::MAX; types.len()];
+        for _ in 0..n {
+            let (t, m) = (u16_at(list, at)? as usize, u16_at(list, at.saturating_add(2))?);
+            at = at.saturating_add(4);
+            let mut l = Layout { name: types.get(t)?.clone(), size: size(t), fields: Vec::new() };
+            let mut place = 0usize;
+            for _ in 0..m {
+                let (kind, name) = (u16_at(list, at)? as usize, u16_at(list, at.saturating_add(2))? as usize);
+                at = at.saturating_add(4);
+                let (name, count, pointer) = split.get(name)?;
+                let each = if *pointer { 8 } else { size(kind) };
+                l.fields.push(Field { name: name.clone(), sort: *sorts.get(kind)?, kind, at: place, size: each, count: *count, pointer: *pointer });
+                place = place.saturating_add(each.saturating_mul(*count));
+            }
+            *of.get_mut(t)? = layouts.len();
+            layouts.push(l);
+        }
+        let mut order: Vec<(u64, usize, usize)> = Vec::with_capacity(blocks.len());
+        let mut heads: Vec<(u64, usize)> = Vec::new();
+        for (i, b) in blocks.iter().enumerate() { order.push((b.old, b.owner, i)); if b.owner == i { heads.push((b.old, i)); } }
+        order.sort_unstable();
+        heads.sort_unstable();
+        let mut b = Blend { d, path, named: Vec::new(), version, layouts, of, blocks, codes, order, heads };
+        let named = b.names();
+        b.named = named;
+        Some(b)
+    }
+    /// The things in it, each with the two letters of its kind and its name. Those that are only pointed to aren't.
+    fn names(&self) -> Vec<(Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        for (_, i) in self.heads.iter() {
+            let b = match self.blocks.get(*i) { Some(b) => b, None => continue };
+            let l = match self.layouts.get(b.layout) { Some(l) => l, None => continue };
+            for f in l.fields.iter() { if f.name.as_str() == "id" && !f.pointer {
+                let d = match self.bytes(b).get(f.at..) { Some(d) => d, None => continue };
+                let id = match self.of.get(f.kind) { Some(o) => self.layouts.get(*o), None => None };
+                if let Some(id) = id { for n in id.fields.iter() { if n.name.as_str() == "name" { if let Some(w) = d.get(n.at..n.at.saturating_add(n.count)) { out.push((word(w).to_vec(), *i)); } } } }
+            } }
+        }
+        out.sort_unstable();
+        out
+    }
+    /// The block that was there. Newer versions give the same address in more than one thing, so one of the same goes first.
+    fn find(&self, old: u64, owner: usize) -> Option<(usize, &Block)> {
+        if old == 0 { return None; }
+        if let Ok(i) = self.order.binary_search_by(|o| (o.0, o.1).cmp(&(old, owner))) { let i = self.order.get(i)?.2; return Some((i, self.blocks.get(i)?)); }
+        let i = match self.heads.binary_search_by(|h| h.0.cmp(&old)) { Ok(i) => self.heads.get(i)?.1, Err(_) => return None };
+        Some((i, self.blocks.get(i)?))
+    }
+    fn bytes(&self, b: &Block) -> &'a [u8] { match self.d.get(b.at..b.at.saturating_add(b.len)) { Some(d) => d, None => &[] } }
+}
+
+/// The folder that a file is in, with its last stroke.
+pub fn folder(path: &str) -> &str { match path.rfind('/') { Some(i) => match path.get(..i.saturating_add(1)) { Some(f) => f, None => "" }, None => "" } }
+/// What a file calls `name`, as the first file sees it.
+pub fn beside(path: &str, name: &str) -> String {
+    let name = name.replace("\\", "/");
+    let whole = match name.strip_prefix("//") { Some(n) => format!("{}{}", folder(path), n), None => name };
+    let mut parts: Vec<&str> = Vec::new();
+    for p in whole.split('/') { match p { "." => {} "" if !parts.is_empty() => {} ".." => match parts.last() { Some(l) if *l != ".." && !l.is_empty() => { let _ = parts.pop(); } _ => parts.push("..") }, p => parts.push(p) } }
+    parts.join("/")
+}
+
+/// A place in the file where something of a known layout is. What isn't there is 0.
+#[derive(Clone, Copy)]
+pub struct At<'a> { /** All files that are open. */ all: &'a [Blend<'a>], /** The one that this is in. */ n: usize, f: &'a Blend<'a>, l: &'a Layout, d: &'a [u8], owner: usize, /** Where it was. */ pub old: u64 }
+impl<'a> At<'a> {
+    /// All things of a kind, as `OB` or `SC`, in one of the files.
+    pub fn all(all: &'a [Blend<'a>], n: usize, code: &[u8; 4]) -> Vec<At<'a>> {
+        let mut out = Vec::new();
+        if let Some(f) = all.get(n) { for (b, c) in f.blocks.iter().zip(f.codes.iter()) { if c == code { if let Some(a) = At::new(all, n, f, b, 0) { out.push(a); } } } }
+        out
+    }
+    fn new(all: &'a [Blend<'a>], n: usize, f: &'a Blend<'a>, b: &Block, i: usize) -> Option<At<'a>> {
+        let l = f.layouts.get(b.layout)?;
+        let from = l.size.checked_mul(i)?;
+        Some(At { all, n, f, l, d: f.bytes(b).get(from..from.checked_add(l.size)?)?, owner: b.owner, old: b.old })
+    }
+    fn at(&self, b: &Block, i: usize) -> Option<At<'a>> { At::new(self.all, self.n, self.f, b, i) }
+    /// Which one it is, of all in all files.
+    /// Of the Blender that made its file: 502 is 5.2.
+    pub fn version(&self) -> u32 { self.f.version as u32 }
+    pub fn me(&self) -> (usize, u64) { (self.n, self.old) }
+    /// What a file of its own calls something, as the first file sees it.
+    pub fn beside(&self, name: &str) -> String { beside(&self.f.path, name) }
+    /// The same in the file that it is really in, if that one is open.
+    fn home(self) -> At<'a> {
+        if self.kind() != "ID" { return self; }
+        let path = match self.f.find(self.pointer("lib"), self.owner) { Some((_, b)) => match self.at(b, 0) { Some(l) => self.beside(&l.text("name")), None => return self }, None => return self };
+        let name = match self.field("name") { Some((_, d)) => word(d), None => return self };
+        for (n, f) in self.all.iter().enumerate() {
+            if n == 0 || f.path != path { continue; }
+            if let Ok(i) = f.named.binary_search_by(|o| o.0.as_slice().cmp(name)) { if let Some((_, b)) = f.named.get(i) { if let Some(b) = f.blocks.get(*b) { if let Some(a) = At::new(self.all, n, f, b, 0) { return a; } } } }
+        }
+        self
+    }
+    pub fn kind(&self) -> &'a str { &self.l.name }
+    fn field(&self, name: &str) -> Option<(&'a Field, &'a [u8])> {
+        for f in self.l.fields.iter() { if f.name.as_str() == name { return Some((f, self.d.get(f.at..f.at.saturating_add(f.size.saturating_mul(f.count)))?)); } }
+        None
+    }
+    pub fn has(&self, name: &str) -> bool { self.field(name).is_some() }
+    fn number(&self, name: &str, i: usize) -> f64 {
+        let (f, d) = match self.field(name) { Some(f) => f, None => return 0.0 };
+        if f.pointer { return 0.0; }
+        let at = f.size.saturating_mul(i);
+        let v = match f.sort {
+            Sort::F32 => match u32_at(d, at) { Some(v) => f32::from_bits(v) as f64, None => 0.0 },
+            Sort::F64 => match u64_at(d, at) { Some(v) => f64::from_bits(v), None => 0.0 },
+            Sort::I64 => match u64_at(d, at) { Some(v) => v as i64 as f64, None => 0.0 },
+            Sort::I32 => match u32_at(d, at) { Some(v) => v as i32 as f64, None => 0.0 },
+            Sort::U32 => match u32_at(d, at) { Some(v) => v as f64, None => 0.0 },
+            Sort::I16 => match u16_at(d, at) { Some(v) => v as i16 as f64, None => 0.0 },
+            Sort::U16 => match u16_at(d, at) { Some(v) => v as f64, None => 0.0 },
+            Sort::I8 => match d.get(at) { Some(v) => *v as i8 as f64, None => 0.0 },
+            Sort::U8 => match d.get(at) { Some(v) => *v as f64, None => 0.0 },
+            Sort::Other => 0.0,
+        };
+        if v.is_finite() { v } else { 0.0 }
+    }
+    pub fn int(&self, name: &str) -> i64 { self.number(name, 0) as i64 }
+    pub fn float(&self, name: &str) -> f32 { self.number(name, 0) as f32 }
+    pub fn three(&self, name: &str) -> [f64; 3] { [self.number(name, 0), self.number(name, 1), self.number(name, 2)] }
+    pub fn four(&self, name: &str) -> [f64; 4] { [self.number(name, 0), self.number(name, 1), self.number(name, 2), self.number(name, 3)] }
+    pub fn matrix(&self, name: &str) -> [f64; 16] { let mut m = [0.0; 16]; for (i, v) in m.iter_mut().enumerate() { *v = self.number(name, i); } m }
+    /// Letters that are here.
+    pub fn text(&self, name: &str) -> String { match self.field(name) { Some((f, d)) if !f.pointer => text(d), _ => String::new() } }
+    /// The name of a thing, without the two letters of its kind.
+    pub fn name(&self) -> String { let n = match self.sub("id") { Some(i) => i.text("name"), None => String::new() }; n.chars().skip(2).filter(|c| *c >= ' ' && *c != '\u{7f}').take(200).collect() }
+    /// It is in another file, and that one isn't open.
+    pub fn is_elsewhere(&self) -> bool { self.sub("id").is_none() }
+    pub fn pointer(&self, name: &str) -> u64 { match self.field(name) { Some((f, d)) if f.pointer => match u64_at(d, 0) { Some(v) => v, None => 0 }, _ => 0 } }
+    /// What is a part of this.
+    pub fn sub(&self, name: &str) -> Option<At<'a>> { let (f, d) = self.field(name)?; if f.pointer { return None; } let l = self.f.layouts.get(*self.f.of.get(f.kind)?)?; Some(At { all: self.all, n: self.n, f: self.f, l, d, owner: self.owner, old: 0 }) }
+    /// One of several that are a part of this.
+    pub fn part(&self, name: &str, i: usize) -> Option<At<'a>> { let (f, d) = self.field(name)?; let a = self.sub(name)?; let from = f.size.checked_mul(i)?; Some(At { d: d.get(from..from.checked_add(f.size)?)?, ..a }) }
+    pub fn follow(&self, old: u64) -> Option<At<'a>> { let (_, b) = self.f.find(old, self.owner)?; Some(self.at(b, 0)?.home()) }
+    pub fn go(&self, name: &str) -> Option<At<'a>> { self.follow(self.pointer(name)) }
+    /// The bytes that this points to.
+    pub fn bytes(&self, name: &str) -> Option<&'a [u8]> { let (_, b) = self.f.find(self.pointer(name), self.owner)?; Some(self.f.bytes(b)) }
+    pub fn letters(&self, name: &str) -> String { match self.bytes(name) { Some(d) => text(d), None => String::new() } }
+    /// Those that this points to, one after another.
+    pub fn row(&self, name: &str, n: usize) -> Vec<At<'a>> {
+        let mut out = Vec::new();
+        if let Some((_, b)) = self.f.find(self.pointer(name), self.owner) { for i in 0..n.min(b.count) { match self.at(b, i) { Some(a) => out.push(a), None => break } } }
+        out
+    }
+    pub fn pointers(&self, name: &str, n: usize) -> Vec<u64> { let mut out = Vec::new(); if let Some(d) = self.bytes(name) { for c in d.chunks_exact(8).take(n) { if let Some(v) = u64_at(c, 0) { out.push(v); } } } out }
+    /// A chain, in which each has the next.
+    pub fn chain(&self, name: &str) -> Vec<At<'a>> {
+        let mut out: Vec<At<'a>> = Vec::new();
+        let mut now = match self.sub(name) { Some(l) => l.go("first"), None => None };
+        while let Some(a) = now {
+            // One that bites its tail has no end.
+            if out.len() >= self.f.blocks.len() { break; }
+            out.push(a);
+            let link = if a.has("next") { a } else { match a.sub("modifier") { Some(m) => m, None => break } };
+            now = a.follow(link.pointer("next"));
+        }
+        out
+    }
+}

@@ -50,8 +50,14 @@ impl Sight {
         let mut d = Depths { x, y, w, h, deep: vec![-1.0; (w * h) as usize] };
         let all: Vec<[f32; 4]> = m.points().iter().map(|p| times(&self.m, *p)).collect();
         let mut cut = Vec::new();
+        // Pixels and whether they are of use, for each point: most faces are nowhere near.
+        let (left, right, top, bottom) = (x as f32, (x + w) as f32, y as f32, (y + h) as f32);
+        let side: Vec<u8> = all.iter().map(|c| self.side(c, left, right, top, bottom)).collect();
         for f in 0..m.count() {
             let c = m.face(f);
+            let mut out = 15u8;
+            for p in c.iter() { out &= side[*p as usize]; }
+            if out != 0 { continue; }
             if c.len() == 3 { cut.clear(); cut.push([0, 1, 2]); } else { m.cut(f, &mut cut); }
             for t in cut.iter() {
                 let t = [all[c[t[0] as usize] as usize], all[c[t[1] as usize] as usize], all[c[t[2] as usize] as usize]];
@@ -70,6 +76,12 @@ impl Sight {
         }
         d
     }
+    /// On which sides of a box of the view it is: what has all its points on one side isn't in it. 0 if that can't be told.
+    fn side(&self, c: &[f32; 4], left: f32, right: f32, top: f32, bottom: f32) -> u8 {
+        if !(c[3] > 0.0) || c[2] > c[3] { return 0; }
+        let (x, y) = ((c[0] / c[3] * 0.5 + 0.5) * self.size.0, (0.5 - c[1] / c[3] * 0.5) * self.size.1);
+        (x < left) as u8 | ((x > right) as u8) << 1 | ((y < top) as u8) << 2 | ((y > bottom) as u8) << 3
+    }
     fn shows(&self, d: &Option<Depths>, s: Spot) -> bool {
         let d = match d { Some(d) => d, None => return true };
         let (x, y) = (s.x.floor() as i32 - d.x, s.y.floor() as i32 - d.y);
@@ -86,6 +98,28 @@ impl Sight {
         self.spot(times(&self.m, sum.times(1.0 / c.len() as f32)))
     }
 
+    /// A line in pixels of the view, without what is behind the eye.
+    pub fn segment(&self, a: Vec3, b: Vec3) -> Option<((f32, f32), (f32, f32))> { let (p, q) = self.line(a, b)?; Some(((p.x, p.y), (q.x, q.y))) }
+    /// Lines on a mesh, in pixels of the view, in pieces: and whether each piece is before what the mesh hides.
+    pub fn lines(&self, m: &Mesh, lines: &[(Vec3, Vec3)], through: bool) -> Vec<((f32, f32), (f32, f32), bool)> {
+        let all: Vec<(Spot, Spot)> = lines.iter().filter_map(|l| self.line(l.0, l.1)).collect();
+        let (mut low, mut high) = ((self.size.0, self.size.1), (0.0f32, 0.0f32));
+        for l in all.iter() { for s in [l.0, l.1].iter() { low = (low.0.min(s.x), low.1.min(s.y)); high = (high.0.max(s.x), high.1.max(s.y)); } }
+        let deep = if through || all.is_empty() { None } else { Some(self.depths(m, (low.0.max(0.0), low.1.max(0.0)), (high.0.min(self.size.0), high.1.min(self.size.1)))) };
+        let mut out = Vec::new();
+        for (a, b) in all.iter() {
+            let n = (((b.x - a.x).abs().max((b.y - a.y).abs()) / 12.0).ceil().max(1.0).min(64.0)) as i32;
+            let on = |k: f32| Spot { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k };
+            let mut from: Option<(f32, bool)> = None;
+            // Pieces that say the same are one.
+            for i in 0..n {
+                let is = self.shows(&deep, on((i as f32 + 0.5) / n as f32));
+                match from { Some(f) if f.1 == is => {} Some(f) => { let (p, q) = (on(f.0), on(i as f32 / n as f32)); out.push(((p.x, p.y), (q.x, q.y), f.1)); from = Some((i as f32 / n as f32, is)); } None => from = Some((0.0, is)) }
+            }
+            if let Some(f) = from { let p = on(f.0); out.push(((p.x, p.y), (b.x, b.y), f.1)); }
+        }
+        out
+    }
     /// Where a point is in the view, in pixels.
     pub fn pixel(&self, p: Vec3) -> Option<(f32, f32)> { self.spot(times(&self.m, p)).map(|s| (s.x, s.y)) }
     /// How far along an edge the closest place to `at` is, in the mesh and not in the picture.
@@ -159,7 +193,8 @@ impl Sight {
         let mut near: Vec<(f32, u32, Spot)> = Vec::new();
         match level {
             Level::Vertex => for (i, p) in m.points().iter().enumerate() { if let Some(s) = self.spot(times(&self.m, *p)) { let k = ((s.x - at.0) * (s.x - at.0) + (s.y - at.1) * (s.y - at.1)).sqrt(); if k <= far { near.push((k, i as u32, s)); } } },
-            Level::Edge => for (i, e) in t.edges.iter().enumerate() {
+            Level::Edge => { let side: Vec<u8> = m.points().iter().map(|p| self.side(&times(&self.m, *p), at.0 - far, at.0 + far, at.1 - far, at.1 + far)).collect(); for (i, e) in t.edges.iter().enumerate() {
+                if side[e[0] as usize] & side[e[1] as usize] != 0 { continue; }
                 let (a, b) = match self.line(m.points()[e[0] as usize], m.points()[e[1] as usize]) { Some(l) => l, None => continue };
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
                 let long = dx * dx + dy * dy;
@@ -167,7 +202,7 @@ impl Sight {
                 let s = Spot { x: a.x + dx * k, y: a.y + dy * k, z: a.z + (b.z - a.z) * k };
                 let k = ((s.x - at.0) * (s.x - at.0) + (s.y - at.1) * (s.y - at.1)).sqrt();
                 if k <= far { near.push((k, i as u32, s)); }
-            },
+            } },
             Level::Face => {
                 // Each has a dot in its middle then, also those behind.
                 if through {
@@ -305,6 +340,22 @@ mod tests {
             assert!(t.edges[e as usize].iter().all(|p| m.points()[*p as usize].x == 1.0 && m.points()[*p as usize].z == 1.0));
             assert!(s.pick(&m, &t, Level::Face, (3.0, 3.0), 0.0, false).is_none() && s.pick(&m, &t, Level::Edge, (3.0, 3.0), 20.0, false).is_none());
         }
+    }
+    #[test]
+    fn a_line_is_hidden_by_what_is_before_it() {
+        let (m, _, c, to) = cube(true);
+        let s = Sight::new(&c, &to, (800.0, 600.0));
+        let mut seen = 0;
+        for f in 0..m.count() {
+            let k = m.face(f);
+            let p = |i: usize| m.points()[k[i] as usize];
+            let ring: Vec<(f32, f32)> = (0..4).map(|i| s.pixel(p(i)).unwrap()).collect();
+            let half = |i: usize, j: usize| p(i).plus(p(j)).times(0.5);
+            let l = [(half(0, 1), half(2, 3))];
+            for (_, _, is) in s.lines(&m, &l, false).iter() { if *is { seen += 1; } if s.faces_us(&ring) { assert!(*is); } }
+            assert!(s.lines(&m, &l, true).iter().all(|l| l.2));
+        }
+        assert!(seen >= 1 && seen < 6);
     }
     #[test]
     fn the_eye_may_be_among_it() {

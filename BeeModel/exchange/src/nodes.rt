@@ -1,0 +1,681 @@
+//! Blender's materials are nets of nodes. Here one is worked out to what BeeModel has: one colour or picture, and one kind of surface.
+use crate::dna::At;
+use crate::world::miss as lose;
+use crate::world::{bent, unbent, By, Lie, Losses, Stuff, Tone};
+
+const DEEP: usize = 24;
+/// What nobody knows without working it out for each place: pictures, noise, painted vertices.
+const GREY: [f32; 3] = [0.5; 3];
+
+/// A net, or a group of nodes in one.
+struct Level<'a> { all: Vec<At<'a>>, links: Vec<At<'a>>, /** The level that it is in, and the node there. */ outer: Option<(usize, At<'a>)> }
+pub struct Nodes<'a> { levels: Vec<Level<'a>>, /** How much more may be looked at: nets can be made to have no end. */ left: usize, sample: Option<Sample>, /** What is done to the picture that was last found. */ tone: Option<Tone>, /** How pictures lie, by their nodes. */ lies: Vec<((usize, u64), Lie)>, /** Something is one thing for the camera and another for light. */ path: bool }
+/// The node of a picture, and the level that it is in.
+#[derive(Clone, Copy)]
+pub struct Tex<'a> { pub node: At<'a>, pub level: usize }
+impl<'a> Tex<'a> { pub fn image(&self) -> Option<At<'a>> { self.node.go("id") } }
+/// For now all of a picture has this colour, and is this opaque, wherever it lies in this way.
+#[derive(Clone)]
+struct Sample { image: u64, lie: Lie, color: [f32; 3], clear: f32 }
+/// An input's value.
+#[derive(Clone, Copy)]
+pub struct Got<'a> { pub v: [f32; 3], /** The picture that it is mostly from. */ pub photo: Option<Tex<'a>>, /** More was done than could be worked out. */ pub rough: bool, /** Nothing goes into it. */ pub plain: bool, /** It is more at the rim. */ pub rim: bool }
+/// A shader, and how much of all it is. `most`: the same if what isn't known were 1.
+struct Layer<'a> { node: At<'a>, level: usize, much: f32, most: f32, rim: bool }
+
+pub fn input<'a>(n: &At<'a>, names: &[&str]) -> Option<At<'a>> { let all = n.chain("inputs"); for w in names.iter() { for s in all.iter() { if s.text("name").as_str() == *w || s.text("identifier").as_str() == *w { return Some(*s); } } } None }
+fn value(s: &At) -> [f32; 3] {
+    match s.go("default_value") {
+        Some(v) if v.kind() == "bNodeSocketValueFloat" => [v.float("value"); 3],
+        Some(v) => { let [a, b, c] = v.three("value"); [a as f32, b as f32, c as f32] }
+        None => [0.0; 3],
+    }
+}
+pub fn first(v: [f32; 3]) -> f32 { let [a, _, _] = v; a }
+fn grey(v: [f32; 3]) -> f32 { let [r, g, b] = v; r * 0.2126 + g * 0.7152 + b * 0.0722 }
+fn each(a: [f32; 3], b: [f32; 3], f: impl Fn(f32, f32) -> f32) -> [f32; 3] { let ([r, g, b_], [i, j, k]) = (a, b); [f(r, i), f(g, j), f(b_, k)] }
+fn mixed(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { each(a, b, |a, b| a + (b - a) * k) }
+fn unit(v: f32) -> f32 { v.max(0.0).min(1.0) }
+
+/// Hue from 0 to 1, how much of it, and how bright.
+fn hsv(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c;
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    let d = high - low;
+    let six = if d <= 0.0 { 0.0 } else if high == r { (g - b) / d } else if high == g { 2.0 + (b - r) / d } else { 4.0 + (r - g) / d };
+    let h = six / 6.0;
+    [if h < 0.0 { h + 1.0 } else { h }, if high > 0.0 { d / high } else { 0.0 }, high]
+}
+fn rgb(c: [f32; 3]) -> [f32; 3] {
+    let [h, s, v] = c;
+    let one = |n: f32| { let k = (n + h * 6.0) % 6.0; v - v * s * k.min(4.0 - k).min(1.0).max(0.0) };
+    [one(5.0), one(3.0), one(1.0)]
+}
+/// As Blender's Mix node with its kinds of mixing, by their numbers.
+fn blend(how: i64, a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
+    let m = 1.0 - k;
+    // By hue, how much there is of it, and brightness.
+    if how >= 12 && how <= 15 {
+        let ([h, s, v], [i, j, l]) = (hsv(a), hsv(b));
+        return match how {
+            12 => if j > 0.0 { mixed(a, rgb([i, s, v]), k) } else { a },
+            13 => if s > 0.0 { rgb([h, s * m + j * k, v]) } else { a },
+            14 => rgb([h, s, v * m + l * k]),
+            _ => if j > 0.0 { mixed(a, rgb([i, j, v]), k) } else { a },
+        };
+    }
+    each(a, b, |a, b| match how {
+        1 => a + b * k,
+        2 => a * (m + b * k),
+        3 => a - b * k,
+        4 => 1.0 - (m + k * (1.0 - b)) * (1.0 - a),
+        5 => if b != 0.0 { a * m + a / b * k } else { a },
+        6 => a * m + (a - b).abs() * k,
+        7 => a * m + a.min(b) * k,
+        8 => a * m + a.max(b) * k,
+        9 => if a < 0.5 { a * (m + 2.0 * k * b) } else { 1.0 - (m + 2.0 * k * (1.0 - b)) * (1.0 - a) },
+        10 => if a != 0.0 { let t = 1.0 - k * b; if t <= 0.0 { 1.0 } else { (a / t).min(1.0) } } else { 0.0 },
+        11 => { let t = m + k * b; if t <= 0.0 { 0.0 } else { unit(1.0 - (1.0 - a) / t) } }
+        16 => { let s = 1.0 - (1.0 - b) * (1.0 - a); m * a + k * ((1.0 - a) * b * a + a * s) }
+        17 => a + k * (2.0 * b - 1.0),
+        18 => (a * m + (a + b - 2.0 * a * b) * k).max(0.0),
+        _ => a + (b - a) * k,
+    })
+}
+fn toned(c: [f32; 3], hue: f32, much: f32, value: f32) -> [f32; 3] {
+    let [r, g, b] = c;
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    let d = high - low;
+    let h = if d <= 0.0 { 0.0 } else if high == r { (g - b) / d } else if high == g { 2.0 + (b - r) / d } else { 4.0 + (r - g) / d };
+    let h = ((h / 6.0 + hue + 0.5).fract() + 1.0).fract() * 6.0;
+    let s = unit(if high > 0.0 { d / high } else { 0.0 } * much);
+    let v = high * value;
+    let one = |n: f32| { let k = (n + h) % 6.0; v - v * s * k.min(4.0 - k).min(1.0).max(0.0) };
+    [one(5.0), one(3.0), one(1.0)]
+}
+/// The colour of something this hot, in kelvin, as bright as white: between those that Blender gives.
+pub fn hot(k: f32) -> [f32; 3] {
+    const ALL: [(f32, [f32; 3]); 15] = [(800.0, [5.4139, 0.0, 0.0]), (1000.0, [4.6014, 0.039, 0.0]), (1250.0, [3.8298, 0.268, 0.0]), (1500.0, [3.2643, 0.434, 0.0]), (1750.0, [2.8425, 0.5558, 0.0]), (2000.0, [2.5201, 0.6469, 0.0204]), (2500.0, [2.0676, 0.7693, 0.1394]), (3000.0, [1.7708, 0.8443, 0.2722]), (3500.0, [1.5639, 0.8925, 0.4056]), (4000.0, [1.4141, 0.9236, 0.5337]), (5000.0, [1.2131, 0.9608, 0.7622]), (6500.0, [1.0426, 0.9841, 1.0353]), (8000.0, [0.9473, 0.9916, 1.2371]), (10000.0, [0.8714, 0.9949, 1.4305]), (12000.0, [0.8263, 0.9945, 1.5663])];
+    let mut last: Option<(f32, [f32; 3])> = None;
+    for (t, c) in ALL.iter() {
+        if k <= *t { return match last { Some((s, a)) => mixed(a, *c, (k - s) / (*t - s).max(1.0)), None => *c }; }
+        last = Some((*t, *c));
+    }
+    match last { Some(l) => l.1, None => GREY }
+}
+
+/// The index with which so many times as much is mirrored.
+pub fn mirrors(ior: f32, much: f32) -> f32 {
+    let r = (ior - 1.0) / (ior + 1.0);
+    let f = (r * r * much.max(0.0)).min(0.36).sqrt();
+    ((1.0 + f) / (1.0 - f)).max(1.0).min(4.0)
+}
+/// The colour at a place of a ramp, and whether it is worked out as it should.
+fn ramp(r: &At, at: f32) -> ([f32; 3], bool) {
+    let mut all: Vec<(f32, [f32; 3])> = Vec::new();
+    for i in 0..r.int("tot").max(0).min(32) as usize { if let Some(d) = r.part("data", i) { all.push((d.float("pos"), [d.float("r"), d.float("g"), d.float("b")])); } }
+    let (n, sort, mode) = (all.len(), r.int("ipotype"), r.int("color_mode"));
+    let get = |i: usize| match all.get(i.min(n.saturating_sub(1))) { Some(a) => *a, None => (0.0, GREY) };
+    // The first that is farther on.
+    let next = match all.iter().position(|a| a.0 > at) { Some(i) => i, None => n };
+    if n < 2 { return (get(0).1, n == 1); }
+    if mode == 0 && (sort == 2 || sort == 3) {
+        // Smooth lines through four of them, or near those.
+        let last = next.saturating_sub(1);
+        let (p, q) = (if next == 0 { 0.0 } else { get(last).0 }, if next == n { 1.0 } else { get(next).0 });
+        let t = unit((at - p) / (q - p).max(1.0e-6));
+        let (t2, t3) = (t * t, t * t * t);
+        let w = if sort == 2 { let s = 1.0 - t; [s * s * s / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (3.0 * t2 - 3.0 * t3 + 3.0 * t + 1.0) / 6.0, t3 / 6.0] } else { let f = 0.71; [2.0 * f * t2 - f * t3 - f * t, (2.0 - f) * t3 + (f - 3.0) * t2 + 1.0, (f - 2.0) * t3 + (3.0 - 2.0 * f) * t2 + f * t, f * t3 - f * t2] };
+        let four = [get(if next == 0 { 0 } else { last.saturating_sub(1) }), get(if next == 0 { 0 } else { last }), get(next), get(next.saturating_add(1))];
+        let mut v = [0.0f32; 3];
+        for (k, (_, c)) in w.iter().zip(four.iter()) { v = each(v, *c, |v, c| v + c * *k); }
+        return (each(v, v, |v, _| unit(v)), true);
+    }
+    if next == 0 { return (get(0).1, true); }
+    if next == n { return (get(n).1, true); }
+    let ((p, a), (q, b)) = (get(next.saturating_sub(1)), get(next));
+    if sort == 4 && mode == 0 { return (a, true); }
+    let t = (at - p) / (q - p).max(1.0e-6);
+    let t = if sort == 1 { t * t * (3.0 - 2.0 * t) } else { t };
+    if mode == 0 { return (mixed(a, b, t), true); }
+    // By their hue, the short way round.
+    let ([h, s, v], [i, u, w]) = (hsv(a), hsv(b));
+    let i = if i - h > 0.5 { i - 1.0 } else if i - h < -0.5 { i + 1.0 } else { i };
+    let h = h + (i - h) * t;
+    (rgb([h - h.floor(), s + (u - s) * t, v + (w - v) * t]), mode == 1 && sort < 2 && r.int("ipotype_hue") == 0)
+}
+/// One of the lines of a curves node, at `x`.
+fn line_at(m: &At, x: f32, on: bool) -> f32 {
+    let n = m.int("totpoint").max(0).min(64) as usize;
+    let all: Vec<([f32; 2], bool)> = m.row("curve", n).iter().map(|p| ([p.float("x"), p.float("y")], p.int("flag") & 2 != 0)).collect();
+    let get = |i: usize| match all.get(i) { Some(p) => *p, None => ([0.0; 2], false) };
+    let n = all.len();
+    if n < 2 { return x; }
+    let mut k = 0usize;
+    for i in 1..n.saturating_sub(1) { if x >= get(i).0[0] { k = i; } }
+    // Where each point is left to, and come from.
+    let reach = |i: usize| -> ([f32; 2], [f32; 2]) {
+        let ([x, y], straight) = get(i);
+        let next = if i.saturating_add(1) < n { get(i.saturating_add(1)).0 } else { let [a, b] = get(i.saturating_sub(1)).0; [2.0 * x - a, 2.0 * y - b] };
+        let last = if i > 0 { get(i.saturating_sub(1)).0 } else { let [a, b] = next; [2.0 * x - a, 2.0 * y - b] };
+        let ([ax, ay], [bx, by]) = ([x - last[0], y - last[1]], [next[0] - x, next[1] - y]);
+        if straight { return ([x - ax / 3.0, y - ay / 3.0], [x + bx / 3.0, y + by / 3.0]); }
+        let long = |a: f32, b: f32| { let l = (a * a + b * b).sqrt(); if l > 0.0 { l } else { 1.0 } };
+        let (la, lb) = (long(ax, ay), long(bx, by));
+        let (tx, ty) = (bx / lb + ax / la, by / lb + ay / la);
+        let l = (tx * tx + ty * ty).sqrt() * 2.5614;
+        if !(l > 0.0) { return ([x, y], [x, y]); }
+        ([x - tx * la / l, y - ty * la / l], [x + tx * lb / l, y + ty * lb / l])
+    };
+    let next = k.saturating_add(1);
+    let (p, q) = (get(k).0, get(next).0);
+    let (mut a, mut b) = (reach(k).1, reach(next).0);
+    // At the ends it goes straight to where the other one reaches.
+    let aim = |from: [f32; 2], own: [f32; 2], to: [f32; 2]| { let ([x, y], [i, j], [u, v]) = (from, own, to); let (h, l) = (((i - x) * (i - x) + (j - y) * (j - y)).sqrt(), ((u - x) * (u - x) + (v - y) * (v - y)).sqrt()); if l > 1.0e-7 { [x + (u - x) * h / l, y + (v - y) * h / l] } else { own } };
+    if n > 2 { let (c, d) = (a, b); if k == 0 { a = aim(p, c, d); } if next.saturating_add(1) == n { b = aim(q, d, c); } }
+    let ([px, py], [qx, qy], [ax, ay], [bx, by]) = (p, q, a, b);
+    let wide = qx - px;
+    if x <= px { return if on && ax > px { py + (x - px) * (ay - py) / (ax - px) } else { py }; }
+    if x >= qx { return if on && qx > bx { qy + (x - qx) * (qy - by) / (qx - bx) } else { qy }; }
+    let (l1, l2) = ((ax - px).abs(), (qx - bx).abs());
+    let f = if l1 + l2 > wide { wide / (l1 + l2) } else { 1.0 };
+    let (ax, ay, bx, by) = (px + (ax - px) * f, py + (ay - py) * f, qx + (bx - qx) * f, qy + (by - qy) * f);
+    let at = |t: f32, a: f32, b: f32, c: f32, d: f32| { let s = 1.0 - t; s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d };
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..20 { let t = (low + high) * 0.5; if at(t, px, ax, bx, qx) < x { low = t; } else { high = t; } }
+    at((low + high) * 0.5, py, ay, by, qy)
+}
+/// What a curves node makes of a colour: first the line for all of it, then its own.
+fn curved(m: &At, c: [f32; 3]) -> Option<[f32; 3]> {
+    let on = m.int("flag") & 16 != 0;
+    let (black, by) = (m.three("black"), m.three("bwmul"));
+    let all = m.part("cm", 3)?;
+    let mut out = [0.0f32; 3];
+    let from = black.iter().zip(by.iter());
+    for (i, ((to, v), (b, k))) in out.iter_mut().zip(c.iter()).zip(from).enumerate() {
+        let v = (*v - *b as f32) * if *k != 0.0 { *k as f32 } else { 1.0 };
+        *to = line_at(&m.part("cm", i)?, line_at(&all, v, on), on);
+    }
+    Some(out)
+}
+
+impl<'a> Nodes<'a> {
+    pub fn of(m: &At<'a>) -> Option<Nodes<'a>> { let t = m.go("nodetree")?; Some(Nodes { levels: vec![Level { all: t.chain("nodes"), links: t.chain("links"), outer: None }], left: 4000, sample: None, tone: None, lies: Vec::new(), path: false }) }
+    /// The node that gives this input its value, and the output that does.
+    fn from(&self, level: usize, socket: u64) -> Option<(At<'a>, At<'a>)> {
+        let mut socket = socket;
+        let v = self.levels.get(level)?;
+        for _ in 0..64 {
+            // Switched off by itself, or the node that it comes from: then that lets something through.
+            let l = v.links.iter().find(|l| l.pointer("tosock") == socket && l.int("flag") & 16 == 0)?;
+            let n = l.go("fromnode")?;
+            if n.int("flag") & 512 != 0 && n.text("idname").as_str() != "NodeReroute" {
+                let kind = l.go("fromsock")?.int("type");
+                let mut best: Option<(i64, u64)> = None;
+                for s in n.chain("inputs").iter() {
+                    // How strong a Mix node is isn't let through.
+                    if s.int("flag") & 8 != 0 || s.text("identifier").starts_with("Fac") { continue; }
+                    let t = s.int("type");
+                    if t != kind && (t > 2 || kind > 2) { continue; }
+                    let much = if t == kind { 2 } else { 0 } + if v.links.iter().any(|l| l.pointer("tosock") == s.old && l.int("flag") & 16 == 0) { 1 } else { 0 };
+                    if match best { Some(b) => much > b.0, None => true } { best = Some((much, s.old)); }
+                }
+                let b = best?.1;
+                // What it has itself there isn't let through: who asks takes its own.
+                if !v.links.iter().any(|l| l.pointer("tosock") == b && l.int("flag") & 16 == 0) {
+                    // Before 5.0 nothing came out then, which is black.
+                    let s = n.chain("inputs");
+                    let s = s.iter().find(|s| s.old == b)?;
+                    return if n.version() < 500 && (s.int("type") == kind || s.int("type") != 1) { Some((*s, *s)) } else { None };
+                }
+                socket = b;
+                continue;
+            }
+            if n.text("idname").as_str() != "NodeReroute" { return Some((n, l.go("fromsock")?)); }
+            socket = n.chain("inputs").first()?.old;
+        }
+        None
+    }
+    /// The node at the end of a level that counts.
+    fn end(&self, level: usize, kind: &str) -> Option<At<'a>> {
+        let mut best: Option<(i64, At<'a>)> = None;
+        for n in self.levels.get(level)?.all.iter() {
+            if n.text("idname").as_str() != kind || n.int("flag") & 512 != 0 { continue; }
+            // One that is only for EEVEE isn't what its pictures show; of the others the active one.
+            let much = if n.int("custom1") == 1 && kind != "NodeGroupOutput" { 0 } else if n.int("custom1") == 2 { 4 } else { 2 } + if n.int("flag") & 64 != 0 { 1 } else { 0 };
+            if match &best { Some(b) => much > b.0, None => true } { best = Some((much, *n)); }
+        }
+        best.map(|b| b.1)
+    }
+    /// Whether something is said about what is inside.
+    pub fn has_volume(&self, kind: &str) -> bool { self.is_fed(kind, "Volume") }
+    fn is_fed(&self, kind: &str, name: &str) -> bool { match self.end(0, kind) { Some(e) => match input(&e, &[name]) { Some(s) => self.from(0, s.old).is_some(), None => false }, None => false } }
+    /// How far a picture all around is turned, in degrees.
+    pub fn about(&mut self, photo: &At<'a>, lost: &mut Losses) -> f32 {
+        let mut found = None;
+        for (i, l) in self.levels.iter().enumerate() { for n in l.all.iter() { if found.is_none() && n.text("idname").as_str() == "ShaderNodeTexEnvironment" && n.pointer("id") == photo.old { found = Some((i, *n)); } } }
+        let (level, node) = match found { Some(f) => f, None => return 0.0 };
+        if node.go("storage").map(|s| s.int("projection") != 0) == Some(true) { lose(lost, "skies that are photographs of a ball"); }
+        let n = match input(&node, &["Vector"]) { Some(s) => match self.from(level, s.old) { Some(f) => f.0, None => return 0.0 }, None => return 0.0 };
+        if n.text("idname").as_str() != "ShaderNodeMapping" { if n.text("idname").as_str() != "ShaderNodeTexCoord" { lose(lost, "how the sky lies"); } return 0.0; }
+        let turn = self.some(level, &n, &["Rotation"], DEEP);
+        let [x, y, z] = turn.v;
+        if turn.rough || x.abs() > 0.001 || y.abs() > 0.001 { lose(lost, "how the sky lies"); }
+        if n.int("custom1") == 1 { z.to_degrees() } else { 0.0 - z.to_degrees() }
+    }
+    /// The shader at the end of all, for lights and the sky: the first of them if there are more, and whether there are.
+    pub fn last(&mut self, kind: &str) -> Option<(At<'a>, usize, bool)> { let all = self.layers(kind); let mut best: Option<&Layer<'a>> = None; for l in all.iter() { if match best { Some(b) => l.most > b.most, None => true } { best = Some(l); } } let more = all.len() > 1; best.map(|l| (l.node, l.level, more)) }
+    /// The picture that a value comes from, whatever was done to it.
+    pub fn picture(&self, level: usize, socket: u64, kind: &str) -> Option<At<'a>> {
+        let mut todo = vec![socket];
+        for _ in 0..200 {
+            let s = todo.pop()?;
+            let (n, _) = match self.from(level, s) { Some(n) => n, None => continue };
+            if n.text("idname").as_str() == kind { if let Some(i) = n.go("id") { return Some(i); } }
+            for i in n.chain("inputs").iter() { todo.push(i.old); }
+        }
+        None
+    }
+
+    /// Whether a node of this kind has a part in a value.
+    fn uses(&self, level: usize, socket: u64, kind: &str) -> bool {
+        let mut todo = vec![socket];
+        for _ in 0..100 {
+            let s = match todo.pop() { Some(s) => s, None => return false };
+            let (n, _) = match self.from(level, s) { Some(n) => n, None => continue };
+            if n.text("idname").as_str() == kind { return true; }
+            for i in n.chain("inputs").iter() { todo.push(i.old); }
+        }
+        false
+    }
+    /// The same, worked out once, and not complained of.
+    fn lie_of(&mut self, t: &Tex<'a>) -> Lie {
+        let me = (t.level, t.node.old);
+        for (k, l) in self.lies.iter() { if *k == me { return l.clone(); } }
+        let l = self.lie(t, &mut Losses::new());
+        self.lies.push((me, l.clone()));
+        l
+    }
+    /// How a picture lies on what has it.
+    pub fn lie(&mut self, photo: &Tex<'a>, lost: &mut Losses) -> Lie {
+        let mut lie = Lie::plain();
+        let (mut level, mut node) = (photo.level, photo.node);
+        if let Some(s) = node.go("storage") {
+            lie.edge = s.int("extension") != 0;
+            match s.int("projection") { 0 => {} 1 => { lie.boxed = true; if s.float("projection_blend") > 0.01 { lose(lost, "soft edges between the sides of pictures"); } } _ => lose(lost, "pictures around a ball or a tube") }
+        }
+        for _ in 0..12 {
+            let s = match input(&node, &["Vector"]) { Some(s) => s, None => return lie };
+            let (n, out) = match self.from(level, s.old) { Some(f) => f, None => return lie };
+            match n.text("idname").as_str() {
+                "ShaderNodeUVMap" => { if let Some(s) = n.go("storage") { lie.named = s.text("uv_map"); } return lie; }
+                "ShaderNodeAttribute" => { if let Some(s) = n.go("storage") { lie.named = s.text("name"); } return lie; }
+                "ShaderNodeTexCoord" => {
+                    match out.text("identifier").as_str() { "UV" => {} "Generated" => lie.from = By::Whole, "Object" => { lie.from = By::Space; if n.pointer("id") != 0 { lose(lost, "pictures that lie by another object"); } } _ => lose(lost, "some of how pictures lie") }
+                    return lie;
+                }
+                "ShaderNodeMapping" => {
+                    let (at, turn, size) = (self.some(level, &n, &["Location"], DEEP), self.some(level, &n, &["Rotation"], DEEP), self.some(level, &n, &["Scale"], DEEP));
+                    if at.rough || turn.rough || size.rough { lose(lost, "some of how pictures lie"); }
+                    let ([x, y, z], [a, b, c], [k, l, m]) = (at.v, turn.v, size.v);
+                    let ((sa, ca), (sb, cb), (sc, cc)) = (a.sin_cos(), b.sin_cos(), c.sin_cos());
+                    // By rows, about X, then Y, then Z.
+                    let ([p, q, r], [s, t, u], [v, w, o]) = ([cc * cb, cc * sb * sa - sc * ca, cc * sb * ca + sc * sa], [sc * cb, sc * sb * sa + cc * ca, sc * sb * ca - cc * sa], [0.0 - sb, cb * sa, cb * ca]);
+                    lie.first(match n.int("custom1") {
+                        // The other way round.
+                        1 => { let d = |v: f32, k: f32| if k != 0.0 { v / k } else { 0.0 }; [d(p, k), d(s, k), d(v, k), 0.0 - d(p * x + s * y + v * z, k), d(q, l), d(t, l), d(w, l), 0.0 - d(q * x + t * y + w * z, l), d(r, m), d(u, m), d(o, m), 0.0 - d(r * x + u * y + o * z, m)] }
+                        2 => [p * k, q * l, r * m, 0.0, s * k, t * l, u * m, 0.0, v * k, w * l, o * m, 0.0],
+                        3 => { lose(lost, "some of how pictures lie"); return lie; }
+                        _ => [p * k, q * l, r * m, x, s * k, t * l, u * m, y, v * k, w * l, o * m, z],
+                    });
+                    node = n;
+                }
+                // Out of a group: what goes into that.
+                "NodeGroupInput" => {
+                    let name = out.text("identifier");
+                    let (up, group) = match match self.levels.get(level) { Some(l) => l.outer, None => None } { Some(o) => o, None => return lie };
+                    let s = match input(&group, &[name.as_str()]) { Some(s) => s, None => return lie };
+                    let (n, out) = match self.from(up, s.old) { Some(f) => f, None => return lie };
+                    match (n.text("idname").as_str(), out.text("identifier").as_str()) { ("ShaderNodeTexCoord", "UV") => {} ("ShaderNodeTexCoord", "Generated") => lie.from = By::Whole, ("ShaderNodeTexCoord", "Object") if n.pointer("id") == 0 => lie.from = By::Space, ("ShaderNodeUVMap", _) => if let Some(s) = n.go("storage") { lie.named = s.text("uv_map"); }, _ => lose(lost, "some of how pictures lie") }
+                    level = up;
+                    let _ = level;
+                    return lie;
+                }
+                _ => { lose(lost, "some of how pictures lie"); return lie; }
+            }
+        }
+        lie
+    }
+
+    /// What an input of a node gets.
+    pub fn get(&mut self, level: usize, node: &At<'a>, names: &[&str]) -> Option<Got<'a>> { let s = input(node, names)?; Some(self.value(level, &s, DEEP)) }
+    fn some(&mut self, level: usize, node: &At<'a>, names: &[&str], deep: usize) -> Got<'a> { match input(node, names) { Some(s) => self.value(level, &s, deep), None => Got { v: [0.0; 3], photo: None, rough: false, plain: true, rim: false } } }
+    fn value(&mut self, level: usize, s: &At<'a>, deep: usize) -> Got<'a> {
+        let plain = Got { v: value(s), photo: None, rough: false, plain: true, rim: false };
+        let (n, out) = match self.from(level, s.old) { Some(f) => f, None => return plain };
+        if n.kind() == "bNodeSocket" { return Got { v: [0.0; 3], ..plain }; }
+        let grey_ = Got { v: GREY, photo: None, rough: true, plain: false, rim: false };
+        if deep == 0 || self.left == 0 { return grey_; }
+        self.left = self.left.saturating_sub(1);
+        let deep = deep.saturating_sub(1);
+        let kind = n.text("idname");
+        let mut g = match kind.as_str() {
+            "ShaderNodeRGB" | "ShaderNodeValue" => Got { v: value(&out), rough: false, ..grey_ },
+            "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
+                let (me, alpha) = (Tex { node: n, level }, out.text("identifier").as_str() == "Alpha");
+                let is = match &self.sample { Some(s) if s.image == n.pointer("id") => Some(s.clone()), _ => None };
+                match is {
+                    Some(s) if s.lie == self.lie_of(&me) => Got { v: if alpha { [s.clear; 3] } else { s.color }, rough: false, ..grey_ },
+                    _ => Got { v: if alpha { [1.0; 3] } else { GREY }, photo: if alpha || n.pointer("id") == 0 { None } else { Some(me) }, rough: alpha, ..grey_ },
+                }
+            }
+            "ShaderNodeMixRGB" | "ShaderNodeMix" => {
+                let (how, names): (i64, [&[&str]; 3]) = if kind.as_str() == "ShaderNodeMixRGB" { (n.int("custom1"), [&["Fac", "Factor"], &["Color1"], &["Color2"]]) } else {
+                    let t = n.go("storage");
+                    let (sort, how) = match &t { Some(t) => (t.int("data_type"), t.int("blend_type")), None => (2, 0) };
+                    if sort == 2 { (how, [&["Factor_Float"], &["A_Color"], &["B_Color"]]) } else if sort == 1 { (0, [&["Factor_Float"], &["A_Vector"], &["B_Vector"]]) } else { (0, [&["Factor_Float"], &["A_Float"], &["B_Float"]]) }
+                };
+                let [f, a, b] = names;
+                let (k, a, b) = (self.some(level, &n, f, deep), self.some(level, &n, a, deep), self.some(level, &n, b, deep));
+                let set = if kind.as_str() == "ShaderNodeMix" { n.go("storage") } else { None };
+                let (cut, held, each_) = match &set { Some(s) => (s.int("clamp_result") != 0 && s.int("data_type") == 2, s.int("clamp_factor") != 0, s.int("data_type") == 1 && s.int("factor_mode") == 1), None => (n.int("custom2") & 2 != 0, true, false) };
+                let f = if held { unit(grey(k.v)) } else { grey(k.v) };
+                let v = if each_ { let by = self.some(level, &n, &["Factor_Vector"], deep).v; let by = if held { each(by, by, |v, _| unit(v)) } else { by }; let ([r, g, b_], [i, j, l], [p, q, s]) = (a.v, b.v, by); [r + (i - r) * p, g + (j - g) * q, b_ + (l - b_) * s] } else { blend(how, a.v, b.v, f) };
+                Got { v: if cut { each(v, v, |v, _| unit(v)) } else { v }, photo: if how == 0 && f > 0.5 && b.photo.is_some() { b.photo } else if a.photo.is_some() { a.photo } else if how == 0 && f < 0.3 { None } else { b.photo }, rough: k.rough || a.rough || b.rough || k.photo.is_some() || b.photo.is_some() && (a.photo.is_some() || f > 0.0 && f < 1.0 || how != 0) || a.photo.is_some() && how != 2 && f > 0.0, plain: false, rim: k.rim }
+            }
+            "ShaderNodeHueSaturation" => {
+                let (c, h, s, v, k) = (self.some(level, &n, &["Color"], deep), self.some(level, &n, &["Hue"], deep), self.some(level, &n, &["Saturation"], deep), self.some(level, &n, &["Value"], deep), self.some(level, &n, &["Fac", "Factor"], deep));
+                Got { v: mixed(c.v, toned(c.v, grey(h.v), grey(s.v), grey(v.v)), unit(grey(k.v))), rough: c.rough || c.photo.is_some(), ..c }
+            }
+            "ShaderNodeBrightContrast" => { let (c, b, k) = (self.some(level, &n, &["Color"], deep), grey(self.some(level, &n, &["Bright", "Brightness"], deep).v), grey(self.some(level, &n, &["Contrast"], deep).v)); Got { v: each(c.v, c.v, |v, _| ((1.0 + k) * v + b - k * 0.5).max(0.0)), rough: c.rough || c.photo.is_some(), ..c } }
+            "ShaderNodeGamma" => { let (c, k) = (self.some(level, &n, &["Color"], deep), grey(self.some(level, &n, &["Gamma"], deep).v)); Got { v: each(c.v, c.v, |v, _| if v > 0.0 { v.powf(k) } else { v }), rough: c.rough || c.photo.is_some(), ..c } }
+            "ShaderNodeInvert" => { let (c, k) = (self.some(level, &n, &["Color"], deep), grey(self.some(level, &n, &["Fac", "Factor"], deep).v)); Got { v: each(c.v, c.v, |v, _| v + (1.0 - 2.0 * v) * k), rough: c.rough || c.photo.is_some(), ..c } }
+            "ShaderNodeRGBCurve" => {
+                let (c, k) = (self.some(level, &n, &["Color"], deep), grey(self.some(level, &n, &["Fac", "Factor"], deep).v));
+                match n.go("storage").and_then(|m| curved(&m, c.v)) { Some(v) => Got { v: mixed(c.v, v, k), rough: c.rough || c.photo.is_some(), ..c }, None => Got { rough: true, ..c } }
+            }
+            "ShaderNodeRGBToBW" => { let c = self.some(level, &n, &["Color"], deep); Got { v: [grey(c.v); 3], rough: c.rough || c.photo.is_some(), ..c } }
+            "ShaderNodeClamp" => { let (c, a, b) = (self.some(level, &n, &["Value"], deep), grey(self.some(level, &n, &["Min"], deep).v), grey(self.some(level, &n, &["Max"], deep).v)); Got { v: [grey(c.v).max(a).min(b); 3], rough: c.rough || c.photo.is_some(), ..c } }
+            "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" => {
+                let c = self.some(level, &n, &["Color", "Image"], deep);
+                let how = if kind.as_str() == "ShaderNodeSeparateColor" { match n.go("storage") { Some(s) => s.int("mode"), None => 0 } } else { 0 };
+                let [r, g, b] = if how == 1 { hsv(c.v) } else { c.v };
+                let one = match out.text("identifier").as_str() { "Red" | "R" => r, "Green" | "G" => g, _ => b };
+                Got { v: [one; 3], rough: c.rough || c.photo.is_some() || how > 1, ..c }
+            }
+            "ShaderNodeCombineColor" | "ShaderNodeCombineRGB" => {
+                let (r, g, b) = (self.some(level, &n, &["Red", "R"], deep), self.some(level, &n, &["Green", "G"], deep), self.some(level, &n, &["Blue", "B"], deep));
+                let how = if kind.as_str() == "ShaderNodeCombineColor" { match n.go("storage") { Some(s) => s.int("mode"), None => 0 } } else { 0 };
+                let v = [grey(r.v), grey(g.v), grey(b.v)];
+                let photo = if r.photo.is_some() { r.photo } else if g.photo.is_some() { g.photo } else { b.photo };
+                Got { v: if how == 1 { rgb(v) } else { v }, photo, rough: r.rough || g.rough || b.rough || photo.is_some() || how > 1, ..grey_ }
+            }
+            "ShaderNodeMapRange" => {
+                let mut v = [0.0f32; 5];
+                let mut g = Got { rough: false, ..grey_ };
+                for (to, name) in v.iter_mut().zip(["Value", "From Min", "From Max", "To Min", "To Max"].iter()) { let k = self.some(level, &n, &[*name], deep); *to = grey(k.v); if g.photo.is_none() { g.photo = k.photo; } g.rough = g.rough || k.rough || k.photo.is_some(); g.rim = g.rim || k.rim; }
+                let [x, a, b, c, d] = v;
+                let (sort, how, cut) = match n.go("storage") { Some(s) => (s.int("data_type"), s.int("interpolation_type"), s.int("clamp") != 0), None => (0, 0, true) };
+                let t = if b != a { (x - a) / (b - a) } else { 0.0 };
+                let t = if cut || how > 1 { unit(t) } else { t };
+                let t = if how == 2 { t * t * (3.0 - 2.0 * t) } else if how == 3 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) } else { t };
+                Got { v: [c + (d - c) * t; 3], rough: g.rough || how == 1 || sort != 0 && sort != 10, ..g }
+            }
+            "ShaderNodeBlackbody" => Got { v: hot(grey(self.some(level, &n, &["Temperature"], deep).v)), rough: false, ..grey_ },
+            "ShaderNodeValToRGB" => {
+                let f = self.some(level, &n, &["Fac", "Factor"], deep);
+                let at = grey(f.v);
+                let (v, fine) = match n.go("storage") { Some(r) => ramp(&r, at), None => (GREY, false) };
+                Got { v, rough: !fine || f.rough || f.photo.is_some(), ..f }
+            }
+            "ShaderNodeMath" => {
+                let all = n.chain("inputs");
+                let mut v = [0.0f32; 2];
+                let mut g = Got { rough: false, ..grey_ };
+                for (to, s) in v.iter_mut().zip(all.iter()) { let k = self.value(level, s, deep); *to = grey(k.v); if g.photo.is_none() { g.photo = k.photo; } g.rough = g.rough || k.rough || k.photo.is_some(); g.rim = g.rim || k.rim; }
+                let [a, b] = v;
+                let r = match n.int("custom1") { 0 => a + b, 1 => a - b, 2 => a * b, 3 => if b != 0.0 { a / b } else { 0.0 }, 10 => if a > 0.0 { a.powf(b) } else { 0.0 }, 12 => a.min(b), 13 => a.max(b), 15 => if a < b { 1.0 } else { 0.0 }, 16 => if a > b { 1.0 } else { 0.0 }, _ => { g.rough = true; a } };
+                let r = if n.int("custom2") & 1 != 0 { unit(r) } else { r };
+                Got { v: [r; 3], ..g }
+            }
+            "ShaderNodeLayerWeight" | "ShaderNodeFresnel" => Got { v: [0.12; 3], rim: true, rough: false, ..grey_ },
+            "ShaderNodeTexSky" => Got { v: [0.55, 0.7, 1.0], ..grey_ },
+            // From outside of a group, or out of one.
+            "NodeGroupInput" => {
+                let name = out.text("identifier");
+                match match self.levels.get(level) { Some(l) => l.outer, None => None } { Some((up, node)) => match input(&node, &[name.as_str()]) { Some(s) => self.value(up, &s, deep), None => grey_ }, None => grey_ }
+            }
+            "ShaderNodeGroup" => match self.inside(level, &n) {
+                Some(l) => { let name = out.text("identifier"); match self.end(l, "NodeGroupOutput") { Some(e) => self.some(l, &e, &[name.as_str()], deep), None => grey_ } }
+                None => grey_,
+            },
+            _ => grey_,
+        };
+        g.plain = false;
+        let [a, b, c] = g.v;
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() { g.v = GREY; }
+        g
+    }
+    fn inside(&mut self, level: usize, n: &At<'a>) -> Option<usize> {
+        for (i, l) in self.levels.iter().enumerate() { if let Some((up, node)) = &l.outer { if *up == level && node.me() == n.me() { return Some(i); } } }
+        if self.levels.len() > 60 { return None; }
+        let t = n.go("id")?;
+        self.levels.push(Level { all: t.chain("nodes"), links: t.chain("links"), outer: Some((level, *n)) });
+        Some(self.levels.len().saturating_sub(1))
+    }
+
+    /// All shaders that make up a surface.
+    fn layers(&mut self, kind: &str) -> Vec<Layer<'a>> {
+        let mut out = Vec::new();
+        let s = match self.end(0, kind) { Some(e) => match input(&e, &["Surface"]) { Some(s) => s, None => return out }, None => return out };
+        let mut todo = vec![(0usize, s.old, 1.0f32, 1.0f32, false)];
+        for _ in 0..200 {
+            let (level, socket, much, most, rim) = match todo.pop() { Some(t) => t, None => break };
+            let (n, from) = match self.from(level, socket) { Some(f) => f, None => continue };
+            match n.text("idname").as_str() {
+                "ShaderNodeMixShader" => {
+                    let all = n.chain("inputs");
+                    if let [f, a, b, ..] = all.as_slice() {
+                        let g = self.value(level, f, DEEP);
+                        let k = unit(first(g.v));
+                        if g.rough && self.uses(level, f.old, "ShaderNodeLightPath") { self.path = true; }
+                        let known = g.plain || !g.rough && !g.rim;
+                        todo.push((level, b.old, much * k, if known { most * k } else { most }, rim || g.rim));
+                        todo.push((level, a.old, much * (1.0 - k), if known { most * (1.0 - k) } else { most }, rim));
+                    }
+                }
+                "ShaderNodeAddShader" => for i in n.chain("inputs").iter() { todo.push((level, i.old, much, most, rim)); },
+                "ShaderNodeGroup" => if let Some(l) = self.inside(level, &n) { if let Some(e) = self.end(l, "NodeGroupOutput") { let name = from.text("identifier"); if let Some(s) = input(&e, &[name.as_str()]) { todo.push((l, s.old, much, most, rim)); } } },
+                "NodeGroupInput" => if let Some((up, node)) = match self.levels.get(level) { Some(l) => l.outer, None => None } { let name = from.text("identifier"); if let Some(s) = input(&node, &[name.as_str()]) { todo.push((up, s.old, much, most, rim)); } },
+                // One that is off lets nothing through that is known here.
+                _ if n.kind() == "bNodeSocket" => {}
+                _ => out.push(Layer { node: n, level, much, most, rim }),
+            }
+        }
+        out
+    }
+
+    /// The colour of a shader: what it is, and the picture that it is multiplied with.
+    fn color(&mut self, l: &Layer<'a>, lost: &mut Losses) -> ([f32; 3], Option<Tex<'a>>) {
+        let g = match self.get(l.level, &l.node, &["Base Color", "Color"]) { Some(g) => g, None => return ([0.8; 3], None) };
+        // More than all of a colour can't be said in another way either.
+        let much = each(g.v, GREY, |v, g| v / g).iter().any(|v| *v > 1.001);
+        if g.rim && !g.rough { lose(lost, "colours that are others at the rim"); }
+        if let (true, Some(p)) = (g.rough || much, g.photo) {
+            // What is done to each of its colours is worked into the picture.
+            if let Some((t, whole)) = self.toned(l, &p) {
+                self.tone = Some(t);
+                if !whole { lose(lost, "some of what nodes do to pictures"); }
+                return ([1.0; 3], g.photo);
+            }
+        }
+        self.tone = None;
+        if g.rough { lose(lost, if g.photo.is_some() { "some of what nodes do to pictures" } else { "patterns that nodes make" }); }
+        // As far as it isn't the picture itself.
+        let v = if g.photo.is_some() { each(g.v, GREY, |v, g| unit(v / g)) } else { g.v };
+        (v, g.photo)
+    }
+    /// What a shader's colour is for each colour of a picture, and whether nothing else has a part in it.
+    fn toned(&mut self, l: &Layer<'a>, photo: &Tex<'a>) -> Option<(Tone, bool)> {
+        let left = self.left;
+        let (image, lie) = (photo.node.pointer("id"), self.lie_of(photo));
+        let made = self.tone_at(l, image, &lie, 1.0);
+        let made = match made { Some((mut t, whole)) => {
+            // On what is clear there may be something else.
+            match self.tone_at(l, image, &lie, 0.0) { Some((u, _)) if u != t => t.clear = Some(Box::new(u)), _ => {} }
+            Some((t, whole))
+        } None => None };
+        self.left = left;
+        made
+    }
+    fn tone_at(&mut self, l: &Layer<'a>, image: u64, lie: &Lie, clear: f32) -> Option<(Tone, bool)> {
+        let mut whole = true;
+        let mut get = |me: &mut Self, c: [f32; 3]| -> Option<[f32; 3]> {
+            me.left = 400;
+            let [r, g, b] = c;
+            me.sample = Some(Sample { image, lie: lie.clone(), color: [unbent(r), unbent(g), unbent(b)], clear });
+            let g = me.get(l.level, &l.node, &["Base Color", "Color"]);
+            me.sample = None;
+            let g = g?;
+            whole = whole && !g.rough && g.photo.is_none();
+            let [r, g, b] = g.v;
+            Some([bent(r), bent(g), bent(b)])
+        };
+        let mut steps = Vec::new();
+        for i in 0..65usize { steps.push(get(self, [i as f32 / 64.0; 3])?); }
+        let mut t = Tone { each: true, steps, clear: None };
+        // Whether red, green and blue go their own ways.
+        for c in [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.8, 0.4, 0.2], [0.2, 0.6, 0.4], [0.6, 0.2, 0.8]].iter() {
+            let is = get(self, *c)?;
+            let [r, g, b] = *c;
+            let as_ = t.of([(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]);
+            for (a, b) in is.iter().zip(as_.iter()) { if (*a - *b as f32 / 255.0).abs() > 0.02 { t.each = false; } }
+            if !t.each { break; }
+        }
+        if !t.each {
+            t.steps = Vec::with_capacity(4913);
+            for b in 0..17usize { for g in 0..17usize { for r in 0..17usize { t.steps.push(get(self, [r as f32 / 16.0, g as f32 / 16.0, b as f32 / 16.0])?); } } }
+        }
+        Some((t, whole))
+    }
+    /// Whether something goes by how clear a picture is.
+    pub fn is_clear_used(&self, t: &Tex<'a>) -> bool { match self.levels.get(t.level) { Some(v) => v.links.iter().any(|l| l.pointer("fromnode") == t.node.old && l.int("flag") & 16 == 0 && match l.go("fromsock") { Some(s) => s.text("identifier").as_str() == "Alpha", None => false }), None => false } }
+    /// Sets what `s` is made of; gives the picture on it.
+    pub fn surface(&mut self, s: &mut Stuff, lost: &mut Losses) -> Option<Tex<'a>> {
+        let all = self.layers("ShaderNodeOutputMaterial");
+        if self.has_volume("ShaderNodeOutputMaterial") { lose(lost, "fog and other volumes"); }
+        if self.is_fed("ShaderNodeOutputMaterial", "Displacement") { lose(lost, "bumps and normal maps"); }
+        // Without a shader there is nothing to see but black.
+        if all.is_empty() { s.color = [0.0; 3]; s.metallic = 0.0; s.roughness = 1.0; s.ior = 1.0; return None; }
+        // How much there is of each kind: bodies, mirrors, glass, nothing, light; and the most of each.
+        let mut sums = [0.0f32; 5];
+        let mut best: [Option<&Layer<'a>>; 5] = [None; 5];
+        let mut whole: Option<&Layer<'a>> = None;
+        let mut wholes = 0usize;
+        for l in all.iter() {
+            let kind = l.node.text("idname");
+            let k = match kind.as_str() {
+                "ShaderNodeBsdfPrincipled" => { if l.much > 0.05 && !l.rim { wholes = wholes.saturating_add(1); } if match whole { Some(w) => l.much > w.much, None => true } { whole = Some(l); } continue; }
+                "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfSheen" | "ShaderNodeBsdfVelvet" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | "ShaderNodeBsdfToon" => 0usize,
+                "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfMetallic" => 1,
+                "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction" => 2,
+                "ShaderNodeBsdfTransparent" | "ShaderNodeHoldout" => 3,
+                "ShaderNodeEmission" | "ShaderNodeBackground" => 4,
+                _ => { lose(lost, "materials that are made in another way"); continue; }
+            };
+            if let (Some(sum), Some(b)) = (sums.get_mut(k), best.get_mut(k)) { *sum += l.much; if match b { Some(b) => l.much > b.much, None => true } { *b = Some(l); } }
+        }
+        if self.path { lose(lost, "materials that are others for light than for the camera (Light Path)"); }
+        let [body, mirror, glass, clear, light] = sums;
+        let [a_body, a_mirror, a_glass, _, a_light] = best;
+        let mut photo = None;
+        if let Some(w) = whole { photo = self.principled(w, s, lost); if wholes > 1 || all.len() > 1 && (body + mirror + glass > 0.05) { lose(lost, "mixed materials (only their main part)"); } }
+        else if let (Some(g), true) = (a_glass, glass >= body + mirror * 0.5) {
+            let (c, p) = self.color(g, lost);
+            s.color = c; photo = p; s.metallic = 0.0; s.glass = 1.0;
+            s.roughness = self.number(g, &["Roughness"], 0.0, lost); s.ior = self.number(g, &["IOR"], 1.45, lost);
+        } else if a_body.is_some() || a_mirror.is_some() {
+            s.metallic = 0.0; s.roughness = 1.0;
+            let under = match a_body { Some(b) => Some(self.color(b, lost)), None => None };
+            let over = match a_mirror { Some(m) => { let r = self.number(m, &["Roughness"], 0.5, lost); Some((self.color(m, lost), r, m.rim)) } None => None };
+            match (under, over) {
+                // A little of a mirror on a body, or more at its rim, is what varnish and plastic do.
+                (Some((c, p)), Some((_, r, rim))) if rim || mirror < body * 0.35 => { s.color = c; photo = p; s.roughness = r; }
+                (Some((c, p)), Some(((d, q), r, _))) => { let k = mirror / (mirror + body); s.color = mixed(c, d, k); photo = if p.is_some() { p } else { q }; s.metallic = k; s.roughness = r; }
+                // It mirrors nothing at all.
+                (Some((c, p)), None) => { s.color = c; photo = p; s.ior = 1.0; }
+                (None, Some(((d, q), r, _))) => {
+                    s.metallic = 1.0; s.color = d; photo = q; s.roughness = r;
+                    // Mirrors over a mirror: varnish on metal, or something between the two.
+                    let (mut sum, mut n) = (0.0f32, 0.0f32);
+                    for l in all.iter() { if let (Some(m), true) = (a_mirror, l.node.text("idname").as_str() != "ShaderNodeBsdfTransparent") { if l.rim && !m.rim { s.coat = 1.0; s.coat_roughness = self.number(l, &["Roughness"], 0.0, lost); } else if l.node.has("inputs") { sum += self.number(l, &["Roughness"], r, lost) * l.much; n += l.much; } } }
+                    if n > 0.0 && s.coat == 0.0 { s.roughness = sum / n; }
+                }
+                (None, None) => {}
+            }
+        } else { s.color = [0.0; 3]; s.metallic = 0.0; s.roughness = 1.0; }
+        if let (Some(l), true) = (a_light, whole.is_none() || s.strength <= 0.0) {
+            let (c, p) = self.color(l, lost);
+            s.glow = c; s.strength = self.number(l, &["Strength"], 1.0, lost) * l.most;
+            if body + mirror + glass <= 0.0 && p.is_some() { lose(lost, "pictures that glow"); }
+        }
+        if whole.is_none() { s.solid = photo.is_some(); }
+        // What is only there in part, unless its picture says where.
+        if clear > 0.0 {
+            let holes = all.iter().any(|l| l.most > l.much) && photo.is_some();
+            // Of a mirror over nothing only as much is seen as it mirrors.
+            let there = body + glass + if glass <= 0.0 && body <= 0.0 { mirror * grey(s.color).max(0.05) } else { mirror } + if light > 0.0 && a_glass.is_none() { 1.0 } else { 0.0 } + match whole { Some(w) => w.much, None => 0.0 };
+            if holes { s.solid = false; }
+            if !holes && glass <= 0.0 { s.alpha *= unit(there / (there + clear).max(1.0e-6)); }
+        }
+        if photo.is_some() { s.tone = self.tone.take(); }
+        photo
+    }
+    fn number(&mut self, l: &Layer<'a>, names: &[&str], usual: f32, lost: &mut Losses) -> f32 { match self.get(l.level, &l.node, names) { Some(g) => { if g.rough || g.photo.is_some() { lose(lost, "pictures and nodes for roughness and the like"); } first(g.v) } None => usual } }
+    fn principled(&mut self, l: &Layer<'a>, s: &mut Stuff, lost: &mut Losses) -> Option<Tex<'a>> {
+        let (c, photo) = self.color(l, lost);
+        s.color = c;
+        s.metallic = self.number(l, &["Metallic"], 0.0, lost);
+        s.roughness = self.number(l, &["Roughness"], 0.5, lost);
+        s.ior = self.number(l, &["IOR"], 1.5, lost);
+        s.glass = self.number(l, &["Transmission Weight", "Transmission"], 0.0, lost);
+        s.coat = self.number(l, &["Coat Weight", "Clearcoat"], 0.0, lost);
+        s.coat_roughness = self.number(l, &["Coat Roughness", "Clearcoat Roughness"], 0.0, lost);
+        s.strength = self.number(l, &["Emission Strength"], 0.0, lost);
+        if let Some(g) = self.get(l.level, &l.node, &["Emission Color", "Emission"]) {
+            s.glow = g.v;
+            if s.strength > 0.0 && (g.rough || g.photo.is_some()) { let [r, g_, b] = g.v; if r > 0.0 || g_ > 0.0 || b > 0.0 { lose(lost, if g.photo.is_some() { "pictures that glow" } else { "patterns that nodes make" }); } }
+        }
+        if let Some(i) = input(&l.node, &["Alpha"]) {
+            let g = self.value(l.level, &i, DEEP);
+            if !g.rough && g.photo.is_none() { s.alpha = first(g.v); s.solid = photo.is_some(); } else {
+                s.alpha = 1.0;
+                // It may hang on how clear its own picture is, and only on that.
+                let mut known = false;
+                if let Some(p) = &photo {
+                    let (image, lie) = (p.node.pointer("id"), self.lie_of(p));
+                    let mut get = |color: [f32; 3], clear: f32| { self.sample = Some(Sample { image, lie: lie.clone(), color, clear }); let g = self.value(l.level, &i, DEEP); self.sample = None; (first(g.v), g.rough || g.photo.is_some()) };
+                    let ((full, rough), (half, _), (none, _), (dark, _)) = (get([0.8; 3], 1.0), get([0.8; 3], 0.5), get([0.8; 3], 0.0), get([0.1; 3], 1.0));
+                    s.solid = (full - none).abs() < 0.01;
+                    known = !rough && (full - dark).abs() < 0.01 && none.abs() < 0.01 && (half - full * 0.5).abs() < 0.02;
+                    if known { s.alpha = unit(full); }
+                }
+                if !known { lose(lost, "how pictures and nodes make things clear (Alpha)"); }
+            }
+        }
+        if let Some(i) = input(&l.node, &["Normal"]) { if self.from(l.level, i.old).is_some() { lose(lost, "bumps and normal maps"); } }
+        // How strong it mirrors is told by its index: twice as much is twice what comes straight back.
+        if s.glass <= 0.0 { if let Some(i) = input(&l.node, &["Specular IOR Level"]) { let g = self.value(l.level, &i, DEEP); let k = first(g.v); if !g.rough && g.photo.is_none() && (k - 0.5).abs() > 0.001 { s.ior = mirrors(s.ior, k * 2.0); } } }
+        // What there is no place for here.
+        let white = |v: [f32; 3]| { let [r, g, b] = v; (r - 1.0).abs() < 0.01 && (g - 1.0).abs() < 0.01 && (b - 1.0).abs() < 0.01 };
+        let coat = s.coat > 0.0;
+        for (name, what, usual) in [("Sheen Weight", "sheen", 0.0f32), ("Subsurface Weight", "light that goes in and comes out beside it (Subsurface)", 0.0), ("Anisotropic", "brushed metal (Anisotropic)", 0.0), ("Thin Film Thickness", "thin films", 0.0), ("Specular IOR Level", "how strong it mirrors (Specular)", 0.5)].iter() {
+            if let Some(i) = input(&l.node, &[*name]) { let g = self.value(l.level, &i, DEEP); let known = !g.rough && g.photo.is_none(); if (*usual > 0.0 && (!known || s.glass > 0.0) || *usual <= 0.0) && (!g.plain || (first(g.v) - *usual).abs() > 0.001) { lose(lost, *what); } }
+        }
+        for (name, what, counts) in [("Specular Tint", "colours of what it mirrors", true), ("Coat Tint", "colours of varnish", coat)].iter() {
+            if !*counts { continue; }
+            if let Some(i) = input(&l.node, &[*name]) { let g = self.value(l.level, &i, DEEP); if !g.plain || !white(g.v) { lose(lost, *what); } }
+        }
+        photo
+    }
+}

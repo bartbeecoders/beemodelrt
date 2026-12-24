@@ -1,0 +1,244 @@
+//! What a scene has besides shapes: lights, cameras, and how a picture of it is made.
+use crate::camera::Camera;
+use crate::math::{Mat4, Vec3};
+use crate::scene::{Object, ObjectId, Scene};
+
+/// What an object is. Lights and cameras look along their own -Z, with Y up, as Blender's do; they have an empty mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum What { Mesh, Light(Light), Camera(Lens) }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lamp { Point, Sun, Spot, Area }
+pub const LAMPS: &[&str] = &["Point", "Sun", "Spot", "Area"];
+impl Lamp {
+    pub fn name(self) -> &'static str { LAMPS[self as usize] }
+    pub fn of(name: &str) -> Option<Lamp> { match name { "Point" => Some(Lamp::Point), "Sun" => Some(Lamp::Sun), "Spot" => Some(Lamp::Spot), "Area" => Some(Lamp::Area), _ => None } }
+}
+/// Its colour is the object's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub lamp: Lamp,
+    /// Watts; of a sun watts on a square metre.
+    pub power: f32,
+    /// A point's or spot's radius and an area's width in metres; how wide a sun is, in degrees.
+    pub size: f32,
+    /// An area's other side.
+    pub height: f32,
+    /// Degrees from one side of a spot's cone to the other, and how much of it is soft, from 0 to 1.
+    pub cone: f32,
+    pub soft: f32,
+}
+impl Light {
+    /// As Blender adds them, but bright enough for a scene of a few metres.
+    pub fn new(lamp: Lamp) -> Light {
+        let (power, size) = match lamp { Lamp::Point => (500.0, 0.1), Lamp::Sun => (3.0, 0.5), Lamp::Spot => (1000.0, 0.1), Lamp::Area => (300.0, 1.0) };
+        Light { lamp, power, size, height: size, cone: 45.0, soft: 0.15 }
+    }
+    pub fn is_sound(&self) -> bool { self.power >= 0.0 && self.power <= 1.0e9 && self.size >= 0.0 && self.size <= if self.lamp == Lamp::Sun { 180.0 } else { 1.0e4 } && self.height >= 0.0 && self.height <= 1.0e4 && self.cone >= 1.0 && self.cone <= 180.0 && self.soft >= 0.0 && self.soft <= 1.0 }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lens {
+    /// Millimetres, for a picture whose longer side is 36 mm.
+    pub length: f32,
+    /// The aperture, as in f/2.8: the lower, the more is out of focus. 0: everything is sharp.
+    pub stop: f32,
+    /// How far away it is sharp, in metres.
+    pub focus: f32,
+}
+impl Lens {
+    pub fn new() -> Lens { Lens { length: 50.0, stop: 0.0, focus: 10.0 } }
+    pub fn is_sound(&self) -> bool { self.length >= 1.0 && self.length <= 5000.0 && (self.stop == 0.0 || self.stop >= 0.1 && self.stop <= 128.0) && self.focus >= 0.001 && self.focus <= 1.0e6 }
+    /// Degrees from the bottom to the top, for a picture this much wider than high.
+    pub fn fov(&self, aspect: f32) -> f32 { (18.0 / self.length / aspect.max(1.0)).atan() * 2.0 * 57.29578 }
+    /// The other way round.
+    pub fn of_fov(fov: f32, aspect: f32) -> f32 { (18.0 / (fov * 0.5 * 0.017453292).tan().max(1.0e-4) / aspect.max(1.0)).max(1.0).min(5000.0) }
+}
+
+/// How bright values become a picture: as film does, Blender's usual way; or cut off, with colours as they were given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Film { Agx, Standard }
+pub const FILMS: &[&str] = &["AgX", "Standard"];
+impl Film {
+    pub fn name(self) -> &'static str { FILMS[self as usize] }
+    pub fn of(name: &str) -> Option<Film> { match name { "AgX" => Some(Film::Agx), "Standard" => Some(Film::Standard), _ => None } }
+}
+/// How a picture of the scene is made. It is a part of the document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setup {
+    /// The one that is looked through; it may be gone.
+    pub camera: Option<ObjectId>,
+    /// The light from all around, and how strong.
+    pub sky: [f32; 3],
+    pub strength: f32,
+    /// In place of that one colour: a photograph all around, and how far it is turned, in degrees.
+    pub around: Option<std::sync::Arc<crate::Picture>>,
+    pub turn: f32,
+    pub width: u32,
+    pub height: u32,
+    /// Rays for each pixel, and how often light is thrown on.
+    pub samples: u32,
+    pub bounces: u32,
+    /// Where the grain is less than this, no more rays are sent; 0: everywhere as many.
+    pub noise: f32,
+    /// Whether what is left of the grain is taken out at the end.
+    pub denoise: bool,
+    /// Each step is twice as bright.
+    pub exposure: f32,
+    pub film: Film,
+}
+impl Setup {
+    pub fn new() -> Setup { Setup { camera: None, sky: [0.25, 0.25, 0.25], strength: 1.0, around: None, turn: 0.0, width: 1920, height: 1080, samples: 256, bounces: 8, noise: 0.01, denoise: true, exposure: 0.0, film: Film::Agx } }
+    pub fn is_sound(&self) -> bool {
+        self.sky.iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.turn.abs() <= 1.0e6 && self.noise >= 0.0 && self.noise <= 1.0 && self.strength >= 0.0 && self.strength <= 1.0e6 && self.width >= 4 && self.width <= 8192 && self.height >= 4 && self.height <= 8192 && self.samples >= 1 && self.samples <= 65536 && self.bounces <= 64 && self.exposure.abs() <= 20.0
+    }
+    pub fn aspect(&self) -> f32 { self.width as f32 / self.height as f32 }
+}
+
+impl Object {
+    pub fn is_mesh(&self) -> bool { self.what == What::Mesh }
+    pub fn light(&self) -> Option<&Light> { match &self.what { What::Light(l) => Some(l), _ => None } }
+    pub fn lens(&self) -> Option<&Lens> { match &self.what { What::Camera(l) => Some(l), _ => None } }
+    /// Right, up and back of a light or a camera, one long whatever its scale.
+    pub fn ways(&self) -> (Vec3, Vec3, Vec3) { let m = Mat4::placed(Vec3::zero(), self.turn, Vec3::new(1.0, 1.0, 1.0)); (m.direction(Vec3::axis(0)), m.direction(Vec3::axis(1)), m.direction(Vec3::axis(2))) }
+}
+impl Scene {
+    /// The camera that a picture is made with: the chosen one, or else the first that there is.
+    pub fn camera(&self) -> Option<ObjectId> {
+        let is = |i: &ObjectId| match self.get(*i) { Some(o) => o.lens().is_some(), None => false };
+        match self.setup().camera { Some(i) if is(&i) => Some(i), _ => self.ids().iter().find(|i| is(*i)).map(|i| *i) }
+    }
+    /// Through it, as a view sees: `room` is how much of the view's height the picture takes.
+    pub fn through(&self, id: ObjectId, near: f32, room: f32) -> Option<Camera> {
+        let o = self.get(id)?;
+        let l = o.lens()?;
+        let (right, up, back) = o.ways();
+        let fov = ((l.fov(self.setup().aspect()) * 0.5 * 0.017453292).tan() / room.max(0.01)).atan() * 2.0 * 57.29578;
+        let mut c = Camera::new();
+        c.pitch = back.z.max(-1.0).min(1.0).asin() * 57.29578;
+        // Straight up or down, its right says where it is turned.
+        c.yaw = if back.x.abs() + back.y.abs() > 1.0e-5 { back.y.atan2(back.x) } else { (-right.x).atan2(right.y) } * 57.29578;
+        let (r, u, _) = c.axes();
+        c.roll = right.dot(u).atan2(right.dot(r)) * 57.29578;
+        let _ = up;
+        c.fov = fov.max(0.01).min(179.0);
+        c.distance = near.max(0.05);
+        c.target = o.at.minus(back.times(c.distance));
+        Some(c)
+    }
+}
+
+/// How something is turned that looks along -Z, with Y up, if `back` is behind it: degrees about X, Y and Z.
+pub fn facing(back: Vec3) -> Vec3 {
+    let b = back.unit();
+    let flat = (b.x * b.x + b.y * b.y).sqrt();
+    Vec3::new(flat.atan2(b.z) * 57.29578, 0.0, if flat > 1.0e-6 { b.x.atan2(-b.y) * 57.29578 } else { 0.0 })
+}
+
+/// The lines that stand for a light or a camera, as pairs of points in the scene. `size`: the length of 20 points of the
+/// screen there, for what has no size of its own.
+pub fn outline(o: &Object, aspect: f32, size: f32) -> Vec<(Vec3, Vec3)> {
+    let mut out = Vec::new();
+    let (x, y, z) = o.ways();
+    let at = |a: f32, b: f32, c: f32| o.at.plus(x.times(a)).plus(y.times(b)).plus(z.times(c));
+    let mut ring = |r: f32, depth: f32, n: usize, out: &mut Vec<(Vec3, Vec3)>| { let p = |i: usize| { let k = i as f32 / n as f32 * 6.2831853; at(k.cos() * r, k.sin() * r, depth) }; for i in 0..n { out.push((p(i), p(i + 1))); } };
+    match &o.what {
+        What::Mesh => {}
+        What::Light(l) => match l.lamp {
+            Lamp::Point => { ring(size * 0.5, 0.0, 16, &mut out); for i in 0..3 { let v = Vec3::axis(i).times(size); let w = v.times(0.7); out.push((o.at.plus(w), o.at.plus(v))); out.push((o.at.minus(w), o.at.minus(v))); } }
+            Lamp::Sun => {
+                ring(size * 0.4, 0.0, 16, &mut out);
+                for i in 0..8 { let k = i as f32 * 0.78539816; let (c, s) = (k.cos(), k.sin()); out.push((at(c * size * 0.6, s * size * 0.6, 0.0), at(c * size, s * size, 0.0))); }
+                out.push((o.at, at(0.0, 0.0, -size * 4.0)));
+            }
+            Lamp::Spot => {
+                let long = size * 4.0;
+                let half = (l.cone * 0.5).min(80.0) * 0.017453292;
+                let (r, d) = (long * half.sin(), -long * half.cos());
+                ring(r, d, 24, &mut out);
+                for (a, b) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)].iter() { out.push((o.at, at(*a, *b, d))); }
+            }
+            Lamp::Area => {
+                let (a, b) = (l.size * o.scale.x.abs() * 0.5, l.height * o.scale.y.abs() * 0.5);
+                let c = [at(-a, -b, 0.0), at(a, -b, 0.0), at(a, b, 0.0), at(-a, b, 0.0)];
+                for i in 0..4 { out.push((c[i], c[(i + 1) % 4])); }
+                out.push((o.at, at(0.0, 0.0, -size * 2.0)));
+            }
+        },
+        What::Camera(l) => {
+            let k = size * 2.0 * o.scale.x.abs().max(0.01);
+            let half = (l.fov(aspect) * 0.5 * 0.017453292).tan();
+            // As large as its picture is wide, however long the lens.
+            let d = k / (half * aspect.max(1.0)).max(0.2);
+            let (h, w) = (half * d, half * d * aspect);
+            let c = [at(-w, -h, -d), at(w, -h, -d), at(w, h, -d), at(-w, h, -d)];
+            for i in 0..4 { out.push((o.at, c[i])); out.push((c[i], c[(i + 1) % 4])); }
+            // Which side is up.
+            let (p, q, t) = (at(-w * 0.6, h * 1.1, -d), at(w * 0.6, h * 1.1, -d), at(0.0, h * 1.1 + w * 0.6, -d));
+            out.push((p, q)); out.push((q, t)); out.push((t, p));
+        }
+    }
+    out
+}
+/// The light or camera whose lines are nearest to a point of the view, and not farther than `far` pixels. `point`: pixels
+/// in a point of the screen.
+pub fn pick_lamp(scene: &Scene, camera: &Camera, at: (f32, f32), size: (f32, f32), far: f32, point: f32) -> Option<ObjectId> {
+    let mut best: Option<(ObjectId, f32)> = None;
+    for id in scene.ids().iter() {
+        let o = match scene.get(*id) { Some(o) if o.visible && !o.is_mesh() => o, _ => continue };
+        let mut d = match camera.pixel(o.at, size.0, size.1) { Some(p) => ((p.0 - at.0) * (p.0 - at.0) + (p.1 - at.1) * (p.1 - at.1)).sqrt() - 6.0, None => f32::INFINITY };
+        for (a, b) in outline(o, scene.setup().aspect(), camera.pixel_size(o.at, size.1) * 20.0 * point).iter() {
+            let (p, q) = match (camera.pixel(*a, size.0, size.1), camera.pixel(*b, size.0, size.1)) { (Some(p), Some(q)) => (p, q), _ => continue };
+            let (dx, dy, ex, ey) = (q.0 - p.0, q.1 - p.1, at.0 - p.0, at.1 - p.1);
+            let long = dx * dx + dy * dy;
+            let t = if long > 0.0 { ((dx * ex + dy * ey) / long).max(0.0).min(1.0) } else { 0.0 };
+            d = d.min(((ex - t * dx) * (ex - t * dx) + (ey - t * dy) * (ey - t * dy)).sqrt());
+        }
+        if d <= far && match best { Some(b) => d < b.1, None => true } { best = Some((*id, d)); }
+    }
+    best.map(|b| b.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Mesh;
+    #[test]
+    fn a_view_goes_through_a_camera() {
+        let mut s = Scene::new();
+        let m = s.add_mesh(Mesh::empty());
+        let mut o = Object::new("Camera", m);
+        o.what = What::Camera(Lens::new());
+        for turn in [Vec3::new(63.0, 0.0, 46.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 35.0, -110.0), Vec3::new(180.0, 0.0, 30.0), Vec3::new(90.0, 90.0, 0.0)].iter() {
+            o.turn = *turn;
+            o.at = Vec3::new(3.0, -4.0, 5.0);
+            let id = s.add(o.clone());
+            s.edit_setup(|t| t.camera = Some(id));
+            let c = s.through(id, 7.0, 1.0).unwrap();
+            let (a, b) = (c.axes(), o.ways());
+            for (p, q) in [(a.0, b.0), (a.1, b.1), (a.2, b.2)].iter() { assert!(p.minus(*q).length() < 1.0e-3, "{:?} {:?} {:?}", turn, p, q); }
+            assert!(c.eye().minus(o.at).length() < 1.0e-3);
+            // Half the longer side is 18 mm at 50 mm.
+            let p = o.at.minus(b.2.times(50.0)).plus(b.0.times(18.0));
+            let (x, y) = c.pixel(p, 1920.0, 1080.0).unwrap();
+            assert!((x - 1920.0).abs() < 1.0 && (y - 540.0).abs() < 1.0, "{} {}", x, y);
+        }
+    }
+    #[test]
+    fn a_light_looks_away_from_what_is_behind_it() {
+        let mut o = Object::new("", crate::scene::MeshId::none());
+        for b in [Vec3::new(1.0, 2.0, 3.0), Vec3::new(-1.0, 0.5, -0.2), Vec3::axis(2), Vec3::axis(1)].iter() { o.turn = facing(*b); assert!(o.ways().2.minus(b.unit()).length() < 1.0e-4 && o.ways().1.z > -1.0e-4); }
+    }
+    #[test]
+    fn the_setup_is_undone_too() {
+        let mut s = Scene::new();
+        s.edit_setup(|t| t.width = 640);
+        let mut c = s.commit("Size").unwrap();
+        assert!(s.setup().width == 640);
+        s.swap(&mut c);
+        assert!(s.setup().width == 1920);
+        s.edit_setup(|t| t.width = 100);
+        s.roll_back();
+        assert!(s.setup().width == 1920);
+        s.edit_setup(|t| t.width = 0);
+        assert!(!s.is_sound());
+    }
+}

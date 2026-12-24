@@ -1,0 +1,198 @@
+//! Which boxes a ray goes through: a tree with four branches at each node, so that four boxes are tried at once.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds { pub low: [f32; 3], pub high: [f32; 3] }
+impl Bounds {
+    pub fn none() -> Bounds { Bounds { low: [f32::INFINITY; 3], high: [f32::NEG_INFINITY; 3] } }
+    #[inline]
+    pub fn add(&mut self, p: [f32; 3]) { for k in 0..3 { if p[k] < self.low[k] { self.low[k] = p[k]; } if p[k] > self.high[k] { self.high[k] = p[k]; } } }
+    #[inline]
+    pub fn join(&mut self, o: &Bounds) { for k in 0..3 { if o.low[k] < self.low[k] { self.low[k] = o.low[k]; } if o.high[k] > self.high[k] { self.high[k] = o.high[k]; } } }
+    #[inline]
+    fn area(&self) -> f32 { let d = [self.high[0] - self.low[0], self.high[1] - self.low[1], self.high[2] - self.low[2]]; if d[0] < 0.0 { 0.0 } else { d[0] * d[1] + d[1] * d[2] + d[2] * d[0] } }
+    #[inline]
+    fn middle(&self, k: usize) -> f32 { (self.low[k] + self.high[k]) * 0.5 }
+}
+
+/// The boxes of four branches: their low sides along X, Y and Z, then their high ones.
+#[derive(Clone, Copy)]
+pub struct Node { sides: [[f32; 4]; 6], /** A node, or the first item of a leaf. */ to: [u32; 4], /** Items in a leaf; 0 for a node. */ count: [u32; 4] }
+/// No branch.
+const NONE: u32 = u32::MAX;
+
+pub struct Tree { pub nodes: Vec<Node>, /** The items in the order of the leaves. */ pub order: Vec<u32>, pub all: Bounds }
+
+/// Two branches, while it grows.
+#[derive(Clone, Copy)]
+struct Twig { bounds: Bounds, first: u32, count: u32, kids: [u32; 2] }
+/// Items below which no other thread is asked.
+const ALONE: usize = 60_000;
+const BINS: usize = 16;
+
+/// Splits the items where rays have the least to do. `at`: where `order` begins among all.
+fn grow(boxes: &[Bounds], order: &mut [u32], at: usize, most: usize, deep: usize, stop: &AtomicBool, out: &mut Vec<Twig>) -> u32 {
+    let (mut all, mut mids) = (Bounds::none(), Bounds::none());
+    for i in order.iter() { let b = &boxes[*i as usize]; all.join(b); mids.add([b.middle(0), b.middle(1), b.middle(2)]); }
+    let me = out.len();
+    out.push(Twig { bounds: all, first: at as u32, count: order.len() as u32, kids: [NONE; 2] });
+    // What was made of it then is of no use, and nobody looks at it.
+    if order.len() <= most || stop.load(Ordering::Relaxed) { return me as u32; }
+    let mut best = (f32::INFINITY, 0usize, 0usize);
+    // So deep only for items that lie in each other: then halves will do.
+    if deep < 48 {
+        for k in 0..3 {
+            let wide = mids.high[k] - mids.low[k];
+            if !(wide > 0.0) { continue; }
+            let scale = BINS as f32 / wide;
+            let (mut bins, mut n) = ([Bounds::none(); BINS], [0u32; BINS]);
+            for i in order.iter() { let b = &boxes[*i as usize]; let j = (((b.middle(k) - mids.low[k]) * scale) as usize).min(BINS - 1); n[j] += 1; bins[j].join(b); }
+            let mut right = [0.0f32; BINS];
+            let (mut b, mut c) = (Bounds::none(), 0);
+            for j in (1..BINS).rev() { b.join(&bins[j]); c += n[j]; right[j] = b.area() * ((c as usize + most - 1) / most) as f32; }
+            let (mut b, mut c) = (Bounds::none(), 0);
+            for j in 1..BINS { b.join(&bins[j - 1]); c += n[j - 1]; if c == 0 || c as usize == order.len() { continue; } let cost = b.area() * ((c as usize + most - 1) / most) as f32 + right[j]; if cost < best.0 { best = (cost, k, j); } }
+        }
+    }
+    let cut = if best.2 == 0 { order.len() / 2 } else {
+        let (_, k, j) = best;
+        let (low, scale) = (mids.low[k], BINS as f32 / (mids.high[k] - mids.low[k]));
+        let mut n = 0;
+        for i in 0..order.len() { if (((boxes[order[i] as usize].middle(k) - low) * scale) as usize).min(BINS - 1) < j { order.swap(i, n); n += 1; } }
+        n
+    };
+    let cut = if cut == 0 || cut == order.len() { order.len() / 2 } else { cut };
+    let many = order.len() > ALONE;
+    let (l, r) = order.split_at_mut(cut);
+    if many {
+        let mut more: Vec<Twig> = Vec::new();
+        let a = std::thread::scope(|s| {
+            let h = s.spawn(|| { let mut o = Vec::new(); grow(boxes, r, at + cut, most, deep + 1, stop, &mut o); o });
+            let a = grow(boxes, l, at, most, deep + 1, stop, out);
+            if let Ok(o) = h.join() { more = o; }
+            a
+        });
+        let base = out.len() as u32;
+        for t in more.iter() { let mut t = *t; for k in t.kids.iter_mut() { if *k != NONE { *k += base; } } out.push(t); }
+        out[me].kids = [a, base];
+    } else {
+        let a = grow(boxes, l, at, most, deep + 1, stop, out);
+        let b = grow(boxes, r, at + cut, most, deep + 1, stop, out);
+        out[me].kids = [a, b];
+    }
+    me as u32
+}
+
+impl Tree {
+    /// `most`: items in a leaf.
+    pub fn of(boxes: &[Bounds], most: usize, stop: &AtomicBool) -> Tree {
+        let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
+        let mut twigs = Vec::with_capacity(boxes.len() / most.max(1) * 2 + 1);
+        if boxes.is_empty() { return Tree { nodes: Vec::new(), order, all: Bounds::none() }; }
+        grow(boxes, &mut order, 0, most, 0, stop, &mut twigs);
+        let mut nodes = Vec::with_capacity(twigs.len() / 3 + 1);
+        gather(&twigs, 0, &mut nodes);
+        Tree { nodes, order, all: twigs[0].bounds }
+    }
+}
+impl Tree {
+    /// Asks for each leaf what it is to lead to instead of its first item.
+    pub fn leaves<F: FnMut(u32, u32) -> u32>(&mut self, mut f: F) { for n in self.nodes.iter_mut() { for i in 0..4 { if n.count[i] > 0 { n.to[i] = f(n.to[i], n.count[i]); } } } }
+}
+/// Two levels of twigs become one node.
+fn gather(twigs: &[Twig], at: usize, out: &mut Vec<Node>) -> u32 {
+    let mut kids: Vec<u32> = vec![at as u32];
+    while kids.len() < 4 {
+        // The largest that can be opened.
+        let mut best = (0.0f32, usize::MAX);
+        for i in 0..kids.len() { let t = &twigs[kids[i] as usize]; if t.kids[0] != NONE && (best.1 == usize::MAX || t.bounds.area() > best.0) { best = (t.bounds.area(), i); } }
+        if best.1 == usize::MAX { break; }
+        let t = twigs[kids[best.1] as usize].kids;
+        kids[best.1] = t[0];
+        kids.push(t[1]);
+    }
+    let me = out.len();
+    out.push(Node { sides: [[f32::INFINITY; 4], [f32::INFINITY; 4], [f32::INFINITY; 4], [f32::NEG_INFINITY; 4], [f32::NEG_INFINITY; 4], [f32::NEG_INFINITY; 4]], to: [NONE; 4], count: [0; 4] });
+    for i in 0..kids.len() {
+        let t = &twigs[kids[i] as usize];
+        for k in 0..3 { out[me].sides[k][i] = t.bounds.low[k]; out[me].sides[k + 3][i] = t.bounds.high[k]; }
+        if t.kids[0] == NONE { out[me].to[i] = t.first; out[me].count[i] = t.count; } else { let n = gather(twigs, kids[i] as usize, out); out[me].to[i] = n; }
+    }
+    me as u32
+}
+
+/// Nodes still to be looked at, and how far away. One for each thread.
+pub type Later = Vec<(u32, f32)>;
+
+/// Gives each leaf that the ray goes through before `far` to `leaf`, the nearest first more or less. That says how far the
+/// ray still goes, and with less than 0 that it is done.
+#[inline]
+pub fn cross<F: FnMut(u32, u32, f32) -> f32>(nodes: &[Node], from: [f32; 3], dir: [f32; 3], far: f32, later: &mut Later, mut leaf: F) {
+    if nodes.is_empty() { return; }
+    let turned = |d: f32| if d.abs() > 1.0e-20 { 1.0 / d } else if d < 0.0 { -1.0e20 } else { 1.0e20 };
+    let inv = [turned(dir[0]), turned(dir[1]), turned(dir[2])];
+    let near = [if inv[0] < 0.0 { 3usize } else { 0 }, if inv[1] < 0.0 { 4 } else { 1 }, if inv[2] < 0.0 { 5 } else { 2 }];
+    let mut far = far;
+    let floor = later.len();
+    let mut at = 0u32;
+    loop {
+        let n = &nodes[at as usize];
+        let (mut enter, mut leave) = ([0.0f32; 4], [far; 4]);
+        for k in 0..3 {
+            let (a, b) = (n.sides[near[k]], n.sides[if near[k] == k { k + 3 } else { k }]);
+            let (f, v) = (from[k], inv[k]);
+            // A little more on the way out, for what rounding takes.
+            let w = v * 1.0000004;
+            let a = [(a[0] - f) * v, (a[1] - f) * v, (a[2] - f) * v, (a[3] - f) * v];
+            let b = [(b[0] - f) * w, (b[1] - f) * w, (b[2] - f) * w, (b[3] - f) * w];
+            enter = [if a[0] > enter[0] { a[0] } else { enter[0] }, if a[1] > enter[1] { a[1] } else { enter[1] }, if a[2] > enter[2] { a[2] } else { enter[2] }, if a[3] > enter[3] { a[3] } else { enter[3] }];
+            leave = [if b[0] < leave[0] { b[0] } else { leave[0] }, if b[1] < leave[1] { b[1] } else { leave[1] }, if b[2] < leave[2] { b[2] } else { leave[2] }, if b[3] < leave[3] { b[3] } else { leave[3] }];
+        }
+        let first = later.len();
+        for i in 0..4 {
+            if !(enter[i] <= leave[i]) || n.to[i] == NONE { continue; }
+            if n.count[i] > 0 { far = leaf(n.to[i], n.count[i], far); if far < 0.0 { later.truncate(floor); return; } continue; }
+            // The nearest last, as that is taken first.
+            let mut j = later.len();
+            later.push((n.to[i], enter[i]));
+            while j > first && later[j - 1].1 < enter[i] { later[j] = later[j - 1]; j -= 1; }
+            later[j] = (n.to[i], enter[i]);
+        }
+        loop {
+            if later.len() <= floor { return; }
+            match later.pop() { Some((n, t)) => if t <= far { at = n; break; }, None => return }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_box_on_the_way_is_found() {
+        let mut s = 1u32;
+        let mut r = || { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 8) as f32 / 16777216.0 };
+        for n in [1usize, 2, 5, 300, 3000].iter() {
+            let boxes: Vec<Bounds> = (0..*n).map(|_| { let p = [r() * 10.0, r() * 10.0, r() * 10.0]; let mut b = Bounds::none(); b.add(p); b.add([p[0] + r(), p[1] + r(), p[2]]); b }).collect();
+            let t = Tree::of(&boxes, 4, &AtomicBool::new(false));
+            let mut later = Vec::new();
+            for _ in 0..200 {
+                let (from, dir) = ([r() * 12.0 - 1.0, r() * 12.0 - 1.0, -3.0], [r() - 0.5, r() - 0.5, r()]);
+                let mut found = vec![false; *n];
+                cross(&t.nodes, from, dir, 100.0, &mut later, |a, c, far| { for i in a..a + c { found[t.order[i as usize] as usize] = true; } far });
+                for (i, b) in boxes.iter().enumerate() {
+                    // Flat along Z, so where it meets that is easy to say.
+                    let k = (b.low[2] - from[2]) / dir[2];
+                    let (x, y) = (from[0] + dir[0] * k, from[1] + dir[1] * k);
+                    if k > 0.0 && k < 100.0 && x > b.low[0] && x < b.high[0] && y > b.low[1] && y < b.high[1] { assert!(found[i]); }
+                }
+                assert!(later.is_empty());
+            }
+        }
+        // All in one place.
+        let one = vec![Bounds { low: [0.0; 3], high: [1.0; 3] }; 500];
+        assert!(Tree::of(&one, 4, &AtomicBool::new(false)).order.len() == 500);
+        assert!(Tree::of(&[], 4, &AtomicBool::new(false)).nodes.is_empty());
+    }
+}

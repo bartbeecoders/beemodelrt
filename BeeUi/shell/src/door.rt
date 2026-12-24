@@ -28,19 +28,23 @@ impl Asked {
     pub fn reply(self, a: Answer) { if let Ok(mut r) = self.reply.lock() { *r = Some(a); } }
 }
 
-struct Inside { queue: VecDeque<Asked>, last: u64, open: bool, now: u32 }
+struct Inside { queue: VecDeque<Asked>, last: u64, open: bool, now: u32, /** Only this process and those that it started may come in; 0: nobody yet. */ only: Option<i32> }
 pub struct Door { inside: Arc<Mutex<Inside>>, stopper: Stopper, _listener: Arc<Listener>, waits: Option<Job<()>> }
 
 impl Door {
     /// `folder` is the app's own among those for running programs.
-    pub fn open(folder: &str) -> Result<Door, String> {
-        let path = match place(folder, SOCKET) { Some(p) => p, None => return Err("this system has no folder for it: XDG_RUNTIME_DIR isn't set".to_string()) };
+    pub fn open(folder: &str) -> Result<Door, String> { Door::made(folder, SOCKET, None) }
+    /// One of its own, for a program that is told the name. Nobody else can come in: `only` says which it is.
+    pub fn named(folder: &str, name: &str) -> Result<Door, String> { Door::made(folder, name, Some(0)) }
+    pub fn only(&self, pid: i32) { if let Ok(mut i) = self.inside.lock() { i.only = Some(pid); } }
+    fn made(folder: &str, name: &str, only: Option<i32>) -> Result<Door, String> {
+        let path = match place(folder, name) { Some(p) => p, None => return Err("this system has no folder for it: XDG_RUNTIME_DIR isn't set".to_string()) };
         let listener = match Listener::open(path.clone()) {
             Ok(l) => Arc::new(l),
             Err(No::Taken) => return Err("another window has it on: turn it off there first".to_string()),
             Err(No::Cannot) => return Err(format!("the socket for it can't be made: {} has to be a folder that only you can open", path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
         };
-        let inside = Arc::new(Mutex::new(Inside { queue: VecDeque::new(), last: 0, open: true, now: 0 }));
+        let inside = Arc::new(Mutex::new(Inside { queue: VecDeque::new(), last: 0, open: true, now: 0, only }));
         let (there, theirs) = (listener.clone(), inside.clone());
         let waits = Job::start(move || {
             while let Some(line) = there.next() {
@@ -65,6 +69,8 @@ impl Drop for Door {
 
 /// On a thread of its own.
 fn serve(line: &Line, inside: &Arc<Mutex<Inside>>) {
+    let only = match inside.lock() { Ok(i) => i.only, Err(_) => return };
+    if let Some(p) = only { if !line.is_from(p) { line.write(&answer("This door is for the assistant of the window alone.", true, None).write()); return; } }
     let said = match line.read(MOST) { Some(l) => match Json::read(&l) { Ok(j) => match wait(j, line, inside) { Some(a) => a, None => return }, Err(e) => answer(e, true, None) }, None => return };
     line.write(&said.write());
 }
@@ -99,7 +105,9 @@ struct Coming { lines: VecDeque<Vec<u8>>, ended: bool }
 
 /// The other side: the program that an AI starts. It says what the tools are by itself, and gives each call to
 /// the window that has its door open. `closed` is what the AI is told if none has. Ends with its input.
-pub fn bridge(server: &Server, folder: &str, closed: &str) -> u8 {
+/// `door`: the name of another than the usual one.
+pub fn bridge(server: &Server, folder: &str, door: Option<&str>, closed: &str) -> u8 {
+    let door = match door { Some(d) if !d.is_empty() && d.len() < 40 && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') => d, None => SOCKET, _ => return 2 };
     let coming = Arc::new(Mutex::new(Coming { lines: VecDeque::new(), ended: false }));
     let there = coming.clone();
     // On a thread of its own, so that a call can be stopped while it waits.
@@ -119,7 +127,7 @@ pub fn bridge(server: &Server, folder: &str, closed: &str) -> u8 {
         let line = match line { Some(l) => l, None => { if ended { return 0; } std::thread::sleep(Duration::from_millis(1)); continue; } };
         let mut stopped = false;
         let mut call = |id: &Json, tool: &str, given: &Json| -> Json {
-            let path = match place(folder, SOCKET) { Some(p) => p, None => return answer("XDG_RUNTIME_DIR isn't set for this program, so it can't find the window. It has to be started from the user's own session.", true, None) };
+            let path = match place(folder, door) { Some(p) => p, None => return answer("XDG_RUNTIME_DIR isn't set for this program, so it can't find the window. It has to be started from the user's own session.", true, None) };
             let to = match Line::open(&path) { Some(l) => l, None => return answer(closed, true, None) };
             if !to.write(&Json::map(vec![("tool", Json::text(tool)), ("given", given.clone())]).write()) { return answer("The window didn't take it: nothing was done.", true, None); }
             // With its input at an end nobody waits either; but what was asked last gets a moment.

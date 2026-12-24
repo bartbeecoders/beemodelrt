@@ -1,0 +1,170 @@
+//! Where pictures lie on a mesh by its own map (UV): a place in the picture for each corner of each face. This keeps
+//! them where they were when faces are cut, moved, copied or made anew.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use std::collections::HashMap;
+
+pub type Uv = [f32; 2];
+
+/// The plane of a face, with its map going on over it.
+#[derive(Clone, Copy)]
+struct Sheet { at: Vec3, a: Vec3, b: Vec3, uv: Uv, da: Uv, db: Uv }
+impl Sheet {
+    fn of(m: &Mesh, uv: &[Uv], f: usize) -> Sheet {
+        let (c, from) = (m.face(f), m.faces().starts[f] as usize);
+        let p = |i: usize| m.points()[c[i] as usize];
+        // Of all its corners those that span the most.
+        let mut best = (0.0f32, 1usize, 2usize);
+        for i in 1..c.len() - 1 { let n = p(i).minus(p(0)).cross(p(i + 1).minus(p(0))).length(); if n > best.0 { best = (n, i, i + 1); } }
+        let (o, x, y) = (uv[from], uv[from + best.1], uv[from + best.2]);
+        let (a, b) = (p(best.1).minus(p(0)), p(best.2).minus(p(0)));
+        // What to multiply a step with to get how much of each edge it is.
+        let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+        let d = aa * bb - ab * ab;
+        let zero = Sheet { at: p(0), a: Vec3::zero(), b: Vec3::zero(), uv: o, da: [0.0; 2], db: [0.0; 2] };
+        if !(d > 0.0) || !d.is_finite() { return zero; }
+        let (u, v) = (a.times(bb / d).minus(b.times(ab / d)), b.times(aa / d).minus(a.times(ab / d)));
+        if !(u.length().is_finite() && v.length().is_finite()) { return zero; }
+        Sheet { at: p(0), a: u, b: v, uv: o, da: [x[0] - o[0], x[1] - o[1]], db: [y[0] - o[0], y[1] - o[1]] }
+    }
+    fn place(&self, p: Vec3) -> Uv { let d = p.minus(self.at); let (s, t) = (d.dot(self.a), d.dot(self.b)); [self.uv[0] + s * self.da[0] + t * self.db[0], self.uv[1] + s * self.da[1] + t * self.db[1]] }
+}
+fn key(p: Vec3) -> [u32; 3] { let b = |v: f32| if v == 0.0 { 0 } else { v.to_bits() }; [b(p.x), b(p.y), b(p.z)] }
+const NO: u32 = u32::MAX;
+
+/// The map of `new`, which was made of `old`: each face goes on with that of the face that it is a part of, or lies beside.
+pub fn carried(old: &Mesh, new: &Mesh) -> Option<Vec<Uv>> {
+    let uv = old.map()?;
+    if new.count() == 0 || old.count() == 0 { return Some(Vec::new()); }
+    let (n, k) = (old.count(), new.count());
+    let mut from = vec![NO; k];
+    let mut at: HashMap<[u32; 3], Vec<(u32, u32)>> = HashMap::new();
+    for f in 0..n { let first = old.faces().starts[f]; for (i, c) in old.face(f).iter().enumerate() { let l = at.entry(key(old.points()[*c as usize])).or_insert_with(Vec::new); if l.len() < 32 { l.push((f as u32, first + i as u32)); } } }
+    let normals: Vec<Vec3> = (0..n).map(|f| old.normal(f)).collect();
+    // In which plane each of the old ones is: that is where parts of it are too.
+    let plane = |n: Vec3, p: Vec3, more: f32| { let q = |v: f32, s: f32| (v * s + more).floor() as i64; (q(n.x, 512.0), q(n.y, 512.0), q(n.z, 512.0), q(n.dot(p), 2048.0)) };
+    let mut planes: HashMap<(i64, i64, i64, i64), Vec<u32>> = HashMap::new();
+    for f in 0..n { let p = old.points()[old.face(f)[0] as usize]; for m in [0.0f32, 0.5].iter() { let l = planes.entry(plane(normals[f], p, *m)).or_insert_with(Vec::new); if l.len() < 4096 { l.push(f as u32); } } }
+    let middle = |m: &Mesh, f: usize| { let c = m.face(f); let mut s = Vec3::zero(); for i in c.iter() { s = s.plus(m.points()[*i as usize]); } s.times(1.0 / c.len() as f32) };
+    for f in 0..k {
+        let (c, look) = (new.face(f), new.normal(f));
+        // How many corners it has in common with each.
+        let mut votes: Vec<(u32, u32)> = Vec::new();
+        for i in c.iter() { if let Some(l) = at.get(&key(new.points()[*i as usize])) { for (g, _) in l.iter() { match votes.iter_mut().find(|v| v.0 == *g) { Some(v) => v.1 += 1, None => votes.push((*g, 1)) } } } }
+        let same = |g: usize| normals[g].dot(look);
+        let best = votes.iter().filter(|v| v.1 >= 2 && same(v.0 as usize) > 0.999).max_by_key(|v| v.1);
+        if let Some(b) = best { from[f] = b.0; continue; }
+        let here = middle(new, f);
+        let mut near = (f32::INFINITY, NO);
+        for m in [0.0f32, 0.5].iter() { if let Some(l) = planes.get(&plane(look, new.points()[c[0] as usize], *m)) { for g in l.iter() { let d = middle(old, *g as usize).minus(here).length(); if d < near.0 { near = (d, *g); } } } }
+        if near.1 != NO { from[f] = near.1; continue; }
+        // In its place, but smaller or beside where it was; and those are followed by their backs if it has become thicker.
+        if f < n && old.face(f).len() == c.len() && same(f) > 0.999 { from[f] = f as u32; continue; }
+        if f >= n && f < 2 * n && old.face(f - n).len() == c.len() && same(f - n) < -0.999 { from[f] = (f - n) as u32; continue; }
+        if let Some(b) = votes.iter().filter(|v| v.1 >= 2).max_by_key(|v| v.1) { from[f] = b.0; }
+    }
+    // What is left goes on from its neighbours.
+    let mut of: Vec<u32> = vec![NO; new.points().len()];
+    for f in 0..k { if from[f] != NO { for c in new.face(f).iter() { if of[*c as usize] == NO { of[*c as usize] = from[f]; } } } }
+    let mut left: Vec<u32> = (0..k as u32).filter(|f| from[*f as usize] == NO).collect();
+    for _ in 0..64 {
+        if left.is_empty() { break; }
+        let had = left.len();
+        let mut next = Vec::new();
+        let mut found: Vec<u32> = Vec::new();
+        for f in left.iter() { match new.face(*f as usize).iter().find(|c| of[**c as usize] != NO) { Some(c) => { from[*f as usize] = of[*c as usize]; found.push(*f); } None => next.push(*f) } }
+        for f in found.iter() { for c in new.face(*f as usize).iter() { if of[*c as usize] == NO { of[*c as usize] = from[*f as usize]; } } }
+        left = next;
+        if left.len() == had { break; }
+    }
+    let mut sheets: HashMap<u32, Sheet> = HashMap::new();
+    let mut out: Vec<Uv> = Vec::with_capacity(new.corners());
+    for f in 0..k {
+        let g = from[f];
+        for c in new.face(f).iter() {
+            let p = new.points()[*c as usize];
+            if g == NO { out.push([p.x, p.y]); continue; }
+            let own = match at.get(&key(p)) { Some(l) => l.iter().find(|l| l.0 == g).map(|l| uv[l.1 as usize]), None => None };
+            out.push(match own { Some(u) => u, None => sheets.entry(g).or_insert_with(|| Sheet::of(old, uv, g as usize)).place(p) });
+        }
+    }
+    Some(out)
+}
+/// For copies of all its faces, one after another, in the order in which they are; `back`: every second one the other way round.
+pub fn repeated(old: &Mesh, new: &Mesh, back: bool) -> Option<Vec<Uv>> {
+    let uv = old.map()?;
+    let n = old.count();
+    if n == 0 || new.count() % n != 0 { return None; }
+    let mut out = Vec::with_capacity(new.corners());
+    for f in 0..new.count() {
+        let g = f % n;
+        let one = &uv[old.faces().starts[g] as usize..old.faces().starts[g + 1] as usize];
+        if new.face(f).len() != one.len() { return None; }
+        if back && (f / n) % 2 == 1 { out.extend(one.iter().rev().map(|u| *u)); } else { out.extend_from_slice(one); }
+    }
+    Some(out)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modify::Modifier;
+    use crate::tools::{fill, loop_cut};
+    use crate::topo::{delete, double, flip, raise, Chosen, Level, Topo};
+    use crate::math::Mat4;
+    /// Where a corner lies decides where it is in the picture, by x + 2y and z + 3y: so any mesh made of it can be checked.
+    fn at(p: Vec3) -> Uv { [p.x + 2.0 * p.y, p.z + 3.0 * p.y] }
+    fn lain(m: Mesh) -> Mesh { let u = m.faces().corners.iter().map(|c| at(m.points()[*c as usize])).collect(); m.with_map(Some(u)) }
+    fn fits(m: &Mesh) -> bool { match m.map() { Some(u) => u.len() == m.corners() && m.faces().corners.iter().zip(u.iter()).all(|(c, u)| { let w = at(m.points()[*c as usize]); (w[0] - u[0]).abs() < 1.0e-3 && (w[1] - u[1]).abs() < 1.0e-3 }), None => false } }
+    #[test]
+    fn a_map_stays_where_it_was_when_a_mesh_is_cut() {
+        let m = lain(Mesh::cube(2.0));
+        assert!(fits(&m));
+        let t = Topo::of(&m);
+        let to = Mat4::identity();
+        // Points in the faces that were there have the places that they had: the map is flat over all of it.
+        let c = loop_cut(&m, &t, &to, 0, 3).expect("a cut").mesh;
+        assert!(c.count() > m.count() && c.map().is_none());
+        assert!(fits(&c.mapped_as(&m)));
+        let top = Chosen { level: Level::Face, on: vec![0] };
+        let r = raise(&m, &t, &to, &top.faces(&m, &t), false, false).expect("an inset").mesh;
+        assert!(fits(&r.mapped_as(&m)));
+        assert!(fits(&flip(&m, &vec![true; m.count()])) && fits(&double(&m, &vec![true; m.count()])));
+        let open = delete(&m, &t, &top, Level::Face);
+        assert!(open.count() == 5 && fits(&open));
+        let b = Modifier::new("Bevel").expect("a bevel").run(&m, None).expect("it bevels");
+        assert!(b.count() > 6 && b.map().map(|u| u.len()) == Some(b.corners()));
+        let _ = fill;
+    }
+    #[test]
+    fn modifiers_keep_a_map() {
+        let m = lain(Mesh::cube(2.0));
+        let mut s = Modifier::new("Subdivision").expect("one");
+        s.values[0] = 2.0;
+        if let Some(i) = s.place("simple") { s.values[i] = 1.0; }
+        let r = s.run(&m, None).expect("it divides");
+        assert!(r.count() == 96 && fits(&r));
+        // A mirrored half has the same part of the picture, the other way round.
+        let mut half = Modifier::new("Mirror").expect("one");
+        half.values[0] = 1.0; half.values[1] = 0.0; half.values[2] = 0.0;
+        let mut one = m.clone();
+        for p in one.points_mut().iter_mut() { *p = p.plus(Vec3::new(5.0, 0.0, 0.0)); }
+        let r = half.run(&one, None).expect("it mirrors");
+        assert!(r.count() == 12);
+        let u = r.map().expect("a map");
+        for (c, u) in r.faces().corners.iter().zip(u.iter()) { let p = r.points()[*c as usize]; let w = at(Vec3::new(p.x.abs() - 5.0, p.y, p.z)); assert!((w[0] - u[0]).abs() < 1.0e-3 && (w[1] - u[1]).abs() < 1.0e-3); }
+        let mut row = Modifier::new("Array").expect("one");
+        if let Some(i) = row.place("count") { row.values[i] = 4.0; }
+        let r = row.run(&m, None).expect("it repeats");
+        assert!(r.map().map(|u| u.len()) == Some(r.corners()));
+        // A smooth one has a vertex for every corner then, and they move with their points.
+        let (v, _) = m.triangles(true);
+        assert!(v.len() == 24 * 4 && Mesh::cube(2.0).triangles(true).0.len() == 8 * 4);
+        let mut n = m.clone();
+        n.points_mut()[0] = Vec3::new(-3.0, -3.0, -3.0);
+        let (parts, words) = n.moved(&[0], true);
+        let mut v = v;
+        let mut k = 0;
+        for w in parts.chunks_exact(2) { for i in 0..w[1] as usize { if (w[0] as usize + i) < v.len() { v[w[0] as usize + i] = words[k]; } k += 1; } }
+        assert!(v == n.triangles(true).0);
+    }
+}

@@ -8,15 +8,17 @@
 #define BEE_FRAMES 2 // in flight at once
 #define BEE_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
-typedef struct { VkDevice dev; VkPhysicalDevice phys; VkPhysicalDeviceFeatures features; } BeeGpu;
+typedef struct { VkDevice dev; VkPhysicalDevice phys; VkPhysicalDeviceFeatures features; /* It follows rays by itself (ray queries), and shaders may be given addresses. */ bool rays; /* It is a card of its own, not a part of the processor. */ bool card; } BeeGpu;
 typedef struct { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceSize size; } BeeBuf; // always mapped
 typedef struct { VkImage i; VkDeviceMemory m; VkImageView v; } BeeImg;
 typedef struct {
     // The window's size, and which of BEE_FRAMES this is. The GPU is done with that one's last
     // use, so its buffers may be written. False: skip this frame.
     bool (*prepare)(int w, int h, unsigned frame);
-    // Fills the whole target, which is a colour attachment before and after.
+    // On a queue that can draw and compute. Fills the whole target, which is a colour attachment before and after.
     void (*record)(VkCommandBuffer c, VkImageView target, const float clear[4], unsigned frame);
+    // Or null: work that shows nothing yet, for while the window can't be seen and nothing is drawn.
+    void (*work)(VkCommandBuffer c, unsigned frame);
     void (*close)(void); // the device is idle, and about to go
 } BeeContent;
 

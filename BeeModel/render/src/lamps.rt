@@ -1,0 +1,226 @@
+//! Lights: how bright each is from a place, a way towards it, and whether a ray meets it. Watts as Blender counts them.
+use crate::around::Around;
+use bee_scene::{Lamp, Object, Vec3};
+use std::f32::consts::PI;
+
+#[derive(Clone, Debug)]
+pub struct Lit {
+    kind: Lamp,
+    at: Vec3,
+    /// For an area half of its sides; for the others just its right and up.
+    x: Vec3,
+    y: Vec3,
+    /// Where it looks.
+    dir: Vec3,
+    color: Vec3,
+    /// Radius; for a sun 1 - the cosine of half of its width, which is 0 if that is nothing.
+    size: f32,
+    /// How bright its surface is; or, of one without size, in all.
+    glow: f32,
+    cone: (f32, f32),
+    /// Something of the scene that glows: `at` is its middle, `size` how far it reaches.
+    shape: Option<std::sync::Arc<Glowing>>,
+    /// The picture all around.
+    /// It has a picture with holes: how much is there at a place, a second ray tells, that goes past it.
+    pub holes: bool,
+    around: Option<std::sync::Arc<Around>>,
+}
+/// Its triangles in the world: a corner and two sides; and the area of each with all before it.
+#[derive(Debug)]
+pub struct Glowing { pub tris: Vec<[Vec3; 3]>, pub sums: Vec<f32> }
+/// Towards a light: which way, how far, how bright, and how often that way is taken (0 if it is the only one).
+pub struct Way { pub dir: Vec3, pub far: f32, pub light: Vec3, pub often: f32 }
+
+/// Two ways across `n`.
+pub fn frame(n: Vec3) -> (Vec3, Vec3) {
+    let s = if n.z >= 0.0 { 1.0f32 } else { -1.0 };
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    (Vec3::new(1.0 + s * n.x * n.x * a, s * b, -s * n.x), Vec3::new(b, s + n.y * n.y * a, -n.y))
+}
+
+impl Lit {
+    pub fn of(o: &Object, color: Vec3) -> Option<Lit> {
+        let l = o.light()?;
+        let (x, y, z) = o.ways();
+        let big = o.scale.x.abs().max(o.scale.y.abs()).max(o.scale.z.abs());
+        let mut lit = Lit { kind: l.lamp, at: o.at, x, y, dir: z.times(-1.0), color, size: l.size * big, glow: 0.0, cone: (-2.0, 1.0), shape: None, holes: false, around: None };
+        match l.lamp {
+            Lamp::Point | Lamp::Spot => {
+                lit.glow = if lit.size > 0.0 { l.power / (4.0 * PI * PI * lit.size * lit.size) } else { l.power / (4.0 * PI) };
+                if l.lamp == Lamp::Spot { let s = (l.cone * 0.25 * 0.017453292).sin(); let less = 2.0 * s * s; lit.cone = (1.0 - less, 1.0 / (less * l.soft).max(1.0e-7)); }
+            }
+            Lamp::Sun => {
+                let half = (l.size * 0.5).min(90.0) * 0.017453292;
+                let s = (half * 0.5).sin();
+                // By way of the half: the cosine of something so narrow is 1 in single precision.
+                lit.size = if s > 1.0e-5 { 2.0 * s * s } else { 0.0 };
+                lit.glow = if lit.size > 0.0 { l.power / (PI * lit.size * (2.0 - lit.size)) } else { l.power };
+            }
+            Lamp::Area => {
+                let (a, b) = (l.size * o.scale.x.abs() * 0.5, l.height * o.scale.y.abs() * 0.5);
+                lit.x = x.times(a);
+                lit.y = y.times(b);
+                if !(a * b > 0.0) { return None; }
+                lit.glow = l.power / (PI * 4.0 * a * b);
+                lit.size = a.max(b);
+            }
+        }
+        if l.power > 0.0 { Some(lit) } else { None }
+    }
+    pub fn all_around(a: std::sync::Arc<Around>) -> Lit { Lit { kind: Lamp::Sun, at: Vec3::zero(), x: Vec3::axis(0), y: Vec3::axis(1), dir: Vec3::axis(2), color: Vec3::new(1.0, 1.0, 1.0), size: 0.0, glow: a.mean * PI, cone: (-2.0, 1.0), shape: None, holes: false, around: Some(a) } }
+    /// `light`: what each place of it shines with, to all sides.
+    pub fn glowing(tris: Vec<[Vec3; 3]>, light: Vec3) -> Option<Lit> {
+        let mut sums = Vec::with_capacity(tris.len());
+        let mut all = 0.0f64;
+        let (mut low, mut high) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY), Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+        for t in tris.iter() {
+            all += t[1].cross(t[2]).length() as f64 * 0.5;
+            sums.push(all as f32);
+            for p in [t[0], t[0].plus(t[1]), t[0].plus(t[2])].iter() { low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
+        }
+        if !(all > 0.0) || !all.is_finite() { return None; }
+        let (x, y) = frame(Vec3::axis(2));
+        Some(Lit { kind: Lamp::Point, at: low.plus(high).times(0.5), x, y, dir: Vec3::axis(2), color: light, size: high.minus(low).length() * 0.5, glow: 1.0, cone: (-2.0, 1.0), shape: Some(std::sync::Arc::new(Glowing { tris, sums })), holes: false, around: None })
+    }
+    /// For the GPU: 24 numbers, and in `more` the triangles of what glows, nine numbers each, with their sums behind them.
+    pub fn flat(&self, out: &mut Vec<f32>, more: &mut Vec<f32>) {
+        let kind = if self.around.is_some() { 5.0 } else if self.shape.is_some() { 4.0 } else { match self.kind { Lamp::Point => 0.0, Lamp::Sun => 1.0, Lamp::Spot => 2.0, Lamp::Area => 3.0 } };
+        let (mut first, mut n, mut all) = (0, 0, self.x.length() * self.y.length() * 4.0);
+        if let Some(g) = &self.shape {
+            first = more.len(); n = g.tris.len(); all = g.sums.last().map(|s| *s).unwrap_or(0.0);
+            for t in g.tris.iter() { for v in t.iter() { more.push(v.x); more.push(v.y); more.push(v.z); } }
+            more.extend_from_slice(&g.sums);
+        }
+        let bits = |v: usize| f32::from_bits(v as u32);
+        for (v, w) in [(self.at, kind), (self.x, self.size), (self.y, self.glow), (self.dir, all), (self.color, bits(first))].iter() { out.push(v.x); out.push(v.y); out.push(v.z); out.push(*w); }
+        out.push(self.cone.0); out.push(self.cone.1); out.push(bits(n)); out.push(if self.holes { 1.0 } else { 0.0 });
+    }
+    /// How often `sample` takes this way to a glowing thing that a ray met: `c`, how straight on.
+    pub fn often(&self, far: f32, c: f32) -> f32 { match &self.shape { Some(g) => far * far / (c.abs().max(1.0e-6) * g.sums.last().map(|s| *s).unwrap_or(1.0)), None => 0.0 } }
+    /// About how much of it gets to `p`, for choosing among many.
+    pub fn guess(&self, p: Vec3) -> f32 {
+        let c = self.color.x.max(self.color.y).max(self.color.z);
+        let d = self.at.minus(p);
+        let far = d.dot(d).max(self.size * self.size).max(1.0e-8);
+        // On average a quarter of its surface is seen, from any side.
+        if let Some(g) = &self.shape { return c * g.sums.last().map(|s| *s).unwrap_or(0.0) * 0.5 / far; }
+        c * match self.kind {
+            Lamp::Sun => if self.size > 0.0 { self.glow * PI * self.size * (2.0 - self.size) } else { self.glow },
+            Lamp::Point => if self.size > 0.0 { self.glow * PI * self.size * self.size / far } else { self.glow / far },
+            // Outside its cone only its edge may still be seen.
+            Lamp::Spot => { let k = -d.dot(self.dir) / d.length().max(1.0e-9); let g = if self.size > 0.0 { self.glow * PI * self.size * self.size / far } else { self.glow / far }; if k > self.cone.0 - self.size / far.sqrt() { g } else { g * 1.0e-3 } }
+            Lamp::Area => { let k = -d.dot(self.dir); if k > -self.size { self.glow * 4.0 * self.x.length() * self.y.length() / far * (k / far.sqrt()).max(0.05) } else { 0.0 } }
+        }
+    }
+    /// `to`: towards the light. So a wide one has a soft edge.
+    fn in_cone(&self, to: Vec3) -> f32 {
+        if self.kind != Lamp::Spot { return 1.0; }
+        let c = -to.dot(self.dir);
+        let t = ((c - self.cone.0) * self.cone.1).max(0.0).min(1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+    pub fn sample(&self, p: Vec3, u: (f32, f32)) -> Option<Way> {
+        if let Some(g) = &self.shape {
+            let all = *g.sums.last()?;
+            let k = u.0 * all;
+            let i = g.sums.partition_point(|s| *s <= k).min(g.tris.len() - 1);
+            let before = if i > 0 { g.sums[i - 1] } else { 0.0 };
+            let mut a = ((k - before) / (g.sums[i] - before).max(1.0e-30)).max(0.0).min(1.0);
+            let mut b = u.1;
+            if a + b > 1.0 { a = 1.0 - a; b = 1.0 - b; }
+            let t = &g.tris[i];
+            let q = t[0].plus(t[1].times(a)).plus(t[2].times(b)).minus(p);
+            let far = q.length();
+            let n = t[1].cross(t[2]).unit();
+            if !(far > 1.0e-6) { return None; }
+            let dir = q.times(1.0 / far);
+            let c = dir.dot(n).abs();
+            if c <= 1.0e-5 { return None; }
+            return Some(Way { dir, far, light: self.color, often: far * far / (c * all) });
+        }
+        if let Some(a) = &self.around { let (dir, often) = a.sample(u); return Some(Way { dir, far: f32::INFINITY, light: a.light(dir), often }); }
+        match self.kind {
+            Lamp::Sun => {
+                let to = self.dir.times(-1.0);
+                if self.size <= 0.0 { return Some(Way { dir: to, far: f32::INFINITY, light: self.color.times(self.glow), often: 0.0 }); }
+                Some(Way { dir: cap_of(to, self.size, u), far: f32::INFINITY, light: self.color.times(self.glow), often: 1.0 / (2.0 * PI * self.size) })
+            }
+            Lamp::Point | Lamp::Spot => {
+                let d = self.at.minus(p);
+                let far = d.length();
+                if !(far > 1.0e-6) { return None; }
+                let to = d.times(1.0 / far);
+                if self.size <= 0.0 { let k = self.in_cone(to); if k <= 0.0 { return None; } return Some(Way { dir: to, far, light: self.color.times(self.glow * k / (far * far)), often: 0.0 }); }
+                // From inside it is all around.
+                if far <= self.size {
+                    let dir = cap_of(to, 2.0, u);
+                    return Some(Way { dir, far: self.leaves(p, dir), light: self.color.times(self.glow * self.in_cone(dir)), often: 1.0 / (4.0 * PI) });
+                }
+                let s = self.size / far;
+                let c = (1.0 - s * s).max(0.0).sqrt();
+                // For one far away 1 - c is nothing in single precision.
+                let less = if s < 0.01 { s * s * 0.5 } else { 1.0 - c };
+                let dir = cap_of(to, less, u);
+                let far = self.meets(p, dir).unwrap_or(far * c);
+                Some(Way { dir, far, light: self.color.times(self.glow * self.in_cone(dir)), often: 1.0 / (2.0 * PI * less) })
+            }
+            Lamp::Area => {
+                let q = self.at.plus(self.x.times(u.0 * 2.0 - 1.0)).plus(self.y.times(u.1 * 2.0 - 1.0)).minus(p);
+                let far = q.length();
+                if !(far > 1.0e-6) { return None; }
+                let dir = q.times(1.0 / far);
+                let c = -dir.dot(self.dir);
+                if c <= 1.0e-6 { return None; }
+                Some(Way { dir, far, light: self.color.times(self.glow), often: far * far / (c * 4.0 * self.x.length() * self.y.length()) })
+            }
+        }
+    }
+    /// How far it is from inside to its surface.
+    fn leaves(&self, p: Vec3, dir: Vec3) -> f32 { let d = self.at.minus(p); let b = d.dot(dir); b + (b * b + self.size * self.size - d.dot(d)).max(0.0).sqrt() }
+    fn meets(&self, p: Vec3, dir: Vec3) -> Option<f32> {
+        let d = self.at.minus(p);
+        let b = d.dot(dir);
+        let off = d.minus(dir.times(b));
+        let k = self.size * self.size - off.dot(off);
+        if k < 0.0 || b <= 0.0 { return None; }
+        let t = b - k.sqrt();
+        if t > 0.0 { Some(t) } else { None }
+    }
+    /// A ray that meets it before `far`: where, how bright, and how often `sample` would have gone there.
+    pub fn hit(&self, p: Vec3, dir: Vec3, far: f32) -> Option<(f32, Vec3, f32)> {
+        if self.shape.is_some() { return None; }
+        if let Some(a) = &self.around { return if far == f32::INFINITY { Some((far, a.light(dir), a.often(dir))) } else { None }; }
+        match self.kind {
+            Lamp::Sun => if self.size > 0.0 && far == f32::INFINITY && { let d = dir.plus(self.dir); d.dot(d) <= 2.0 * self.size } { Some((far, self.color.times(self.glow), 1.0 / (2.0 * PI * self.size))) } else { None },
+            Lamp::Point | Lamp::Spot => {
+                if self.size <= 0.0 { return None; }
+                let d = self.at.minus(p);
+                if d.dot(d) <= self.size * self.size { let t = self.leaves(p, dir); return if t < far { Some((t, self.color.times(self.glow * self.in_cone(dir)), 1.0 / (4.0 * PI))) } else { None }; }
+                let t = self.meets(p, dir)?;
+                if t >= far { return None; }
+                let s = self.size / self.at.minus(p).length();
+                if s >= 1.0 { return None; }
+                let less = if s < 0.01 { s * s * 0.5 } else { 1.0 - (1.0 - s * s).sqrt() };
+                Some((t, self.color.times(self.glow * self.in_cone(dir)), 1.0 / (2.0 * PI * less)))
+            }
+            Lamp::Area => {
+                let c = -dir.dot(self.dir);
+                if c <= 1.0e-6 { return None; }
+                let t = -self.at.minus(p).dot(self.dir) / c;
+                if !(t > 1.0e-5) || t >= far { return None; }
+                let q = p.plus(dir.times(t)).minus(self.at);
+                if q.dot(self.x).abs() > self.x.dot(self.x) || q.dot(self.y).abs() > self.y.dot(self.y) { return None; }
+                Some((t, self.color.times(self.glow), t * t / (c * 4.0 * self.x.length() * self.y.length())))
+            }
+        }
+    }
+}
+/// Within a cone around `to`, everywhere as often. `less`: 1 - the cosine of its half.
+fn cap_of(to: Vec3, less: f32, u: (f32, f32)) -> Vec3 {
+    let k = u.0 * less;
+    let (z, r) = (1.0 - k, (k * (2.0 - k)).max(0.0).sqrt());
+    let (s, c) = (u.1 * 2.0 * PI).sin_cos();
+    let (x, y) = frame(to);
+    x.times(r * c).plus(y.times(r * s)).plus(to.times(z)).unit()
+}

@@ -1,0 +1,105 @@
+//! The document for Blender itself: a table and raw numbers, and what makes a .blend of them there. A .blend isn't written
+//! here: only Blender knows for sure how each of its versions wants it.
+use crate::document::Snapshot;
+use crate::exchange::{light, lying, quoted};
+use bee_scene::{Lamp, Mesh, ObjectId, What, Wrap};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+
+pub struct ForBlender { pub table: String, pub numbers: Vec<u8>, pub pictures: Vec<(String, Arc<bee_scene::Picture>)>, pub objects: usize, /** What is a bit different there. */ pub notes: Vec<&'static str> }
+
+fn row(v: &[f32]) -> String { format!("[{}]", v.iter().map(|x| format!("{}", x)).collect::<Vec<String>>().join(",")) }
+fn linear(c: [f32; 3]) -> [f32; 3] { let [r, g, b] = c; [light(r), light(g), light(b)] }
+
+/// The meshes, each once for all that have it.
+struct Shapes { bin: Vec<u8>, all: Vec<String>, known: HashMap<(u64, bool, Vec<u32>), usize> }
+impl Shapes {
+    fn add(&mut self, name: &str, m: &Mesh, smooth: bool, map: Option<&[[f32; 2]]>) -> usize {
+        let from = self.bin.len();
+        for p in m.points().iter() { for x in [p.x, p.y, p.z].iter() { self.bin.extend_from_slice(&x.to_le_bytes()); } }
+        for v in m.faces().starts.iter().chain(m.faces().corners.iter()) { self.bin.extend_from_slice(&v.to_le_bytes()); }
+        if let Some(u) = map { for [a, b] in u.iter() { self.bin.extend_from_slice(&a.to_le_bytes()); self.bin.extend_from_slice(&b.to_le_bytes()); } }
+        self.all.push(format!("{{\"name\":{},\"at\":{},\"points\":{},\"faces\":{},\"corners\":{},\"map\":{},\"smooth\":{}}}", quoted(name), from, m.points().len(), m.count(), m.corners(), map.is_some(), smooth));
+        self.all.len() - 1
+    }
+}
+
+impl Snapshot {
+    /// What can be seen, and what that is cut with; or what is selected, and that.
+    pub fn for_blender(&self, selected: bool) -> Result<ForBlender, String> {
+        let done = self.finished();
+        let s = &done.scene;
+        let mut want: HashSet<u64> = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.visible && (!selected || s.is_selected(**i)), None => false }).map(|i| i.number()).collect();
+        let shown = want.clone();
+        // A cutter may itself be cut.
+        loop {
+            let more: Vec<u64> = s.ids().iter().filter(|i| want.contains(&i.number())).filter_map(|i| s.get(*i)).flat_map(|o| o.modifiers.iter().filter_map(|m| m.object).collect::<Vec<ObjectId>>()).filter(|i| s.get(*i).is_some()).map(|i| i.number()).filter(|n| !want.contains(n)).collect();
+            if more.is_empty() { break; }
+            want.extend(more);
+        }
+        let ids: Vec<ObjectId> = s.ids().iter().filter(|i| want.contains(&i.number())).map(|i| *i).collect();
+        if ids.is_empty() { return Err(if selected { "nothing is selected".to_string() } else { "there is nothing to export".to_string() }); }
+        let place: HashMap<u64, usize> = ids.iter().enumerate().map(|(i, d)| (d.number(), i)).collect();
+        let cutters = s.cutters();
+        let mut shapes = Shapes { bin: Vec::new(), all: Vec::new(), known: HashMap::new() };
+        let (mut objects, mut stuffs): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut colors: HashMap<String, usize> = HashMap::new();
+        let mut pictures: Vec<(String, Arc<bee_scene::Picture>)> = Vec::new();
+        let mut notes: Vec<&'static str> = Vec::new();
+        let mut note = |n: &'static str| if !notes.contains(&n) { notes.push(n); };
+        let mut picture = |p: &Arc<bee_scene::Picture>| -> usize {
+            if let Some(i) = pictures.iter().position(|q| q.1.key() == p.key()) { return i; }
+            let end = if p.file.starts_with(&[0xff, 0xd8]) { "jpg" } else if p.file.starts_with(b"#?") { "hdr" } else { "png" };
+            pictures.push((format!("p{}.{}", pictures.len(), end), p.clone()));
+            pictures.len() - 1
+        };
+        for id in ids.iter() {
+            let o = match s.get(*id) { Some(o) => o, None => continue };
+            let v3 = |v: bee_scene::Vec3| row(&[v.x, v.y, v.z]);
+            let mut line = format!("{{\"name\":{},\"group\":{},\"at\":{},\"turn\":{},\"scale\":{},\"unseen\":{},\"shadowless\":{},\"hidden\":{},\"cutter\":{},\"selected\":{}", quoted(&o.name), quoted(&o.group), v3(o.at), v3(o.turn), v3(o.scale), o.unseen, o.shadowless, !shown.contains(&id.number()), cutters.contains(&id.number()), s.is_selected(*id));
+            match &o.what {
+                What::Light(l) => line.push_str(&format!(",\"light\":{{\"kind\":\"{}\",\"color\":{},\"power\":{},\"size\":{},\"height\":{},\"cone\":{},\"soft\":{}}}", match l.lamp { Lamp::Point => "POINT", Lamp::Sun => "SUN", Lamp::Spot => "SPOT", Lamp::Area => "AREA" }, row(&linear(o.color)), l.power, l.size, l.height, l.cone, l.soft)),
+                What::Camera(l) => line.push_str(&format!(",\"lens\":{}", row(&[l.length, l.stop, l.focus]))),
+                What::Mesh => {
+                    let mesh = s.mesh(o);
+                    // As it lies on what it starts from: that goes through the modifiers with it.
+                    let own = match &o.cover { Some(c) => { let c = c.on(mesh); if c.wrap == Wrap::Map { None } else { if !o.is_plain() { note("pictures that wrap by themselves lie on the shape before its modifiers"); } Some(c) } } None => None };
+                    let key: Vec<u32> = match &own { Some(c) => [o.scale.x, o.scale.y, o.scale.z, c.wrap as u32 as f32, c.size, c.turn, c.picture.w as f32 / c.picture.h as f32].iter().map(|v| v.to_bits()).collect(), None => Vec::new() };
+                    // Those that are only alike stay apart: what is changed on one there would change the others.
+                    let key = (o.mesh().number(), o.smooth, key);
+                    let shape = match shapes.known.get(&key) { Some(i) => *i, None => {
+                        let laid = own.as_ref().map(|c| lying(mesh, o, c));
+                        let i = shapes.add(&o.name, mesh, o.smooth, match &laid { Some(l) => Some(l.as_slice()), None => mesh.map() });
+                        shapes.known.insert(key, i);
+                        i
+                    } };
+                    let p = &o.paint;
+                    let look = format!("\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{}", row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match &o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match &o.cover { Some(c) => c.picture.has_holes(), None => false });
+                    let next = stuffs.len();
+                    let stuff = *colors.entry(format!("{}{}", look, o.material)).or_insert_with(|| { stuffs.push(format!("{{\"name\":{},{}}}", if o.material.is_empty() { format!("\"Color {}\"", next + 1) } else { quoted(&o.material) }, look)); next });
+                    let mut changes: Vec<String> = Vec::new();
+                    for m in o.modifiers.iter() {
+                        if m.name() == "Decimate" { note("Decimate works out a bit differently there"); }
+                        if m.name() == "Remesh" { note("Remesh works out a bit differently there"); }
+                        let mut at = 0;
+                        let mut values: Vec<String> = Vec::new();
+                        for p in m.params().iter() { values.push(format!("\"{}\":{}", p.name, if p.long() == 3 { row(&m.values[at..at + 3]) } else { format!("{}", m.values[at]) })); at += p.long(); }
+                        let with = match m.object.and_then(|i| place.get(&i.number()).map(|i| *i)) { Some(i) => i.to_string(), None => "null".to_string() };
+                        changes.push(format!("{{\"kind\":\"{}\",\"on\":{},\"with\":{},{}}}", m.name(), m.on, with, values.join(",")));
+                    }
+                    line.push_str(&format!(",\"mesh\":{},\"stuff\":{},\"changes\":[{}]", shape, stuff, changes.join(",")));
+                }
+            }
+            line.push('}');
+            objects.push(line);
+        }
+        let u = s.setup();
+        let camera = match s.camera().and_then(|c| place.get(&c.number()).map(|i| *i)) { Some(i) => i.to_string(), None => "null".to_string() };
+        let sky = match &u.around { Some(p) => picture(p).to_string(), None => "null".to_string() };
+        let setup = format!("{{\"camera\":{},\"sky\":{},\"strength\":{},\"around\":{},\"turn\":{},\"width\":{},\"height\":{},\"samples\":{},\"bounces\":{},\"noise\":{},\"denoise\":{},\"exposure\":{},\"film\":\"{}\"}}", camera, row(&linear(u.sky)), u.strength, sky, u.turn, u.width, u.height, u.samples, u.bounces, u.noise, u.denoise, u.exposure, u.film.name());
+        let named: Vec<String> = pictures.iter().map(|p| format!("[{},{}]", quoted(&p.0), quoted(&p.1.name))).collect();
+        let table = format!("{{\"setup\":{},\"pictures\":[{}],\"stuffs\":[{}],\"meshes\":[{}],\"objects\":[{}]}}", setup, named.join(","), stuffs.join(","), shapes.all.join(","), objects.join(","));
+        Ok(ForBlender { table, numbers: shapes.bin, pictures, objects: objects.len(), notes })
+    }
+}

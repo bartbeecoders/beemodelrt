@@ -2,16 +2,19 @@
 //! BeeModel: the window, its menus, and who gets each key.
 mod actions;
 mod ai;
+mod assistant;
+mod blender;
 mod edit;
 mod editors;
 mod exchange;
+mod render;
 mod view_3d;
 
 use crate::exchange::{Exchange, Traded};
 use crate::view_3d::Drag;
-use bee_ops::{Way, in_a_mode, Model};
-use bee_scene::ObjectId;
-use bee_shell::{chord, full, quoted, App, Area, Areas, Called, Color, Commands, Event, Files, Rect, Stats, Ui, Window, LATEST};
+use bee_ops::{Way, in_a_mode, Model, Shading, SMALL};
+use bee_scene::{ObjectId, Shown, Work};
+use bee_shell::{chord, full, quoted, App, Area, Job, Areas, Called, Color, Commands, Event, Files, Rect, Stats, Ui, Window, LATEST};
 use bee_view::{Editing, View};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -21,12 +24,21 @@ const STATUS: f32 = 22.0;
 /// An editor's own header.
 const HEAD: f32 = 26.0;
 /// What an area can show; its number is the place here.
-const EDITORS: &[&str] = &["3D View", "Outliner", "Properties", "History", "Keys"];
+const EDITORS: &[&str] = &["3D View", "Outliner", "Properties", "History", "Keys", "Render", "Assistant"];
+pub const ASSISTANT: u32 = 6;
 
 /// What an Outliner shows only, and what that is: found once for each change of the scene or of the text.
 struct Filter { text: String, of: (u64, String), ids: Vec<ObjectId> }
 
 struct BeeModel {
+    render: render::Render,
+    /// The material whose name is typed, and what it is so far.
+    renaming_material: Option<(String, String)>,
+    /// Modifiers that are being worked out.
+    jobs: Vec<(HashSet<u64>, Job<Vec<(Vec<ObjectId>, Shown)>>)>,
+    /// Which modifiers are folded in Properties, and the one whose menu is open: the object's number, and its place.
+    folded: Vec<(u64, usize)>,
+    modifier: Option<(ObjectId, usize)>,
     model: Model,
     view: Option<View>,
     areas: Areas,
@@ -66,6 +78,7 @@ struct BeeModel {
     files: Files<Model, Traded>,
     exchange: Exchange,
     ai: ai::Ai,
+    assistant: assistant::Assistant,
     /// The panel with what was done last is open.
     adjusts: bool,
     /// How far the wheel has turned towards its next step, for a tool.
@@ -78,8 +91,10 @@ struct BeeModel {
 
 /// In a view that isn't this wide, the header has short names.
 const TIGHT: f32 = 600.0;
-/// The step of the plan, and which delivery of it: 0.7.2 is step 7b. It goes up with each one.
-pub const VERSION: &str = "0.7.2";
+/// Modifiers of so many objects are worked out at once.
+const THREADS: usize = 8;
+/// The step of the plan, and which delivery of it: 0.12.0 is the first delivery of step 12. It goes up with each one.
+pub const VERSION: &str = "0.12.0";
 /// With the commit it was built from, if run.sh started it; a + says that there were changes since that commit.
 fn version() -> String {
     match std::env::var("BEEMODEL_COMMIT") { Ok(c) if !c.is_empty() && c.len() <= 41 && c.chars().all(|c| c.is_ascii_hexdigit() || c == '+') => format!("{} ({})", VERSION, c), _ => VERSION.to_string() }
@@ -97,7 +112,27 @@ fn standard(four: bool, wide: f32) -> String {
 
 impl BeeModel {
     fn new() -> BeeModel {
-        BeeModel { adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new() }
+        BeeModel { render: render::Render::new(), renaming_material: None, jobs: Vec::new(), folded: Vec::new(), modifier: None, adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new(), assistant: assistant::Assistant::new() }
+    }
+    /// Brings what modifiers do up to date: what is small at once, the rest on threads. Until that is there the last
+    /// result shows. `true` if something new can be seen.
+    fn results(&mut self) -> bool {
+        let was = self.model.scene().version();
+        let mut i = 0;
+        while i < self.jobs.len() { match self.jobs[i].1.take() { Some(l) => { for r in l.into_iter() { self.model.took(r); } self.jobs.remove(i); } None => i += 1 } }
+        let mut next: Vec<Work> = Vec::new();
+        let mut sum = 0;
+        let mut start = |jobs: &mut Vec<(HashSet<u64>, Job<Vec<(Vec<ObjectId>, Shown)>>)>, l: Vec<Work>| { let ids = l.iter().flat_map(|w| w.ids().iter().map(|i| i.number()).collect::<Vec<u64>>()).collect(); jobs.push((ids, Job::start(move || l.into_iter().map(|w| w.run()).collect()))); };
+        for w in self.model.refresh(SMALL).into_iter() {
+            // One at a time for each object: what it is working at may be old, but it shows how things go.
+            if self.jobs.len() >= THREADS || w.ids().iter().any(|i| self.jobs.iter().any(|j| j.0.contains(&i.number()))) { continue; }
+            sum += w.cost();
+            next.push(w);
+            // Small ones go together.
+            if sum > 1_000_000 { start(&mut self.jobs, std::mem::replace(&mut next, Vec::new())); sum = 0; }
+        }
+        if !next.is_empty() { start(&mut self.jobs, next); }
+        self.model.scene().version() != was
     }
     /// A name that is typed in the dialog counts when it ends, as one in a panel does.
     fn keep_name(&mut self, ui: &Ui) { if self.renaming_in == 0 && ui.has_popup("rename") { if let Some((id, name, _)) = self.renaming.take() { self.model.rename(id, &name); } } }
@@ -130,6 +165,7 @@ impl BeeModel {
             self.item(ui, "Save as…", "file.save_as");
             ui.group("");
             self.item(ui, "Import…", "file.import");
+            if self.exchange.has_missing() { self.item(ui, "What wasn't imported", "file.missing"); }
             self.item(ui, "Export…", "file.export");
             ui.group("");
             self.item(ui, "Quit", "app.quit");
@@ -145,6 +181,10 @@ impl BeeModel {
             self.item(ui, "Search…", "app.search");
             self.item(ui, "Rename…", "app.rename");
             self.item(ui, "Preferences…", "app.preferences");
+            ui.end_menu();
+        }
+        if ui.menu("Render") {
+            for (label, order) in [("Render a picture", "render.start"), ("Show the picture", "render.show"), ("Save the picture…", "render.save"), ("Stop", "render.stop")].iter() { self.item(ui, label, order); }
             ui.end_menu();
         }
         if ui.menu("Window") {
@@ -177,7 +217,12 @@ impl BeeModel {
                 }
                 let (flat, spin) = (self.model.eye.camera.flat, self.model.eye.spin);
                 if ui.item_if("Perspective", &self.commands.keys.of("view.flat"), true, !flat) { self.model.order("view.flat"); }
+                let inside = self.model.eye.through.is_some();
+                if ui.item_if("Through the camera", &self.commands.keys.of("view.camera"), true, inside) { self.model.order("view.camera"); }
+                self.item(ui, "Camera to view", "camera.here");
                 if ui.item_if("Turntable", "", true, spin) { self.model.order("view.turntable"); }
+                ui.group("Shading");
+                self.shading_items(ui);
                 ui.end_menu();
             }
         }
@@ -200,16 +245,23 @@ impl BeeModel {
             ui.tip("Shows only the objects with this in their names");
             if !f.text.is_empty() { let r = ui.slot(22.0); if ui.button_in(r, "×") { f.text.clear(); } ui.tip("Shows every object again"); }
         }
+        if a.kind == 5 { self.render_head(ui); }
+        if a.kind == ASSISTANT { self.assistant_head(ui, a); }
         if a.kind == 0 && !editing {
             if ui.menu("Add") { self.focus(a.id, me); self.add_items(ui); ui.end_menu(); }
             if ui.menu("Object") { self.focus(a.id, me); self.object_items(ui); ui.end_menu(); }
+        }
+        if a.kind == 0 && a.rect.w > if editing { TIGHT + 140.0 } else { 590.0 } {
+            let now = match self.model.eye_of(a.id) { Some(e) => e.shading, None => Shading::Solid };
+            if ui.chooser("Shading", now.name()) { self.focus(a.id, me); self.shading_items(ui); ui.end_menu(); }
+            ui.tip(&format!("What this view draws: {}", self.commands.keys.of("app.shading_menu")));
         }
         ui.end_panel();
     }
     fn add_items(&mut self, ui: &mut Ui) { for (label, order) in [("Cube", "object.add kind=Cube"), ("Sphere", "object.add kind=Sphere"), ("Cylinder", "object.add kind=Cylinder"), ("Cone", "object.add kind=Cone"), ("Plane", "object.add kind=Plane"), ("Torus", "object.add kind=Torus")].iter() { self.item(ui, label, order); } }
     fn object_items(&mut self, ui: &mut Ui) {
         for (label, order) in [("Move", "transform.move"), ("Rotate", "transform.rotate"), ("Scale", "transform.scale"), ("", ""), ("Duplicate", "object.duplicate_move"), ("Duplicate linked", "object.duplicate_linked_move"), ("Make mesh single", "object.unlink"), ("Group", "object.group"), ("Ungroup", "object.ungroup"), ("", ""),
-            ("Shade smooth", "object.shade smooth=true"), ("Shade flat", "object.shade smooth=false"), ("", ""), ("Hide", "object.hide"), ("Show hidden", "object.show_all"), ("", ""), ("Delete", "object.delete")].iter() {
+            ("Shade smooth", "object.shade smooth=true"), ("Shade flat", "object.shade smooth=false"), ("", ""), ("Cut the others out", "object.boolean how=Difference"), ("Join with the others", "object.boolean how=Union"), ("Leave what they share", "object.boolean how=Intersect"), ("", ""), ("Add modifier…", "app.modifier_menu"), ("Apply modifiers", "modifier.apply"), ("Copy modifiers to selected", "modifier.copy"), ("", ""), ("Hide", "object.hide"), ("Show hidden", "object.show_all"), ("", ""), ("Delete", "object.delete")].iter() {
             if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
         }
     }
@@ -220,10 +272,12 @@ impl BeeModel {
         ui.draw.rect(r, 0.0, t.panel);
         ui.cover(r);
         // Which version this is stays in sight, also while something is said.
-        let wide = ui.text_width(&self.version).ceil();
-        ui.text_fit(Rect::new(r.w - wide - 10.0, r.y, wide + 1.0, r.h), &self.version.clone(), t.dim);
+        let says = self.render.says();
+        let version = if says.is_empty() { self.version.clone() } else { format!("{}    {}", says, self.version) };
+        let wide = ui.text_width(&version).ceil();
+        ui.text_fit(Rect::new(r.w - wide - 10.0, r.y, wide + 1.0, r.h), &version, t.dim);
         let at = Rect::new(10.0, r.y, (r.w - wide - 40.0).max(0.0), r.h);
-        let left = match &self.view { Some(v) => v.left_out, None => 0 };
+        let (left, bare) = match &self.view { Some(v) => (v.left_out, v.bare), None => (0, 0) };
         if self.said.0 != self.model.said.0 { self.said = (self.model.said.0.clone(), ui.now); }
         if !self.said.0.is_empty() {
             let rest = 6.0 - (ui.now - self.said.1);
@@ -244,17 +298,19 @@ impl BeeModel {
             ui.text_fit(at, &says, t.text);
         } else if self.commands.asks_key() {
             ui.text_fit(at, "Press the new key, with Ctrl, Alt or Shift if you like    Esc: leave it", t.text);
+        } else if bare > 0 && left == 0 {
+            ui.text_fit(at, &format!("The view can't show the picture{} on {} object{}: the GPU has room for 256, if they aren't too large. Rendered by the processor they are there", if bare == 1 { "" } else { "s" }, bare, if bare == 1 { "" } else { "s" }), warn);
         } else if left > 0 {
-            ui.text_fit(at, &format!("The GPU has no room for {} objects: they aren't shown", left), warn);
+            ui.text_fit(at, &format!("The GPU has no room for {}", if left == 1 { "1 object: it isn't shown".to_string() } else { format!("{} objects: they aren't shown", left) }), warn);
         } else if !self.model.said.0.is_empty() {
             let (text, bad) = self.model.said.clone();
             ui.text_fit(at, &text, if bad { warn } else { t.text });
         } else {
             let k = |order: &str| self.commands.keys.of(order);
-            let mesh = format!("{} {} {}: vertices, edges, faces    Alt click: a loop    {}: extrude    {}: inset    {}: bevel    {}: loop cut    {}: knife    {} {} {}: move, rotate, scale    {}: delete    {}: see through    {}: leave edit mode", k("mesh.level kind=Vertices"), k("mesh.level kind=Edges"), k("mesh.level kind=Faces"), k("mesh.extrude_move"), k("mesh.inset_move"), k("mesh.bevel_move"), k("mesh.loop_cut_move"), k("mesh.knife"), k("transform.move"), k("transform.rotate"), k("transform.scale"), k("app.delete_menu"), k("mesh.through"), k("mesh.edit"));
+            let mesh = format!("{} {} {}: vertices, edges, faces    Alt click: a loop    {}: extrude    {}: inset    {}: bevel    {}: loop cut    {}: knife    {} {} {}: move, rotate, scale    {}: delete    {}: see through    {}: shading    {}: leave edit mode", k("mesh.level kind=Vertices"), k("mesh.level kind=Edges"), k("mesh.level kind=Faces"), k("mesh.extrude_move"), k("mesh.inset_move"), k("mesh.bevel_move"), k("mesh.loop_cut_move"), k("mesh.knife"), k("transform.move"), k("transform.rotate"), k("transform.scale"), k("app.delete_menu"), k("mesh.through"), k("app.shading_menu"), k("mesh.edit"));
             let find = self.commands.keys.of("app.search");
-            let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: fill the window    Drag a corner: split or join", find, self.commands.keys.of("app.add"), self.commands.keys.of("app.fill"));
-            let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: write it    Ctrl F: search    Alt Up: folder above    Ctrl D: favourite    Ctrl N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt Up: folder above    Alt Left: back    Ctrl D: favourite    Right click: more    Esc: leave" } } else { match self.place() {
+            let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: shading    {}: fill the window    Drag a corner: split or join", find, self.commands.keys.of("app.add"), self.commands.keys.of("app.shading_menu"), self.commands.keys.of("app.fill"));
+            let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: write it    Ctrl F: search    Alt Up: folder above    Ctrl D: favourite    Ctrl N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt Up: folder above    Alt Left: back    Ctrl D: favourite    Right click: more    Esc: leave" } } else if self.render.open { "Wheel: zoom    Drag: move    Home: fit    F12: render again    Esc: back to the editors" } else { match self.place() {
                 "Outliner" => "Click: select    Shift: up to here    Ctrl: one more    Double click: rename    Right click: menu    Eye: show or hide",
                 "Properties" => "Drag a value sideways, with Shift for small steps    Click it to type, sums too: 2*1.5, 10cm    Tab: the next one",
                 "Keys" => "Click a key to change it    Right click: more",
@@ -274,6 +330,7 @@ impl App for BeeModel {
     fn pass(&mut self, ui: &mut Ui, stats: &Stats) {
         let c = ui.draw.clip();
         self.scale = ui.draw.scale;
+        self.model.point = 1.0;
         if let Some((w, _)) = &self.fitted { if *w != c.w { let text = standard(false, c.w); let full = if *w > 0.0 { self.areas.filled() } else { None }; self.arrange(&text); if let Some(id) = full { self.areas.toggle_full(id); } self.fitted = Some((c.w, self.areas.write(EDITORS))); } }
         if self.files.browser.is_open() {
             // It takes the place of everything but the line at the bottom.
@@ -283,6 +340,19 @@ impl App for BeeModel {
             ui.draw.rect(Rect::new(0.0, c.h - STATUS - 1.0, c.w, 1.0), 0.0, ui.theme.outline);
             self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
             return;
+        }
+        if self.render.open {
+            self.shown.clear();
+            self.render_page(ui, Rect::new(0.0, 0.0, c.w, (c.h - STATUS - 1.0).max(1.0)));
+            self.files.popups(ui, &mut self.model);
+            if let Some(o) = self.commands.show(ui) { let r = self.give(ui, &o); self.commands.ran(ui, r, &self.model.said.0); }
+            self.other_popups(ui);
+            self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
+            return;
+        }
+        // The camera that is looked through may have moved, or be gone.
+        for a in self.shown.clone().iter() {
+            if let Some(e) = self.model.eye_of(a.id) { if e.through.is_some() { let mut e = e.clone(); e.follow(self.model.scene()); if let Some(t) = self.model.eye_of_mut(a.id) { *t = e; } } }
         }
         self.model.refresh_proposal();
         let strip = if self.model.proposal().is_some() { ai::strip(c.w) } else { 0.0 };
@@ -298,7 +368,7 @@ impl App for BeeModel {
         }
         let all = self.shown.clone();
         for a in all.iter() {
-            match a.kind { 0 => self.view_3d(ui, a), 1 => self.outliner(ui, a), 2 => self.properties(ui, a, stats), 3 => self.history(ui, a), _ => self.key_editor(ui, a) }
+            match a.kind { 0 => self.view_3d(ui, a), 1 => self.outliner(ui, a), 2 => self.properties(ui, a, stats), 3 => self.history(ui, a), 5 => self.render_area(ui, a), ASSISTANT => self.assistant_area(ui, a), _ => self.key_editor(ui, a) }
             self.head(ui, a);
         }
         let areas = &self.areas;
@@ -307,6 +377,9 @@ impl App for BeeModel {
         self.top(ui, c.w);
         if ui.popup("object") { self.object_items(ui); ui.end_menu(); }
         if ui.popup("mesh") { self.mesh_items(ui); ui.end_menu(); }
+        if ui.popup("shading") { ui.group("Shading"); self.shading_items(ui); ui.end_menu(); }
+        if ui.popup("modifiers") { ui.group("Add modifier"); self.modifier_items(ui); ui.end_menu(); }
+        if ui.popup("modifier") { self.one_modifier(ui); ui.end_menu(); }
         if ui.popup("merge") { ui.group("Merge"); self.mesh_merge_items(ui); ui.end_menu(); }
         if ui.popup("delete") { ui.group("Delete"); self.mesh_delete_items(ui); ui.end_menu(); }
         if ui.popup("add") { ui.group("Add"); self.add_items(ui); ui.end_menu(); }
@@ -318,7 +391,7 @@ impl App for BeeModel {
         if strip > 0.0 { self.proposal_strip(ui, Rect::new(0.0, c.h - STATUS - 1.0 - strip, c.w, strip)); }
         self.files.popups(ui, &mut self.model);
         self.other_popups(ui);
-        self.told = match &self.view { Some(v) => v.left_out, None => 0 };
+        self.told = match &self.view { Some(v) => v.left_out + v.bare, None => 0 };
         self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
         if let Some((_, text)) = &self.fitted { if *text != "" && self.areas.write(EDITORS) != *text { self.fitted = None; } }
         if !ui.holds() { self.model.end_tweak(); }
@@ -331,6 +404,15 @@ impl App for BeeModel {
             if ui.input.inside && self.model.transform.is_none() { self.x = ui.input.x; self.y = ui.input.y; self.model.pointer = self.local(); self.hover(); }
         }
         if let Event::Button(_, true, _) = event { self.model.said.0.clear(); }
+        if self.model.transform.is_none() && self.drag == Drag::None && self.render_event(&event, ui) {
+            if let Event::Key(sym, true, mods) = event {
+                let c = chord(sym, mods);
+                if c == "Escape" && !ui.holds() { self.render.open = false; return; }
+                if ui.holds() { return; }
+                if let Some(o) = self.commands.keys.find("Render", &c) { if o.starts_with("render.") || o.starts_with("app.") || o.starts_with("file.") { let o = o.to_string(); self.order(ui, &o); } }
+            }
+            return;
+        }
         match event {
             Event::Button(2, true, _) if self.model.may_look() => self.view_event(event, ui),
             Event::Button(b, true, _) if self.model.transform.is_some() => { if b == 0 { self.model.press(); } if b == 1 { self.model.back(); } }
@@ -361,17 +443,16 @@ impl App for BeeModel {
         // 24 degrees a second, whatever the monitor's rate; a pause doesn't make it jump.
         let now = Instant::now();
         let s = match self.last { Some(t) => now.duration_since(t).as_secs_f32().min(0.1), None => 0.0 };
-        if self.view.is_none() {
-            self.view = View::open();
-            if self.view.is_none() { eprintln!("BeeModel: this GPU can't show the scene"); std::process::exit(1); }
-        }
+        self.sight();
+        self.results();
         let (mut views, mut spins) = (Vec::new(), false);
         for a in self.shown.iter().filter(|a| a.kind == 0) {
             // As the UI rounds its own edges.
             let r = pixels(BeeModel::inner(a), self.scale);
+            if let Some(e) = self.model.eye_of(a.id) { if e.through.is_some() { let mut e = e.clone(); e.follow(self.model.scene()); if let Some(t) = self.model.eye_of_mut(a.id) { *t = e; } } }
             if let Some(e) = self.model.eye_of_mut(a.id) {
                 if e.spin { e.orbit(-60.0 * s, 0.0); spins = true; }
-                views.push((e.camera, [r.x, r.y, r.w, r.h]));
+                views.push((e.camera, [r.x, r.y, r.w, r.h], e.shading as u8, e.through));
             }
         }
         self.last = if spins { Some(now) } else { None };
@@ -379,22 +460,29 @@ impl App for BeeModel {
         let edited = if after { None } else { self.model.edited() };
         let (through, scale) = (self.model.through, self.scale);
         if let Some(v) = &mut self.view {
-            v.show(match self.model.proposal() { Some(p) if after => &p.scene, _ => self.model.scene() }, &views);
+            v.show(match self.model.proposal() { Some(p) if after => &p.scene, _ => self.model.scene() }, &views, scale);
             v.edit(match &edited { Some(e) => match self.model.scene().shared(e.mesh) { Some(m) => Some(Editing { mesh: m, topo: &e.topo, chosen: &e.chosen, to: e.to, through, scale }), None => None }, None => None });
         }
     }
     fn busy(&self) -> bool {
-        self.shown.iter().any(|a| a.kind == 0 && match self.model.eye_of(a.id) { Some(e) => e.spin, None => false }) || match &self.view { Some(v) => v.unfinished() || v.left_out != self.told, None => false }
+        self.shown.iter().any(|a| a.kind == 0 && match self.model.eye_of(a.id) { Some(e) => e.spin, None => false }) || self.render.hurries() || match &self.view { Some(v) => v.unfinished() || v.left_out + v.bare != self.told, None => false }
     }
     fn done(&self) -> bool { self.files.quit }
     fn start(&mut self, live: bool) { self.files.start(&self.model, live); }
     fn argument(&mut self, word: &str) -> bool { if self.files.works() { return false; } self.files.open_now(&self.model, &full(word)); true }
     fn tick(&mut self, ui: &mut Ui) -> Option<f32> {
+        if self.results() { ui.again = true; }
+        if self.render_tick() { ui.again = true; }
         let (next, other) = self.files.tick(ui, &mut self.model);
         if let Some(o) = other { self.traded(ui, o); }
+        let (new, soon) = self.assistant_tick();
+        if new { ui.again = true; }
+        let next = match (soon, next) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
         match (self.serve_ai(ui), next) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
     }
-    fn working(&self) -> bool { self.files.works() }
+    fn hurries(&self) -> bool { self.render.hurries() }
+    fn settles(&self) -> bool { match &self.view { Some(v) => v.unfinished(), None => false } }
+    fn working(&self) -> bool { self.files.works() || !self.jobs.is_empty() || self.render.holds() || self.assistant.is_waited_for() }
     fn outcome(&mut self) -> Option<Result<String, String>> { self.files.ended() }
     fn title(&self) -> String { self.files.title(&self.model) }
     /// Closing again while the question is there is an answer too.
@@ -414,14 +502,14 @@ impl App for BeeModel {
         all.sort_by_key(|a| a.id);
         for a in all.iter().filter(|a| a.kind == 0) {
             // While it turns by itself it would be another at every frame.
-            if let Some(e) = self.model.eye_of(a.id) { if !e.spin { out.push_str(&format!("view {} {} {} {} {}\n", a.id, e.camera.yaw, e.camera.pitch, e.camera.flat, e.by_axis)); } }
+            if let Some(e) = self.model.eye_of(a.id) { if !e.spin { out.push_str(&format!("view {} {} {} {} {} {}\n", a.id, e.camera.yaw, e.camera.pitch, e.camera.flat, e.by_axis, e.shading.name())); } }
         }
         out
     }
     /// The keys that the user changed.
-    fn preferences(&self) -> String { format!("{}{}{}", self.commands.keys.write(), self.files.write(), self.exchange.write()) }
+    fn preferences(&self) -> String { format!("{}{}{}{}", match self.render.device { Some(g) => format!("render {}\n", if g { "GPU" } else { "CPU" }), None => String::new() }, self.commands.keys.write() + &self.assistant.write(), self.files.write(), self.exchange.write()) }
     fn latest(&self) -> &'static str { LATEST }
-    fn prefer(&mut self, line: &str) -> bool { self.files.read(line) || self.exchange.read(line) || self.commands.keys.read(line) }
+    fn prefer(&mut self, line: &str) -> bool { match line { "render GPU" => { self.render.device = Some(true); return true; } "render CPU" => { self.render.device = Some(false); return true; } _ => {} } self.assistant.read(line) || self.files.read(line) || self.exchange.read(line) || self.commands.keys.read(line) }
     fn restore(&mut self, text: &str) {
         let mut lines = text.lines();
         if lines.next() != Some("BeeModel layout 1") { return; }
@@ -430,7 +518,7 @@ impl App for BeeModel {
         self.fitted = None;
         for l in lines {
             let w: Vec<&str> = l.split(' ').collect();
-            if w.len() != 6 || w[0] != "view" { continue; }
+            if (w.len() != 6 && w.len() != 7) || w[0] != "view" { continue; }
             let (id, yaw, pitch) = match (w[1].parse::<u32>(), w[2].parse::<f32>(), w[3].parse::<f32>()) { (Ok(i), Ok(y), Ok(p)) => (i, y, p), _ => continue };
             if !self.areas.has(id) || !(yaw.abs() <= 360.0 && pitch.abs() <= 90.0) { continue; }
             self.model.focus(id, (800.0, 600.0));
@@ -439,7 +527,18 @@ impl App for BeeModel {
             e.camera.pitch = pitch;
             e.camera.flat = w[4] == "true";
             e.by_axis = w[5] == "true";
+            // Older ones didn't say.
+            if let Some(s) = w.get(6).and_then(|s| Shading::of(s)) { e.shade(s); }
         }
+    }
+}
+
+impl BeeModel {
+    /// What draws the scene is there from the first frame on, or from when it is needed.
+    pub fn sight(&mut self) {
+        if self.view.is_some() { return; }
+        self.view = View::open();
+        if self.view.is_none() { eprintln!("BeeModel: this GPU can't show the scene"); std::process::exit(1); }
     }
 }
 
@@ -448,7 +547,7 @@ fn pixels(r: Rect, k: f32) -> Rect { let (x, y) = ((r.x * k).round(), (r.y * k).
 fn main() {
     if std::env::args_os().nth(1).map(|a| a.to_string_lossy().as_ref() == "--version") == Some(true) { println!("BeeModel {}", version()); return; }
     // Started by an AI program, and not by the user: no window, only what goes between them.
-    if std::env::args_os().nth(1).map(|a| a.to_string_lossy().as_ref() == "--mcp") == Some(true) { std::process::exit(ai::bridge() as i32); }
+    if std::env::args_os().nth(1).map(|a| a.to_string_lossy().as_ref() == "--mcp") == Some(true) { std::process::exit(ai::bridge(std::env::args_os().nth(2).map(|a| a.to_string_lossy().into_owned()).as_deref()) as i32); }
     let mut app = BeeModel::new();
     let end = bee_shell::run("BeeModel", FOLDER, &mut app);
     // Its socket goes too.

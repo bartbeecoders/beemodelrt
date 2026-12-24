@@ -1,0 +1,261 @@
+//! PNG, and the way its bytes are packed (deflate).
+use crate::picture::{fits, Image};
+
+const CUT: &str = "it was cut off, or changed";
+
+/// Bits from the lowest up. After the end come zeros, but not for long.
+struct Bits<'a> { d: &'a [u8], at: usize, have: u64, n: u32 }
+impl<'a> Bits<'a> {
+    fn fill(&mut self) {
+        while self.n <= 48 {
+            let b = match self.d.get(self.at) { Some(b) => *b, None => 0 };
+            self.at = self.at.saturating_add(1);
+            self.have = self.have | (b as u64).wrapping_shl(self.n);
+            self.n = self.n.saturating_add(8);
+        }
+    }
+    fn drop(&mut self, k: u32) { self.have = self.have.wrapping_shr(k); self.n = self.n.saturating_sub(k); }
+    fn take(&mut self, k: u32) -> u32 { self.fill(); let v = self.have & 1u64.wrapping_shl(k).wrapping_sub(1); self.drop(k); v as u32 }
+    fn is_past(&self) -> bool { self.at > self.d.len().saturating_add(16) }
+}
+/// Codes of up to 15 bits. `fast`: by the next 10 bits, the symbol and above it (from bit 9) how long its code is; 0 for a longer one.
+struct Codes { fast: Vec<u16>, counts: [u16; 16], symbols: Vec<u16> }
+impl Codes {
+    fn of(long: &[u8]) -> Codes {
+        let mut counts = [0u16; 16];
+        for l in long.iter() { if let Some(c) = counts.get_mut(*l as usize) { *c = c.saturating_add(1); } }
+        counts[0] = 0;
+        let (mut firsts, mut places) = ([0u32; 17], [0usize; 17]);
+        let (mut code, mut place) = (0u32, 0usize);
+        for (i, c) in counts.iter().enumerate() {
+            code = code.wrapping_mul(2);
+            if let Some(f) = firsts.get_mut(i) { *f = code; }
+            if let Some(p) = places.get_mut(i) { *p = place; }
+            code = code.wrapping_add(*c as u32);
+            place = place.saturating_add(*c as usize);
+        }
+        let mut symbols = vec![0u16; place];
+        let mut fast = vec![0u16; 1024];
+        for (s, l) in long.iter().enumerate() {
+            if *l == 0 { continue; }
+            let l = *l as u32;
+            let code = match firsts.get_mut(l as usize) { Some(f) => { let c = *f; *f = c.wrapping_add(1); c } None => continue };
+            if let Some(p) = places.get_mut(l as usize) { if let Some(to) = symbols.get_mut(*p) { *to = s as u16; } *p = p.saturating_add(1); }
+            if l <= 10 {
+                // The code comes with its highest bit first.
+                let mut at = code.reverse_bits().wrapping_shr(32u32.saturating_sub(l)) as usize;
+                let step = 1usize.wrapping_shl(l).max(1);
+                while at < 1024 { if let Some(f) = fast.get_mut(at) { *f = (s as u16 & 511) | (l as u16).wrapping_shl(9); } at = at.saturating_add(step); }
+            }
+        }
+        Codes { fast, counts, symbols }
+    }
+    fn next(&self, b: &mut Bits) -> Option<u16> {
+        b.fill();
+        let f = match self.fast.get((b.have & 1023) as usize) { Some(f) => *f, None => 0 };
+        if f != 0 { b.drop(f.wrapping_shr(9) as u32); return Some(f & 511); }
+        let (mut code, mut first, mut place) = (0u32, 0u32, 0u32);
+        let mut have = b.have;
+        for (i, c) in self.counts.iter().enumerate() {
+            if i == 0 { continue; }
+            code = code | (have & 1) as u32;
+            have = have.wrapping_shr(1);
+            let c = *c as u32;
+            let k = code.wrapping_sub(first);
+            if k < c { b.drop(i as u32); return self.symbols.get(place.saturating_add(k) as usize).map(|s| *s); }
+            place = place.saturating_add(c);
+            first = first.wrapping_add(c).wrapping_mul(2);
+            code = code.wrapping_mul(2);
+        }
+        None
+    }
+}
+const LONGS: [(u16, u8); 29] = [(3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2), (27, 2), (31, 2), (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5), (195, 5), (227, 5), (258, 0)];
+const BACKS: [(u16, u8); 30] = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (7, 1), (9, 2), (13, 2), (17, 3), (25, 3), (33, 4), (49, 4), (65, 5), (97, 5), (129, 6), (193, 6), (257, 7), (385, 7), (513, 8), (769, 8), (1025, 9), (1537, 9), (2049, 10), (3073, 10), (4097, 11), (6145, 11), (8193, 12), (12289, 12), (16385, 13), (24577, 13)];
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// What deflate packed, up to so many bytes. `None` if it is damaged before that.
+pub fn unpack(d: &[u8], most: usize) -> Option<Vec<u8>> {
+    let mut b = Bits { d, at: 0, have: 0, n: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = b.take(1) == 1;
+        let (codes, backs) = match b.take(2) {
+            0 => {
+                let k = b.n & 7;
+                b.drop(k);
+                let n = b.take(16);
+                if n ^ b.take(16) != 0xffff { return None; }
+                for _ in 0..n { if out.len() >= most { return Some(out); } if b.is_past() { return None; } let v = b.take(8); out.push(v as u8); }
+                if last { return Some(out); }
+                continue;
+            }
+            1 => {
+                let mut l: Vec<u8> = Vec::new();
+                for i in 0..288u32 { l.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }); }
+                (Codes::of(&l), Codes::of(&[5u8; 30]))
+            }
+            2 => {
+                let (n, m, k) = (b.take(5).saturating_add(257) as usize, b.take(5).saturating_add(1) as usize, b.take(4).saturating_add(4) as usize);
+                let mut l = [0u8; 19];
+                for o in ORDER.iter().take(k) { let v = b.take(3) as u8; if let Some(l) = l.get_mut(*o as usize) { *l = v; } }
+                let how = Codes::of(&l);
+                let mut all: Vec<u8> = Vec::new();
+                let want = n.saturating_add(m);
+                while all.len() < want {
+                    if b.is_past() { return None; }
+                    let s = how.next(&mut b)?;
+                    let (v, times) = if s < 16 { (s as u8, 1) } else if s == 16 { (match all.last() { Some(l) => *l, None => return None }, b.take(2).saturating_add(3)) } else if s == 17 { (0, b.take(3).saturating_add(3)) } else { (0, b.take(7).saturating_add(11)) };
+                    for _ in 0..times { all.push(v); }
+                }
+                match (all.get(..n), all.get(n..want)) { (Some(a), Some(c)) => (Codes::of(a), Codes::of(c)), _ => return None }
+            }
+            _ => return None,
+        };
+        loop {
+            if out.len() >= most { return Some(out); }
+            if b.is_past() { return None; }
+            let s = codes.next(&mut b)?;
+            if s < 256 { out.push(s as u8); continue; }
+            if s == 256 { break; }
+            let (n, more) = *LONGS.get((s as usize).saturating_sub(257))?;
+            let n = (n as usize).saturating_add(b.take(more as u32) as usize);
+            let (k, more) = *BACKS.get(backs.next(&mut b)? as usize)?;
+            let k = (k as usize).saturating_add(b.take(more as u32) as usize);
+            let from = out.len().checked_sub(k)?;
+            if k >= n { let part = out.get(from..from.saturating_add(n))?.to_vec(); out.extend_from_slice(&part); }
+            else { let mut from = from; for _ in 0..n { let v = *out.get(from)?; out.push(v); from = from.saturating_add(1); } }
+        }
+        if last { return Some(out); }
+    }
+}
+fn long(d: &[u8]) -> Option<(u32, &[u8])> { match d { [a, b, c, e, rest @ ..] => Some((u32::from_be_bytes([*a, *b, *c, *e]), rest)), _ => None } }
+
+/// After its first eight bytes.
+pub fn read_png(d: &[u8]) -> Result<Image, &'static str> { match png(d) { Some(r) => r, None => Err(CUT) } }
+fn png(d: &[u8]) -> Option<Result<Image, &'static str>> {
+    let mut d = d;
+    let (mut w, mut h, mut depth, mut kind, mut woven) = (0u32, 0u32, 0u8, 0u8, 0u8);
+    let mut packed: Vec<u8> = Vec::new();
+    let (mut colors, mut clear): (&[u8], &[u8]) = (&[], &[]);
+    let sums: Vec<u32> = (0..256u32).map(|i| { let mut c = i; for _ in 0..8 { c = c.wrapping_shr(1) ^ (if c & 1 == 1 { 0xedb8_8320 } else { 0 }); } c }).collect();
+    loop {
+        let (n, rest) = long(d)?;
+        let (name, rest) = long(rest)?;
+        let body = rest.get(..n as usize)?;
+        match &name.to_be_bytes() {
+            b"IHDR" => {
+                let (a, rest) = long(body)?;
+                let (b, rest) = long(rest)?;
+                (w, h) = (a, b);
+                match rest { [e, k, 0, 0, i, ..] => { depth = *e; kind = *k; woven = *i; } _ => return None }
+            }
+            b"PLTE" => colors = body,
+            b"tRNS" => clear = body,
+            b"IDAT" => packed.extend_from_slice(body),
+            b"IEND" => break,
+            // One that starts with a capital can't be done without.
+            [c, _, _, _] => if *c & 32 == 0 { return Some(Err("it has something that isn't read")); }
+        }
+        let (sum, more) = long(rest.get(n as usize..)?)?;
+        // Of the name and what is in it. In what can be done without it doesn't matter.
+        if name.to_be_bytes().first()? & 32 == 0 {
+            let mut c = !0u32;
+            for b in name.to_be_bytes().iter().chain(body.iter()) { c = c.wrapping_shr(8) ^ sums.get(((c as u8) ^ *b) as usize)?; }
+            if !c != sum { return None; }
+        }
+        d = more;
+    }
+    if w == 0 || h == 0 { return None; }
+    if !fits(w, h) { return Some(Err("it is too large")); }
+    let each: usize = match kind { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return None };
+    match (kind, depth) { (0, 1) | (0, 2) | (0, 4) | (3, 1) | (3, 2) | (3, 4) | (3, 8) | (0, 8) | (0, 16) | (2, 8) | (2, 16) | (4, 8) | (4, 16) | (6, 8) | (6, 16) => {} _ => return None }
+    if woven > 1 { return None; }
+    let bits = each.saturating_mul(depth as usize);
+    let row = |w: usize| w.saturating_mul(bits).saturating_add(7) / 8;
+    // Where each round starts, and its steps: x, y, dx, dy.
+    let whole: [(usize, usize, usize, usize); 1] = [(0, 0, 1, 1)];
+    let seven: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+    let rounds: &[(usize, usize, usize, usize)] = if woven == 1 { &seven } else { &whole };
+    let (wide, high) = (w as usize, h as usize);
+    let part = |all: usize, from: usize, step: usize| all.saturating_sub(from).saturating_add(step.saturating_sub(1)).checked_div(step).unwrap_or(0);
+    let mut want = 0usize;
+    for (x, y, dx, dy) in rounds.iter() { let (a, b) = (part(wide, *x, *dx), part(high, *y, *dy)); if a > 0 { want = want.saturating_add(row(a).saturating_add(1).saturating_mul(b)); } }
+    // Two bytes before it say how it was packed.
+    let raw = unpack(packed.get(2..)?, want)?;
+    drop(packed);
+    if raw.len() < want { return None; }
+    let mut dots: Vec<[u8; 4]> = if woven == 1 { vec![[0u8; 4]; wide.saturating_mul(high)] } else { Vec::new() };
+    let mut left: &[u8] = &raw;
+    let step = (bits / 8).max(1);
+    let key: Option<[u16; 3]> = match (kind, clear) { (0, [a, b, ..]) => { let v = u16::from_be_bytes([*a, *b]); Some([v, v, v]) } (2, [a, b, c, d, e, f, ..]) => Some([u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]), u16::from_be_bytes([*e, *f])]), _ => None };
+    for (x, y, dx, dy) in rounds.iter() {
+        let (a, b) = (part(wide, *x, *dx), part(high, *y, *dy));
+        if a == 0 { continue; }
+        let n = row(a);
+        let mut last = vec![0u8; n];
+        for j in 0..b {
+            let (how, rest) = match left { [h, rest @ ..] => (*h, rest), _ => return None };
+            let mut now = rest.get(..n)?.to_vec();
+            left = rest.get(n..)?;
+            smooth(how, &mut now, &last, step)?;
+            for i in 0..a {
+                let v = dot(&now, i, kind, depth, colors, clear, &key);
+                if woven == 1 { let at = j.saturating_mul(*dy).saturating_add(*y).saturating_mul(wide).saturating_add(i.saturating_mul(*dx)).saturating_add(*x); if let Some(d) = dots.get_mut(at) { *d = v; } } else { dots.push(v); }
+            }
+            last = now;
+        }
+    }
+    Some(Ok(Image { w, h, light: false, dots }))
+}
+/// Each row says how it differs from what is left of it and above.
+fn smooth(how: u8, now: &mut [u8], last: &[u8], step: usize) -> Option<()> {
+    if how == 0 { return Some(()); }
+    if how == 2 { for (n, u) in now.iter_mut().zip(last.iter()) { *n = n.wrapping_add(*u); } return Some(()); }
+    if how > 4 { return None; }
+    let (mut a, mut c) = ([0u8; 8], [0u8; 8]);
+    let mut k = 0usize;
+    for (n, u) in now.iter_mut().zip(last.iter()) {
+        let (l, ul) = (match a.get(k) { Some(v) => *v, None => 0 }, match c.get(k) { Some(v) => *v, None => 0 });
+        let add = match how {
+            1 => l,
+            3 => ((l as u16).saturating_add(*u as u16) / 2) as u8,
+            _ => {
+                let (x, y, z) = (l as i16, *u as i16, ul as i16);
+                let (p, q) = (y.saturating_sub(z), x.saturating_sub(z));
+                let r = p.saturating_add(q);
+                let (p, q, r) = (p.saturating_abs(), q.saturating_abs(), r.saturating_abs());
+                if p <= q && p <= r { l } else if q <= r { *u } else { ul }
+            }
+        };
+        *n = n.wrapping_add(add);
+        if let Some(v) = a.get_mut(k) { *v = *n; }
+        if let Some(v) = c.get_mut(k) { *v = *u; }
+        k = k.saturating_add(1);
+        if k >= step { k = 0; }
+    }
+    Some(())
+}
+fn dot(row: &[u8], i: usize, kind: u8, depth: u8, colors: &[u8], clear: &[u8], key: &Option<[u16; 3]>) -> [u8; 4] {
+    let byte = |k: usize| match row.get(k) { Some(v) => *v, None => 0 };
+    // The `k`th number of the row, as it is.
+    let raw = |k: usize| -> u16 { match depth {
+        16 => u16::from_be_bytes([byte(k.saturating_mul(2)), byte(k.saturating_mul(2).saturating_add(1))]),
+        8 => byte(k) as u16,
+        _ => { let bit = k.saturating_mul(depth as usize); let up = 8usize.saturating_sub(depth as usize).saturating_sub(bit & 7); (byte(bit / 8).wrapping_shr(up as u32) & 1u8.wrapping_shl(depth as u32).wrapping_sub(1)) as u16 }
+    } };
+    let full = |v: u16| -> u8 { match depth { 16 => v.wrapping_shr(8) as u8, 8 => v as u8, 4 => (v as u8).wrapping_mul(17), 2 => (v as u8).wrapping_mul(85), _ => (v as u8).wrapping_mul(255) } };
+    let see = |v: [u16; 3]| match key { Some(k) if *k == v => 0u8, _ => 255 };
+    match kind {
+        3 => {
+            let v = raw(i) as usize;
+            let at = v.saturating_mul(3);
+            let one = |k: usize| match colors.get(at.saturating_add(k)) { Some(v) => *v, None => 0 };
+            [one(0), one(1), one(2), match clear.get(v) { Some(a) => *a, None => 255 }]
+        }
+        2 => { let k = i.saturating_mul(3); let v = [raw(k), raw(k.saturating_add(1)), raw(k.saturating_add(2))]; [full(v[0]), full(v[1]), full(v[2]), see(v)] }
+        4 => { let k = i.saturating_mul(2); let v = full(raw(k)); [v, v, v, full(raw(k.saturating_add(1)))] }
+        6 => { let k = i.saturating_mul(4); [full(raw(k)), full(raw(k.saturating_add(1))), full(raw(k.saturating_add(2))), full(raw(k.saturating_add(3)))] }
+        _ => { let v = raw(i); let f = full(v); [f, f, f, see([v, v, v])] }
+    }
+}
