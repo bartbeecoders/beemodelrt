@@ -141,7 +141,7 @@ impl Modifier {
 }
 
 /// Without pairs of faces that lie on each other, back to back: what is between two parts that were joined.
-fn unpaired(made: Made) -> Mesh {
+fn unpaired(made: Made) -> (Mesh, Vec<u32>) {
     let m = made.whole();
     let mut seen: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
     let mut gone = vec![false; m.count()];
@@ -159,9 +159,17 @@ fn unpaired(made: Made) -> Mesh {
     }
     let mut out = Made::of(&m);
     for f in 0..m.count() { if !gone[f] { out.like(&m, f); out.face(m.face(f)); } }
-    if any { out.done().0 } else { m }
+    let same = (0..m.points().len() as u32).collect();
+    if any { out.done() } else { (m, same) }
 }
 
+/// With the seams between these points, if they still have an edge between them. `to`: their new numbers.
+fn sewn((new, to): (Mesh, Vec<u32>), seams: Vec<[u32; 2]>) -> Mesh {
+    if seams.is_empty() { return new; }
+    let t = Topo::of(&new);
+    let left = seams.into_iter().map(|s| [to[s[0] as usize], to[s[1] as usize]]).filter(|s| s[0] != u32::MAX && s[1] != u32::MAX && !t.between(s[0], s[1]).is_none()).collect();
+    new.with_seams(left)
+}
 fn mirror(m: &Mesh, axis: usize, merge: f32) -> Mesh {
     let mut made = Made::of(m);
     let mut to: Vec<u32> = Vec::with_capacity(m.points().len());
@@ -181,7 +189,8 @@ fn mirror(m: &Mesh, axis: usize, merge: f32) -> Mesh {
         made.like(m, f);
         made.face(&back);
     }
-    let made = made.done().0;
+    let seams = m.seams().iter().flat_map(|s| [*s, [to[s[0] as usize], to[s[1] as usize]]].into_iter()).collect();
+    let made = sewn(made.done(), seams);
     if !flat.iter().any(|f| *f) { let map = crate::lay::repeated(m, &made, true); return made.with_map(map); }
     made
 }
@@ -213,16 +222,19 @@ fn array(m: &Mesh, count: usize, relative: Vec3, offset: Vec3, merge: f32) -> Me
     }
     let mut made = Made::of(m);
     for f in 0..m.count() { made.like(m, f); made.face(m.face(f)); }
+    let mut seams = m.seams().to_vec();
     let mut last: Vec<u32> = (0..n as u32).collect();
     let mut c: Vec<u32> = Vec::new();
     for k in 1..count {
         let far = by.times(k as f32);
         let next: Vec<u32> = (0..n).map(|i| match on[i] { Some(q) => last[q as usize], None => made.point(m.points()[i].plus(far)) }).collect();
         for f in 0..m.count() { c.clear(); for i in m.face(f).iter() { c.push(next[*i as usize]); } made.like(m, f); made.face(&c); }
+        for s in m.seams().iter() { seams.push([next[s[0] as usize], next[s[1] as usize]]); }
         last = next;
     }
-    if merge > 0.0 { return unpaired(made); }
-    let made = made.whole();
+    if merge > 0.0 { return sewn(unpaired(made), seams); }
+    let same = (0..made.points.len() as u32).collect();
+    let made = sewn((made.whole(), same), seams);
     let map = crate::lay::repeated(m, &made, false);
     made.with_map(map)
 }
@@ -283,7 +295,8 @@ fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, Str
         made.like(m, t.face[t.uses(e)[0] as usize] as usize);
         made.face(&[b, a, a + n as u32, b + n as u32]);
     }
-    Ok(made.done().0)
+    let seams = m.seams().iter().flat_map(|s| [*s, [s[0] + n as u32, s[1] + n as u32]].into_iter()).collect();
+    Ok(sewn(made.done(), seams))
 }
 
 /// Catmull and Clark's, and at the end each point goes to where it would be after cutting for ever.
@@ -336,7 +349,8 @@ fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
         c.push((n + e) as u32 + t.face[k as usize]);
         c.push(n as u32 + t.of[t.last(k) as usize]);
     }
-    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize)) {
+    let sewn: Vec<[u32; 2]> = m.seams().iter().filter_map(|s| t.between(s[0], s[1]).map(|e| (s, n as u32 + e))).flat_map(|(s, e)| [[s[0], e], [s[1], e]]).collect();
+    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize)).map(|new| if sewn.is_empty() { new } else { new.with_seams(sewn) }) {
         Some(new) => match m.map() {
             None => new,
             Some(u) => {
@@ -382,7 +396,11 @@ fn sharp(m: &Mesh, width: f32, segments: usize, angle: f32) -> Result<Mesh, Stri
     let ups: Vec<Vec3> = (0..m.count()).map(|f| m.normal(f)).collect();
     let on: Vec<bool> = (0..t.edges.len()).map(|e| { let u = t.uses(e as u32); u.len() == 2 && ups[t.face[u[0] as usize] as usize].dot(ups[t.face[u[1] as usize] as usize]) < least }).collect();
     let r = match bevel(m, &t, &Mat4::identity(), &on, segments) { Some(r) => r, None => return Ok(m.clone()) };
-    let mut out = r.mesh;
+    // Before its points slide away from where they were.
+    let seams = if m.seams().is_empty() { Vec::new() } else { crate::seam::carried(m, &r.mesh) };
+    // Those beside a face that was there already: the lines within what is rounded would make slivers.
+    let seams = if seams.is_empty() { seams } else { let t = Topo::of(&r.mesh); seams.into_iter().filter(|s| t.between(s[0], s[1]).map(|e| t.uses(e).iter().any(|c| (t.face[*c as usize] as usize) < m.count())) == Some(true)).collect() };
+    let mut out = r.mesh.with_seams(seams);
     let points = out.points_mut();
     for s in r.slid.iter() { if let Some(p) = points.get_mut(s.point as usize) { *p = s.from.plus(s.along.times(width.min(s.most))); } }
     Ok(out.bare())

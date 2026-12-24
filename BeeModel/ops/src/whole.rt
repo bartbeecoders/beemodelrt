@@ -1,0 +1,207 @@
+//! Whole objects: their numbers put back or into the mesh, several made one, one made two; and what is like another.
+use crate::model::{Doc, Eye};
+use crate::table::{many, some};
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{outward, Level, Mat4, Mesh, Modifier, Names, Object, ObjectId, Vec3, SLOTS, STACK};
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+const fn need(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: true, about } }
+const PARTS: &[&str] = &["All", "Place", "Turn", "Scale"];
+pub(crate) const PART_ARGS: &[Arg] = &[need("what", Kind::OneOf(PARTS), "which of its numbers")];
+const LINKS: &[&str] = &["Mesh", "Materials", "Modifiers"];
+pub(crate) const LINK_ARGS: &[Arg] = &[need("what", Kind::OneOf(LINKS), "what they get of the active object")];
+const LIKE: &[&str] = &["Children", "Parent", "Siblings", "Folder", "Material", "Kind"];
+pub(crate) const LIKE_ARGS: &[Arg] = &[need("how", Kind::OneOf(LIKE), "what they have in common with the active object"), arg("extend", Kind::Flag, "adds to what is selected")];
+pub(crate) const LEVELS_ARGS: &[Arg] = &[need("levels", Kind::Whole, "how many times, from 0 to 6")];
+pub(crate) const WAY_ARGS: &[Arg] = &[need("way", Kind::OneOf(&["Left", "Right", "Up", "Down"]), "where to")];
+pub(crate) const ZOOM_ARGS: &[Arg] = &[need("way", Kind::OneOf(&["In", "Out"]), "closer, or farther away")];
+
+fn parts(g: &Given) -> (bool, bool, bool) { let w = g.text("what").unwrap_or("All"); (w == "All" || w == "Place", w == "All" || w == "Turn", w == "All" || w == "Scale") }
+fn not_editing(d: &Doc) -> Result<(), String> { if d.scene.editing().is_some() { Err("leave edit mode first: Tab".to_string()) } else { Ok(()) } }
+fn is_mesh(d: &Doc, id: ObjectId) -> bool { d.scene.get(id).map(|o| o.is_mesh()) == Some(true) }
+
+/// Its own numbers, seen from its parent.
+pub(crate) fn clear(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = some(&d.scene)?;
+    let (at, turn, scale) = parts(g);
+    let one = Vec3::new(1.0, 1.0, 1.0);
+    let had: Vec<ObjectId> = ids.into_iter().filter(|i| match d.scene.get(*i) { Some(o) => at && o.at != Vec3::zero() || turn && o.turn != Vec3::zero() || scale && o.scale != one, None => false }).collect();
+    if had.is_empty() { return Err("there is nothing to clear".to_string()); }
+    for id in had.iter() { if let Some(o) = d.scene.edit(*id) { if at { o.at = Vec3::zero(); } if turn { o.turn = Vec3::zero(); } if scale { o.scale = one; } } }
+    Ok(format!("Cleared {}", many(had.len())))
+}
+/// Nothing is seen to move: the mesh takes over what the numbers did.
+pub(crate) fn apply(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    not_editing(d)?;
+    let ids: Vec<ObjectId> = some(&d.scene)?.into_iter().filter(|i| is_mesh(d, *i)).collect();
+    if ids.is_empty() { return Err("lights and cameras have no mesh that could take it over".to_string()); }
+    let (at, turn, scale) = parts(g);
+    let (mut n, mut single) = (0, 0);
+    for id in ids.iter() {
+        let o = match d.scene.get(*id) { Some(o) => o.clone(), None => continue };
+        let new = (if at { Vec3::zero() } else { o.at }, if turn { Vec3::zero() } else { o.turn }, if scale { Vec3::new(1.0, 1.0, 1.0) } else { o.scale });
+        if new == (o.at, o.turn, o.scale) { continue; }
+        let back = match Mat4::placed(new.0, new.1, new.2).inverse() { Some(b) => b, None => return Err(format!("{} is scaled to 0", o.name)) };
+        let by = back.times(&Mat4::placed(o.at, o.turn, o.scale));
+        if d.scene.users(o.mesh()) > 1 { single += 1; }
+        let mesh = d.scene.mesh(&o).moved_by(&by).bare();
+        let mesh = d.scene.add_mesh(mesh);
+        d.scene.give_mesh(*id, mesh);
+        // What hangs on it stays where it is.
+        let kids: Vec<(ObjectId, Mat4)> = d.scene.children(*id).iter().filter_map(|k| d.scene.get(*k).and_then(|o| o.fix()).map(|f| (*k, by.times(f)))).collect();
+        if let Some(o) = d.scene.edit(*id) { o.at = new.0; o.turn = new.1; o.scale = new.2; }
+        for (k, fix) in kids.into_iter() { d.scene.hang_by(k, *id, fix)?; }
+        n += 1;
+    }
+    if n == 0 { return Err("there is nothing to apply".to_string()); }
+    Ok(format!("Applied to {}{}", many(n), if single > 0 { ", with a mesh of its own now" } else { "" }))
+}
+/// All that is selected becomes a part of the active object. As in Blender, modifiers of the others don't come along.
+pub(crate) fn join(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    not_editing(d)?;
+    let a = match d.scene.active() { Some(a) if d.scene.is_selected(a) => a, _ => return Err("select the others first, and then the object that they join".to_string()) };
+    if !is_mesh(d, a) { return Err("the active object is a light, a camera or an empty: click a shape last".to_string()); }
+    let others: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| *i != a && is_mesh(d, *i)).collect();
+    if others.is_empty() { return Err("select two or more shapes".to_string()); }
+    let mut into = match d.scene.get(a) { Some(o) => o.clone(), None => return Err("it is gone".to_string()) };
+    let back = match d.scene.place(&into).inverse() { Some(b) => b, None => return Err(format!("{} is scaled to 0: nothing can join it", into.name)) };
+    let slots = |o: &Object, m: &Mesh, to: &[u16]| -> Vec<u16> { (0..m.count()).map(|f| to[(m.part(f) as usize).min(o.slots() - 1)]).collect() };
+    let own: Vec<u16> = (0..into.slots() as u16).collect();
+    let mut all = vec![{ let m = d.scene.mesh(&into); let s = slots(&into, m, &own); (m.clone(), s) }];
+    let mut lost = 0;
+    for id in others.iter() {
+        let o = match d.scene.get(*id) { Some(o) => o, None => continue };
+        if !o.modifiers.is_empty() { lost += 1; }
+        // Each slot goes on one that looks the same, or on a new one.
+        let mut to = Vec::new();
+        for k in 0..o.slots() {
+            let l = o.look(k);
+            let at = match (0..into.slots()).find(|i| { let j = into.look(*i); j.material == l.material && j.is_as(&l) }) {
+                Some(i) => i,
+                None if into.slots() < SLOTS => { let l = l.kept(); std::sync::Arc::make_mut(&mut into.more).push(l); into.slots() - 1 }
+                None => 0,
+            };
+            to.push(at as u16);
+        }
+        let m = d.scene.mesh(o);
+        all.push((m.moved_by(&back.times(&d.scene.place(o))), slots(o, m, &to)));
+    }
+    let mesh = Mesh::joined(&all).ok_or("that is too much for one mesh".to_string())?;
+    let mesh = d.scene.add_mesh(mesh.bare());
+    d.scene.give_mesh(a, mesh);
+    if let Some(o) = d.scene.edit(a) { o.more = into.more.clone(); }
+    d.scene.remove(&others);
+    d.scene.select_only(&[a]);
+    Ok(format!("Joined {} into {}{}", many(others.len()), into.name, if lost > 0 { "; their modifiers are gone" } else { "" }))
+}
+/// The selected faces become an object of their own, in the same place.
+pub(crate) fn separate(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let m = match d.scene.shared(e.mesh) { Some(m) => m.clone(), None => return Err("it is gone".to_string()) };
+    let on = e.chosen.faces(&m, &e.topo);
+    if !on.iter().any(|f| *f) { return Err("select one or more faces first".to_string()); }
+    if on.iter().all(|f| *f) { return Err("that is all of it: leave something".to_string()); }
+    let mut o = match d.scene.get(e.id) { Some(o) => o.clone(), None => return Err("it is gone".to_string()) };
+    o.name = Names::of(&d.scene).take(&o.name);
+    let name = o.name.clone();
+    let mesh = d.scene.add_mesh(m.only(&on));
+    d.scene.add(o.with_mesh(mesh));
+    d.drop_faces(&e)?;
+    let n = on.iter().filter(|f| **f).count();
+    Ok(format!("{} face{} now in {}", n, if n == 1 { "" } else { "s" }, name))
+}
+pub(crate) fn look_out(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let m = match d.scene.shared(e.mesh) { Some(m) => m, None => return Err("it is gone".to_string()) };
+    let mut on = e.chosen.faces(m, &e.topo);
+    if !on.iter().any(|f| *f) { for f in on.iter_mut() { *f = true; } }
+    let new = match outward(m, &e.topo, &on) { Some(n) => n, None => return Err("they all look outward already".to_string()) };
+    d.scene.edit_mesh(e.mesh, |old| *old = new);
+    Ok("All look outward now".to_string())
+}
+pub(crate) fn link(d: &mut Doc, eye: &Eye, g: &Given) -> Result<String, String> {
+    not_editing(d)?;
+    if g.text("what") == Some("Modifiers") { return crate::stack::copy(d, eye, g); }
+    let a = match d.scene.active() { Some(a) if is_mesh(d, a) => a, _ => return Err("select the others first, and then the shape that they take after".to_string()) };
+    let from = match d.scene.get(a) { Some(o) => o.clone(), None => return Err("it is gone".to_string()) };
+    let ids: Vec<ObjectId> = d.scene.selected().into_iter().filter(|i| *i != a && is_mesh(d, *i)).collect();
+    if ids.is_empty() { return Err("select the others first, and then the shape that they take after".to_string()); }
+    if g.text("what") == Some("Mesh") {
+        for id in ids.iter() { d.scene.give_mesh(*id, from.mesh()); }
+        return Ok(format!("{} with the mesh of {} now", many(ids.len()), from.name));
+    }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.put_look(0, from.look(0).kept()); o.more = from.more.clone(); } }
+    Ok(format!("{} made of what {} is made of", many(ids.len()), from.name))
+}
+pub(crate) fn like(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let a = match d.scene.active() { Some(a) => a, None => return Err("nothing is active".to_string()) };
+    let o = match d.scene.get(a) { Some(o) => o.clone(), None => return Err("it is gone".to_string()) };
+    let names = |o: &Object| -> Vec<String> { (0..o.slots()).map(|k| o.look(k).material.to_string()).filter(|n| !n.is_empty()).collect() };
+    let (how, mine) = (g.text("how").unwrap_or(""), names(&o));
+    let hit = |i: ObjectId, p: &Object| match how {
+        "Children" => p.parent() == Some(a),
+        "Parent" => o.parent() == Some(i),
+        "Siblings" => o.parent().is_some() && p.parent() == o.parent(),
+        "Folder" => p.folder == o.folder,
+        "Material" => names(p).iter().any(|n| mine.contains(n)),
+        _ => std::mem::discriminant(&p.what) == std::mem::discriminant(&o.what),
+    };
+    let ids: Vec<ObjectId> = d.scene.ids().iter().filter(|i| match d.scene.get(**i) { Some(p) => p.visible && !p.locked && hit(**i, p), None => false }).map(|i| *i).collect();
+    if ids.iter().all(|i| *i == a) { return Err("there is no other one that is shown".to_string()); }
+    if g.flag("extend") == Some(true) { for i in ids.iter() { d.scene.select(*i, true); } } else { d.scene.select_only(&ids); if ids.contains(&a) { d.scene.set_active(Some(a)); } }
+    Ok(format!("Selected {}", many(ids.len())))
+}
+pub(crate) fn hide_others(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    some(&d.scene)?;
+    let ids: Vec<ObjectId> = d.scene.ids().iter().filter(|i| match d.scene.get(**i) { Some(o) => o.visible && !d.scene.is_selected(**i), None => false }).map(|i| *i).collect();
+    if ids.is_empty() { return Err("the others are hidden already".to_string()); }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.visible = false; } }
+    Ok(format!("Hid {}: Alt+H shows them", many(ids.len())))
+}
+/// The last Subdivision that it has gets so many levels, or it gets one.
+pub(crate) fn rounder(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let levels = g.whole("levels").unwrap_or(1);
+    if levels < 0 || levels > 6 { return Err("from 0 to 6 levels".to_string()); }
+    let ids: Vec<ObjectId> = some(&d.scene)?.into_iter().filter(|i| is_mesh(d, *i)).collect();
+    if ids.is_empty() { return Err("lights and cameras have no shape to round".to_string()); }
+    let new = match Modifier::new("Subdivision") { Some(m) => m, None => return Err("there is no such modifier".to_string()) };
+    let at = match new.place("levels") { Some(i) => i, None => return Err("it has no levels".to_string()) };
+    let mut n = 0;
+    for id in ids.iter() {
+        let o = match d.scene.edit(*id) { Some(o) => o, None => continue };
+        let had = o.modifiers.iter().rposition(|m| m.kind == new.kind);
+        if had.is_none() && levels == 0 { continue; }
+        let k = match had { Some(k) => k, None if o.modifiers.len() >= STACK => return Err(format!("{} modifiers at most", STACK)), None => { o.modify().push(new); o.modifiers.len() - 1 } };
+        let m = &mut o.modify()[k];
+        m.values[at] = levels as f32;
+        m.on = true;
+        n += 1;
+    }
+    if n == 0 { return Err("it has no Subdivision".to_string()); }
+    Ok(format!("Subdivision {} on {}", levels, many(n)))
+}
+
+impl Eye {
+    /// A step of 15 degrees around what it looks at.
+    pub(crate) fn step(&mut self, g: &Given) -> Result<String, String> {
+        let k = 15.0 / 0.4;
+        match g.text("way") { Some("Left") => self.orbit(k, 0.0), Some("Right") => self.orbit(-k, 0.0), Some("Up") => self.orbit(0.0, k), _ => self.orbit(0.0, -k) }
+        Ok(String::new())
+    }
+    /// To the side, by a tenth of what is seen.
+    pub(crate) fn aside(&mut self, g: &Given) -> Result<String, String> {
+        self.leave();
+        let (x, y) = match g.text("way") { Some("Left") => (0.1, 0.0), Some("Right") => (-0.1, 0.0), Some("Up") => (0.0, 0.1), _ => (0.0, -0.1) };
+        self.camera.pan(x, y, 1.0);
+        Ok(String::new())
+    }
+    pub(crate) fn closer(&mut self, g: &Given) -> Result<String, String> { self.leave(); self.camera.zoom(if g.text("way") == Some("In") { 2.0 } else { -2.0 }); Ok(String::new()) }
+    /// From the other side.
+    pub(crate) fn opposite(&mut self) -> Result<String, String> {
+        self.leave();
+        let c = &mut self.camera;
+        if c.pitch.abs() < 89.9 { c.yaw = (c.yaw + 180.0) % 360.0; }
+        c.pitch = -c.pitch;
+        Ok(String::new())
+    }
+}

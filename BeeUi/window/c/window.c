@@ -97,10 +97,22 @@ static void repeat_set(int first_ms, int every_ms) {
     struct itimerspec t = {.it_value = {first_ms / 1000, (first_ms % 1000) * 1000000L}, .it_interval = {every_ms / 1000, (every_ms % 1000) * 1000000L}};
     if (repeat_fd >= 0) timerfd_settime(repeat_fd, 0, &t, 0);
 }
+// The digit of a key in the top row that gives it only with Shift, as on a French or Belgian keyboard, where 1 is under &.
+// For commands it is a digit without Shift too, as in Blender; text stays what is on the key. 0 for any other key.
+static xkb_keysym_t row_digit(struct xkb_keymap *map, struct xkb_state *state, uint32_t code, xkb_keysym_t sym) {
+    if (code < 10 || code > 19 || (sym >= '0' && sym <= '9')) return 0;
+    xkb_layout_index_t layout = xkb_state_key_get_layout(state, code);
+    if (layout == XKB_LAYOUT_INVALID) return 0;
+    const xkb_keysym_t *plain, *shifted;
+    if (xkb_keymap_key_get_syms_by_level(map, code, layout, 0, &plain) != 1 || *plain != sym) return 0;
+    if (xkb_keymap_key_get_syms_by_level(map, code, layout, 1, &shifted) != 1 || *shifted < '0' || *shifted > '9') return 0;
+    return *shifted;
+}
 static void press(uint32_t code, int state) {
     if (!keys) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(keys, code);
-    bee_push(EV_KEY, (int)sym, state, mods());
+    xkb_keysym_t digit = row_digit(keymap, keys, code, sym);
+    bee_push(EV_KEY, (int)(digit ? digit : sym), state, mods());
     if (state == 2 && compose && xkb_compose_state_get_status(compose) == XKB_COMPOSE_COMPOSING) return;
     if (state == 1 && compose && bee_is_typing() && !(mods() & 2) && xkb_compose_state_feed(compose, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
         enum xkb_compose_status st = xkb_compose_state_get_status(compose);

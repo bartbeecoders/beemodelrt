@@ -1,0 +1,848 @@
+//! Lays a mesh flat: along its seams with as little stretch as can be, in patches that look the same way, or from a simple shape
+//! around it. What comes out are islands: faces that hang together, in metres, one beside another only after `pack`.
+use crate::factor::{Factor, Rows};
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::topo::{Sets, Topo};
+use crate::unfold::{borders, energy, folds, improve, round, Aim, Tri};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub type Uv = [f32; 2];
+const NO: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum How {
+    /// Along the seams: every angle as it is on the mesh, though parts may become larger or smaller.
+    Angles,
+    /// Along the seams: angles and sizes both as near as can be.
+    Even,
+    /// In patches of faces that look no more than so many degrees another way. Seams cut too.
+    Smart(f32),
+}
+/// What a picture can be put on it from. Axis: 0 X, 1 Y, 2 Z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape { Box, Cylinder(usize), Ball(usize) }
+
+/// Faces laid flat: a place for each corner, those of other faces are as they were; and the number of the island of each face.
+pub struct Laid { pub map: Vec<Uv>, pub island: Vec<u32>, pub islands: usize, /** That had no seam to open them at, and were laid in patches. */ pub closed: usize, /** Tubes, that were cut from one end to the other. */ pub tubes: usize }
+
+/// The faces that hang together across edges that aren't cut, and which corners are one place then.
+fn joined(t: &Topo, on: &[bool], cut: &[bool]) -> (Sets, Sets) {
+    let (mut faces, mut corners) = (Sets::new(on.len()), Sets::new(t.of.len()));
+    for e in 0..t.edges.len() as u32 {
+        if cut[e as usize] { continue; }
+        if let [a, b] = t.uses(e) {
+            let (f, g) = (t.face[*a as usize], t.face[*b as usize]);
+            if f == g || !on[f as usize] || !on[g as usize] { continue; }
+            faces.join(f, g);
+            let (a2, b2) = (t.next(*a), t.next(*b));
+            if t.ends(*a).0 == t.ends(*b).0 { corners.join(*a, *b); corners.join(a2, b2); } else { corners.join(*a, b2); corners.join(a2, *b); }
+        }
+    }
+    (faces, corners)
+}
+/// The islands in the order of their first faces: which one each face is of, and the faces of each.
+pub(crate) fn numbered(faces: &mut Sets, on: &[bool]) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let mut of = vec![NO; on.len()];
+    let mut all: Vec<Vec<u32>> = Vec::new();
+    for f in 0..on.len() {
+        if !on[f] { continue; }
+        let r = faces.of(f as u32) as usize;
+        // The first face of a set is the one that it is named after.
+        if of[r] == NO { of[r] = all.len() as u32; all.push(Vec::new()); }
+        of[f] = of[r];
+        all[of[r] as usize].push(f as u32);
+    }
+    (of, all)
+}
+fn area(m: &Mesh, f: usize, long: Vec3) -> f32 {
+    let c = m.face(f);
+    let p = |i: usize| each(m.points()[c[i] as usize], long);
+    let mut n = Vec3::zero();
+    for i in 2..c.len() { n = n.plus(p(i - 1).minus(p(0)).cross(p(i).minus(p(0)))); }
+    n.length() * 0.5
+}
+fn each(p: Vec3, k: Vec3) -> Vec3 { Vec3::new(p.x * k.x, p.y * k.y, p.z * k.z) }
+/// Which way a face looks when the mesh is stretched like that.
+fn looks(m: &Mesh, f: usize, long: Vec3) -> Vec3 {
+    let c = m.face(f);
+    let p = |i: usize| each(m.points()[c[i] as usize], long);
+    let mut n = Vec3::zero();
+    for i in 2..c.len() { n = n.plus(p(i - 1).minus(p(0)).cross(p(i).minus(p(0)))); }
+    n.unit()
+}
+/// To the right and up on a plane that looks that way: up is up, unless it looks up or down itself.
+fn plane(n: Vec3) -> (Vec3, Vec3) {
+    if n.length() < 0.5 { return (Vec3::axis(0), Vec3::axis(1)); }
+    let right = if n.z.abs() > 0.999 { let x = Vec3::axis(0); x.minus(n.times(n.x)).unit() } else { Vec3::axis(2).cross(n).unit() };
+    (right, n.cross(right))
+}
+
+/// These faces of a mesh laid flat. `long`: how long a step along each of its axes is.
+pub fn unwrap(m: &Mesh, t: &Topo, on: &[bool], long: Vec3, how: How) -> Laid {
+    let mut out = Laid { map: match m.map() { Some(u) => u.to_vec(), None => vec![[0.0; 2]; m.corners()] }, island: vec![NO; m.count()], islands: 0, closed: 0, tubes: 0 };
+    let mut seams = m.seam_edges(t);
+    if let How::Smart(most) = how { patches(m, t, on, &seams, long, most, &mut out); return out; }
+    let turned = sides(t, on, &mut seams);
+    let mut faces = joined(t, on, &seams).0;
+    let all = numbered(&mut faces, on).1;
+    // One that has no border can't be laid flat.
+    let (mut open, mut shut) = (Vec::new(), Vec::new());
+    for f in all.into_iter() {
+        let border = f.iter().any(|f| t.corners(*f as usize).any(|c| { let e = t.of[c as usize]; seams[e as usize] || match t.uses(e) { [a, b] => !on[t.face[*a as usize] as usize] || !on[t.face[*b as usize] as usize] || t.face[*a as usize] == t.face[*b as usize], _ => true } }));
+        if border { open.push(f); } else { shut.push(f); }
+    }
+    let even = how == How::Even;
+    let mut done = lay(m, t, on, &seams, &turned, open, long, even);
+    // Tubes: also cut from one end to the other, if that takes away half of what they stretch.
+    let tubes: Vec<usize> = (0..done.len()).filter(|i| !done[*i].path.is_empty()).collect();
+    if !tubes.is_empty() {
+        let mut cut = seams.clone();
+        for i in tubes.iter() { for e in done[*i].path.iter() { cut[*e as usize] = true; } }
+        let again = lay(m, t, on, &cut, &turned, tubes.iter().map(|i| std::mem::take(&mut done[*i].faces)).collect(), long, even);
+        for (i, new) in tubes.iter().zip(again.into_iter()) {
+            let old = &mut done[*i];
+            if new.whole && (!old.whole || new.off < old.off * 0.5) { *old = new; out.tubes += 1; } else { old.faces = new.faces; }
+        }
+    }
+    let mut left = Vec::with_capacity(done.len());
+    for d in done.into_iter() { if d.whole { left.push(d); } else { shut.push(d.faces); } }
+    if !shut.is_empty() {
+        out.closed = shut.len();
+        // Cut open around patches that look about the same way.
+        let mut apart = vec![false; m.count()];
+        for f in shut.iter() { for f in f.iter() { apart[*f as usize] = true; } }
+        let mut cut = Laid { map: out.map.clone(), island: vec![NO; m.count()], islands: 0, closed: 0, tubes: 0 };
+        patches(m, t, &apart, &seams, long, 66.0, &mut cut);
+        for e in 0..seams.len() { if let [a, b] = t.uses(e as u32) { let (f, g) = (t.face[*a as usize] as usize, t.face[*b as usize] as usize); if apart[f] && apart[g] && cut.island[f] != cut.island[g] { seams[e] = true; } } }
+        let mut faces = joined(t, &apart, &seams).0;
+        left.extend(lay(m, t, &apart, &seams, &turned, numbered(&mut faces, &apart).1, long, even).into_iter());
+    }
+    // In the order of their first faces, whichever way they were laid.
+    left.sort_by_key(|d| d.faces.first().map(|f| *f));
+    for d in left.iter() {
+        for (c, u) in d.places.iter() { out.map[*c as usize] = *u; }
+        for f in d.faces.iter() { out.island[*f as usize] = out.islands as u32; }
+        out.islands += 1;
+    }
+    out
+}
+/// Which faces are the other way round than those that they hang on to. Where that can't be, as in a Moebius strip, it is cut.
+fn sides(t: &Topo, on: &[bool], cut: &mut [bool]) -> Vec<bool> {
+    let mut side: Vec<Option<bool>> = vec![None; on.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for f in 0..on.len() {
+        if !on[f] || side[f].is_some() { continue; }
+        side[f] = Some(false);
+        queue.push_back(f);
+        while let Some(f) = queue.pop_front() {
+            let mine = side[f] == Some(true);
+            for c in t.corners(f) {
+                let e = t.of[c as usize];
+                if cut[e as usize] { continue; }
+                if let [a, b] = t.uses(e) {
+                    let g = if *a == c { t.face[*b as usize] } else { t.face[*a as usize] } as usize;
+                    if g == f || !on[g] { continue; }
+                    let its = mine != (t.ends(*a).0 == t.ends(*b).0);
+                    match side[g] { None => { side[g] = Some(its); queue.push_back(g); } Some(s) => if s != its { cut[e as usize] = true; } }
+                }
+            }
+        }
+    }
+    side.into_iter().map(|s| s == Some(true)).collect()
+}
+/// An island laid flat. `whole`: nothing of it is folded; `off`: how much it stretches; `path`: along these edges it could be cut.
+struct Island { faces: Vec<u32>, places: Vec<(u32, Uv)>, whole: bool, off: f64, path: Vec<u32> }
+/// Lays these islands, in that order.
+fn lay(m: &Mesh, t: &Topo, on: &[bool], cut: &[bool], turned: &[bool], islands: Vec<Vec<u32>>, long: Vec3, even: bool) -> Vec<Island> {
+    let mut corners = joined(t, on, cut).1;
+    let vertex: Vec<u32> = (0..m.corners() as u32).map(|c| corners.of(c)).collect();
+    // The largest first, each on the next thread that is free.
+    let mut order: Vec<usize> = (0..islands.len()).collect();
+    order.sort_by_key(|i| Reverse(islands[*i].len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: std::sync::Mutex<Vec<(usize, Island)>> = std::sync::Mutex::new(Vec::new());
+    let threads = match std::thread::available_parallelism() { Ok(n) => n.get().min(16), Err(_) => 4 }.min(islands.len() / 8 + 1).max(islands.len().min(4)).max(1);
+    let work = || {
+        let mut mine = Vec::new();
+        let mut s = Solver::new(m.corners());
+        loop {
+            let i = match order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { Some(i) => *i, None => break };
+            mine.push((i, s.island(m, t, &islands[i], &vertex, turned, long, even)));
+        }
+        if let Ok(mut d) = done.lock() { d.append(&mut mine); }
+    };
+    if threads == 1 { work(); } else { std::thread::scope(|s| { for _ in 0..threads { s.spawn(&work); } }); }
+    let mut done = match done.into_inner() { Ok(d) => d, Err(e) => e.into_inner() };
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// Faces that look about the same way, seen from there. The largest one that is left begins the next patch.
+fn patches(m: &Mesh, t: &Topo, on: &[bool], seams: &[bool], long: Vec3, most: f32, out: &mut Laid) {
+    let n = m.count();
+    let normals: Vec<Vec3> = (0..n).map(|f| if on[f] { looks(m, f, long) } else { Vec3::zero() }).collect();
+    let mut order: Vec<(f32, u32)> = (0..n).filter(|f| on[*f]).map(|f| (area(m, f, long), f as u32)).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let least = (most.max(1.0).min(89.0) * 0.017453292).cos();
+    let mut had = vec![false; n];
+    let mut queue: Vec<u32> = Vec::new();
+    for (_, seed) in order.iter() {
+        if had[*seed as usize] { continue; }
+        had[*seed as usize] = true;
+        let look = normals[*seed as usize];
+        queue.clear();
+        queue.push(*seed);
+        let mut at = 0;
+        let mut sum = Vec3::zero();
+        while let Some(f) = queue.get(at).map(|f| *f) {
+            at += 1;
+            sum = sum.plus(normals[f as usize].times(area(m, f as usize, long)));
+            for c in t.corners(f as usize) {
+                if seams[t.of[c as usize] as usize] { continue; }
+                let g = match t.across(c) { Some(d) => t.face[d as usize] as usize, None => continue };
+                // One without an area goes along with any.
+                if had[g] || !on[g] || normals[g].dot(look) < least && normals[g].length() > 0.5 { continue; }
+                had[g] = true;
+                queue.push(g as u32);
+            }
+        }
+        // Seen from the middle of all its directions, unless one of them would be hidden from there.
+        let middle = sum.unit();
+        let from = if middle.length() > 0.5 && queue.iter().all(|f| normals[*f as usize].length() < 0.5 || normals[*f as usize].dot(middle) > 0.2) { middle } else { look };
+        let (right, up) = plane(from);
+        for f in queue.iter() {
+            out.island[*f as usize] = out.islands as u32;
+            for c in t.corners(*f as usize) { let p = each(m.points()[m.faces().corners[c as usize] as usize], long); out.map[c as usize] = [p.dot(right), p.dot(up)]; }
+        }
+        out.islands += 1;
+    }
+}
+
+/// From a box, a cylinder or a ball around these faces. A ball fills the picture, as a map of the world does; the others are in metres.
+pub fn project(m: &Mesh, t: &Topo, on: &[bool], long: Vec3, from: Shape) -> Laid {
+    let mut out = Laid { map: match m.map() { Some(u) => u.to_vec(), None => vec![[0.0; 2]; m.corners()] }, island: vec![NO; m.count()], islands: 0, closed: 0, tubes: 0 };
+    let (mut low, mut high) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY), Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+    let place = |c: u32| each(m.points()[m.faces().corners[c as usize] as usize], long);
+    for f in 0..m.count() { if on[f] { for c in t.corners(f) { let p = place(c); low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); } } }
+    if !low.is_finite() || !high.is_finite() { return out; }
+    let middle = low.plus(high).times(0.5);
+    let pi = 3.1415927f32;
+    // The axis becomes Z.
+    let round = |axis: usize, p: Vec3| { let p = p.minus(middle); match axis { 0 => Vec3::new(p.y, p.z, p.x), 1 => Vec3::new(p.z, p.x, p.y), _ => p } };
+    // Which side of the shape each face is on.
+    let mut side = vec![0u8; m.count()];
+    let mut far = 0.0f32;
+    if let Shape::Cylinder(a) = from {
+        let (mut sum, mut n) = (0.0f64, 0u32);
+        for f in 0..m.count() {
+            if !on[f] { continue; }
+            let k = looks(m, f, long).get(a);
+            side[f] = if k > 0.7072 { 1 } else if k < -0.7072 { 2 } else { 0 };
+            if side[f] == 0 { for c in t.corners(f) { let p = round(a, place(c)); sum += (p.x * p.x + p.y * p.y).sqrt() as f64; n += 1; } }
+        }
+        far = if n > 0 { (sum / n as f64) as f32 } else { 1.0 };
+    }
+    for f in 0..m.count() {
+        if !on[f] { continue; }
+        let n = looks(m, f, long);
+        let first = t.corners(f).start;
+        match from {
+            Shape::Box => {
+                let (x, y, z) = (n.x.abs(), n.y.abs(), n.z.abs());
+                side[f] = if z >= x && z >= y { if n.z < 0.0 { 1 } else { 0 } } else if x >= y { if n.x < 0.0 { 3 } else { 2 } } else if n.y > 0.0 { 5 } else { 4 };
+                for c in t.corners(f) { let p = place(c); out.map[c as usize] = match side[f] { 0 => [p.x, p.y], 1 => [p.x, -p.y], 2 => [p.y, p.z], 3 => [-p.y, p.z], 4 => [p.x, p.z], _ => [-p.x, p.z] }; }
+            }
+            Shape::Cylinder(a) | Shape::Ball(a) => {
+                let ball = far == 0.0;
+                if side[f] > 0 { for c in t.corners(f) { let p = round(a, place(c)); out.map[c as usize] = [p.x, if side[f] == 1 { p.y } else { -p.y }]; } continue; }
+                // What is on the axis itself has no angle: it takes that of the others.
+                let is_pole = |p: Vec3| p.x * p.x + p.y * p.y <= 1.0e-10 * (p.dot(p) + 1.0e-12);
+                let mut one: Option<f32> = None;
+                let (mut sum, mut n) = (0.0f32, 0.0f32);
+                for c in t.corners(f) {
+                    let p = round(a, place(c));
+                    let v = if ball { p.unit().z.max(-1.0).min(1.0).asin() / pi + 0.5 } else { p.z };
+                    if is_pole(p) { out.map[c as usize] = [f32::NAN, v]; continue; }
+                    let mut u = p.y.atan2(p.x) / (2.0 * pi);
+                    match one { None => one = Some(u), Some(o) => u -= (u - o).round() }
+                    sum += u;
+                    n += 1.0;
+                    out.map[c as usize] = [u, v];
+                }
+                let usual = if n > 0.0 { sum / n } else { 0.0 };
+                // All of it at one side of the cut, whichever corner came first.
+                let shift = if usual > 0.5 { -1.0 } else if usual < -0.5 { 1.0 } else { 0.0 };
+                for c in first..t.corners(f).end { let u = &mut out.map[c as usize]; let k = if u[0].is_nan() { usual } else { u[0] } + shift; u[0] = if ball { k + 0.5 } else { k * 2.0 * pi * far }; }
+            }
+        }
+    }
+    // Together is what lies together, on the same side.
+    let (mut faces, map) = (Sets::new(m.count()), &out.map);
+    for e in 0..t.edges.len() as u32 { if let [a, b] = t.uses(e) {
+        let (f, g) = (t.face[*a as usize], t.face[*b as usize]);
+        if on[f as usize] && on[g as usize] && side[f as usize] == side[g as usize] && meets(t, map, *a, *b) { faces.join(f, g); }
+    } }
+    let (of, all) = numbered(&mut faces, on);
+    out.island = of;
+    out.islands = all.len();
+    out
+}
+/// Two faces lie against each other along the edge that both have, at these corners.
+pub(crate) fn meets(t: &Topo, map: &[Uv], a: u32, b: u32) -> bool {
+    let (a2, b2) = (t.next(a), t.next(b));
+    let same = |c: u32, d: u32| map[c as usize] == map[d as usize];
+    if t.ends(a).0 == t.ends(b).0 { same(a, b) && same(a2, b2) } else { same(a, b2) && same(a2, b) }
+}
+
+// ---- least squares
+/// What it takes to lay islands one after another, kept for the next one.
+struct Solver { known: Vec<u32>, tri: Vec<Tri>, /** Also those without an area. */ all: Vec<[u32; 3]> }
+
+impl Solver {
+    fn new(corners: usize) -> Solver { Solver { known: vec![NO; corners], tri: Vec::new(), all: Vec::new() } }
+    fn island(&mut self, m: &Mesh, t: &Topo, faces: &[u32], vertex: &[u32], turned: &[bool], long: Vec3, even: bool) -> Island {
+        let mut places: Vec<Vec3> = Vec::new();
+        let mut corners: Vec<(u32, u32)> = Vec::new();
+        let place = |c: u32| each(m.points()[m.faces().corners[c as usize] as usize], long);
+        for f in faces.iter() { for c in t.corners(*f as usize) {
+            let r = vertex[c as usize] as usize;
+            if self.known[r] == NO { self.known[r] = places.len() as u32; places.push(place(c)); }
+            corners.push((c, self.known[r]));
+        } }
+        // From its own first point: far from the origin the differences would be lost.
+        let first = places[0];
+        for p in places.iter_mut() { *p = p.minus(first); }
+        self.tri.clear();
+        self.all.clear();
+        // As most of it lies.
+        let (mut most, mut other) = (0.0f32, 0.0f32);
+        for f in faces.iter() { let a = area(m, *f as usize, long); if turned[*f as usize] { other += a; } else { most += a; } }
+        let back = |f: u32| turned[f as usize] != (other > most);
+        let mut cut = Vec::new();
+        let mut normal = Vec3::zero();
+        let mut flat = true;
+        let mut look = Vec3::zero();
+        for f in faces.iter() {
+            let n = if back(*f) { looks(m, *f as usize, long).times(-1.0) } else { looks(m, *f as usize, long) };
+            if look == Vec3::zero() { look = n; }
+            if n.length() > 0.5 && n.dot(look) < 0.999999 { flat = false; }
+            normal = normal.plus(n.times(area(m, *f as usize, long)));
+            m.cut(*f as usize, &mut cut);
+            let from = t.corners(*f as usize).start;
+            for k in cut.iter() {
+                let k = if back(*f) { [k[0], k[2], k[1]] } else { *k };
+                let id = [self.known[vertex[(from + k[0]) as usize] as usize], self.known[vertex[(from + k[1]) as usize] as usize], self.known[vertex[(from + k[2]) as usize] as usize]];
+                self.all.push(id);
+                let p = |i: usize| { let p = places[id[i] as usize]; [p.x as f64, p.y as f64, p.z as f64] };
+                let (a, b, c) = (p(0), p(1), p(2));
+                let (d, e) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+                let wide = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let x = [d[1] * e[2] - d[2] * e[1], d[2] * e[0] - d[0] * e[2], d[0] * e[1] - d[1] * e[0]];
+                let double = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+                let most = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt().max(wide);
+                // One that is a line says nothing about any angle.
+                if !(double > 1.0e-9 * most * most) { continue; }
+                self.tri.push(Tri { id, at: [[0.0, 0.0], [wide, 0.0], [(d[0] * e[0] + d[1] * e[1] + d[2] * e[2]) / wide, double / wide]], double });
+            }
+        }
+        for (c, _) in corners.iter() { self.known[vertex[*c as usize] as usize] = NO; }
+        let (mut whole, mut off, mut path) = (true, 0.0f64, Vec::new());
+        let (right, up) = plane(if flat { look } else { normal.unit() });
+        let mut x: Vec<f64> = Vec::with_capacity(places.len() * 2);
+        for p in places.iter() { x.push(p.dot(right) as f64); x.push(p.dot(up) as f64); }
+        // What is flat already is seen as it is.
+        if !flat && self.tri.len() > 1 {
+            let sound = |x: &[f64]| x.iter().all(|v| v.is_finite() && v.abs() < 1.0e9);
+            if let Some(net) = Net::of(&self.tri, &places) {
+                let y = net.angles();
+                if sound(&y) { x = y; }
+                // Many ways have nearly the right angles. Near the one with the right sizes is the best of those.
+                let was = x.clone();
+                net.sizes(&mut x);
+                if !sound(&x) { x = was; }
+                let area: f64 = self.tri.iter().map(|t| t.double * 0.5).sum();
+                let steps = if places.len() > 50_000 { 120 } else { 400 };
+                let mut edges = None;
+                if folds(&self.tri, &x) {
+                    whole = false;
+                    edges = borders(&self.all);
+                    if let Some(y) = edges.as_ref().and_then(|b| round(&self.all, b, &places, area)) { if sound(&y) && !folds(&self.tri, &y) {
+                        let mut y = y;
+                        improve(&self.tri, &net.factor, net.ends.0 as usize, &mut y, Aim::Even, steps);
+                        if sound(&y) { x = y; whole = true; }
+                    } }
+                }
+                off = if whole { energy(&self.tri, &x, Aim::Even, None) / area - 4.0 } else { f64::INFINITY };
+                if off > 0.3 {
+                    if edges.is_none() { edges = borders(&self.all); }
+                    if let Some(b) = &edges { if b.len() > 1 { path = between(t, faces, &corners, &places, b); } }
+                }
+                // From sizes that are right, to the right angles with as little change of those as can be.
+                if !even && whole { let was = x.clone(); improve(&self.tri, &net.factor, net.ends.0 as usize, &mut x, Aim::Angles, steps); if !sound(&x) { x = was; } }
+            }
+            upright(&places, &mut x);
+        }
+        Island { faces: faces.to_vec(), places: corners.iter().map(|(c, i)| (*c, [x[*i as usize * 2] as f32, x[*i as usize * 2 + 1] as f32])).collect(), whole, off, path }
+    }
+}
+/// The shortest way along edges of the mesh from one border to the next, until all of them are one.
+fn between(t: &Topo, faces: &[u32], corners: &[(u32, u32)], places: &[Vec3], borders: &[Vec<u32>]) -> Vec<u32> {
+    let mut near: Vec<Vec<(u32, u32)>> = vec![Vec::new(); places.len()];
+    let mut at = 0;
+    for f in faces.iter() {
+        let n = t.corners(*f as usize).len();
+        for k in 0..n { let ((c, a), b) = (corners[at + k], corners[at + (k + 1) % n].1); near[a as usize].push((b, t.of[c as usize])); near[b as usize].push((a, t.of[c as usize])); }
+        at += n;
+    }
+    let mut which = vec![NO; places.len()];
+    for (i, b) in borders.iter().enumerate() { for p in b.iter() { which[*p as usize] = i as u32; } }
+    let mut had = vec![false; borders.len()];
+    had[0] = true;
+    let mut from: Vec<u32> = borders[0].clone();
+    let mut out = Vec::new();
+    // Each takes a look at all of it: for a sieve that would take too long.
+    for _ in 1..borders.len().min(12) {
+        let mut d = vec![f32::INFINITY; places.len()];
+        let mut back = vec![(NO, NO); places.len()];
+        let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
+        for p in from.iter() { d[*p as usize] = 0.0; heap.push(Reverse((0, *p))); }
+        let mut end = None;
+        while let Some(Reverse((k, i))) = heap.pop() {
+            let k = f32::from_bits(k);
+            if k > d[i as usize] { continue; }
+            if which[i as usize] != NO && !had[which[i as usize] as usize] { end = Some(i); break; }
+            for (j, e) in near[i as usize].iter() { let l = k + places[i as usize].minus(places[*j as usize]).length(); if l < d[*j as usize] { d[*j as usize] = l; back[*j as usize] = (i, *e); heap.push(Reverse((l.to_bits(), *j))); } }
+        }
+        let mut p = match end { Some(p) => p, None => break };
+        let b = which[p as usize] as usize;
+        had[b] = true;
+        from.extend_from_slice(&borders[b]);
+        while back[p as usize].0 != NO { out.push(back[p as usize].1); p = back[p as usize].0; from.push(p); }
+    }
+    out
+}
+
+/// How far it is along the edges from one point to each.
+fn far(near: &Rows, places: &[Vec3], from: u32) -> Vec<f32> {
+    let mut out = vec![f32::INFINITY; places.len()];
+    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
+    out[from as usize] = 0.0;
+    // Of numbers that aren't negative, the bits are in the same order.
+    heap.push(Reverse((0, from)));
+    while let Some(Reverse((d, i))) = heap.pop() {
+        let d = f32::from_bits(d);
+        if d > out[i as usize] { continue; }
+        for k in near.starts[i as usize]..near.starts[i as usize + 1] {
+            let j = near.to[k as usize];
+            let e = d + places[i as usize].minus(places[j as usize]).length();
+            if e < out[j as usize] { out[j as usize] = e; heap.push(Reverse((e.to_bits(), j))); }
+        }
+    }
+    out
+}
+/// A matrix with a number for each two corners of each triangle, both ways.
+fn rows<F: Fn(&Tri, usize, usize) -> f64>(tri: &[Tri], n: usize, by: F) -> Rows {
+    let mut starts = vec![0u32; n + 1];
+    for t in tri.iter() { for i in t.id.iter() { starts[*i as usize + 1] += 2; } }
+    for i in 0..n { starts[i + 1] += starts[i]; }
+    let mut list = vec![(0u32, 0.0f64); starts[n] as usize];
+    let mut next = starts.clone();
+    for t in tri.iter() { for a in 0..3 { for b in 0..3 { if a != b { let k = &mut next[t.id[a] as usize]; list[*k as usize] = (t.id[b], by(t, a, b)); *k += 1; } } } }
+    // The same two only once.
+    let mut out = Rows { starts: vec![0], to: Vec::with_capacity(list.len() / 2 + n), by: Vec::with_capacity(list.len() / 2 + n), diagonal: vec![0.0; n] };
+    for i in 0..n {
+        let l = &mut list[starts[i] as usize..starts[i + 1] as usize];
+        l.sort_by_key(|v| v.0);
+        let from = out.to.len();
+        for v in l.iter() { if out.to.len() > from && out.to[out.to.len() - 1] == v.0 { let k = out.by.len() - 1; out.by[k] += v.1; } else { out.to.push(v.0); out.by.push(v.1); } }
+        out.starts.push(out.to.len() as u32);
+    }
+    out
+}
+
+/// An island as equations: what holds each two places at their distance.
+struct Net<'a> { tri: &'a [Tri], n: usize, l: Rows, turn: Rows, /** Two points far apart, and how far. */ ends: (u32, u32, f64), start: Vec<f64>, factor: Factor }
+/// How much the edge between two corners of a triangle counts: by the angle across from it.
+fn cot(t: &Tri, a: usize, b: usize) -> f64 { let c = 3 - a - b; let (p, q) = ([t.at[a][0] - t.at[c][0], t.at[a][1] - t.at[c][1]], [t.at[b][0] - t.at[c][0], t.at[b][1] - t.at[c][1]]); (p[0] * q[0] + p[1] * q[1]) / t.double }
+
+impl<'a> Net<'a> {
+    fn of(tri: &'a [Tri], places: &[Vec3]) -> Option<Net<'a>> {
+        let n = places.len();
+        let mut l = rows(tri, n, cot);
+        for i in 0..n { l.diagonal[i] = l.by[l.starts[i] as usize..l.starts[i + 1] as usize].iter().sum(); }
+        let turn = rows(tri, n, |_, a, b| if (a + 1) % 3 == b { 1.0 } else { -1.0 });
+        let from = (0..n as u32).find(|i| l.starts[*i as usize] < l.starts[*i as usize + 1])?;
+        let farthest = |d: &[f32]| { let mut best = (0.0f32, from); for i in 0..n { if d[i].is_finite() && d[i] > best.0 { best = (d[i], i as u32); } } best };
+        let a = farthest(&far(&l, places, from)).1;
+        let da = far(&l, places, a);
+        let (long, b) = farthest(&da);
+        if !(long > 0.0) || a == b { return None; }
+        let db = far(&l, places, b);
+        let mut start = vec![0.0f64; n * 2];
+        let d = long as f64;
+        for i in 0..n { if da[i].is_finite() && db[i].is_finite() { let (p, q) = (da[i] as f64, db[i] as f64); start[i * 2] = (p * p + d * d - q * q) / (2.0 * d); } }
+        start[a as usize * 2] = 0.0;
+        start[b as usize * 2] = d;
+        let mut held = vec![false; n];
+        held[a as usize] = true;
+        let factor = Factor::of(&l, places, &held);
+        Some(Net { tri, n, l, turn, ends: (a, b, d), start, factor })
+    }
+    /// Every angle as it is, as far as that can be (least squares conformal maps, by Levy and others, 2002). Two points are held.
+    fn angles(&self) -> Vec<f64> {
+        let mut x = self.start.clone();
+        let mut held = vec![false; self.n];
+        held[self.ends.0 as usize] = true;
+        held[self.ends.1 as usize] = true;
+        let zero = vec![0.0f64; self.n * 2];
+        self.solve(true, &held, &zero, &mut x, 1.0e-9, 30);
+        x
+    }
+    /// Angles and sizes both, as near as can be (as rigid as possible, by Liu and others, 2008): turns each triangle as it lies now,
+    /// and then puts the places where these fit together best; and again.
+    fn sizes(&self, x: &mut Vec<f64>) {
+        let (tri, n) = (self.tri, self.n);
+        // As large as it is, to begin with.
+        let (mut now, mut want) = (0.0f64, 0.0f64);
+        let double = |x: &[f64], t: &Tri| { let p = |k: usize| [x[t.id[k] as usize * 2], x[t.id[k] as usize * 2 + 1]]; let (a, b, c) = (p(0), p(1), p(2)); (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) };
+        for t in tri.iter() { now += double(x, t).abs(); want += t.double; }
+        if now > 0.0 { let k = (want / now).sqrt(); if k.is_finite() { for v in x.iter_mut() { *v *= k; } } }
+        let mut held = vec![false; n];
+        held[self.ends.0 as usize] = true;
+        let w: Vec<[f64; 3]> = tri.iter().map(|t| [cot(t, 0, 1), cot(t, 1, 2), cot(t, 2, 0)]).collect();
+        let mut right = vec![0.0f64; n * 2];
+        for _ in 0..30 {
+            for v in right.iter_mut() { *v = 0.0; }
+            for (t, w) in tri.iter().zip(w.iter()) {
+                // The turn that brings its edges nearest to where they are.
+                let (mut c, mut s) = (0.0f64, 0.0f64);
+                for k in 0..3 {
+                    let (i, j) = (t.id[k] as usize, t.id[(k + 1) % 3] as usize);
+                    let (p, q) = ([t.at[k][0] - t.at[(k + 1) % 3][0], t.at[k][1] - t.at[(k + 1) % 3][1]], [x[i * 2] - x[j * 2], x[i * 2 + 1] - x[j * 2 + 1]]);
+                    c += w[k] * (p[0] * q[0] + p[1] * q[1]);
+                    s += w[k] * (p[0] * q[1] - p[1] * q[0]);
+                }
+                let r = (c * c + s * s).sqrt();
+                let (c, s) = if r > 0.0 { (c / r, s / r) } else { (1.0, 0.0) };
+                for k in 0..3 {
+                    let (i, j) = (t.id[k] as usize, t.id[(k + 1) % 3] as usize);
+                    let p = [t.at[k][0] - t.at[(k + 1) % 3][0], t.at[k][1] - t.at[(k + 1) % 3][1]];
+                    let q = [w[k] * (c * p[0] - s * p[1]), w[k] * (s * p[0] + c * p[1])];
+                    right[i * 2] += q[0]; right[i * 2 + 1] += q[1];
+                    right[j * 2] -= q[0]; right[j * 2 + 1] -= q[1];
+                }
+            }
+            if self.solve(false, &held, &right, x, 1.0e-9, 1) < 3.0e-7 { break; }
+        }
+    }
+    /// Finds x, but for what is held, with L x = right for both numbers of each place; `turn`: and with what the one does to the other
+    /// (conjugate gradients, from what the halves of L alone give). Gives how far off it was at the start, as a part of all.
+    fn solve(&self, turn: bool, held: &[bool], right: &[f64], x: &mut [f64], fine: f64, most: usize) -> f64 {
+        let (n, l, t) = (self.n, &self.l, &self.turn);
+        let apply = |x: &[f64], out: &mut [f64]| {
+            for i in 0..n {
+                if held[i] { out[i * 2] = 0.0; out[i * 2 + 1] = 0.0; continue; }
+                let (mut a, mut b) = (l.diagonal[i] * x[i * 2], l.diagonal[i] * x[i * 2 + 1]);
+                for k in l.starts[i] as usize..l.starts[i + 1] as usize { let (j, w) = (l.to[k] as usize, l.by[k]); a -= w * x[j * 2]; b -= w * x[j * 2 + 1]; }
+                // Only at the border: within, they cancel out.
+                if turn { for k in t.starts[i] as usize..t.starts[i + 1] as usize { let w = t.by[k]; if w != 0.0 { let j = t.to[k] as usize; a -= w * x[j * 2 + 1]; b += w * x[j * 2]; } } }
+                out[i * 2] = a;
+                out[i * 2 + 1] = b;
+            }
+        };
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b.iter()).map(|(a, b)| a * b).sum::<f64>();
+        let near = |r: &[f64], z: &mut [f64]| { self.factor.solve(r, z); for i in 0..n { if held[i] { z[i * 2] = 0.0; z[i * 2 + 1] = 0.0; } } };
+        let (mut r, mut q, mut z) = (vec![0.0f64; n * 2], vec![0.0f64; n * 2], vec![0.0f64; n * 2]);
+        apply(x, &mut r);
+        for i in 0..n { if !held[i] { r[i * 2] = right[i * 2] - r[i * 2]; r[i * 2 + 1] = right[i * 2 + 1] - r[i * 2 + 1]; } }
+        // About how much there is in all: its energy, from its middle.
+        let mut size = 0.0;
+        for i in 0..n { for k in l.starts[i] as usize..l.starts[i + 1] as usize { let j = l.to[k] as usize; let d = [x[i * 2] - x[j * 2], x[i * 2 + 1] - x[j * 2 + 1]]; size += 0.5 * l.by[k].abs() * (d[0] * d[0] + d[1] * d[1]); } }
+        near(&r, &mut z);
+        let mut p = z.clone();
+        let mut rz = dot(&r, &z);
+        let first = rz;
+        let stop = size.max(1.0e-300) * fine;
+        for _ in 0..most {
+            if !(rz > stop) { break; }
+            apply(&p, &mut q);
+            let pq = dot(&p, &q);
+            if !(pq > 0.0) { break; }
+            let a = rz / pq;
+            for i in 0..n * 2 { x[i] += a * p[i]; r[i] -= a * q[i]; }
+            near(&r, &mut z);
+            let new = dot(&r, &z);
+            let b = new / rz;
+            rz = new;
+            for i in 0..n * 2 { p[i] = z[i] + b * p[i]; }
+        }
+        if size > 0.0 { first / size } else { 0.0 }
+    }
+}
+/// Turned so that what is up on the mesh is up in the picture; or what is behind, if it lies.
+fn upright(places: &[Vec3], x: &mut [f64]) {
+    let n = places.len() as f64;
+    let (mut middle, mut mean) = ([0.0f64; 2], [0.0f64; 3]);
+    for (i, p) in places.iter().enumerate() { middle[0] += x[i * 2] / n; middle[1] += x[i * 2 + 1] / n; for a in 0..3 { mean[a] += p.get(a) as f64 / n; } }
+    let mut spread = [0.0f64; 3];
+    let mut way = [[0.0f64; 2]; 3];
+    let mut flat = 0.0f64;
+    for (i, p) in places.iter().enumerate() {
+        let u = [x[i * 2] - middle[0], x[i * 2 + 1] - middle[1]];
+        flat += u[0] * u[0] + u[1] * u[1];
+        for a in 0..3 { let d = p.get(a) as f64 - mean[a]; spread[a] += d * d; way[a][0] += d * u[0]; way[a][1] += d * u[1]; }
+    }
+    for (axis, up) in [(2usize, true), (1, true), (0, false)].iter() {
+        let w = way[*axis];
+        let long = (w[0] * w[0] + w[1] * w[1]).sqrt();
+        if !(long > 0.3 * (spread[*axis] * flat).sqrt()) || long == 0.0 { continue; }
+        let (a, b) = (w[0] / long, w[1] / long);
+        // (a, b) goes to up; or to the right, for X.
+        let (c, s) = if *up { (b, a) } else { (a, -b) };
+        for i in 0..places.len() { let (u, v) = (x[i * 2], x[i * 2 + 1]); x[i * 2] = c * u - s * v; x[i * 2 + 1] = s * u + c * v; }
+        return;
+    }
+}
+
+// ---- how good it is
+/// How a mesh lies in its picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Measure { pub islands: usize, /** How far off an angle is, in degrees. */ pub angle: f32, /** What part of the surface has too much or too little of the picture. */ pub size: f32, /** What part of the picture is used, and what part of that twice. */ pub used: f32, pub twice: f32, /** Faces that lie on their back. */ pub flipped: usize }
+/// `wide`: how wide the picture is for its height. `None` without a map.
+pub fn measure(m: &Mesh, t: &Topo, on: &[bool], long: Vec3, wide: f32) -> Option<Measure> {
+    let map = m.map()?;
+    let mut faces = Sets::new(m.count());
+    for e in 0..t.edges.len() as u32 { if let [a, b] = t.uses(e) { let (f, g) = (t.face[*a as usize], t.face[*b as usize]); if on[f as usize] && on[g as usize] && meets(t, map, *a, *b) { faces.join(f, g); } } }
+    let islands = numbered(&mut faces, on).1.len();
+    let mut cut = Vec::new();
+    let mut all: Vec<(f64, f64)> = Vec::new();
+    let (mut off, mut flipped, mut weight) = (0.0f64, 0usize, 0.0f64);
+    let n = 512usize;
+    let mut cells = vec![0u16; n * n];
+    for f in 0..m.count() {
+        if !on[f] { continue; }
+        m.cut(f, &mut cut);
+        let from = m.faces().starts[f] as usize;
+        let (mut there, mut here) = (0.0f64, 0.0f64);
+        for k in cut.iter() {
+            let p: Vec<Vec3> = k.iter().map(|i| each(m.points()[m.face(f)[*i as usize] as usize], long)).collect();
+            let u: Vec<[f32; 2]> = k.iter().map(|i| { let u = map[from + *i as usize]; [u[0] * wide, u[1]] }).collect();
+            let a = p[1].minus(p[0]).cross(p[2].minus(p[0])).length() as f64;
+            let b = ((u[1][0] - u[0][0]) as f64 * (u[2][1] - u[0][1]) as f64 - (u[2][0] - u[0][0]) as f64 * (u[1][1] - u[0][1]) as f64) as f64;
+            there += a;
+            here += b;
+            for i in 0..3 {
+                let (d, e) = (p[(i + 1) % 3].minus(p[i]), p[(i + 2) % 3].minus(p[i]));
+                let (x, y) = ([u[(i + 1) % 3][0] - u[i][0], u[(i + 1) % 3][1] - u[i][1]], [u[(i + 2) % 3][0] - u[i][0], u[(i + 2) % 3][1] - u[i][1]]);
+                let one = (d.cross(e).length()).atan2(d.dot(e));
+                let two = (x[0] * y[1] - x[1] * y[0]).abs().atan2(x[0] * y[0] + x[1] * y[1]);
+                off += (one - two).abs() as f64 * 57.29578 * a / 3.0;
+            }
+            weight += a;
+            cover(&mut cells, n, [[u[0][0] / wide, u[0][1]], [u[1][0] / wide, u[1][1]], [u[2][0] / wide, u[2][1]]]);
+        }
+        if here < 0.0 { flipped += 1; }
+        all.push((there, here.abs()));
+    }
+    let (there, here): (f64, f64) = all.iter().fold((0.0, 0.0), |s, a| (s.0 + a.0, s.1 + a.1));
+    let size = if there > 0.0 && here > 0.0 { all.iter().map(|a| (a.0 / there - a.1 / here).abs()).sum::<f64>() * 0.5 } else { 0.0 };
+    let (once, more) = (cells.iter().filter(|c| **c > 0).count(), cells.iter().filter(|c| **c > 1).count());
+    Some(Measure { islands, angle: if weight > 0.0 { (off / weight) as f32 } else { 0.0 }, size: size as f32, used: once as f32 / (n * n) as f32, twice: if once > 0 { more as f32 / once as f32 } else { 0.0 }, flipped })
+}
+/// How far each of these faces is from its shape and its size on the mesh, compared with all of them: 0 is right, and at 1 it is
+/// half as large or twice, or 30 degrees askew.
+pub fn strain(m: &Mesh, on: &[bool], long: Vec3, wide: f32) -> Vec<f32> {
+    let map = match m.map() { Some(u) => u, None => return Vec::new() };
+    let mut out = vec![0.0f32; m.count()];
+    let mut size = vec![(0.0f64, 0.0f64); m.count()];
+    let mut cut = Vec::new();
+    for f in 0..m.count() {
+        if !on[f] { continue; }
+        m.cut(f, &mut cut);
+        let from = m.faces().starts[f] as usize;
+        let (mut there, mut here, mut off) = (0.0f64, 0.0f64, 0.0f64);
+        for k in cut.iter() {
+            let p = k.map(|i| each(m.points()[m.face(f)[i as usize] as usize], long));
+            let u = k.map(|i| { let u = map[from + i as usize]; [(u[0] * wide) as f64, u[1] as f64] });
+            let a = p[1].minus(p[0]).cross(p[2].minus(p[0])).length() as f64;
+            there += a;
+            here += ((u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[2][0] - u[0][0]) * (u[1][1] - u[0][1])).abs();
+            for i in 0..3 {
+                let (d, e) = (p[(i + 1) % 3].minus(p[i]), p[(i + 2) % 3].minus(p[i]));
+                let (x, y) = ([u[(i + 1) % 3][0] - u[i][0], u[(i + 1) % 3][1] - u[i][1]], [u[(i + 2) % 3][0] - u[i][0], u[(i + 2) % 3][1] - u[i][1]]);
+                off += (d.cross(e).length().atan2(d.dot(e)) as f64 - (x[0] * y[1] - x[1] * y[0]).abs().atan2(x[0] * y[0] + x[1] * y[1])).abs() * a / 3.0;
+            }
+        }
+        size[f] = (there, here);
+        out[f] = if there > 0.0 { (off / there / 0.5236) as f32 } else { 0.0 };
+    }
+    let (there, here) = size.iter().fold((0.0, 0.0), |s, a| (s.0 + a.0, s.1 + a.1));
+    if !(there > 0.0 && here > 0.0) { return out; }
+    for f in 0..out.len() { let (a, b) = size[f]; if a > 0.0 { out[f] = out[f].max(if b > 0.0 { ((b / here) / (a / there)).log2().abs() as f32 } else { 1.0 }).min(1.0); } }
+    out
+}
+/// One more on each cell whose middle is inside.
+fn cover(cells: &mut [u16], n: usize, t: [[f32; 2]; 3]) {
+    let p = |i: usize| (t[i][0] as f64 * n as f64, t[i][1] as f64 * n as f64);
+    let (a, b, c) = (p(0), p(1), p(2));
+    let turn = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+    if turn == 0.0 { return; }
+    let (low, high) = ((a.0.min(b.0).min(c.0).max(0.0) as usize, a.1.min(b.1).min(c.1).max(0.0) as usize), (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1)));
+    if high.0 < 0.0 || high.1 < 0.0 { return; }
+    let k = if turn < 0.0 { -1.0 } else { 1.0 };
+    let inside = |p: (f64, f64), q: (f64, f64), x: f64, y: f64| ((q.0 - p.0) * (y - p.1) - (q.1 - p.1) * (x - p.0)) * k > 1.0e-6;
+    for y in low.1..(high.1 as usize + 1).min(n) { for x in low.0..(high.0 as usize + 1).min(n) {
+        let (u, v) = (x as f64 + 0.5, y as f64 + 0.5);
+        if inside(a, b, u, v) && inside(b, c, u, v) && inside(c, a, u, v) { let c = &mut cells[y * n + x]; *c = c.saturating_add(1); }
+    } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flat::{Flat, Pick};
+    use crate::pack::{pack, Packing};
+    fn one() -> Vec3 { Vec3::new(1.0, 1.0, 1.0) }
+    const SQUARE: Packing = Packing { wide: 1.0, gap: 0.01, even: true, turn: true };
+    fn packed(m: Mesh, l: Laid, long: Vec3, how: Packing) -> Mesh { let mut u = l.map; pack(&m, &mut u, &l.island, l.islands, long, how); m.with_map(Some(u)) }
+    /// Laid by that, packed, and looked at.
+    fn done(m: Mesh, how: How) -> (Mesh, Measure, usize) {
+        let (t, on) = (Topo::of(&m), vec![true; m.count()]);
+        let l = unwrap(&m, &t, &on, one(), how);
+        let closed = l.closed;
+        let m = packed(m, l, one(), SQUARE);
+        let d = measure(&m, &t, &on, one(), 1.0).expect("a map");
+        assert!(m.map().unwrap().iter().all(|u| u[0] >= 0.0 && u[0] <= 1.0 && u[1] >= 0.0 && u[1] <= 1.0));
+        (m, d, closed)
+    }
+    fn pair(m: &Mesh, a: Vec3, b: Vec3) -> [u32; 2] { let f = |p: Vec3| m.points().iter().position(|q| q.minus(p).length() < 1.0e-5).expect("a point") as u32; [f(a), f(b)] }
+    #[test]
+    fn a_box_unfolds() {
+        let p = Vec3::new;
+        let m = Mesh::cube(2.0);
+        // Along the four upright edges, and three of those above and below: a cross.
+        let mut s = vec![pair(&m, p(1.0, 1.0, -1.0), p(1.0, 1.0, 1.0))];
+        for z in [-1.0f32, 1.0].iter() { for e in [(p(1.0, 1.0, *z), p(-1.0, 1.0, *z)), (p(-1.0, 1.0, *z), p(-1.0, -1.0, *z)), (p(1.0, 1.0, *z), p(1.0, -1.0, *z))].iter() { s.push(pair(&m, e.0, e.1)); } }
+        for how in [How::Angles, How::Even].iter() {
+            let (_, d, closed) = done(m.clone().with_seams(s.clone()), *how);
+            assert!(d.islands == 1 && closed == 0 && d.angle < 0.01 && d.size < 0.001 && d.twice == 0.0 && d.flipped == 0, "{:?}", d);
+        }
+        // With no seam at all it can't: then in patches.
+        let (_, d, closed) = done(m, How::Even);
+        assert!(d.islands == 6 && closed == 1 && d.angle < 0.01 && d.twice == 0.0 && d.used > 0.6, "{:?}", d);
+    }
+    #[test]
+    fn a_tube_opens_at_its_seam() {
+        let m = Mesh::cylinder(24, 1.0);
+        let (low, high) = m.points().iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, p| (a.0.min(p.z), a.1.max(p.z)));
+        let t = Topo::of(&m);
+        let mut upright = false;
+        let s: Vec<[u32; 2]> = t.edges.iter().filter(|e| { let (a, b) = (m.points()[e[0] as usize].z, m.points()[e[1] as usize].z); if a == b { a == low || a == high } else { !std::mem::replace(&mut upright, true) } }).map(|e| *e).collect();
+        let (_, d, _) = done(m.with_seams(s), How::Even);
+        assert!(d.islands == 3 && d.angle < 0.05 && d.size < 0.01 && d.twice == 0.0 && d.flipped == 0, "{:?}", d);
+    }
+    #[test]
+    fn nothing_folds() {
+        // Without its caps it has no seam from one end to the other: a tube.
+        for (n, high) in [(3u32, 0.3f32), (24, 1.0), (24, 5.0)].iter() {
+            let mut m = Mesh::cylinder(*n, 1.0);
+            for p in m.points_mut().iter_mut() { p.z *= *high; }
+            let t = Topo::of(&m);
+            let s: Vec<[u32; 2]> = t.edges.iter().filter(|e| m.points()[e[0] as usize].z == m.points()[e[1] as usize].z).map(|e| *e).collect();
+            for how in [How::Angles, How::Even].iter() {
+                let (_, d, closed) = done(m.clone().with_seams(s.clone()), *how);
+                assert!(d.islands == 3 && closed == 0 && d.angle < 0.1 && d.size < 0.01 && d.twice < 0.01 && d.flipped == 0, "{:?}", d);
+            }
+        }
+        // One seam doesn't open a box; a ball open at one small place does fold else.
+        let m = Mesh::cube(2.0);
+        let (_, d, closed) = done(m.with_seams(vec![[0, 1]]), How::Even);
+        assert!(d.islands == 6 && closed == 1 && d.angle < 0.01 && d.twice == 0.0, "{:?}", d);
+        let m = Mesh::uv_sphere(1.0, 24, 12);
+        let t = Topo::of(&m);
+        let ring: Vec<[u32; 2]> = t.edges.iter().filter(|e| { let (a, b) = (m.points()[e[0] as usize].z, m.points()[e[1] as usize].z); (a - b).abs() < 1.0e-5 && a > 0.85 && a < 0.9 }).map(|e| *e).collect();
+        assert_eq!(ring.len(), 24);
+        for how in [How::Angles, How::Even].iter() { let (_, d, _) = done(m.clone().with_seams(ring.clone()), *how); assert!(d.islands == 2 && d.flipped == 0 && d.twice < 0.01, "{:?}", d); }
+    }
+    #[test]
+    fn faces_the_other_way_round_stay_beside_their_neighbours() {
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let m = Mesh::from_parts(vec![p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0), p(0.0, 1.0), p(1.0, 1.0), p(2.0, 1.0), p(3.0, 0.0), p(3.0, 1.0)], vec![0, 4, 8, 12], vec![0, 1, 4, 3, 1, 4, 5, 2, 2, 6, 7, 5]).unwrap();
+        let (_, d, _) = done(m, How::Even);
+        assert!(d.islands == 1 && d.angle < 0.01 && d.twice == 0.0 && d.flipped == 1, "{:?}", d);
+    }
+    #[test]
+    fn half_a_ball_lies_with_little_stretch() {
+        let m = Mesh::uv_sphere(1.0, 32, 16);
+        let t = Topo::of(&m);
+        let s: Vec<[u32; 2]> = t.edges.iter().filter(|e| e.iter().all(|p| m.points()[*p as usize].z.abs() < 1.0e-5)).map(|e| *e).collect();
+        assert_eq!(s.len(), 32);
+        let m = m.with_seams(s);
+        let (_, a, _) = done(m.clone(), How::Angles);
+        let (_, b, _) = done(m, How::Even);
+        assert!(a.islands == 2 && a.angle < 2.5 && a.flipped == 0 && a.twice == 0.0, "{:?}", a);
+        assert!(b.islands == 2 && b.angle < 8.0 && b.size < a.size * 0.5 && b.flipped == 0 && b.twice == 0.0, "{:?}", b);
+    }
+    #[test]
+    fn a_ring_opens_along_two_seams() {
+        let m = Mesh::torus(1.0, 0.3, 32, 12);
+        let t = Topo::of(&m);
+        let (a, b) = (t.between(0, 1).expect("an edge"), t.uses(t.between(0, 1).unwrap())[0]);
+        let mut e = t.edge_loop(a);
+        e.extend(t.edge_loop(t.of[t.next(b) as usize]));
+        let m = m.with_seams(e.iter().map(|e| t.edges[*e as usize]).collect());
+        let (_, d, closed) = done(m, How::Even);
+        assert!(d.islands == 1 && closed == 0 && d.flipped == 0 && d.twice < 0.01 && d.size < 0.25, "{:?}", d);
+    }
+    #[test]
+    fn quick_ways() {
+        let m = Mesh::cube(2.0);
+        let (t, on) = (Topo::of(&m), [true; 6]);
+        let l = project(&m, &t, &on, Vec3::new(1.0, 2.0, 1.0), Shape::Box);
+        assert_eq!(l.islands, 6);
+        let wide = packed(m.clone(), l, Vec3::new(1.0, 2.0, 1.0), Packing { wide: 2.0, ..SQUARE });
+        // Right for a picture that is twice as wide as high, on an object that is twice as long.
+        let d = measure(&wide, &t, &on, Vec3::new(1.0, 2.0, 1.0), 2.0).unwrap();
+        assert!(d.angle < 0.01 && d.size < 0.001 && d.twice == 0.0 && d.flipped == 0, "{:?}", d);
+        let m = Mesh::cylinder(16, 1.0);
+        let (t, on) = (Topo::of(&m), vec![true; m.count()]);
+        let l = project(&m, &t, &on, one(), Shape::Cylinder(2));
+        assert_eq!(l.islands, 3);
+        let d = measure(&packed(m, l, one(), SQUARE), &t, &on, one(), 1.0).unwrap();
+        assert!(d.angle < 0.3 && d.size < 0.02 && d.twice == 0.0 && d.flipped == 0, "{:?}", d);
+        let m = Mesh::uv_sphere(1.0, 16, 8);
+        let (t, on) = (Topo::of(&m), vec![true; m.count()]);
+        let l = project(&m, &t, &on, one(), Shape::Ball(2));
+        assert!(l.map.iter().all(|u| u[0] > -0.001 && u[0] < 1.001 && u[1] >= 0.0 && u[1] <= 1.0));
+        let d = measure(&m.with_map(Some(l.map)), &t, &on, one(), 2.0).unwrap();
+        assert!(d.islands == 1 && d.twice == 0.0 && d.flipped == 0 && d.used > 0.87, "{:?}", d);
+    }
+    #[test]
+    fn what_a_click_takes() {
+        let (m, _, _) = done(Mesh::cube(2.0), How::Even);
+        let t = Topo::of(&m);
+        let f = Flat::of(&m, &t, vec![true; 6]).unwrap();
+        assert!(f.islands == 6 && f.places.len() == 24 && f.lines.len() == 24 && f.lines.iter().all(|l| l.2));
+        let u = m.map().unwrap();
+        assert_eq!(f.at(u, u[5], 0.01, [1.0, 1.0], Pick::Place), vec![5]);
+        assert_eq!(f.at(u, u[5], 0.01, [1.0, 1.0], Pick::Line).len(), 2);
+        let mid = [(u[0][0] + u[2][0]) * 0.5, (u[0][1] + u[2][1]) * 0.5];
+        assert_eq!(f.at(u, mid, 0.0, [1.0, 1.0], Pick::Island), vec![0, 1, 2, 3]);
+        assert_eq!(f.inside(u, [0.0, 0.0], [1.0, 1.0], Pick::Face).len(), 24);
+        assert!(f.at(u, [2.0, 2.0], 0.01, [1.0, 1.0], Pick::Face).is_empty());
+        let mut p = vec![false; 24];
+        p[9] = true;
+        assert_eq!(f.linked(&p).iter().filter(|p| **p).count(), 4);
+    }
+    #[test]
+    fn what_is_broken_still_ends() {
+        // All at one point, a face that is a line, and one far away.
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let m = Mesh::from_parts(vec![p(1.0, 1.0), p(1.0, 1.0), p(1.0, 1.0), p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0), p(1.0e5, 0.0), p(1.0e5, 1.0), p(1.0e5 + 1.0, 0.0)], vec![0, 3, 6, 9, 12], vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 4, 0]).unwrap();
+        for how in [How::Angles, How::Even, How::Smart(66.0)].iter() { let (m, _, _) = done(m.clone(), *how); assert!(m.map().unwrap().iter().all(|u| u[0].is_finite() && u[1].is_finite())); }
+        let (_, d, _) = done(Mesh::empty(), How::Even);
+        assert_eq!(d.islands, 0);
+    }
+}

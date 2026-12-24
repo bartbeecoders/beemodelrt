@@ -1,0 +1,397 @@
+//! How a picture lies on a mesh, by its own map (UV): seams, laying it flat, and moving the places where its corners are.
+//! In edit mode these are for the faces that are selected there; else for all of what is selected.
+use crate::command::Run;
+use crate::model::{Doc, Eye, Model};
+use crate::transform::{Transform, Way};
+use bee_commands::Given;
+use bee_scene::{measure, pack, project, unwrap, Camera, Flat, How, Laid, Level, Measure, MeshId, ObjectId, Packing, Pick, Projection, Scene, Topo, Vec3, Wrap};
+use std::sync::Arc;
+
+pub const HOWS: &[&str] = &["Even", "Angles"];
+pub const SHAPES: &[&str] = &["Box", "Cylinder", "Ball"];
+pub const AXES: &[&str] = &["X", "Y", "Z"];
+pub const WAYS: &[&str] = &["X", "Y"];
+pub const CHOICES: &[&str] = &["All", "None", "Invert", "Linked"];
+
+/// A mesh whose map is worked on, as one object has it.
+pub struct Target { pub id: ObjectId, pub mesh: MeshId, pub topo: Arc<Topo>, /** Which faces; and whether that is all of them. */ pub on: Vec<bool>, pub all: bool, /** How long a step along each of its axes is. */ pub long: Vec3, /** How wide its picture is for its height. */ pub wide: f32 }
+
+/// The picture on these faces: that of the first one that has any.
+pub fn picture_on(s: &Scene, id: ObjectId, on: &[bool]) -> Option<Arc<bee_scene::Picture>> {
+    let o = s.get(id)?;
+    let m = s.shared(o.mesh())?;
+    let mut had = vec![false; o.slots()];
+    for f in 0..m.count() {
+        if on.get(f) != Some(&true) { continue; }
+        let k = (m.part(f) as usize).min(o.slots() - 1);
+        if std::mem::replace(&mut had[k], true) { continue; }
+        if let Some(c) = &o.look(k).cover { return Some(c.picture.clone()); }
+        if had.iter().all(|h| *h) { break; }
+    }
+    None
+}
+fn target(d: &mut Doc, id: ObjectId) -> Option<Target> {
+    let (mesh, long) = match d.scene.get(id) { Some(o) if o.is_mesh() => (o.mesh(), d.scene.place(o).lengths()), _ => return None };
+    let topo = d.topo(mesh)?;
+    let m = d.scene.shared(mesh)?;
+    let mut on = vec![true; m.count()];
+    // By vertices or edges it is what surrounds a part that is selected, and not the part.
+    if d.scene.editing() == Some(id) { if let Some(c) = m.chosen() { if c.level == Level::Face && !c.on.is_empty() { on = c.faces(m, &topo); } } }
+    let all = on.iter().all(|f| *f);
+    let wide = match picture_on(&d.scene, id, &on) { Some(p) => p.w as f32 / p.h.max(1) as f32, None => 1.0 };
+    // Squashed flat along an axis, there is still something to lay out.
+    let most = long.x.max(long.y).max(long.z);
+    let one = |v: f32| if v > most * 1.0e-6 { v } else { 1.0 };
+    Some(Target { id, mesh, topo, on, all, long: Vec3::new(one(long.x), one(long.y), one(long.z)), wide })
+}
+/// The one in edit mode; or all that are selected, each mesh once.
+fn targets(d: &mut Doc) -> Result<Vec<Target>, String> {
+    let ids = match d.scene.editing() { Some(i) => vec![i], None => { let mut l = d.scene.selected(); if let Some(a) = d.scene.active() { l.sort_by_key(|i| *i != a); } l } };
+    let mut out: Vec<Target> = Vec::new();
+    for id in ids.iter() { if let Some(t) = target(d, *id) { if !out.iter().any(|o| o.mesh == t.mesh) && t.topo.edges.len() > 0 { out.push(t); } } }
+    if out.is_empty() { Err("select an object with faces first".to_string()) } else { Ok(out) }
+}
+/// The one that an editor shows.
+fn shown(d: &mut Doc) -> Result<Target, String> {
+    let id = match d.scene.editing().or(d.scene.active()) { Some(i) => i, None => return Err("select an object first".to_string()) };
+    match target(d, id) { Some(t) => Ok(t), None => Err("this has no faces for a picture".to_string()) }
+}
+const BARE: &str = "it has no map yet: unwrap it first";
+fn flat(d: &mut Doc) -> Result<(Target, Arc<Flat>), String> {
+    let t = shown(d)?;
+    match d.flat(&t) { Some(f) => Ok((t, f)), None => Err(BARE.to_string()) }
+}
+
+impl Doc {
+    /// What the map of these faces looks like; the last one is kept.
+    fn flat(&mut self, t: &Target) -> Option<Arc<Flat>> {
+        let m = self.scene.shared(t.mesh)?;
+        let map = m.map_kept()?.clone();
+        if let Some((had, f)) = &self.flat { if Arc::ptr_eq(had, &map) && f.fits(m) && f.on == t.on { return Some(f.clone()); } }
+        let f = Arc::new(Flat::of(m, &t.topo, t.on.clone())?);
+        self.flat = Some((map, f.clone()));
+        Some(f)
+    }
+    /// Its pictures lie as its map says, from now on.
+    fn by_map(&mut self, mesh: MeshId) {
+        let ids: Vec<ObjectId> = self.scene.ids().iter().filter(|i| self.scene.get(**i).map(|o| o.mesh() == mesh) == Some(true)).map(|i| *i).collect();
+        for id in ids.iter() {
+            let n = match self.scene.get(*id) { Some(o) => o.slots(), None => continue };
+            for k in 0..n {
+                if self.scene.get(*id).and_then(|o| o.look(k).cover.as_ref().map(|c| c.wrap != Wrap::Map)) != Some(true) { continue; }
+                if let Some(o) = self.scene.edit(*id) { o.swap_look(k); if let Some(c) = &mut o.cover { c.wrap = Wrap::Map; } o.swap_look(k); }
+                self.scene.spread(*id, k);
+            }
+        }
+    }
+    fn pick(&mut self, mesh: MeshId, on: Vec<bool>) { self.scene.pick(mesh, on); }
+    /// The corners that are chosen, or why there are none.
+    fn picked(&mut self) -> Result<(Target, Vec<u32>), String> {
+        let t = shown(self)?;
+        let m = match self.scene.shared(t.mesh) { Some(m) => m, None => return Err("it is gone".to_string()) };
+        if m.map().is_none() { return Err(BARE.to_string()); }
+        let p = m.picked().unwrap_or(&[]);
+        let f = m.faces();
+        let out: Vec<u32> = (0..m.count()).filter(|i| t.on[*i]).flat_map(|i| f.starts[i]..f.starts[i + 1]).filter(|c| p.get(*c as usize) == Some(&true)).collect();
+        if out.is_empty() { Err("nothing is selected in the UV editor".to_string()) } else { Ok((t, out)) }
+    }
+    fn places<F: Fn([f32; 2]) -> [f32; 2]>(&mut self, mesh: MeshId, corners: &[u32], f: F) { self.scene.edit_mesh(mesh, |m| if let Some(u) = m.map_mut() { for c in corners.iter() { u[*c as usize] = f(u[*c as usize]); } }); }
+}
+/// The middle of the box around them, in a picture of that width.
+fn middle(map: &[[f32; 2]], corners: &[u32]) -> [f32; 2] {
+    let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for c in corners.iter() { for i in 0..2 { low[i] = low[i].min(map[*c as usize][i]); high[i] = high[i].max(map[*c as usize][i]); } }
+    [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5]
+}
+
+fn gap(g: &Given) -> f32 { g.number("gap").unwrap_or(0.005).max(0.0).min(0.2) }
+/// The usual values of what wasn't given, for doing it again with others.
+fn fill(d: &mut Doc, g: &Given, all: &[(&str, &str)]) { d.filled = all.iter().filter(|(n, _)| g.number(n).is_none() && g.flag(n).is_none()).map(|(n, v)| format!(" {}={}", n, v)).collect::<Vec<String>>().join(""); }
+fn many(n: usize, what: &str) -> String { format!("{} {}{}", n, what, if n == 1 { "" } else { "s" }) }
+/// Lays each one out by `f`, packs that, and puts it on. What it says is of all together.
+fn lay<F: Fn(&bee_scene::Mesh, &Target) -> Laid>(d: &mut Doc, g: &Given, packs: bool, f: F) -> Result<String, String> {
+    let all = targets(d)?;
+    let (mut islands, mut closed, mut tubes, mut faces, mut part, mut poor) = (0, 0, 0, 0, false, 0);
+    for t in all.iter() {
+        let m = match d.scene.shared(t.mesh) { Some(m) => m, None => continue };
+        let laid = f(m, t);
+        islands += laid.islands;
+        closed += laid.closed;
+        tubes += laid.tubes;
+        faces += t.on.iter().filter(|f| **f).count();
+        part = part || !t.all;
+        let mut map = laid.map;
+        if packs { pack(m, &mut map, &laid.island, laid.islands, t.long, Packing { wide: t.wide, gap: gap(g), even: true, turn: g.flag("turn") != Some(false) }); }
+        if map.iter().any(|u| !(u[0].abs() < 1.0e6 && u[1].abs() < 1.0e6)) { return Err("these faces can't be laid flat: they are too thin or too large".to_string()); }
+        let new = m.clone().with_map(Some(map));
+        if packs && t.on.len() < 2_000_000 { if let Some(q) = measure(&new, &t.topo, &t.on, t.long, t.wide) { if q.angle > 12.0 || q.size > 0.35 || q.twice > 0.03 { poor += 1; } } }
+        // What was chosen lay elsewhere.
+        let corners = new.corners();
+        d.scene.edit_mesh(t.mesh, |m| *m = new);
+        d.pick(t.mesh, vec![false; corners]);
+        d.by_map(t.mesh);
+    }
+    let mut out = format!("{} in {}", many(faces, "face"), many(islands, "island"));
+    if part { out.push_str(", of what is selected"); }
+    if closed > 0 { out.push_str(&format!(". {} cut into patches: select edges and mark them as seams for cuts of your own", if closed == 1 { "A closed part had no seam to open at, so it was".to_string() } else { format!("{} closed parts had no seam to open at, so they were", closed) })); }
+    if tubes > 0 { out.push_str(&format!(". {} cut open from one end to the other", if tubes == 1 { "A tube was".to_string() } else { format!("{} tubes were", tubes) })); }
+    if poor > 0 { out.push_str(". It stretches a lot or lies over itself: another seam would help"); }
+    Ok(out)
+}
+pub fn unfold(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { fill(d, g, &[("gap", "0.005"), ("turn", "true")]); let how = if g.text("how") == Some("Angles") { How::Angles } else { How::Even }; lay(d, g, true, |m, t| unwrap(m, &t.topo, &t.on, t.long, how)) }
+pub fn patches(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { fill(d, g, &[("angle", "66"), ("gap", "0.005"), ("turn", "true")]); let most = g.number("angle").unwrap_or(66.0).max(1.0).min(89.0); lay(d, g, true, |m, t| unwrap(m, &t.topo, &t.on, t.long, How::Smart(most))) }
+pub fn from_shape(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    if g.text("from") != Some("Ball") { fill(d, g, &[("gap", "0.005"), ("turn", "true")]); }
+    let axis = AXES.iter().position(|a| Some(*a) == g.text("axis")).unwrap_or(2);
+    let from = match g.text("from") { Some("Cylinder") => Projection::Cylinder(axis), Some("Ball") => Projection::Ball(axis), _ => Projection::Box };
+    // A ball's is a map of the world: all of the picture, with nothing to pack.
+    lay(d, g, !matches!(from, Projection::Ball(_)), |m, t| project(m, &t.topo, &t.on, t.long, from))
+}
+/// As the view shows it, as large as fits in the picture.
+pub fn from_view(d: &mut Doc, eye: &Eye, _: &Given) -> Result<String, String> {
+    let all = targets(d)?;
+    let (w, h) = (1000.0 * eye.aspect.max(0.01), 1000.0);
+    let mut n = 0;
+    for t in all.iter() {
+        let to = match d.scene.get(t.id) { Some(o) => d.scene.place(o), None => continue };
+        let m = match d.scene.shared(t.mesh) { Some(m) => m, None => continue };
+        let mut map: Vec<[f32; 2]> = match m.map() { Some(u) => u.to_vec(), None => vec![[0.0; 2]; m.corners()] };
+        let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+        let mut had = Vec::new();
+        for f in 0..m.count() { if t.on[f] { for c in m.faces().starts[f]..m.faces().starts[f + 1] {
+            let p = match eye.camera.pixel(to.point(m.points()[m.faces().corners[c as usize] as usize]), w, h) { Some(p) => [p.0, -p.1], None => return Err("a part of it is behind you: move the view back first".to_string()) };
+            for i in 0..2 { low[i] = low[i].min(p[i]); high[i] = high[i].max(p[i]); }
+            had.push((c as usize, p));
+        } n += 1; } }
+        let k = ((high[0] - low[0]) / t.wide).max(high[1] - low[1]).max(1.0e-9);
+        for (c, p) in had.iter() { map[*c] = [(p[0] - (low[0] + high[0]) * 0.5) / k / t.wide + 0.5, (p[1] - (low[1] + high[1]) * 0.5) / k + 0.5]; }
+        d.scene.edit_mesh(t.mesh, |m| *m = m.clone().with_map(Some(map)));
+        d.by_map(t.mesh);
+    }
+    Ok(format!("{} as the view shows them", many(n, "face")))
+}
+pub fn packed(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    fill(d, g, &[("gap", "0.005"), ("even", "true"), ("turn", "true"), ("chosen", "false")]);
+    let all = targets(d)?;
+    let (mut n, mut bare) = (0, 0);
+    for t in all.iter() {
+        let f = match d.flat(t) { Some(f) => f, None => { bare += 1; continue; } };
+        let m = match d.scene.shared(t.mesh) { Some(m) => m, None => continue };
+        let some = if g.flag("chosen") != Some(true) { None } else { m.picked() }.map(|p| f.linked(p)).filter(|p| p.iter().any(|p| *p));
+        let island: Vec<u32> = (0..m.count()).map(|i| if t.on[i] && some.as_ref().map(|p| p[m.faces().starts[i] as usize]) != Some(false) { f.island[i] } else { u32::MAX }).collect();
+        let mut used = island.clone();
+        used.sort_unstable();
+        used.dedup();
+        n += used.iter().filter(|i| **i != u32::MAX).count();
+        let mut map = m.map().map(|u| u.to_vec()).unwrap_or(Vec::new());
+        for i in 0..m.count() { if island[i] != u32::MAX { for c in m.faces().starts[i]..m.faces().starts[i + 1] { map[c as usize][0] *= t.wide; } } }
+        pack(m, &mut map, &island, f.islands, t.long, Packing { wide: t.wide, gap: gap(g), even: g.flag("even") != Some(false), turn: g.flag("turn") != Some(false) });
+        d.scene.edit_mesh(t.mesh, |m| *m = m.clone().with_map(Some(map)));
+    }
+    if bare == all.len() { return Err(BARE.to_string()); }
+    Ok(format!("Packed {}", many(n, "island")))
+}
+pub fn remove(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let all = targets(d)?;
+    let had = all.iter().filter(|t| d.scene.shared(t.mesh).map(|m| m.map().is_some()) == Some(true)).count();
+    if had == 0 { return Err("it has no map".to_string()); }
+    for t in all.iter() { d.scene.edit_mesh(t.mesh, |m| *m = m.clone().with_map(None)); }
+    Ok("The map is gone: pictures lie as on a box".to_string())
+}
+
+// ---- seams
+pub fn seam(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let on = g.flag("on") != Some(false);
+    let e = d.edited()?;
+    let m = match d.scene.shared(e.mesh) { Some(m) => m, None => return Err("it is gone".to_string()) };
+    let edges = e.chosen.edges(m, &e.topo);
+    if !edges.iter().any(|e| *e) { return Err("select one or more edges first".to_string()); }
+    let mut s = m.seam_edges(&e.topo);
+    let mut n = 0;
+    for i in 0..s.len() { if edges[i] && s[i] != on { s[i] = on; n += 1; } }
+    sew(d, e.mesh, &e.topo, &s);
+    Ok(if on { format!("{} more, {} in all", many(n, "seam"), s.iter().filter(|s| **s).count()) } else { format!("{} less, {} left", many(n, "seam"), s.iter().filter(|s| **s).count()) })
+}
+fn sew(d: &mut Doc, mesh: MeshId, t: &Topo, on: &[bool]) { let s: Vec<[u32; 2]> = t.edges.iter().zip(on.iter()).filter(|e| *e.1).map(|e| *e.0).collect(); d.scene.edit_mesh(mesh, |m| *m = m.clone().with_seams(s)); }
+/// Where the surface bends by more than so many degrees.
+pub fn sharp(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    fill(d, g, &[("angle", "30")]);
+    let least = (g.number("angle").unwrap_or(30.0).max(0.0).min(180.0) * 0.017453292).cos();
+    let all = targets(d)?;
+    let mut n = 0;
+    for t in all.iter() {
+        let m = match d.scene.shared(t.mesh) { Some(m) => m, None => continue };
+        let mut s = m.seam_edges(&t.topo);
+        for (i, k) in m.bends(&t.topo).iter().enumerate() { if let Some(([f, g], k)) = k { if (t.on[*f as usize] || t.on[*g as usize]) && *k < least - 1.0e-6 && !s[i] { s[i] = true; n += 1; } } }
+        sew(d, t.mesh, &t.topo, &s);
+    }
+    Ok(if n == 0 { "It bends nowhere by more than that, or there are seams already".to_string() } else { many(n, "new seam") })
+}
+/// Where its islands end now.
+pub fn from_islands(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let all = targets(d)?;
+    let (mut n, mut bare) = (0, 0);
+    for t in all.iter() {
+        let f = match d.flat(t) { Some(f) => f, None => { bare += 1; continue; } };
+        let m = match d.scene.shared(t.mesh) { Some(m) => m, None => continue };
+        let mut s = m.seam_edges(&t.topo);
+        let c = &m.faces().corners;
+        for (a, b, end) in f.lines.iter() { if *end { if let Some(e) = t.topo.between(c[*a as usize], c[*b as usize]) { if t.topo.is_inner(e) && !s[e as usize] { s[e as usize] = true; n += 1; } } } }
+        sew(d, t.mesh, &t.topo, &s);
+    }
+    if bare == all.len() { return Err(BARE.to_string()); }
+    Ok(many(n, "new seam"))
+}
+
+// ---- choosing and moving places
+pub fn choose(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, f) = flat(d)?;
+    let (n, was) = match d.scene.shared(t.mesh) { Some(m) => (m.corners(), m.picked().map(|p| p.to_vec()).unwrap_or(vec![false; m.corners()])), None => return Err("it is gone".to_string()) };
+    let on = match g.text("how") { Some("None") => vec![false; n], Some("Invert") => was.iter().map(|p| !*p).collect(), Some("Linked") => f.linked(&was), _ => vec![true; n] };
+    let on = on.iter().zip(corners_of(d, &t).iter()).map(|(a, b)| *a && *b).collect();
+    d.pick(t.mesh, on);
+    Ok(String::new())
+}
+fn corners_of(d: &Doc, t: &Target) -> Vec<bool> { let mut out = Vec::new(); if let Some(m) = d.scene.shared(t.mesh) { for f in 0..m.count() { out.extend(m.face(f).iter().map(|_| t.on[f])); } } out }
+/// `extend`: more; or less, if it was chosen already.
+fn take(d: &mut Doc, t: &Target, new: &[u32], extend: bool, less: bool) {
+    let m = match d.scene.shared(t.mesh) { Some(m) => m, None => return };
+    let mut on = if extend || less { m.picked().map(|p| p.to_vec()).unwrap_or(vec![false; m.corners()]) } else { vec![false; m.corners()] };
+    let was = extend && !new.is_empty() && new.iter().all(|c| on[*c as usize]);
+    for c in new.iter() { on[*c as usize] = !less && !was; }
+    d.pick(t.mesh, on);
+}
+pub fn choose_at(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, f) = flat(d)?;
+    let what = g.text("what").and_then(|w| Pick::of(w)).unwrap_or(Pick::Island);
+    let p = [g.number("x").unwrap_or(0.0), g.number("y").unwrap_or(0.0)];
+    let near = g.number("near").unwrap_or(0.02).max(0.0);
+    let new = match d.scene.shared(t.mesh).and_then(|m| m.map()) { Some(u) => f.at(u, p, near, [t.wide, 1.0], what), None => return Err(BARE.to_string()) };
+    take(d, &t, &new, g.flag("extend") == Some(true), false);
+    Ok(String::new())
+}
+pub fn choose_in(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, f) = flat(d)?;
+    let what = g.text("what").and_then(|w| Pick::of(w)).unwrap_or(Pick::Place);
+    let n = |name: &str| g.number(name).unwrap_or(0.0);
+    let (a, b) = ([n("x"), n("y")], [n("to_x"), n("to_y")]);
+    let new = match d.scene.shared(t.mesh).and_then(|m| m.map()) { Some(u) => f.inside(u, [a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])], what), None => return Err(BARE.to_string()) };
+    // A box adds, also over what was chosen already.
+    let less = g.flag("less") == Some(true);
+    if g.flag("extend") == Some(true) && !less { let had: Vec<u32> = match d.scene.shared(t.mesh).and_then(|m| m.picked()) { Some(p) => (0..p.len() as u32).filter(|c| p[*c as usize]).collect(), None => Vec::new() }; let mut all = new; all.extend(had); take(d, &t, &all, false, false); } else { take(d, &t, &new, false, less); }
+    Ok(String::new())
+}
+pub fn shift(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, c) = d.picked()?;
+    let by = [g.number("x").unwrap_or(0.0), g.number("y").unwrap_or(0.0)];
+    d.places(t.mesh, &c, |u| [u[0] + by[0], u[1] + by[1]]);
+    Ok(String::new())
+}
+pub fn turn(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, c) = d.picked()?;
+    let k = middle(d.scene.shared(t.mesh).and_then(|m| m.map()).unwrap_or(&[]), &c);
+    let (s, cos) = (g.number("degrees").unwrap_or(0.0) * 0.017453292).sin_cos();
+    d.places(t.mesh, &c, |u| { let (x, y) = ((u[0] - k[0]) * t.wide, u[1] - k[1]); [k[0] + (cos * x - s * y) / t.wide, k[1] + s * x + cos * y] });
+    Ok(String::new())
+}
+pub fn scale(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, c) = d.picked()?;
+    let k = middle(d.scene.shared(t.mesh).and_then(|m| m.map()).unwrap_or(&[]), &c);
+    let by = [g.number("x").unwrap_or(1.0), g.number("y").unwrap_or(1.0)];
+    d.places(t.mesh, &c, |u| [k[0] + (u[0] - k[0]) * by[0], k[1] + (u[1] - k[1]) * by[1]]);
+    Ok(String::new())
+}
+/// All of them on one line: as far to the right, or as high.
+pub fn line_up(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (t, c) = d.picked()?;
+    let i = if g.text("axis") == Some("Y") { 1 } else { 0 };
+    let map = d.scene.shared(t.mesh).and_then(|m| m.map()).unwrap_or(&[]);
+    let mean = (c.iter().map(|c| map[*c as usize][i] as f64).sum::<f64>() / c.len() as f64) as f32;
+    if c.iter().all(|c| map[*c as usize][i] == mean) { return Err("it is on one line already".to_string()); }
+    d.places(t.mesh, &c, |mut u| { u[i] = mean; u });
+    Ok(String::new())
+}
+/// Corners of one point that lie apart come together in their middle.
+pub fn weld(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    let (t, c) = d.picked()?;
+    let mut all: std::collections::HashMap<u32, ([f64; 2], f64, Vec<u32>)> = std::collections::HashMap::new();
+    let mut n = 0;
+    if let Some(m) = d.scene.shared(t.mesh) { if let Some(u) = m.map() {
+        for c in c.iter() { let e = all.entry(m.faces().corners[*c as usize]).or_insert(([0.0; 2], 0.0, Vec::new())); let p = u[*c as usize]; e.0 = [e.0[0] + p[0] as f64, e.0[1] + p[1] as f64]; e.1 += 1.0; e.2.push(*c); }
+        for e in all.values() { if e.2.iter().any(|c| u[*c as usize] != u[e.2[0] as usize]) { n += 1; } }
+    } }
+    if n == 0 { return Err("there is nothing to join: select the same corner in two islands".to_string()); }
+    d.scene.edit_mesh(t.mesh, |m| if let Some(u) = m.map_mut() { for e in all.values() { let p = [(e.0[0] / e.1) as f32, (e.0[1] / e.1) as f32]; for c in e.2.iter() { u[*c as usize] = p; } } });
+    Ok(format!("{} joined", many(n, "corner")))
+}
+
+/// Squares by which one sees how a picture lies: each another colour, and a white mark at its lower left.
+pub fn squares(n: u32) -> Option<Arc<bee_scene::Picture>> {
+    let mut dots: Vec<[u8; 4]> = Vec::with_capacity((n * n) as usize);
+    let cell = n / 16;
+    for y in 0..n { for x in 0..n {
+        // From below, as a map counts.
+        let (i, j) = (x / cell, (n - 1 - y) / cell);
+        let (a, b) = (x % cell, (n - 1 - y) % cell);
+        let hue = i as f32 / 16.0 * 6.0;
+        let part = |k: f32| ((hue + k) % 6.0 - 3.0).abs() - 1.0;
+        let light = 0.38 + 0.5 * j as f32 / 15.0;
+        let dark = if (i + j) % 2 == 0 { 1.0 } else { 0.72 };
+        let one = |k: f32| ((0.55 + 0.45 * (part(k).max(0.0).min(1.0) * 2.0 - 1.0)) * light * dark * 255.0).max(0.0).min(255.0) as u8;
+        let mark = a >= cell / 10 && b >= cell / 10 && (a < cell / 5 && b < cell / 2 || b < cell / 5 && a < cell * 2 / 5);
+        dots.push(if mark { [245, 245, 245, 255] } else { [one(0.0), one(4.0), one(2.0), 255] });
+    } }
+    let file = bee_wire::png_clear(n, n, &dots)?;
+    crate::read_picture("Squares.png", file).ok()
+}
+impl Model {
+    /// Puts the squares on what is selected, or takes them off again.
+    pub(crate) fn uv_squares(&mut self) -> Result<String, String> {
+        let ids: Vec<ObjectId> = self.doc.scene.selected().into_iter().filter(|i| self.doc.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
+        if ids.is_empty() { return Err("select an object first".to_string()); }
+        let looks: Vec<Option<String>> = ids.iter().filter_map(|i| self.doc.scene.get(*i)).flat_map(|o| (0..o.slots()).map(move |k| o.look(k).cover.as_ref().map(|c| c.picture.name.clone()))).collect();
+        if looks.iter().all(|n| n.as_deref() == Some("Squares.png")) { return self.cover_slots(None, None); }
+        if looks.iter().flatten().any(|n| n != "Squares.png") { return Err("there is a picture on it already: take that off first".to_string()); }
+        let p = match squares(1024) { Some(p) => p, None => return Err("the picture couldn't be made".to_string()) };
+        self.cover_slots(Some(p), None)
+    }
+    /// For an editor: whose map it shows, its places and lines, and whether anything of it is chosen.
+    pub fn uv_shown(&mut self) -> Result<(Target, Arc<Flat>), String> {
+        // While it moves, what hangs together stays that.
+        if self.transform.as_ref().map(|t| t.is_flat()) == Some(true) { if let Some((_, f)) = &self.doc.flat { let f = f.clone(); let t = shown(&mut self.doc)?; if self.doc.scene.shared(t.mesh).map(|m| f.fits(m)) == Some(true) { return Ok((t, f)); } } }
+        flat(&mut self.doc)
+    }
+    pub fn uv_target(&mut self) -> Result<Target, String> { shown(&mut self.doc) }
+    pub fn uv_picture(&self, t: &Target) -> Option<Arc<bee_scene::Picture>> { picture_on(&self.doc.scene, t.id, &t.on) }
+    /// What is chosen of the map follows the pointer, as `camera` sees the picture: as high as 1, and lying at Z = 0.
+    pub fn uv_start(&mut self, way: Way, camera: Camera, size: (f32, f32), pointer: (f32, f32)) -> Result<String, String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.end_tweak();
+        let r = self.doc.picked().and_then(|(t, c)| match self.doc.scene.shared(t.mesh).and_then(|m| m.map()) { Some(u) => Ok(Transform::places(way, t.mesh, t.wide, c.iter().map(|c| (*c, u[*c as usize])).collect(), middle(u, &c), camera, size, pointer)), None => Err(BARE.to_string()) });
+        match r { Ok(t) => { self.transform = Some(t); self.pointer = pointer; self.said = (String::new(), false); self.follow(); Ok(String::new()) } Err(e) => { self.said = (e.clone(), true); Err(e) } }
+    }
+}
+/// How good the map of each selected object is, a line for each.
+pub fn told(m: &Model, _: &Given) -> Result<String, String> {
+    let s = m.scene();
+    let ids = match s.editing() { Some(i) => vec![i], None => s.selected() };
+    let mut out = Vec::new();
+    for id in ids.iter() {
+        let o = match s.get(*id) { Some(o) if o.is_mesh() => o, _ => continue };
+        let h = match s.shared(o.mesh()) { Some(h) => h, None => continue };
+        if h.count() > 2_000_000 { out.push(format!("{}: too many faces to look at", o.name)); continue; }
+        let on = vec![true; h.count()];
+        let wide = match picture_on(s, *id, &on) { Some(p) => p.w as f32 / p.h.max(1) as f32, None => 1.0 };
+        let seams = h.seams().len();
+        out.push(match measure(h, &Topo::of(h), &on, s.place(o).lengths(), wide) { None => format!("{}: no map, {}", o.name, many(seams, "seam")), Some(q) => format!("{}: {}, {}", o.name, many(seams, "seam"), says(&q)) });
+    }
+    if out.is_empty() { return Err("select an object with faces first".to_string()); }
+    Ok(out.join("\n"))
+}
+pub fn says(q: &Measure) -> String {
+    let mut out = format!("{}, {:.0}% of the picture is used, angles are off by {:.1}°, sizes by {:.0}%", many(q.islands, "island"), q.used * 100.0, q.angle, q.size * 100.0);
+    if q.twice > 0.002 { out.push_str(&format!(", {:.0}% lies over something else", (q.twice * 100.0).max(1.0))); }
+    if q.flipped > 0 { out.push_str(&format!(", {} the wrong way round", many(q.flipped, "face"))); }
+    out
+}
+pub(crate) const fn on_map(f: fn(&mut Doc, &Eye, &Given) -> Result<String, String>) -> Run { Run::Edit(f) }

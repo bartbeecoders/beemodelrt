@@ -1,0 +1,118 @@
+//! Whole meshes: moved for good, put together, taken apart, and with all faces looking outward.
+use crate::math::{Mat4, Vec3};
+use crate::mesh::{Faces, Mesh};
+use crate::topo::{flip, without, Topo};
+use std::sync::Arc;
+
+impl Mat4 {
+    /// What is moved by it is seen as in a mirror.
+    pub fn mirrors(&self) -> bool { let a = |i: usize| self.direction(Vec3::axis(i)); a(0).cross(a(1)).dot(a(2)) < 0.0 }
+}
+impl Mesh {
+    /// Its points themselves moved. Its faces still look outward, also after a mirror.
+    pub fn moved_by(&self, to: &Mat4) -> Mesh {
+        let mut m = if to.mirrors() { flip(self, &vec![true; self.count()]) } else { self.clone() };
+        for p in m.points_mut().iter_mut() { *p = to.point(*p); }
+        m
+    }
+    /// Only these faces, with their points, their places in the picture, their slots and their seams.
+    pub fn only(&self, faces: &[bool]) -> Mesh {
+        let off: Vec<bool> = faces.iter().map(|f| !*f).collect();
+        without(self, &off, &vec![true; self.points.len()]).mapped_as(self).bare()
+    }
+    /// All of these as one, each with the slots of its faces. `None` if that is more than a mesh can have.
+    pub fn joined(all: &[(Mesh, Vec<u16>)]) -> Option<Mesh> {
+        let (points, corners): (usize, usize) = (all.iter().map(|m| m.0.points.len()).sum(), all.iter().map(|m| m.0.corners()).sum());
+        if points >= u32::MAX as usize || corners >= u32::MAX as usize { return None; }
+        let (mut p, mut starts, mut c) = (Vec::with_capacity(points), vec![0u32], Vec::with_capacity(corners));
+        let (mut map, mut parts, mut seams) = (Vec::new(), Vec::new(), Vec::new());
+        let mapped = all.iter().any(|m| m.0.map.is_some());
+        for (m, of) in all.iter() {
+            let (first, from) = (p.len() as u32, c.len() as u32);
+            p.extend_from_slice(&m.points);
+            c.extend(m.faces.corners.iter().map(|k| k + first));
+            starts.extend(m.faces.starts.iter().skip(1).map(|s| s + from));
+            if mapped { match m.map() { Some(u) => map.extend_from_slice(u), None => map.resize(c.len(), [0.0, 0.0]) } }
+            parts.extend_from_slice(of);
+            seams.extend(m.seams().iter().map(|s| [s[0] + first, s[1] + first]));
+        }
+        let mut out = Mesh { points: Arc::new(p), faces: Arc::new(Faces { starts, corners: c }), map: None, parts: None, seams: None, picked: None, stamp: 0, chosen: None };
+        if mapped { out = out.with_map(Some(map)); }
+        if parts.iter().any(|k| *k > 0) { out = out.with_parts(Some(parts)); }
+        Some(if seams.is_empty() { out } else { out.with_seams(seams) })
+    }
+}
+
+/// These faces all look outward: neighbours the same way, and each connected piece away from its middle. The others stay as they
+/// are, but tell where outside is: a part alone may have none. `None` if they already do.
+pub fn outward(m: &Mesh, t: &Topo, on: &[bool]) -> Option<Mesh> {
+    let (mut seen, mut turn) = (vec![false; m.count()], vec![false; m.count()]);
+    for first in 0..m.count() {
+        if seen[first] { continue; }
+        seen[first] = true;
+        let (mut piece, mut at) = (vec![first], 0);
+        while at < piece.len() {
+            let f = piece[at];
+            at += 1;
+            for c in t.corners(f) {
+                let d = match t.across(c) { Some(d) => d, None => continue };
+                let g = t.face[d as usize] as usize;
+                if seen[g] { continue; }
+                seen[g] = true;
+                // Two that look the same way go along their edge in opposite directions.
+                turn[g] = turn[f] != (t.ends(c).0 == t.ends(d).0);
+                piece.push(g);
+            }
+        }
+        // Seen from its own middle, or an open one far from the origin could go either way.
+        let (mut middle, mut n) = ([0.0f64; 3], 0.0f64);
+        for f in piece.iter() { for c in m.face(*f).iter() { let p = m.points[*c as usize]; for i in 0..3 { middle[i] += p.get(i) as f64; } n += 1.0; } }
+        for i in 0..3 { middle[i] /= n; }
+        let from = |c: u32| { let p = m.points[c as usize]; [p.x as f64 - middle[0], p.y as f64 - middle[1], p.z as f64 - middle[2]] };
+        let (mut volume, mut size) = (0.0f64, 0.0f64);
+        for f in piece.iter() {
+            let c = m.face(*f);
+            let a = from(c[0]);
+            for i in 1..c.len() - 1 {
+                let (b, d) = (from(c[i]), from(c[i + 1]));
+                let v = a[0] * (b[1] * d[2] - b[2] * d[1]) + a[1] * (b[2] * d[0] - b[0] * d[2]) + a[2] * (b[0] * d[1] - b[1] * d[0]);
+                volume += if turn[*f] { -v } else { v };
+                size += v.abs();
+            }
+        }
+        let turned = piece.iter().filter(|f| turn[**f]).count();
+        // A flat one has no outside: as most of it looks.
+        if if volume.abs() > size * 1.0e-6 { volume < 0.0 } else { turned * 2 > piece.len() } { for f in piece.iter() { turn[*f] = !turn[*f]; } }
+    }
+    for f in 0..turn.len() { turn[f] = turn[f] && on[f]; }
+    if turn.iter().any(|t| *t) { Some(flip(m, &turn)) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn faces_look_outward() {
+        for m in [Mesh::cube(2.0), Mesh::torus(1.0, 0.3, 24, 12), Mesh::uv_sphere(1.0, 16, 8)].iter() {
+            let on: Vec<bool> = (0..m.count()).map(|f| f % 3 != 1).collect();
+            let far = m.moved_by(&Mat4::placed(Vec3::new(50.0, -20.0, 3.0), Vec3::zero(), Vec3::new(1.0, 1.0, 1.0)));
+            for bad in [flip(&far, &on), flip(&far, &vec![true; m.count()])].iter() {
+                let good = outward(bad, &Topo::of(bad), &vec![true; m.count()]).unwrap();
+                assert!((good.volume() - m.volume()).abs() < 1.0e-2 && outward(&good, &Topo::of(&good), &on).is_none());
+            }
+        }
+        let flat = flip(&Mesh::plane(2.0), &[true]);
+        assert!(outward(&flat, &Topo::of(&flat), &[true]).is_none());
+    }
+    #[test]
+    fn together_and_apart() {
+        let (a, b) = (Mesh::cube(2.0), Mesh::cube(2.0).moved_by(&Mat4::placed(Vec3::new(5.0, 0.0, 0.0), Vec3::zero(), Vec3::new(-1.0, 1.0, 1.0))));
+        assert!(b.is_closed() && b.volume() > 7.99);
+        let a = a.with_seams(vec![[0, 1]]).with_map(Some(vec![[0.25, 0.5]; 24]));
+        let m = Mesh::joined(&[(a.clone(), vec![0; 6]), (b.with_seams(vec![[2, 3]]), vec![1; 6])]).unwrap();
+        assert!(m.is_closed() && m.count() == 12 && m.seams() == [[0, 1], [10, 11]] && m.part(3) == 0 && m.part(7) == 1 && m.map().unwrap()[23] == [0.25, 0.5] && m.map().unwrap()[24] == [0.0, 0.0]);
+        let on: Vec<bool> = (0..12).map(|f| f < 6).collect();
+        let back = m.only(&on);
+        assert!(back.points() == a.points() && back.faces() == a.faces() && back.map() == a.map() && back.seams() == a.seams());
+    }
+}

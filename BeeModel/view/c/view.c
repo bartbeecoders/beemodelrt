@@ -197,7 +197,7 @@ int32_t bee_view_edit(const float *how, size_t hn, const uint32_t *p, size_t pn,
     if (hn != 15 || pn % 4 || ln % 2 || tn % 3 || pn > 1u << 28 || ln > 1u << 28 || tn > 1u << 28 || dn > 1u << 28) return 0;
     const size_t n = pn + ln + tn + dn; const uint32_t points = (uint32_t)(pn / 4);
     if (n * 4 > limits.maxStorageBufferRange) return 0;
-    for (size_t i = 0; i < ln; i++) if ((i & 1 ? l[i] & 0x7fffffffu : l[i]) >= points) return 0;
+    for (size_t i = 0; i < ln; i++) if ((l[i] & 0x7fffffffu) >= points) return 0;
     for (size_t i = 0; i < tn; i++) if (t[i] >= points) return 0;
     for (size_t i = 0; i < dn; i++) if (d[i] >= points) return 0;
     uint32_t *w = grown(edit.words, &edit.room, (uint32_t)n, 4); if (!w) return 0;
