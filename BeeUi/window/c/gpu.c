@@ -278,6 +278,40 @@ int32_t bee_image(uint32_t which, const uint8_t *rgb, size_t n, uint32_t w, uint
     return lost ? -1 : r;
 }
 
+// Parts of an image that is there already: `at` has x, y, w and h of each, and `rgb` their pixels one after the other. As bee_atlas.
+int32_t bee_image_parts(uint32_t which, const uint32_t *at, size_t many, const uint8_t *rgb, size_t bytes) {
+    if (!dev || which > 1 || !images[which].v || !many || many % 4 || many > 1 << 20) return 0;
+    const size_t n = many / 4; size_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t *a = at + i * 4;
+        if (!a[2] || !a[3] || a[2] > image_w[which] || a[3] > image_h[which] || a[0] > image_w[which] - a[2] || a[1] > image_h[which] - a[3]) return 0;
+        sum += (size_t)a[2] * a[3];
+    }
+    if (sum * 3 != bytes) return 0;
+    Buf s; VkCommandBuffer c;
+    VkBufferImageCopy *to = calloc(n, sizeof *to);
+    if (!to) return 0;
+    if (!bee_buf_new(&s, sum * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) { free(to); return 0; }
+    uint32_t *p = s.p;
+    for (size_t i = 0; i < sum; i++) p[i] = rgb[i * 3] | (uint32_t)rgb[i * 3 + 1] << 8 | (uint32_t)rgb[i * 3 + 2] << 16 | 0xff000000u;
+    const VkImageAspectFlags a = VK_IMAGE_ASPECT_COLOR_BIT; const VkPipelineStageFlags2 fs = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+    sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t *q = at + i * 4;
+        to[i] = (VkBufferImageCopy){.bufferOffset = sum * 4, .imageSubresource = {a, 0, 0, 1}, .imageOffset = {(int32_t)q[0], (int32_t)q[1], 0}, .imageExtent = {q[2], q[3], 1}};
+        sum += (size_t)q[2] * q[3];
+    }
+    bool r = now_begin(&c);
+    if (r) {
+        bee_barrier(c, images[which].i, a, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fs, 0, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(c, s.b, images[which].i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)n, to);
+        bee_barrier(c, images[which].i, a, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, fs, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        r = now_end(c);
+    }
+    bee_buf_free(&s); free(to);
+    return lost ? -1 : r;
+}
+
 // clear: 4 floats, the colour where no content is. ui: 20 floats a shape.
 // 1 drawn; 0 try again later; -1 the GPU is lost.
 int32_t bee_draw(const float *clear, size_t clear_n, const float *ui, size_t ui_n) {

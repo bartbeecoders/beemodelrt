@@ -2,7 +2,7 @@
 use crate::{BeeModel, HEAD};
 use crate::view_3d::SLACK;
 use bee_ops::{map_says, Way};
-use bee_scene::{measure, strain, Camera, Flat, Pick, PICKS};
+use bee_scene::{TILE, measure, strain, Camera, Flat, Pick, PICKS};
 use bee_shell::{chord, Area, Color, Event, Icon, Rect, Ui, ALT, CTRL, SHIFT};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,9 +17,9 @@ const MEASURED: usize = 120_000;
 
 /// What an editor looks at: the middle, counted in heights of the picture, and how many points that height is long.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Sight { at: (f32, f32), zoom: f32 }
+struct Sight { at: (f32, f32), zoom: f32, /** Of the picture, beside its height. */ wide: f32 }
 #[derive(Clone, Copy, PartialEq)]
-enum Pull { None, Pan, Press(f32, f32, i32), Box(f32, f32, i32), Move }
+enum Pull { None, Pan, Press(f32, f32, i32), Box(f32, f32, i32), Move, Paint }
 
 pub struct Uv {
     sights: HashMap<u32, Sight>,
@@ -29,7 +29,7 @@ pub struct Uv {
     /// Whose drag it is.
     on: u32,
     /// The picture that the GPU has: which, and whether there was room.
-    sent: Option<(u64, bool)>,
+    sent: Option<(Arc<bee_scene::Picture>, bool)>,
     /// How far each face is from as it should be, and what is told of all; for this map.
     strained: Option<(Of, Vec<f32>)>,
     told: Option<(Of, String)>,
@@ -40,7 +40,7 @@ pub struct Uv {
 #[derive(Clone)]
 struct Of { map: Arc<Vec<[f32; 2]>>, stamp: u64, flat: Arc<Flat>, sizes: [f32; 4] }
 impl Of { fn is(&self, o: &Of) -> bool { Arc::ptr_eq(&self.map, &o.map) && Arc::ptr_eq(&self.flat, &o.flat) && self.stamp == o.stamp && self.sizes == o.sizes } }
-struct Drawing { of: Of, picked: Option<Arc<Vec<bool>>>, how: (Sight, Rect, f32, f32, Pick, bool, bool) }
+struct Drawing { of: Of, picked: Option<Arc<Vec<bool>>>, how: (Sight, Rect, f32, f32, Pick, bool, bool, bool) }
 impl Drawing { fn is(&self, o: &Drawing) -> bool { self.of.is(&o.of) && self.how == o.how && match (&self.picked, &o.picked) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false } } }
 impl Uv {
     pub fn new() -> Uv { Uv { sights: HashMap::new(), level: Pick::Island, stretch: false, pull: Pull::None, on: 0, sent: None, strained: None, told: None, drawn: HashMap::new() } }
@@ -48,7 +48,7 @@ impl Uv {
     pub fn pans(&self) -> bool { self.pull == Pull::Pan }
 }
 /// All of a picture in `r`, with some room around it.
-fn whole(r: Rect, wide: f32) -> Sight { Sight { at: (wide * 0.5, 0.5), zoom: ((r.w - 40.0) / wide.max(0.01)).min(r.h - 56.0).max(20.0) } }
+fn whole(r: Rect, wide: f32) -> Sight { Sight { at: (wide * 0.5, 0.5), zoom: ((r.w - 40.0) / wide.max(0.01)).min(r.h - 56.0).max(20.0), wide } }
 impl Sight {
     fn point(&self, r: Rect, wide: f32, u: [f32; 2]) -> (f32, f32) { (r.x + r.w * 0.5 + (u[0] * wide - self.at.0) * self.zoom, r.y + r.h * 0.5 - (u[1] - self.at.1) * self.zoom) }
     fn place(&self, r: Rect, wide: f32, x: f32, y: f32) -> [f32; 2] { [((x - r.x - r.w * 0.5) / self.zoom + self.at.0) / wide, (r.y + r.h * 0.5 - y) / self.zoom + self.at.1] }
@@ -63,6 +63,17 @@ impl Sight {
         c
     }
 }
+/// A part of a picture as a screen shows it: x, y, w and h, in steps of so many pixels.
+fn shades(p: &bee_scene::Picture, step: u32, [x0, y0, w, h]: [u32; 4], rgb: &mut Vec<u8>) {
+    for y in y0..y0 + h { for x in x0..x0 + w {
+        let d = p.dot((x * step).min(p.w - 1) as usize, (y * step).min(p.h - 1) as usize);
+        if p.light { let _ = d; let c = p.at((x * step).min(p.w - 1) as usize, (y * step).min(p.h - 1) as usize); for c in c.iter() { rgb.push(((c / (1.0 + c)).max(0.0).powf(0.4545) * 255.0) as u8); } continue; }
+        if d[3] == 255 { rgb.extend_from_slice(&d[..3]); continue; }
+        // Where it is clear one sees squares.
+        let ground = if (x / 8 + y / 8) % 2 == 0 { 92u32 } else { 70 };
+        for c in d[..3].iter() { rgb.push(((*c as u32 * d[3] as u32 + ground * (255 - d[3] as u32)) / 255) as u8); }
+    } }
+}
 /// From blue, as it should be, over green and yellow to red.
 fn heat(k: f32) -> Color {
     let all = [Color::hex(0x2456d8), Color::hex(0x1fb36b), Color::hex(0xe8d13a), Color::hex(0xe03a2a)];
@@ -76,28 +87,37 @@ fn seen(r: Rect, p: &[(f32, f32)]) -> bool {
 }
 
 impl BeeModel {
-    fn uv_sight(&mut self, id: u32, r: Rect, wide: f32) -> Sight { *self.uv.sights.entry(id).or_insert_with(|| whole(r, wide)) }
+    fn uv_sight(&mut self, id: u32, r: Rect, wide: f32) -> Sight {
+        // A picture of another shape shows whole.
+        let s = self.uv.sights.entry(id).or_insert_with(|| whole(r, wide));
+        if s.wide != wide { *s = whole(r, wide); }
+        *s
+    }
     pub fn uv_forget(&mut self) { let (areas, pages) = (&self.areas, &self.pages); self.uv.sights.retain(|id, _| areas.has(*id) || pages.iter().any(|p| p.areas.has(*id))); self.uv.drawn.retain(|id, _| self.shown.iter().any(|a| a.id == *id)); }
 
     /// Gives the GPU this picture, if it hasn't got it. `true` if it is there.
-    fn uv_send(&mut self, p: &bee_scene::Picture) -> bool {
-        let key = p.key();
-        if let Some((k, fits)) = self.uv.sent { if k == key { return fits; } }
+    fn uv_send(&mut self, p: &Arc<bee_scene::Picture>) -> bool {
+        let mut old = None;
+        if let Some((k, fits)) = &self.uv.sent { if k.key() == p.key() { return *fits; } if *fits && k.is_kin(p) { old = Some(k.clone()); } }
         // Every so many dots of a larger one.
         let step = (p.w.max(p.h) + LARGE - 1) / LARGE;
         let step = step.max(1);
         let (w, h) = ((p.w / step).max(1), (p.h / step).max(1));
-        let mut rgb: Vec<u8> = Vec::with_capacity((w * h * 3) as usize);
-        for y in 0..h { for x in 0..w {
-            let d = p.dots[((y * step).min(p.h - 1) * p.w + (x * step).min(p.w - 1)) as usize];
-            if p.light { let _ = d; let c = p.at((x * step).min(p.w - 1) as usize, (y * step).min(p.h - 1) as usize); for c in c.iter() { rgb.push(((c / (1.0 + c)).max(0.0).powf(0.4545) * 255.0) as u8); } continue; }
-            if d[3] == 255 { rgb.extend_from_slice(&d[..3]); continue; }
-            // Where it is clear one sees squares.
-            let ground = if (x / 8 + y / 8) % 2 == 0 { 92u32 } else { 70 };
-            for c in d[..3].iter() { rgb.push(((*c as u32 * d[3] as u32 + ground * (255 - d[3] as u32)) / 255) as u8); }
+        // One that was painted on: only the tiles that aren't the same.
+        if let Some(old) = old { let list = p.differs(&old); if step == 1 && list.len() * 2 < p.tiles().len() + 32 {
+            let (mut at, mut rgb): (Vec<u32>, Vec<u8>) = (Vec::with_capacity(list.len() * 4), Vec::with_capacity(list.len() * TILE * TILE * 3));
+            for t in list.iter() {
+                let (x, y) = ((t % p.tiles_across() * TILE) as u32, (t / p.tiles_across() * TILE) as u32);
+                let part = [x, y, (TILE as u32).min(p.w - x), (TILE as u32).min(p.h - y)];
+                at.extend_from_slice(&part);
+                shades(p, 1, part, &mut rgb);
+            }
+            if bee_shell::image_parts(1, &at, &rgb) { self.uv.sent = Some((p.clone(), true)); return true; }
         } }
+        let mut rgb: Vec<u8> = Vec::with_capacity((w * h * 3) as usize);
+        shades(p, step, [0, 0, w, h], &mut rgb);
         let fits = bee_shell::image(1, w, h, &rgb);
-        self.uv.sent = Some((key, fits));
+        self.uv.sent = Some((p.clone(), fits));
         if !fits { self.model.said = ("The GPU has no room to show the picture in the UV editor".to_string(), true); }
         fits
     }
@@ -133,6 +153,7 @@ impl BeeModel {
             ui.draw.rect(b, 0.0, c.fade(0.12));
             ui.draw.border(b, 0.0, 1.0, c);
         }
+        if self.at == Some(a.id) && self.uv.pull != Pull::Pan { self.brush_ring(ui, r); }
         ui.draw.pop_clip();
     }
     /// There is no map yet: what makes one.
@@ -151,7 +172,7 @@ impl BeeModel {
         if let Some(o) = order { self.order(ui, o); }
     }
     fn uv_draw(&mut self, ui: &mut Ui, id: u32, r: Rect, s: &Sight, t: &bee_ops::Target, f: &Arc<Flat>, shows: bool) {
-        let moves = self.model.transform.is_some();
+        let (moves, paints) = (self.model.transform.is_some(), self.tool == crate::tools::Tool::Paint);
         let long = t.long;
         let uv = &mut self.uv;
         let m = match self.model.scene().shared(t.mesh) { Some(m) => m, None => return };
@@ -164,7 +185,7 @@ impl BeeModel {
         let lit = Color::hex(0xff9d2e);
         let of = Of { map: map.clone(), stamp: place, flat: f.clone(), sizes: [long.x, long.y, long.z, t.wide] };
         if uv.stretch && !moves && uv.strained.as_ref().map(|s| s.0.is(&of)) != Some(true) { uv.strained = Some((of.clone(), strain(m, &t.on, long, t.wide))); }
-        let now = Drawing { of: of.clone(), picked: m.picked_kept().cloned(), how: (*s, r, t.wide, ui.draw.scale, uv.level, uv.stretch && uv.strained.as_ref().map(|x| x.0.is(&of)) == Some(true), shows) };
+        let now = Drawing { of: of.clone(), picked: m.picked_kept().cloned(), how: (*s, r, t.wide, ui.draw.scale, uv.level, uv.stretch && uv.strained.as_ref().map(|x| x.0.is(&of)) == Some(true), shows, paints) };
         let from = ui.draw.data.len();
         let same = match uv.drawn.get(&id) { Some((d, l)) if d.is(&now) => { ui.draw.data.extend_from_slice(l); true } _ => false };
         if !same {
@@ -184,7 +205,7 @@ impl BeeModel {
                 m.cut(i, &mut cut);
                 for k in cut.iter() { ui.draw.triangle(corners[k[0] as usize], corners[k[1] as usize], corners[k[2] as usize], tint); drawn += 1; }
             }
-            let shown: Vec<(u32, u32, bool)> = f.lines.iter().filter(|l| seen(r, &[to(l.0), to(l.1)])).map(|l| *l).collect();
+            let shown: Vec<(u32, u32, bool)> = f.lines.iter().filter(|l| (l.2 || !paints) && seen(r, &[to(l.0), to(l.1)])).map(|l| *l).collect();
             let all = shown.len() <= MANY;
             // Under them something dark, so that they are seen on any picture.
             if shows && all && shown.len() < MANY / 4 { for l in shown.iter() { ui.draw.line(to(l.0), to(l.1), if l.2 { 3.4 } else { 2.2 }, Color::hex(0x000000).fade(if l.2 { 0.55 } else { 0.3 })); } }
@@ -200,7 +221,7 @@ impl BeeModel {
                     ui.draw.line(to(*a), to(*b), if *end { 1.5 } else { 1.0 }, c);
                 }
             }
-            if !faces_only {
+            if !faces_only && !paints {
                 let near: Vec<u32> = f.places.iter().filter(|c| { let p = to(**c); r.has(p.0, p.1) }).map(|c| *c).collect();
                 // Too many to tell apart: only what is chosen.
                 let few = near.len() < MANY / 4;
@@ -230,16 +251,16 @@ impl BeeModel {
 
     // ---- its header and menus
     pub fn uv_head(&mut self, ui: &mut Ui, a: &Area) {
-        for (name, icon) in crate::tools::TOOLS.iter().zip([Icon::Select, Icon::Move, Icon::Rotate, Icon::Scale].iter()) {
+        for (name, icon) in crate::tools::TOOLS.iter().zip([Icon::Select, Icon::Move, Icon::Rotate, Icon::Scale, Icon::Brush].iter()) {
             let order = format!("app.tool kind={}", name);
             if ui.switch(name, *icon, crate::tools::Tool::of(name) == Some(self.tool)) { self.order(ui, &order); }
             ui.tip(&format!("What a drag does: {}", self.commands.keys.of(&order)));
         }
         ui.space(6.0);
-        for (i, (l, icon)) in PICKS.iter().zip([Icon::Vertex, Icon::Edge, Icon::Plane, Icon::Group].iter()).enumerate() {
+        if self.paints() { self.brush_switches(ui); } else { for (i, (l, icon)) in PICKS.iter().zip([Icon::Vertex, Icon::Edge, Icon::Plane, Icon::Group].iter()).enumerate() {
             if ui.switch(l, *icon, self.uv.level as usize == i) { self.order(ui, &format!("app.uv_level kind={}", l)); }
             ui.tip(&format!("Clicks select {}: {}", l.to_lowercase(), i + 1));
-        }
+        } }
         ui.space(6.0);
         if ui.menu_button("Select") { self.uv_select_items(ui); ui.end_menu(); }
         if ui.menu_button("UV") { self.at = Some(a.id); self.uv_items(ui); ui.end_menu(); }
@@ -297,7 +318,7 @@ impl BeeModel {
         if !flat && (self.model.transform.is_some() || self.drag != crate::view_3d::Drag::None) { return false; }
         let busy = flat || self.uv.pull != Pull::None;
         let area = if busy { self.shown.iter().find(|a| a.id == self.uv.on).map(|a| *a) } else { self.shown.iter().find(|a| a.kind == UV && BeeModel::inner(a).has(self.x, self.y)).map(|a| *a) };
-        let a = match area { Some(a) if a.kind == UV => a, _ => { if busy { self.uv.pull = Pull::None; if flat { self.model.finish(false); } } return busy; } };
+        let a = match area { Some(a) if a.kind == UV => a, _ => { if busy { if self.uv.pull == Pull::Paint { self.model.paint_end(); } self.uv.pull = Pull::None; if flat { self.model.finish(false); } } return busy; } };
         let r = BeeModel::inner(&a);
         match event {
             Event::Move(x, y) => {
@@ -307,6 +328,7 @@ impl BeeModel {
                 self.y = *y;
                 if flat { self.model.moved(*x - r.x, *y - r.y); return true; }
                 match self.uv.pull {
+                    Pull::Paint => { let wide = self.uv_wide(); let s = self.uv_sight(a.id, r, wide); let p = s.place(r, wide, *x, *y); if let Some((w, h)) = self.model.paint_flat() { self.model.paint_to((p[0] * w, (1.0 - p[1]) * h)); } }
                     Pull::Pan => if let Some(s) = self.uv.sights.get_mut(&a.id) { s.at = (s.at.0 - dx / s.zoom, s.at.1 + dy / s.zoom); },
                     Pull::Press(u, v, mods) => if (*x - u).abs() > SLACK || (*y - v).abs() > SLACK {
                         self.uv.pull = Pull::Box(u, v, mods);
@@ -326,6 +348,18 @@ impl BeeModel {
             }
             Event::Button(0, false, _) if self.uv.pull == Pull::Move => { self.uv.pull = Pull::None; self.model.settle(); self.model.finish(true); true }
             Event::Button(b, true, mods) if flat => { let _ = mods; if self.uv.pull != Pull::Move && *b < 2 { self.model.settle(); self.model.finish(*b == 0); } else if *b == 1 { self.uv.pull = Pull::None; self.model.finish(false); } true }
+            Event::Button(0, true, mods) if self.paints() && !self.model.editing() => {
+                if self.uv.pull != Pull::None { return true; }
+                let wide = self.uv_wide();
+                let s = self.uv_sight(a.id, r, wide);
+                let p = s.place(r, wide, self.x, self.y);
+                self.uv.on = a.id;
+                self.ai.after = false;
+                match self.model.paint_start_flat(p, self.model.tip.radius / s.zoom, mods & CTRL != 0, mods & SHIFT != 0) { Ok(_) => if self.model.paints() { self.uv.pull = Pull::Paint; }, Err(e) => self.model.said = (e, true) }
+                true
+            }
+            Event::Button(0, false, _) if self.uv.pull == Pull::Paint => { self.uv.pull = Pull::None; self.model.paint_end(); true }
+            Event::Button(1, true, _) if self.paints() => { if self.uv.pull == Pull::Paint { self.uv.pull = Pull::None; self.model.paint_drop(); } else if self.uv.pull == Pull::None { self.at = Some(a.id); ui.open_popup("paint"); } true }
             Event::Button(0, true, mods) => { if self.uv.pull == Pull::None { self.uv.on = a.id; self.uv.pull = Pull::Press(self.x, self.y, *mods); } true }
             Event::Button(2, true, _) => { if self.uv.pull == Pull::None { self.uv.on = a.id; self.uv.pull = Pull::Pan; } true }
             Event::Button(1, true, _) => { match self.uv.pull { Pull::None => { self.at = Some(a.id); ui.open_popup("uv"); } Pull::Box(..) | Pull::Press(..) => self.uv.pull = Pull::None, _ => {} } true }
@@ -357,8 +391,8 @@ impl BeeModel {
                 self.uv.sights.insert(a.id, s);
                 true
             }
-            Event::Leave => { if self.uv.pull != Pull::Move { self.uv.pull = Pull::None; } false }
-            Event::Key(sym, true, mods) if self.uv.pull != Pull::None && !flat => { if chord(*sym, *mods) == "Escape" { self.uv.pull = Pull::None; } true }
+            Event::Leave => { if self.uv.pull == Pull::Paint { self.model.paint_end(); } if self.uv.pull != Pull::Move { self.uv.pull = Pull::None; } false }
+            Event::Key(sym, true, mods) if self.uv.pull != Pull::None && !flat => { if chord(*sym, *mods) == "Escape" { if self.uv.pull == Pull::Paint { self.model.paint_drop(); } self.uv.pull = Pull::None; } true }
             _ => false,
         }
     }
@@ -371,6 +405,16 @@ impl BeeModel {
         let p = s.place(r, wide, self.x, self.y);
         let o = format!("uv.select_at x={} y={} what={} near={}{}", p[0], p[1], self.uv.level.name(), 10.0 / s.zoom, if mods & SHIFT != 0 { " extend=true" } else { "" });
         self.uv_quiet(ui, &o);
+    }
+    /// The colour under the pointer, on the map or in a view.
+    pub fn paint_pick(&mut self) -> Result<String, String> {
+        let a = match self.shown.iter().find(|a| a.kind == UV && Some(a.id) == self.at) { Some(a) => *a, None => return self.model.run_text("paint.pick") };
+        let t = self.model.uv_target()?;
+        let p = match self.model.uv_picture(&t) { Some(p) if !p.light => p, _ => return Err("there is no picture here".to_string()) };
+        let r = BeeModel::inner(&a);
+        let d = bee_ops::dot(&p, self.uv_sight(a.id, r, t.wide).place(r, t.wide, self.x, self.y));
+        self.model.tip.color = [d[0] as f32 / 255.0, d[1] as f32 / 255.0, d[2] as f32 / 255.0];
+        Ok("The brush has this colour now".to_string())
     }
     /// What the line at the bottom says there.
     pub fn uv_hint(&self) -> String {

@@ -1,0 +1,133 @@
+//! The brush in the window: its values, its circle at the pointer, and changing its size by moving that.
+use crate::BeeModel;
+use crate::tools::Tool;
+use crate::view_3d::Drag;
+use bee_ops::{Hand, Shading, HANDS, RADIUS, SIDES};
+use bee_shell::{chord, Color, Event, Icon, Rect, Ui};
+
+/// A value of the brush that follows the pointer, until a click.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Gauge { strength: bool, was: f32, /** The circle's middle, in the window. */ at: (f32, f32) }
+/// So many points is a strength of 1.
+const FULL: f32 = 120.0;
+const HAND_ICONS: [Icon; 3] = [Icon::Brush, Icon::Overlays, Icon::Paint];
+const HAND_TIPS: [&str; 3] = ["Lays the colour on; Ctrl paints with the other colour", "Blurs what is there. Shift does that with every brush", "A click gives a whole side the colour, up to where it bends"];
+
+/// While one paints, only these keys of the view go on.
+pub fn in_painting(order: &str) -> bool { order.starts_with("view.") || order.starts_with("app.") || order.starts_with("paint.") || order == "mesh.edit" }
+
+impl BeeModel {
+    pub fn choose_tool(&mut self, t: Tool) {
+        self.gauge = None;
+        if t == Tool::Paint {
+            if self.model.editing() { self.model.order("mesh.edit"); }
+            // Without materials there is nothing to see of it.
+            if self.model.eye.shading == Shading::Solid || self.model.eye.shading == Shading::Wireframe { self.model.order("view.shading kind=Material"); }
+        }
+        self.tool = t;
+    }
+    pub fn paints(&self) -> bool { self.tool == Tool::Paint }
+    /// `strength`: that, or else the radius.
+    pub fn gauge_start(&mut self, strength: bool) -> Result<String, String> {
+        if !self.paints() { return Err("that is for painting: choose the tool Paint".to_string()); }
+        if self.drag != Drag::None || self.model.paints() { return Ok(String::new()); }
+        let t = &self.model.tip;
+        let (was, off) = if strength { (t.strength, t.strength * FULL) } else { (t.radius, t.radius) };
+        self.gauge = Some(Gauge { strength, was, at: (self.x - off, self.y) });
+        Ok(String::new())
+    }
+    /// `true` if it was for that.
+    pub fn gauge_event(&mut self, event: &Event) -> bool {
+        let g = match self.gauge { Some(g) => g, None => return false };
+        match event {
+            Event::Move(x, y) => {
+                self.x = *x;
+                self.y = *y;
+                let (a, b) = (*x - g.at.0, *y - g.at.1);
+                let far = (a * a + b * b).sqrt();
+                let t = &mut self.model.tip;
+                if g.strength { t.strength = (far / FULL * 100.0).round().min(100.0) / 100.0; } else { t.radius = far.round().max(RADIUS.0).min(RADIUS.1); }
+            }
+            Event::Button(0, true, _) => self.gauge = None,
+            Event::Button(1, true, _) => self.gauge_drop(),
+            Event::Key(sym, true, mods) => { let c = chord(*sym, *mods); if c == "Escape" { self.gauge_drop(); } else if c == "Return" || c == "Enter" { self.gauge = None; } }
+            Event::Leave => self.gauge_drop(),
+            _ => {}
+        }
+        true
+    }
+    fn gauge_drop(&mut self) { if let Some(g) = self.gauge.take() { if g.strength { self.model.tip.strength = g.was; } else { self.model.tip.radius = g.was; } } }
+
+    /// Where the brush would be, over an editor that shows in `r`.
+    pub fn brush_ring(&self, ui: &mut Ui, r: Rect) {
+        if !self.paints() { return; }
+        let t = &self.model.tip;
+        let (x, y) = match self.gauge { Some(g) => g.at, None => (self.x, self.y) };
+        if !r.has(x, y) && self.gauge.is_none() { return; }
+        let (dark, light) = (Color::hex(0x000000).fade(0.55), Color::hex(0xffffff).fade(0.9));
+        let c = Color { r: t.color[0], g: t.color[1], b: t.color[2], a: 1.0 };
+        let mut ring = |wide: f32, thick: f32, c: Color| ui.draw.border(Rect::new(x - wide, y - wide, wide * 2.0, wide * 2.0), wide, thick, c);
+        match self.gauge {
+            Some(g) if g.strength => { ring(FULL + 1.0, 3.0, dark); ring(FULL, 1.0, light); let k = FULL * t.strength; ui.draw.rect(Rect::new(x - k, y - k, k * 2.0, k * 2.0), k, c.fade(0.45)); ui.text_middle(Rect::new(x - 40.0, y - 10.0, 80.0, 20.0), &format!("{:.2}", t.strength), light); }
+            Some(_) => { ring(t.radius + 1.0, 3.0, dark); ring(t.radius, 1.0, light); ui.draw.rect(Rect::new(x - t.radius, y - t.radius, t.radius * 2.0, t.radius * 2.0), t.radius, c.fade(0.25)); ui.text_middle(Rect::new(x - 40.0, y - 10.0, 80.0, 20.0), &format!("{:.0}", t.radius), light); }
+            None => if t.hand == Hand::Fill { ring(5.0, 3.0, dark); ring(4.0, 1.5, c); } else {
+                ring(t.radius + 1.0, 3.0, dark);
+                ring(t.radius, 1.0, light);
+                // Up to here it is full.
+                if t.hard > 0.05 && t.hard < 0.95 && t.radius > 12.0 { ring(t.radius * t.hard, 1.0, light.fade(0.3)); }
+            }
+        }
+    }
+    /// The three brushes, for a header.
+    pub fn brush_switches(&mut self, ui: &mut Ui) {
+        let now = self.model.tip.hand;
+        for (i, name) in HANDS.iter().enumerate() {
+            if ui.switch(name, HAND_ICONS[i], now.name() == *name) { self.order(ui, &format!("paint.brush kind={}", name)); }
+            ui.tip(&format!("{}: {}. {}", name, HAND_TIPS[i], self.commands.keys.of(&format!("paint.brush kind={}", name))));
+        }
+    }
+    /// All of the brush, in the Tools editor.
+    pub fn brush_panel(&mut self, ui: &mut Ui) {
+        let mut order: Option<String> = None;
+        ui.heading("Brush");
+        let mut t = self.model.tip;
+        for (i, name) in HANDS.iter().enumerate() {
+            let o = format!("paint.brush kind={}", name);
+            if ui.tool(&format!("{}##brush", name), HAND_ICONS[i], &self.commands.keys.of(&o), t.hand.name() == *name) { order = Some(o); }
+            ui.tip(HAND_TIPS[i]);
+        }
+        ui.color("Colour", &mut t.color);
+        ui.tip(&format!("{}: takes the colour under the pointer", self.commands.keys.of("app.paint_pick")));
+        ui.color("With Ctrl", &mut t.other);
+        ui.tip(&format!("What is painted while Ctrl is held. {}: the two change places", self.commands.keys.of("paint.swap")));
+        ui.slider("Radius", &mut t.radius, RADIUS.0, 250.0);
+        ui.tip(&format!("In points of the screen, so that it is finer when you look closer. {}: by moving the pointer", self.commands.keys.of("app.paint_radius")));
+        ui.slider("Strength", &mut t.strength, 0.0, 1.0);
+        ui.tip(&format!("How much one stroke covers, however often it goes over a place. {}: by moving the pointer", self.commands.keys.of("app.paint_strength")));
+        ui.slider("Hardness", &mut t.hard, 0.0, 1.0);
+        ui.tip("0: soft from the middle on. 1: with a sharp edge");
+        self.model.tip = t;
+        ui.heading("Picture");
+        let now = t.side.to_string();
+        if ui.named_chooser("Size", &now) {
+            for s in SIDES.iter() { if ui.item_if(&format!("{} x {}", s, s), "", true, *s == now) { order = Some(format!("paint.brush size={}", s)); } }
+            ui.end_menu();
+        }
+        ui.tip("How many pixels a picture has that is made when you begin to paint on something without one");
+        for (label, icon, o, tip) in [("Fill all", Icon::Paint, "app.paint_all", "Gives all of the object the brush's colour"), ("Make single", Icon::Duplicate, "paint.single", "Copies share their picture: this gives what is selected its own")].iter() {
+            if ui.tool(&format!("{}##paint", label), *icon, "", false) { order = Some(o.to_string()); }
+            ui.tip(tip);
+        }
+        if let Some(o) = order { self.order(ui, &o); }
+    }
+    pub fn paint_items(&mut self, ui: &mut Ui) {
+        ui.group("Brush");
+        for (label, order) in [("Draw", "paint.brush kind=Draw"), ("Soften", "paint.brush kind=Soften"), ("Fill", "paint.brush kind=Fill"), ("", ""), ("Radius", "app.paint_radius"), ("Strength", "app.paint_strength"), ("Pick a colour", "app.paint_pick"), ("Swap colours", "paint.swap"), ("", ""), ("Fill all of it", "app.paint_all"), ("Make picture single", "paint.single"), ("", ""), ("Stop painting", "app.tool kind=Select")].iter() {
+            if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+        }
+    }
+    pub fn paint_hint(&self) -> String {
+        let k = |o: &str| self.commands.keys.of(o);
+        format!("Drag: paint    Ctrl: the other colour    Shift: soften    {}: radius    {}: strength    {}: pick a colour    {}: swap colours    {} {} {}: draw, soften, fill    Middle drag, wheel: look    Right click: menu", k("app.paint_radius"), k("app.paint_strength"), k("app.paint_pick"), k("paint.swap"), k("paint.brush kind=Draw"), k("paint.brush kind=Soften"), k("paint.brush kind=Fill"))
+    }
+}

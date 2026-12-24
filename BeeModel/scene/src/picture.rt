@@ -1,29 +1,114 @@
-//! A picture that is a part of the scene: all around it as its light, or on a surface. Who uses it shares it.
+//! A picture that is a part of the scene: all around it as its light, or on a surface. Who uses it shares it. One that is painted
+//! on becomes another picture, which shares with the old one all tiles that the brush didn't touch.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-/// `dots`: row by row from the top. `light`: three numbers and their exponent, less 136; else three bent for a screen, and how
-/// opaque.
-pub struct Picture { pub name: String, pub w: u32, pub h: u32, pub light: bool, pub dots: Vec<[u8; 4]>, /** As it was read: it is kept in that form. */ pub file: Vec<u8>, sum: u64, /** How bright each number that is bent for a screen is. */ bright: Vec<f32>, counted: std::sync::atomic::AtomicBool }
+/// Pixels on a side of a tile; those at the right and below have some that aren't part of the picture.
+pub const TILE: usize = 64;
+pub type Tile = Arc<Vec<[u8; 4]>>;
+
+/// Its pixels are three numbers and their exponent, less 136, if it is `light`; else three bent for a screen, and how opaque.
+pub struct Picture {
+    pub name: String, pub w: u32, pub h: u32, pub light: bool,
+    /// Row by row from the top, and so are the pixels of each.
+    tiles: Vec<Tile>,
+    /// How many tiles are beside each other.
+    across: usize,
+    /// As it was read, and kept in that form; or a PNG, once that is asked for.
+    file: OnceLock<Vec<u8>>,
+    sum: u64,
+    /// The same for all that were painted from one.
+    line: u64,
+    /// How bright each number that is bent for a screen is.
+    bright: Arc<Vec<f32>>,
+    /// Whether the history has it in its account.
+    counted: AtomicBool,
+}
+/// So that each picture that is painted has a number of its own.
+static PAINTED: AtomicU64 = AtomicU64::new(1);
 
 /// How bright a number that is bent for a screen is.
 fn flat(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
+fn mixed(sum: u64, v: u64) -> u64 { let s = (sum ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15); s ^ s >> 29 }
 impl Picture {
     pub fn new(name: &str, size: (u32, u32), light: bool, dots: Vec<[u8; 4]>, file: Vec<u8>) -> Option<Picture> {
-        if size.0 == 0 || size.1 == 0 || dots.len() != size.0 as usize * size.1 as usize { return None; }
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        if w == 0 || h == 0 || dots.len() != w * h { return None; }
         let mut sum = 0xcbf2_9ce4_8422_2325u64 ^ file.len() as u64;
-        for c in file.chunks(8) { let mut b = [0u8; 8]; b[..c.len()].copy_from_slice(c); sum = (sum ^ u64::from_le_bytes(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15); sum ^= sum >> 29; }
-        Some(Picture { name: name.to_string(), w: size.0, h: size.1, light, dots, file, sum, bright: (0..256).map(|i| flat(i as f32 / 255.0)).collect(), counted: std::sync::atomic::AtomicBool::new(false) })
+        for c in file.chunks(8) { let mut b = [0u8; 8]; b[..c.len()].copy_from_slice(c); sum = mixed(sum, u64::from_le_bytes(b)); }
+        let across = (w + TILE - 1) / TILE;
+        let mut tiles = Vec::with_capacity(across * ((h + TILE - 1) / TILE));
+        for y in (0..h).step_by(TILE) { for x in (0..w).step_by(TILE) {
+            let n = TILE.min(w - x);
+            let mut t: Vec<[u8; 4]> = Vec::with_capacity(TILE * TILE);
+            for j in y..(y + TILE).min(h) { t.extend_from_slice(&dots[j * w + x..j * w + x + n]); t.resize((j - y + 1) * TILE, [0; 4]); }
+            t.resize(TILE * TILE, [0; 4]);
+            tiles.push(Arc::new(t));
+        } }
+        let kept = OnceLock::new();
+        let _ = kept.set(file);
+        Some(Picture { name: name.to_string(), w: size.0, h: size.1, light, tiles, across, file: kept, sum, line: sum, bright: Arc::new((0..256).map(|i| flat(i as f32 / 255.0)).collect()), counted: AtomicBool::new(false) })
     }
+    /// All of one colour. It takes almost no room until it is painted on.
+    pub fn plain(name: &str, w: u32, h: u32, color: [u8; 4]) -> Option<Picture> {
+        if w == 0 || h == 0 { return None; }
+        let across = (w as usize + TILE - 1) / TILE;
+        let one: Tile = Arc::new(vec![color; TILE * TILE]);
+        let sum = mixed(0x51_7cc1_b727_220a, PAINTED.fetch_add(1, Ordering::Relaxed));
+        Some(Picture { name: name.to_string(), w, h, light: false, tiles: vec![one; across * ((h as usize + TILE - 1) / TILE)], across, file: OnceLock::new(), sum, line: sum, bright: Arc::new((0..256).map(|i| flat(i as f32 / 255.0)).collect()), counted: AtomicBool::new(false) })
+    }
+    /// With these tiles in the place of its own.
+    pub fn painted(&self, new: Vec<(usize, Tile)>) -> Picture {
+        let mut tiles = self.tiles.clone();
+        for (i, t) in new.into_iter() { if i < tiles.len() && t.len() == TILE * TILE { tiles[i] = t; } }
+        // What is written of it is a PNG from now on.
+        let name = match self.name.rfind('.') { Some(i) if self.name[i..].eq_ignore_ascii_case(".jpg") || self.name[i..].eq_ignore_ascii_case(".jpeg") => format!("{}.png", &self.name[..i]), _ => self.name.clone() };
+        Picture { name, w: self.w, h: self.h, light: self.light, tiles, across: self.across, file: OnceLock::new(), sum: mixed(self.line, PAINTED.fetch_add(1, Ordering::Relaxed)), line: self.line, bright: self.bright.clone(), counted: AtomicBool::new(false) }
+    }
+    pub fn tiles(&self) -> &[Tile] { &self.tiles }
+    pub fn tiles_across(&self) -> usize { self.across }
+    /// Painted from the same picture as this one, so that most tiles may be the same.
+    pub fn is_kin(&self, o: &Picture) -> bool { self.line == o.line && self.w == o.w && self.h == o.h && self.light == o.light }
+    /// The tiles that aren't those of the other, which is its kin.
+    pub fn differs(&self, o: &Picture) -> Vec<usize> { (0..self.tiles.len().min(o.tiles.len())).filter(|i| !Arc::ptr_eq(&self.tiles[*i], &o.tiles[*i])).collect() }
+    /// All its pixels, row by row from the top.
+    pub fn dots(&self) -> Vec<[u8; 4]> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h { for k in 0..self.across { let n = TILE.min(w - k * TILE); let from = y % TILE * TILE; out.extend_from_slice(&self.tiles[y / TILE * self.across + k][from..from + n]); } }
+        out
+    }
+    pub fn dot(&self, x: usize, y: usize) -> [u8; 4] { self.tiles[y / TILE * self.across + x / TILE][y % TILE * TILE + x % TILE] }
+    /// It, as a file has it. The first time after it was painted on that takes a while.
+    pub fn file(&self) -> &[u8] { self.file.get_or_init(|| bee_wire::png_clear(self.w, self.h, &self.dots()).unwrap_or(Vec::new())) }
     /// What it takes, in bytes.
-    pub fn bytes(&self) -> usize { self.dots.len() * 4 + self.file.len() }
+    pub fn bytes(&self) -> usize {
+        // One colour is one tile, again and again.
+        let own = 1 + self.tiles.windows(2).filter(|t| !Arc::ptr_eq(&t[0], &t[1])).count();
+        (own * TILE * TILE * 4).min(self.w as usize * self.h as usize * 4) + self.file.get().map(|f| f.len()).unwrap_or(0)
+    }
+    /// The same, but for what it shares with another.
+    pub fn bytes_beside(&self, o: &Picture) -> usize { self.tiles.len() * 8 + self.differs(o).len() * TILE * TILE * 4 + self.file.get().map(|f| f.len()).unwrap_or(0) }
     /// Whether the history has counted it already.
-    pub(crate) fn count_once(&self) -> bool { !self.counted.swap(true, std::sync::atomic::Ordering::Relaxed) }
+    pub(crate) fn count_once(&self) -> bool { !self.counted.swap(true, Ordering::Relaxed) }
     /// Another number for another picture.
     pub fn key(&self) -> u64 { self.sum }
     /// Something of it isn't opaque.
-    pub fn has_holes(&self) -> bool { !self.light && self.dots.iter().any(|d| d[3] < 255) }
+    pub fn has_holes(&self) -> bool {
+        if self.light { return false; }
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut last: Option<&Tile> = None;
+        for (i, t) in self.tiles.iter().enumerate() {
+            let (n, m) = (TILE.min(w - i % self.across * TILE), TILE.min(h - i / self.across * TILE));
+            // One colour is one tile, again and again.
+            if n == TILE && m == TILE { if last.map(|l| Arc::ptr_eq(l, t)) == Some(true) { continue; } last = Some(t); }
+            if (0..m).any(|y| t[y * TILE..y * TILE + n].iter().any(|d| d[3] < 255)) { return true; }
+        }
+        false
+    }
     /// The light at a pixel.
-    pub fn at(&self, x: usize, y: usize) -> [f32; 3] {
-        let d = self.dots[y * self.w as usize + x];
+    pub fn at(&self, x: usize, y: usize) -> [f32; 3] { self.lit(self.dot(x, y)) }
+    pub(crate) fn lit(&self, d: [u8; 4]) -> [f32; 3] {
         if !self.light { return [self.bright[d[0] as usize], self.bright[d[1] as usize], self.bright[d[2] as usize]]; }
         if d[3] == 0 { return [0.0; 3]; }
         // More than any number would make all of it nothing.
@@ -32,5 +117,23 @@ impl Picture {
     }
 }
 /// The same file under the same name is the same picture.
-impl PartialEq for Picture { fn eq(&self, o: &Picture) -> bool { self.sum == o.sum && self.file.len() == o.file.len() && self.name == o.name } }
+impl PartialEq for Picture { fn eq(&self, o: &Picture) -> bool { self.sum == o.sum && self.w == o.w && self.h == o.h && self.name == o.name } }
 impl std::fmt::Debug for Picture { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} {}x{}", self.name, self.w, self.h) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn it_is_the_same_in_tiles() {
+        let (w, h) = (150usize, 70usize);
+        let dots: Vec<[u8; 4]> = (0..w * h).map(|i| [i as u8, (i / 256) as u8, 7, 255]).collect();
+        let p = Picture::new("a.jpg", (w as u32, h as u32), false, dots.clone(), vec![1, 2]).unwrap();
+        assert!(p.dots() == dots && p.tiles().len() == 6 && p.dot(149, 69) == dots[w * h - 1] && !p.has_holes() && p.file() == [1, 2]);
+        let mut t = p.tiles()[4].to_vec();
+        t[0] = [1, 2, 3, 0];
+        let q = p.painted(vec![(4, Arc::new(t))]);
+        assert!(q.is_kin(&p) && q.differs(&p) == [4] && q != p && q.has_holes() && q.dot(64, 64) == [1, 2, 3, 0] && q.name == "a.png");
+        assert!(q.file().starts_with(&[0x89, b'P', b'N', b'G']) && p.painted(Vec::new()) != p.painted(Vec::new()));
+        assert!(q.bytes_beside(&p) < q.bytes() / 2 && !Picture::plain("b", 100, 100, [1, 2, 3, 255]).unwrap().has_holes());
+    }
+}
