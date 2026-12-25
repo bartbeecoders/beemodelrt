@@ -60,9 +60,11 @@ fn sides(mirror: u8) -> Vec<u8> { (0u8..8).filter(|k| k & !mirror == 0).collect(
 fn dab(c: &mut Clay, to: &Mat4, back: &Mat4, d: &Dab, mirror: u8, detail: f32, out: &mut Vec<u32>) -> bool {
     let mut cut = false;
     if detail > 0.0 { for k in sides(mirror).iter() { cut |= c.refine(to, mirrored(d.at, *k), d.radius, detail); } }
+    // On the plane of a mirror both sides do the same: each then does its part.
+    let share = 1.0 / sides(mirror).iter().map(|k| (1.0 - to.point(mirrored(d.at, *k)).minus(to.point(d.at)).length() / (d.radius * 2.0)).max(0.0)).sum::<f32>().max(1.0);
     for k in sides(mirror).iter() {
         let turn = |v: Vec3| to.direction(mirrored(back.direction(v), *k));
-        out.extend(c.dab(to, &Dab { at: mirrored(d.at, *k), by: turn(d.by), eye: turn(d.eye), ..*d }));
+        out.extend(c.dab(to, &Dab { at: mirrored(d.at, *k), by: turn(d.by).times(share), eye: turn(d.eye), strength: d.strength * share, ..*d }));
     }
     cut
 }
@@ -132,14 +134,16 @@ fn remesh(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let to = d.scene.place(o);
     // The modifier counts in the object's own lengths.
     let k = ((0..3).map(|i| to.direction(Vec3::axis(i)).length()).fold(1.0f32, |a, b| a * b)).cbrt().max(1.0e-9);
-    let usual = || { let mut a = 0.0f32; for f in 0..old.count() { a += old.area(f); } (a / 40000.0).sqrt() };
+    let usual = || { let mut a = 0.0f32; for f in 0..old.count() { a += old.area(f); } (a / 40000.0 * 1.25).sqrt() };
     let size = match number(g, "size", 1.0e-5, 1.0e4)? { Some(s) => s / k, None => usual() };
-    let new = made(d, id, "Remesh", &[("size", size), ("sharp", 0.0)])?;
+    let open = !old.is_closed();
+    let new = match made(d, id, "Remesh", &[("size", size), ("sharp", 0.0)]) { Ok(m) => m, Err(_) if open && g.number("size").is_none() => Mesh::empty(), Err(e) => return Err(e) };
     let n = new.count();
-    if n == 0 { return Err("nothing would be left of it with squares this large".to_string()); }
+    if n == 0 { return Err(if open { "it is only a skin, without an inside: give it a thickness first, with the modifier Solidify" } else { "nothing would be left of it with squares this large" }.to_string()); }
     swap(d, id, new)?;
     if let Some(o) = d.scene.edit(id) { o.smooth = true; }
-    Ok(format!("It has {} faces now, of {:.4} m", n, size * k))
+    let wide = size * k;
+    Ok(format!("It has {} faces now, of {}{}", n, if wide >= 0.001 { format!("{:.4} m", wide) } else { format!("{:.5} mm", wide * 1000.0) }, if open { ". It was open: what was only a skin there, without an inside, is gone" } else { "" }))
 }
 pub const REMESH: Run = Run::Edit(remesh);
 fn refine(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
@@ -196,8 +200,8 @@ impl Model {
         let mut hit = None;
         if let Some(id) = self.scene().active() { if self.scene().get(id).map(|o| o.is_mesh() && o.visible) == Some(true) && target(self.scene(), None).is_ok() { self.sculpt_ready(id); hit = on(self, id).map(|p| (id, p)); } }
         if hit.is_none() {
-            let (id, _) = match bee_scene::pick(self.scene(), ray) { Some(h) => h, None => return Err("press on a shape to sculpt it".to_string()) };
-            if self.scene().active() == Some(id) { target(self.scene(), None)?; return Err("a modifier made what is there: press on the shape itself, or apply the modifier".to_string()); }
+            let (id, _) = match bee_scene::pick(self.scene(), ray) { Some(h) => h, None => { if self.scene().active().and_then(|i| self.scene().get(i)).map(|o| o.locked && o.is_mesh()) == Some(true) { target(self.scene(), None)?; } return Err("press on a shape to sculpt it".to_string()); } };
+            if self.scene().active() == Some(id) { target(self.scene(), None)?; if self.scene().get(id).map(|o| self.scene().place(o).inverse().is_none()) == Some(true) { return Err("it is flat: give it a size first".to_string()); } return Err("a modifier made what is there: press on the shape itself, or apply the modifier".to_string()); }
             self.choose_all(id, &[id], false);
             target(self.scene(), None)?;
             self.sculpt_ready(id);
@@ -244,7 +248,7 @@ impl Model {
         moved.sort();
         moved.dedup();
         if moved.is_empty() && !cut { return; }
-        if let Some((_, k)) = &mut self.clay { apply(&mut self.doc.scene, mesh, k, &moved); }
+        if let Some((_, k)) = &mut self.clay { apply(&mut self.doc.scene, mesh, k, &moved); if k.is_loose() && k.is_masked() { self.masked += 1; } }
         let name = match &mut self.sculpting { Some(s) => { s.any = true; s.act.name() } None => return };
         self.tweaks_as(name);
     }
@@ -271,20 +275,21 @@ impl Model {
                 return true;
             }
             let (cam, high) = (self.eye.camera, self.size.1);
+            let (mut all, mut any, mut mesh) = (Vec::new(), false, None);
             for at in line(last, &list, (c.radius * 0.1).max(1.0)).iter() {
                 let from = match &self.sculpting { Some(s) => s.from, None => return true };
                 let now = place(self, *at, from);
                 let (s, k) = match (&mut self.sculpting, &mut self.clay) { (Some(s), Some((_, k))) => (s, k), _ => return true };
                 let b = match s.to.inverse() { Some(b) => b, None => return true };
-                let mut moved = Vec::new();
                 s.since += 1;
                 let one = cam.pixel_size(from, high);
-                let cut = dab(k, &s.to, &b, &Dab { act, at: b.point(from), radius: s.wide, strength: s.strength, fall: c.fall, by: now.minus(from), eye: back }, c.mirror, if k.is_loose() && s.since % 3 == 1 { c.detail.max(c.radius / 100.0) * one } else { 0.0 }, &mut moved);
+                let cut = dab(k, &s.to, &b, &Dab { act, at: b.point(from), radius: s.wide, strength: s.strength, fall: c.fall, by: now.minus(from), eye: back }, c.mirror, if k.is_loose() && s.since % 3 == 1 { c.detail.max(c.radius / 100.0) * one } else { 0.0 }, &mut all);
+                any |= cut;
                 s.from = now;
                 s.last = *at;
-                let mesh = s.mesh;
-                self.sculpt_done(mesh, moved, cut);
+                mesh = Some(s.mesh);
             }
+            if let Some(m) = mesh { self.sculpt_done(m, all, any); }
             return true;
         }
         let all = line(last, &list, (c.radius * 0.1).max(1.0));
@@ -300,7 +305,7 @@ impl Model {
         self.clay = Some((id, c));
     }
     /// As if the stroke hadn't been.
-    pub fn sculpt_drop(&mut self) { if let Some(s) = self.sculpting.take() { if s.any { self.drop_tweak(); } } }
+    pub fn sculpt_drop(&mut self) { if let Some(s) = self.sculpting.take() { if s.any { self.drop_tweak(); } self.sculpt_ready(s.id); self.masked += 1; } }
 }
 /// Places this far from each other along where the pointer went. What is left over is for the next time.
 fn line(from: (f32, f32), to: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {

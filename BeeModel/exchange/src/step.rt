@@ -1,0 +1,313 @@
+//! STEP out (ISO 10303-21, the schema AP214), which CAD programs read: solids with exact sides. Lengths there are millimetres.
+
+pub type Spot = [f64; 2];
+/// One side of an outline. `left`: counterclockwise. A whole circle begins and ends at the same place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wall { Line { from: Spot, to: Spot }, Arc { middle: Spot, radius: f64, from: Spot, to: Spot, left: bool } }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Solid {
+    /// An outline that goes up from `low` to `high`: around it counterclockwise first, and then around its holes clockwise. `at`: where its
+    /// middle is, and then its three axes, which are at right angles and one long.
+    Up { at: [[f64; 3]; 4], loops: Vec<Vec<Wall>>, low: f64, high: f64 },
+    /// An outline that turns around an axis, by an angle up to a whole turn. Its places are how far from the axis and how far along it, and it
+    /// goes around counterclockwise as those two are drawn. `at`: see `turn`.
+    Turn { at: [[f64; 3]; 4], loops: Vec<Vec<Wall>>, angle: f64 },
+    /// Flat faces with corners that go around counterclockwise. `closed`: it has an inside.
+    Flat { points: Vec<[f64; 3]>, faces: Vec<Vec<u32>>, closed: bool },
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Body { pub name: String, /** As a screen shows it. */ pub color: [f32; 3], pub solids: Vec<Solid> }
+
+struct Out { text: String, n: u32 }
+impl Out {
+    fn put(&mut self, s: &str) -> u32 { self.n = self.n.saturating_add(1); self.text.push_str(&format!("#{}={};\n", self.n, s)); self.n }
+    fn point(&mut self, p: [f64; 3]) -> u32 { let [x, y, z] = p; self.put(&format!("CARTESIAN_POINT('',({},{},{}))", real(x), real(y), real(z))) }
+    fn way(&mut self, p: [f64; 3]) -> u32 { let [x, y, z] = p; self.put(&format!("DIRECTION('',({},{},{}))", real(x), real(y), real(z))) }
+    fn corner(&mut self, p: [f64; 3]) -> u32 { let p = self.point(p); self.put(&format!("VERTEX_POINT('',#{})", p)) }
+    /// A place with its Z and its X.
+    fn place(&mut self, at: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u32 { let (p, z, x) = (self.point(at), self.way(z), self.way(x)); self.put(&format!("AXIS2_PLACEMENT_3D('',#{},#{},#{})", p, z, x)) }
+    fn straight(&mut self, a: (u32, [f64; 3]), b: (u32, [f64; 3])) -> u32 {
+        let (p, d) = (self.point(a.1), self.way(unit(less(b.1, a.1))));
+        let v = self.put(&format!("VECTOR('',#{},1.0)", d));
+        let l = self.put(&format!("LINE('',#{},#{})", p, v));
+        self.edge(a.0, b.0, l)
+    }
+    fn edge(&mut self, a: u32, b: u32, curve: u32) -> u32 { self.put(&format!("EDGE_CURVE('',#{},#{},#{},.T.)", a, b, curve)) }
+    /// `along`: each edge, and whether it is gone along as it is.
+    fn bound(&mut self, along: &[(u32, bool)], outer: bool) -> u32 {
+        let mut all: Vec<String> = Vec::with_capacity(along.len());
+        for (e, same) in along.iter() { let o = self.put(&format!("ORIENTED_EDGE('',*,*,#{},{})", e, if *same { ".T." } else { ".F." })); all.push(format!("#{}", o)); }
+        let l = self.put(&format!("EDGE_LOOP('',({}))", all.join(",")));
+        self.put(&format!("{}('',#{},.T.)", if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }, l))
+    }
+    fn face(&mut self, bounds: &[u32], surface: u32, same: bool) -> u32 { self.put(&format!("ADVANCED_FACE('',({}),#{},{})", list(bounds), surface, if same { ".T." } else { ".F." })) }
+    fn plane(&mut self, at: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u32 { let p = self.place(at, z, x); self.put(&format!("PLANE('',#{})", p)) }
+}
+fn list(all: &[u32]) -> String { all.iter().map(|i| format!("#{}", i)).collect::<Vec<String>>().join(",") }
+/// Always with a point, as it has to be there.
+fn real(v: f64) -> String { let v = if v.is_finite() { v + 0.0 } else { 0.0 }; let t = format!("{:.9}", v); let t = t.trim_end_matches('0'); if t == "-0." { "0.".to_string() } else { t.to_string() } }
+/// Letters beyond ASCII by their numbers.
+fn text(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c == '\'' { out.push_str("''"); } else if c == '\\' { out.push_str("\\\\"); } else if c >= ' ' && c <= '~' { out.push(c); }
+        else if c as u32 >= 0x1_0000 { out.push_str(&format!("\\X4\\{:08X}\\X0\\", c as u32)); } else if c > '~' { out.push_str(&format!("\\X2\\{:04X}\\X0\\", c as u32)); }
+    }
+    out
+}
+fn less(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { let ([a, b, c], [d, e, f]) = (a, b); [a - d, b - e, c - f] }
+fn unit(a: [f64; 3]) -> [f64; 3] { let [x, y, z] = a; let l = (x * x + y * y + z * z).sqrt(); if l > 0.0 { [x / l, y / l, z / l] } else { [0.0, 0.0, 1.0] } }
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { let ([a, b, c], [d, e, f]) = (a, b); [b * f - c * e, c * d - a * f, a * e - b * d] }
+
+/// An outline with what goes up from it. Gives its faces.
+fn up(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], low: f64, high: f64) -> Vec<u32> {
+    let [middle, ax, ay, az] = *at;
+    let way = |x: f64, y: f64, z: f64| -> [f64; 3] { let ([a, b, c], [d, e, f], [g, h, i]) = (ax, ay, az); [a * x + d * y + g * z, b * x + e * y + h * z, c * x + f * y + i * z] };
+    let spot = |p: Spot, z: f64| -> [f64; 3] { let ([x, y], [a, b, c]) = (p, middle); let [d, e, f] = way(x, y, z); [a + d, b + e, c + f] };
+    let down = way(0.0, 0.0, -1.0);
+    let mut faces = Vec::new();
+    let (mut tops, mut bottoms) = (Vec::new(), Vec::new());
+    for (n, l) in loops.iter().enumerate() {
+        // The corners, and the edges that go up from them; the first again at the end.
+        let mut ends: Vec<(u32, u32, u32, Spot)> = Vec::with_capacity(l.len().saturating_add(1));
+        for w in l.iter() {
+            let p = match w { Wall::Line { from, .. } => *from, Wall::Arc { from, .. } => *from };
+            let (a, b) = (spot(p, low), spot(p, high));
+            let (va, vb) = (o.corner(a), o.corner(b));
+            let e = o.straight((va, a), (vb, b));
+            ends.push((va, vb, e, p));
+        }
+        if let Some(f) = ends.first().copied() { ends.push(f); }
+        let (mut under, mut over) = (Vec::with_capacity(l.len()), Vec::with_capacity(l.len()));
+        for (w, (a, b)) in l.iter().zip(ends.iter().zip(ends.iter().skip(1))) {
+            let (below, above, surface, same) = match *w {
+                Wall::Line { from, to } => {
+                    let e = o.straight((a.0, spot(from, low)), (b.0, spot(to, low)));
+                    let f = o.straight((a.1, spot(from, high)), (b.1, spot(to, high)));
+                    let ([x, y], [u, v]) = (from, to);
+                    let d = unit([u - x, v - y, 0.0]);
+                    let [dx, dy, _] = d;
+                    let s = o.plane(spot(from, low), way(dy, -dx, 0.0), way(dx, dy, 0.0));
+                    (e, f, s, true)
+                }
+                Wall::Arc { middle: c, radius, from, left, .. } => {
+                    let ([x, y], [u, v]) = (c, from);
+                    let [dx, dy, _] = unit([u - x, v - y, 0.0]);
+                    // A circle goes counterclockwise around its Z.
+                    let z = if left { az } else { down };
+                    let start = way(dx, dy, 0.0);
+                    let mut round = |h: f64, from: u32, to: u32| { let p = o.place(spot(c, h), z, start); let k = o.put(&format!("CIRCLE('',#{},{})", p, real(radius))); o.edge(from, to, k) };
+                    let (e, f) = (round(low, a.0, b.0), round(high, a.1, b.1));
+                    let p = o.place(spot(c, low), az, start);
+                    let s = o.put(&format!("CYLINDRICAL_SURFACE('',#{},{})", p, real(radius)));
+                    (e, f, s, left)
+                }
+            };
+            let bound = o.bound(&[(below, true), (b.2, true), (above, false), (a.2, false)], true);
+            faces.push(o.face(&[bound], surface, same));
+            under.push((below, false));
+            over.push((above, true));
+        }
+        under.reverse();
+        bottoms.push(o.bound(&under, n == 0));
+        tops.push(o.bound(&over, n == 0));
+    }
+    let s = o.plane(spot([0.0, 0.0], low), down, ax);
+    faces.push(o.face(&bottoms, s, true));
+    let s = o.plane(spot([0.0, 0.0], high), az, ax);
+    faces.push(o.face(&tops, s, true));
+    faces
+}
+/// What lies on the axis, or straight along or across it, to a millionth of the whole.
+fn none(v: f64, size: f64) -> bool { v.abs() <= size * 1.0e-6 }
+
+/// An outline that turns around an axis. `at`: a place on it, the way of the outline's first coordinate, the way it turns from there, and the axis.
+fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec<u32> {
+    let [middle, first, side, axis] = *at;
+    let full = angle >= std::f64::consts::TAU - 1.0e-9;
+    let mix = |a: [f64; 3], s: f64, b: [f64; 3], t: f64| -> [f64; 3] { let ([a, b, c], [d, e, f]) = (a, b); [a * s + d * t, b * s + e * t, c * s + f * t] };
+    let add = |a: [f64; 3], b: [f64; 3]| mix(a, 1.0, b, 1.0);
+    let ends = |w: &Wall| match *w { Wall::Line { from, to } => (from, to), Wall::Arc { from, to, .. } => (from, to) };
+    let size = loops.iter().flat_map(|l| l.iter()).fold(0.0f64, |m: f64, w| { let ([a, b], [c, d]) = ends(w); m.max(a.abs()).max((d - b).abs()).max(c.abs()) });
+    // Where it is drawn: at both ends of each part, which is half a turn at most. Each has the way outward there, and the way it goes on.
+    let half = full || angle > std::f64::consts::PI + 1.0e-9;
+    let stops: Vec<f64> = if full { vec![0.0, std::f64::consts::PI] } else if half { vec![0.0, angle * 0.5, angle] } else { vec![0.0, angle] };
+    let ways: Vec<([f64; 3], [f64; 3])> = stops.iter().map(|a| (mix(first, a.cos(), side, a.sin()), mix(first, -a.sin(), side, a.cos()))).collect();
+    let mut faces = Vec::new();
+    let (mut starts, mut stopped) = (Vec::new(), Vec::new());
+    for (n, l) in loops.iter().enumerate() {
+        // For each corner of the outline: where it is at each stop, and the arcs from there to the next.
+        let mut round: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(l.len().saturating_add(1));
+        for w in l.iter() {
+            let ([r, h], _) = ends(w);
+            if none(r, size) { let v = o.corner(mix(middle, 1.0, axis, h)); round.push((ways.iter().map(|_| v).collect(), Vec::new())); continue; }
+            let spots: Vec<u32> = ways.iter().map(|(out, _)| o.corner(add(mix(middle, 1.0, axis, h), mix(*out, r, axis, 0.0)))).collect();
+            let next: Vec<u32> = spots.iter().skip(1).chain(if full { spots.first() } else { None }).copied().collect();
+            let mut arcs = Vec::new();
+            for ((a, b), (out, _)) in spots.iter().zip(next.iter()).zip(ways.iter()) { let p = o.place(mix(middle, 1.0, axis, h), axis, *out); let c = o.put(&format!("CIRCLE('',#{},{})", p, real(r))); arcs.push(o.edge(*a, *b, c)); }
+            round.push((spots, arcs));
+        }
+        if let Some(f) = round.first().cloned() { round.push(f); }
+        // The outline itself at the first stop and at the last, for the ends of what isn't a whole turn.
+        let (mut begin, mut end) = (Vec::with_capacity(l.len()), Vec::with_capacity(l.len()));
+        for (w, (a, b)) in l.iter().zip(round.iter().zip(round.iter().skip(1))) {
+            let (from, to) = ends(w);
+            let ([r, h], [u, v]) = (from, to);
+            let line = match w { Wall::Line { .. } => true, _ => false };
+            let along = line && none(r, size) && none(u, size);
+            let across = line && none(v - h, size);
+            if full && along { continue; }
+            if full && across {
+                // One face all around.
+                let z = if u < r { axis } else { mix(axis, -1.0, axis, 0.0) };
+                let s = o.plane(mix(middle, 1.0, axis, h), z, first);
+                let one: Vec<(u32, bool)> = a.1.iter().map(|e| (*e, true)).collect();
+                let two: Vec<(u32, bool)> = b.1.iter().rev().map(|e| (*e, false)).collect();
+                let (outer, inner) = if u < r { (one, two) } else { (two, one) };
+                let mut bounds = vec![o.bound(&outer, true)];
+                if !inner.is_empty() { bounds.push(o.bound(&inner, false)); }
+                faces.push(o.face(&bounds, s, true));
+                continue;
+            }
+            let mut drawn: Vec<u32> = Vec::with_capacity(ways.len().saturating_add(1));
+            for ((out, on), (va, vb)) in ways.iter().zip(a.0.iter().zip(b.0.iter())) {
+                // On the axis it is the same one at every stop.
+                if along { if let Some(e) = drawn.first().copied() { drawn.push(e); continue; } }
+                let spot = |r: f64, h: f64| add(middle, mix(*out, r, axis, h));
+                let e = match *w {
+                    Wall::Line { .. } => o.straight((*va, spot(r, h)), (*vb, spot(u, v))),
+                    Wall::Arc { middle: [x, y], radius, left, .. } => { let z = mix(*on, if left { -1.0 } else { 1.0 }, axis, 0.0); let p = o.place(spot(x, y), z, unit(mix(*out, r - x, axis, h - y))); let c = o.put(&format!("CIRCLE('',#{},{})", p, real(radius))); o.edge(*va, *vb, c) }
+                };
+                drawn.push(e);
+            }
+            if let Some(e) = drawn.first() { begin.push((*e, true)); }
+            if let Some(e) = drawn.last() { end.push((*e, false)); }
+            if along { continue; }
+            let (surface, same) = match *w {
+                Wall::Line { .. } => if across { (o.plane(mix(middle, 1.0, axis, h), if u < r { axis } else { mix(axis, -1.0, axis, 0.0) }, first), true) }
+                    else if none(u - r, size) { let p = o.place(mix(middle, 1.0, axis, h), axis, first); (o.put(&format!("CYLINDRICAL_SURFACE('',#{},{})", p, real(r))), v > h) }
+                    else {
+                        // It widens along its axis, and begins where it is widest: there it has a radius in any case.
+                        let grows = if (u > r) == (v > h) { 1.0 } else { -1.0 };
+                        let (wide, high) = if u > r { (u, v) } else { (r, h) };
+                        let p = o.place(mix(middle, 1.0, axis, high), mix(axis, grows, axis, 0.0), first);
+                        (o.put(&format!("CONICAL_SURFACE('',#{},{},{})", p, real(wide), real((u - r).abs().atan2((v - h).abs())))), v > h)
+                    },
+                Wall::Arc { middle: [x, y], radius, left, .. } => {
+                    let p = o.place(mix(middle, 1.0, axis, y), axis, first);
+                    let s = if none(x, size) { o.put(&format!("SPHERICAL_SURFACE('',#{},{})", p, real(radius))) }
+                        else if x > radius + size * 1.0e-6 { o.put(&format!("TOROIDAL_SURFACE('',#{},{},{})", p, real(x), real(radius))) }
+                        else {
+                            // It would go through itself: as what turns, then.
+                            let c = o.place(add(middle, mix(first, x, axis, y)), mix(side, -1.0, axis, 0.0), first);
+                            let c = o.put(&format!("CIRCLE('',#{},{})", c, real(radius)));
+                            let (m, z) = (o.point(middle), o.way(axis));
+                            let z = o.put(&format!("AXIS1_PLACEMENT('',#{},#{})", m, z));
+                            o.put(&format!("SURFACE_OF_REVOLUTION('',#{},#{})", c, z))
+                        };
+                    (s, left)
+                }
+            };
+            if full { if let Some(e) = drawn.first().copied() { drawn.push(e); } }
+            // An end on the axis has no arc.
+            let arc = |all: &Vec<u32>, i: usize| all.get(i).copied();
+            for (i, (now, next)) in drawn.iter().zip(drawn.iter().skip(1)).enumerate() {
+                let mut path = Vec::with_capacity(4);
+                if let Some(e) = arc(&a.1, i) { path.push((e, true)); }
+                path.push((*next, true));
+                if let Some(e) = arc(&b.1, i) { path.push((e, false)); }
+                path.push((*now, false));
+                let bound = o.bound(&path, true);
+                faces.push(o.face(&[bound], surface, same));
+            }
+        }
+        if !full { end.reverse(); starts.push(o.bound(&begin, n == 0)); stopped.push(o.bound(&end, n == 0)); }
+    }
+    if let (false, Some((out, on)), Some((far, ahead))) = (full, ways.first().copied(), ways.last().copied()) {
+        let s = o.plane(middle, mix(on, -1.0, axis, 0.0), out);
+        faces.push(o.face(&starts, s, true));
+        let s = o.plane(middle, ahead, far);
+        faces.push(o.face(&stopped, s, true));
+    }
+    faces
+}
+
+/// Faces as they are.
+fn flat(o: &mut Out, points: &[[f64; 3]], faces: &[Vec<u32>]) -> Vec<u32> {
+    let corners: Vec<u32> = points.iter().map(|p| o.corner(*p)).collect();
+    // Each edge once, by its lower corner first.
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for f in faces.iter() { for (a, b) in f.iter().zip(f.iter().skip(1).chain(f.first())) { pairs.push(((*a).min(*b), (*a).max(*b))); } }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let place = |i: u32| points.get(i as usize).copied().unwrap_or([0.0; 3]);
+    let edges: Vec<u32> = pairs.iter().map(|(a, b)| { let c = |i: u32| (corners.get(i as usize).copied().unwrap_or(0), place(i)); o.straight(c(*a), c(*b)) }).collect();
+    let mut out = Vec::with_capacity(faces.len());
+    for f in faces.iter() {
+        let mut along: Vec<(u32, bool)> = Vec::with_capacity(f.len());
+        // As long as twice the face is large, and the way it looks.
+        let mut n = [0.0f64; 3];
+        for (a, b) in f.iter().zip(f.iter().skip(1).chain(f.first())) {
+            let pair = ((*a).min(*b), (*a).max(*b));
+            if let Some(e) = edges.get(pairs.partition_point(|p| *p < pair)) { along.push((*e, a < b)); }
+            let first = f.first().map(|i| place(*i)).unwrap_or([0.0; 3]);
+            let ([x, y, z], [u, v, w]) = (n, cross(less(place(*a), first), less(place(*b), first)));
+            n = [x + u, y + v, z + w];
+        }
+        let mut two = f.iter();
+        let (a, b) = match (two.next(), two.next()) { (Some(a), Some(b)) => (place(*a), place(*b)), _ => continue };
+        let z = unit(n);
+        // At a right angle to where it looks, whatever the first edge does.
+        let x = unit(cross(cross(z, less(b, a)), z));
+        let s = o.plane(a, z, x);
+        let l = o.bound(&along, true);
+        out.push(o.face(&[l], s, true));
+    }
+    out
+}
+
+/// The whole file. `name`: what it is called; `when`: as in 2026-12-25T08:00:00.
+pub fn write_step(name: &str, when: &str, bodies: &[Body]) -> Vec<u8> {
+    let mut o = Out { text: format!("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('BeeModel'),'2;1');\nFILE_NAME('{}','{}',(''),(''),'BeeModel','BeeModel','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n", text(name), text(when)), n: 0 };
+    let of = o.put("APPLICATION_CONTEXT('core data for automotive mechanical design processes')");
+    o.put(&format!("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{})", of));
+    let product = o.put(&format!("PRODUCT_CONTEXT('',#{},'mechanical')", of));
+    let design = o.put(&format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{},'design')", of));
+    let long = o.put("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let angle = o.put("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+    let solid = o.put("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
+    let near = o.put(&format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-4),#{},'distance_accuracy_value','confusion accuracy')", long));
+    let space = o.put(&format!("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{}))REPRESENTATION_CONTEXT('Context #1','3D'))", near, long, angle, solid));
+    let mut styled = Vec::new();
+    for b in bodies.iter() {
+        let called = text(&b.name);
+        let origin = o.place([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let (mut items, mut open) = (vec![origin], false);
+        for s in b.solids.iter() {
+            let (faces, closed) = match s { Solid::Up { at, loops, low, high } => (up(&mut o, at, loops, *low, *high), true), Solid::Turn { at, loops, angle } => (turn(&mut o, at, loops, *angle), true), Solid::Flat { points, faces, closed } => (flat(&mut o, points, faces), *closed) };
+            if faces.is_empty() { continue; }
+            let shell = o.put(&format!("{}('',({}))", if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }, list(&faces)));
+            let item = if closed { o.put(&format!("MANIFOLD_SOLID_BREP('{}',#{})", called, shell)) } else { open = true; o.put(&format!("SHELL_BASED_SURFACE_MODEL('{}',(#{}))", called, shell)) };
+            items.push(item);
+            let [r, g, bl] = b.color;
+            let c = o.put(&format!("COLOUR_RGB('',{},{},{})", real(r as f64), real(g as f64), real(bl as f64)));
+            let c = o.put(&format!("FILL_AREA_STYLE_COLOUR('',#{})", c));
+            let c = o.put(&format!("FILL_AREA_STYLE('',(#{}))", c));
+            let c = o.put(&format!("SURFACE_STYLE_FILL_AREA(#{})", c));
+            let c = o.put(&format!("SURFACE_SIDE_STYLE('',(#{}))", c));
+            let c = o.put(&format!("SURFACE_STYLE_USAGE(.BOTH.,#{})", c));
+            let c = o.put(&format!("PRESENTATION_STYLE_ASSIGNMENT((#{}))", c));
+            styled.push(o.put(&format!("STYLED_ITEM('color',(#{}),#{})", c, item)));
+        }
+        let p = o.put(&format!("PRODUCT('{}','{}','',(#{}))", called, called, product));
+        o.put(&format!("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#{}))", p));
+        let f = o.put(&format!("PRODUCT_DEFINITION_FORMATION('','',#{})", p));
+        let d = o.put(&format!("PRODUCT_DEFINITION('design','',#{},#{})", f, design));
+        let d = o.put(&format!("PRODUCT_DEFINITION_SHAPE('','',#{})", d));
+        let r = o.put(&format!("{}('{}',({}),#{})", if open { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" } else { "ADVANCED_BREP_SHAPE_REPRESENTATION" }, called, list(&items), space));
+        o.put(&format!("SHAPE_DEFINITION_REPRESENTATION(#{},#{})", d, r));
+    }
+    if !styled.is_empty() { o.put(&format!("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({}),#{})", list(&styled), space)); }
+    o.text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+    o.text.into_bytes()
+}

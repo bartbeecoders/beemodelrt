@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Form { Glb, Obj, Stl, /** Only to read. */ Gltf, Blend }
+pub enum Form { Glb, Obj, Stl, /** Only to read. */ Gltf, Blend, /** Only to write. */ Step }
 impl Form {
-    pub fn of(name: &str) -> Option<Form> { let n = name.to_lowercase(); if n.ends_with(".glb") { Some(Form::Glb) } else if n.ends_with(".obj") { Some(Form::Obj) } else if n.ends_with(".stl") { Some(Form::Stl) } else if n.ends_with(".gltf") { Some(Form::Gltf) } else if n.ends_with(".blend") { Some(Form::Blend) } else { None } }
+    pub fn of(name: &str) -> Option<Form> { let n = name.to_lowercase(); if n.ends_with(".glb") { Some(Form::Glb) } else if n.ends_with(".obj") { Some(Form::Obj) } else if n.ends_with(".stl") { Some(Form::Stl) } else if n.ends_with(".step") || n.ends_with(".stp") { Some(Form::Step) } else if n.ends_with(".gltf") { Some(Form::Gltf) } else if n.ends_with(".blend") { Some(Form::Blend) } else { None } }
 }
 
 /// `y_up`: which axis is up in the file. A GLB's is always Y, and its unit a metre.
@@ -38,6 +38,8 @@ pub struct Exported {
     pub moving: usize, pub unmoved: usize,
     /// What others are cut with isn't a thing of its own. Unless it was asked for.
     pub cutters: usize,
+    /// For STEP: those with flat faces there.
+    pub flat: usize,
 }
 
 fn to_y(v: Vec3) -> Vec3 { Vec3::new(v.x, v.z, -v.y) }
@@ -69,18 +71,21 @@ impl Snapshot {
         }
         let mut pictures = Vec::new();
         let mut moving = 0;
+        let mut slanted: Vec<usize> = Vec::new();
+        let mut flat = 0;
         let (data, colors) = match form {
-            Form::Glb => (self.glb(&ids, &mut moving)?, None),
+            Form::Glb => (self.glb(&ids, &mut moving, &mut slanted)?, None),
             Form::Obj => { let (d, c) = self.obj(&ids, how, name, &mut pictures); (d, Some(c)) }
             Form::Stl => {
                 let mut known: HashMap<u64, (bool, bool)> = HashMap::new();
                 for id in ids.iter() { if s.get(*id).is_some() { let (closed, turned) = *known.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); let c = m.is_closed(); (c, c && m.volume() < 0.0) }); if !closed { open += 1; } if turned { inside_out += 1; } } }
                 (self.stl(&ids, how)?, None)
             }
+            Form::Step => (self.step(&ids, how, name, &mut flat)?, None),
             Form::Gltf | Form::Blend => return Err("this kind of file can only be read".to_string()),
         };
-        let unmoved = ids.iter().filter(|i| match s.get(**i).and_then(|o| o.motion()) { Some(m) => form != Form::Glb || m.tracks.iter().any(|t| t.prop > 8), None => false }).count();
-        Ok(Exported { moving, unmoved, data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, netted: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && s.parts(**i).iter().any(|p| o.look(p.1).tape().is_some()), None => false }).count(), bare: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && s.parts(**i).iter().any(|p| o.look(p.1).cover.map(|c| kind(c.picture.file()).is_none()) == Some(true)), None => false }).count() })
+        let unmoved = ids.iter().enumerate().filter(|(n, i)| slanted.contains(n) || match s.get(**i).and_then(|o| o.motion()) { Some(m) => form != Form::Glb || m.tracks.iter().any(|t| t.prop > 8), None => false }).count();
+        Ok(Exported { flat, moving, unmoved, data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, netted: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && form != Form::Step && s.parts(**i).iter().any(|p| o.look(p.1).tape().is_some()), None => false }).count(), bare: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && form != Form::Step && s.parts(**i).iter().any(|p| o.look(p.1).cover.map(|c| kind(c.picture.file()).is_none()) == Some(true)), None => false }).count() })
     }
     /// Where its points are in the file, and whether its faces run the other way there.
     fn placed(&self, id: ObjectId, o: &Object, how: &How) -> (Vec<Vec3>, bool) {
@@ -167,7 +172,7 @@ impl Snapshot {
         (out.into_bytes(), paints.into_bytes())
     }
     /// Where each of them is at each frame of the film, for those that move: seconds, and places, turns and scales.
-    fn film(&self, ids: &[ObjectId]) -> (Vec<f32>, Vec<Option<Vec<(Vec3, [f64; 4], Vec3)>>>) {
+    fn film(&self, ids: &[ObjectId], slanted: &mut Vec<usize>) -> (Vec<f32>, Vec<Option<Vec<(Vec3, [f64; 4], Vec3)>>>) {
         let s = &self.scene;
         // What moves, or hangs on what does.
         let stirs = |id: &ObjectId| { let mut o = s.get(*id); let mut deep = 0; while let Some(x) = o { if x.motion().map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true) { return true; } deep += 1; if deep > 1000 { return false; } o = x.parent().and_then(|p| s.get(p)); } false };
@@ -178,12 +183,13 @@ impl Snapshot {
         let u = s.setup();
         for f in u.start..=u.end {
             if !scene.set_frame(f as f32) { break; }
-            times.push((f - u.start) as f32 / u.rate);
-            for (id, to) in ids.iter().zip(all.iter_mut()) {
+            // As Blender has it: frame 24 is one second. A time can't be less than 0 there.
+            times.push((f - u.start.min(0)) as f32 / u.rate);
+            for (n, (id, to)) in ids.iter().zip(all.iter_mut()).enumerate() {
                 let (o, l) = match (scene.get(*id), to.as_mut()) { (Some(o), Some(l)) => (o, l), _ => continue };
                 let (at, turn, size, slant) = if o.parent().is_some() { crate::world::parts(&scene.place(o).m.map(|v| v as f64), 1.0) } else { (o.at, o.turn, o.scale, None) };
                 // It can't be said there how it lies.
-                if slant.is_some() { *to = None; continue; }
+                if slant.is_some() { *to = None; slanted.push(n); continue; }
                 let mut q = quaternion(turn);
                 // The same turn, on the side of the one before it.
                 if let Some((_, p, _)) = l.last() { if (0..4).map(|i| p[i] * q[i]).sum::<f64>() < 0.0 { q = q.map(|v| -v); } }
@@ -192,8 +198,8 @@ impl Snapshot {
         }
         (times, all)
     }
-    fn glb(&self, ids: &[ObjectId], moving: &mut usize) -> Result<Vec<u8>, String> {
-        let (times, film) = self.film(ids);
+    fn glb(&self, ids: &[ObjectId], moving: &mut usize, slanted: &mut Vec<usize>) -> Result<Vec<u8>, String> {
+        let (times, film) = self.film(ids, slanted);
         let (mut channels, mut samplers): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let mut clock: Option<usize> = None;
         let mut g = Glb { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
@@ -488,7 +494,7 @@ impl Incoming {
             };
             return Ok(Incoming { parts: Vec::new(), lost: Vec::new(), world: Some((crate::Guest::new(w.map_err(|e| e.to_string())?, beside), how.scale)) });
         }
-        let found = match form { Form::Obj => read_obj(data, called), Form::Stl => read_stl(data, called), _ => Err("it is of another kind") };
+        let found = match form { Form::Obj => read_obj(data, called), Form::Stl => read_stl(data, called), Form::Step => Err("a STEP file can only be written"), _ => Err("it is of another kind") };
         let Found { parts, libraries, mut lost } = match found { Ok(f) => f, Err(e) => return Err(e.to_string()) };
         let mut colors: HashMap<String, bee_exchange::Paint> = HashMap::new();
         // Several may be on one line, and some programs leave the line out if it has the file's own name.
