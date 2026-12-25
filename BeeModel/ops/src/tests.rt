@@ -2816,3 +2816,120 @@ fn a_stroke_by_command_works_without_a_window() {
     m.run_text("object.add kind=Light").unwrap();
     assert!(m.run_text("sculpt.remesh").is_err());
 }
+#[test]
+fn bones_bend_what_is_bound() {
+    let mut m = model();
+    let r = |m: &mut Model, o: &str| { let s = m.run_text(o); m.work_out(); s };
+    let id = |m: &Model, name: &str| *m.scene().ids().iter().find(|i| m.scene().get(**i).unwrap().name == name).unwrap();
+    let top = |m: &Model, name: &str| { let i = *m.scene().ids().iter().find(|i| m.scene().get(**i).unwrap().name == name).unwrap(); let p = m.scene().place(m.scene().get(i).unwrap()); m.scene().shown(i).points().iter().map(|v| p.point(*v)).fold(Vec3::new(0.0, 0.0, -100.0), |a, b| if b.z > a.z { b } else { a }) };
+    r(&mut m, "select.all").unwrap(); r(&mut m, "object.delete").unwrap();
+    r(&mut m, "object.add kind=Cylinder name=Bar at=0,0,2 size=0.6,0.6,4").unwrap();
+    r(&mut m, "sculpt.remesh").unwrap();
+    assert!(r(&mut m, "bone.bind").is_err() && r(&mut m, "bone.grow").is_err() && r(&mut m, "bone.rest").is_err());
+    r(&mut m, "bone.add name=Low from=0,0,0 to=0,0,2").unwrap();
+    r(&mut m, "bone.grow name=High").unwrap();
+    assert!(r(&mut m, "bone.add from=1,1,1 to=1,1,1").is_err());
+    assert!(m.scene().get(id(&m, "High")).unwrap().parent() == Some(id(&m, "Low")));
+    // A modifier alone says what to do.
+    r(&mut m, "modifier.add kind=Skeleton name=Bar").unwrap();
+    assert!(m.scene().said(id(&m, "Bar"))[0].as_ref().unwrap().contains("Bind to bones"));
+    r(&mut m, "edit.undo").unwrap();
+    r(&mut m, "select.object name=Bar").unwrap(); r(&mut m, "modifier.subdivide levels=1").unwrap();
+    r(&mut m, "select.object name=High extend=true").unwrap();
+    r(&mut m, "bone.bind").unwrap();
+    let bar = m.scene().get(id(&m, "Bar")).unwrap();
+    assert!(bar.modifiers.iter().map(|k| k.name()).collect::<Vec<&str>>() == vec!["Skeleton", "Subdivision"] && bar.parent() == Some(id(&m, "Low")));
+    assert!((top(&m, "Bar").z - 4.0).abs() < 0.05 && m.scene().cutters().is_empty());
+    let bend = |m: &mut Model| { r(m, "select.object name=High").unwrap(); r(m, "object.rotate axis=1,0,0 degrees=90").unwrap(); };
+    bend(&mut m);
+    let low = |m: &Model, n: &str| top(m, n).z;
+    assert!(low(&m, "Bar") < 2.5, "{}", low(&m, "Bar"));
+    // Saved, and read again: bent the same. A second time gives the same file.
+    let data = m.snapshot().write("");
+    let o = Opened::read(&data).unwrap();
+    assert!(o.lost.is_empty());
+    let mut n = Model::new();
+    n.open(o);
+    n.work_out();
+    assert_eq!(n.scene().shown(id(&n, "Bar")).points(), m.scene().shown(id(&m, "Bar")).points());
+    assert!(n.snapshot().write("") == data);
+    // Another place of the mesh, a scale that is applied, a copy with bones of its own, and one without.
+    let was = low(&m, "Bar");
+    r(&mut m, "select.object name=Bar").unwrap();
+    r(&mut m, "object.move by=5,0,0").unwrap(); assert!((low(&m, "Bar") - was).abs() < 1.0e-3);
+    r(&mut m, "object.move by=-5,0,0").unwrap();
+    r(&mut m, "object.apply what=Scale").unwrap(); assert!((low(&m, "Bar") - was).abs() < 1.0e-3, "{} {}", low(&m, "Bar"), was);
+    r(&mut m, "object.apply what=All").unwrap(); assert!((low(&m, "Bar") - was).abs() < 1.0e-3, "{} {}", low(&m, "Bar"), was);
+    r(&mut m, "object.duplicate by=3,0,0").unwrap(); assert!((low(&m, "Bar.001") - was).abs() < 1.0e-3);
+    r(&mut m, "select.all").unwrap(); r(&mut m, "object.duplicate by=0,9,0").unwrap();
+    r(&mut m, "bone.rest name=High.001").unwrap();
+    assert!((low(&m, "Bar.002") - 4.0).abs() < 0.05 && (low(&m, "Bar") - was).abs() < 1.0e-3);
+    // Bound to bones that bend another one already: these rest where they did.
+    r(&mut m, "object.add kind=Cylinder name=Sleeve at=0,0,3 size=0.8,0.8,1.5").unwrap();
+    r(&mut m, "bone.bind to=Low").unwrap();
+    assert!((low(&m, "Bar") - was).abs() < 1.0e-3 && low(&m, "Sleeve") < 2.6);
+    // Back to rest, by the shape; and undone.
+    r(&mut m, "bone.rest name=Bar").unwrap(); assert!((low(&m, "Bar") - 4.0).abs() < 0.05 && (low(&m, "Sleeve") - 3.75).abs() < 0.05);
+    assert!(r(&mut m, "bone.rest name=Bar").is_err());
+    r(&mut m, "edit.undo").unwrap(); assert!((low(&m, "Bar") - was).abs() < 1.0e-3);
+    // Applied it is the same shape, without bones; and the file for others has it bent.
+    let e = m.snapshot().export(Form::Stl, &How { selected: false, y_up: false, scale: 1.0 }, "x").unwrap();
+    assert!(e.objects == 5 && e.cutters == 0, "{}", e.objects);
+    r(&mut m, "modifier.apply name=Bar index=1").unwrap(); assert!((low(&m, "Bar") - was).abs() < 0.02);
+    // By keys.
+    r(&mut m, "key.insert name=High.001 what=Rotation frame=1").unwrap();
+    r(&mut m, "time.go to=20").unwrap();
+    r(&mut m, "select.object name=High.001").unwrap(); r(&mut m, "object.rotate axis=1,0,0 degrees=90").unwrap(); r(&mut m, "key.insert name=High.001 what=Rotation frame=20").unwrap();
+    assert!((low(&m, "Bar.002") - was).abs() < 0.02);
+    assert!(m.snapshot().export(Form::Glb, &How { selected: false, y_up: true, scale: 1.0 }, "x").unwrap().unmoved > 0);
+    r(&mut m, "time.go to=1").unwrap(); assert!((low(&m, "Bar.002") - 4.0).abs() < 0.05);
+}
+#[test]
+fn bones_that_are_copied_moved_and_gone() {
+    let new = || { let mut m = model(); for o in ["select.all", "object.delete", "object.add kind=Cylinder name=Bar at=0,0,2 size=0.6,0.6,4", "sculpt.remesh", "bone.add name=Low from=0,0,0 to=0,0,2", "bone.grow name=High", "select.object name=Bar", "select.object name=High extend=true", "bone.bind"].iter() { m.run_text(o).unwrap(); } m.work_out(); m };
+    let r = |m: &mut Model, o: &str| { let s = m.run_text(o); m.work_out(); s };
+    let id = |m: &Model, name: &str| *m.scene().ids().iter().find(|i| m.scene().get(**i).unwrap().name == name).unwrap();
+    let points = |m: &Model, name: &str| { let i = id(m, name); let p = m.scene().place(m.scene().get(i).unwrap()); m.scene().shown(i).points().iter().map(|v| p.point(*v)).collect::<Vec<Vec3>>() };
+    let far = |a: &Vec<Vec3>, b: &Vec<Vec3>| a.iter().zip(b.iter()).map(|(a, b)| a.minus(*b).length()).fold(0.0f32, |a, b| a.max(b));
+    let turn = |m: &mut Model, n: &str| { r(m, &format!("select.object name={}", n)).unwrap(); r(m, "object.rotate axis=1,0,0 degrees=90").unwrap(); };
+    let mut m = new();
+    let straight = points(&m, "Bar");
+    turn(&mut m, "High");
+    let bent = points(&m, "Bar");
+    // Alt+R and Alt+G go back to rest.
+    r(&mut m, "object.clear what=Turn").unwrap(); assert!(far(&points(&m, "Bar"), &straight) < 1.0e-3);
+    assert!(r(&mut m, "object.clear what=All").is_err());
+    // One that hung on a bone hangs on the top one then, and bends once.
+    let mut m = new();
+    r(&mut m, "edit.undo").unwrap(); r(&mut m, "select.object name=Bar").unwrap(); r(&mut m, "object.parent to=High").unwrap(); r(&mut m, "select.object name=Bar").unwrap(); r(&mut m, "bone.bind to=High").unwrap();
+    turn(&mut m, "High"); assert!(far(&points(&m, "Bar"), &bent) < 1.0e-3);
+    // Bones put right, and bound again, also with another shape bound to them; a new shape changes nothing.
+    let mut m = new();
+    r(&mut m, "object.add kind=Cylinder name=Sleeve at=0,0,3 size=0.8,0.8,1.5").unwrap(); r(&mut m, "bone.bind to=Low").unwrap();
+    r(&mut m, "select.object name=High").unwrap(); r(&mut m, "object.move by=0,0,0.6").unwrap(); assert!(far(&points(&m, "Bar"), &straight) > 0.5);
+    r(&mut m, "object.add kind=Cube name=Hat at=0,0,4").unwrap(); assert!(r(&mut m, "bone.bind to=Low").unwrap().contains("anew=true"));
+    assert!(far(&points(&m, "Bar"), &straight) > 0.5);
+    r(&mut m, "bone.bind name=Bar to=Low").unwrap(); assert!(far(&points(&m, "Bar"), &straight) < 1.0e-3);
+    // A copy of one bone is a new one: it stays where it is, bends nothing yet, and can take the place of the other.
+    let mut m = new();
+    r(&mut m, "select.object name=High").unwrap(); r(&mut m, "object.duplicate by=2,0,0").unwrap();
+    assert!(r(&mut m, "bone.rest").is_err() && far(&points(&m, "Bar"), &straight) < 1.0e-5);
+    r(&mut m, "select.object name=High").unwrap(); r(&mut m, "object.delete").unwrap(); assert!(far(&points(&m, "Bar"), &straight) < 1.0e-5);
+    // A whole skeleton that is hung on another one goes along with it.
+    let mut m = new();
+    r(&mut m, "select.object name=Low").unwrap(); r(&mut m, "select.object name=High extend=true").unwrap(); r(&mut m, "object.duplicate by=0,0,4").unwrap();
+    r(&mut m, "object.parent name=Low.001 to=High").unwrap(); assert!(far(&points(&m, "Bar"), &straight) < 1.0e-5);
+    turn(&mut m, "High"); assert!(far(&points(&m, "Bar"), &bent) < 1.0e-3);
+    // Without its top bone, binding again uses the modifier that was left.
+    let mut m = new();
+    r(&mut m, "select.object name=Low").unwrap(); r(&mut m, "object.delete").unwrap();
+    r(&mut m, "bone.bind name=Bar to=High").unwrap();
+    let b = id(&m, "Bar"); assert!(m.scene().get(b).unwrap().modifiers.len() == 1 && m.scene().said(b).iter().all(|w| w.is_none()));
+    // Not in edit mode, and E is one step.
+    r(&mut m, "select.object name=Bar").unwrap(); r(&mut m, "mesh.edit").unwrap(); assert!(r(&mut m, "bone.add").is_err() && r(&mut m, "bone.rest name=High").is_err());
+    r(&mut m, "mesh.edit").unwrap(); r(&mut m, "select.object name=High").unwrap();
+    let n = m.scene().ids().len();
+    r(&mut m, "bone.grow_turn").unwrap(); m.moved(520.0, 200.0); m.finish(true); m.work_out();
+    assert_eq!(m.scene().ids().len(), n + 1);
+    r(&mut m, "edit.undo").unwrap(); assert_eq!(m.scene().ids().len(), n);
+}
