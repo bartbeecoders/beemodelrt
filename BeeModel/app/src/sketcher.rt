@@ -11,6 +11,8 @@ const EACH: [(Pen, Icon, &str, &str); 5] = [
     (Pen::Circle, Icon::Sphere, "app.sketch_pen kind=Circle", "Click its middle, then its edge; or type its radius"),
     (Pen::Arc, Icon::Curve, "app.sketch_pen kind=Arc", "Click where it begins, where it ends, and a place between"),
 ];
+/// The corners of the solid, and no rules of the lines.
+const EDGES: [(&str, Icon, &str, &str); 2] = [("Round", Icon::Curve, "app.sketch_rule kind=Round", "The chosen corners become arcs: type their radius, or 0 for sharp. With nothing chosen: all corners"), ("Chamfer", Icon::Bevel, "app.sketch_rule kind=Chamfer", "The chosen corners are cut off: type how far. With nothing chosen: all corners")];
 const RULES: [(Law, Icon, &str); 9] = [
     (Law::Level, Icon::Minus, "The chosen lines are level"), (Law::Upright, Icon::ChevronUp, "The chosen lines are upright"),
     (Law::Parallel, Icon::SplitV, "Lines run beside each other"), (Law::Square, Icon::Inset, "Lines are at a right angle"),
@@ -38,6 +40,8 @@ impl BeeModel {
             if ui.tool(&format!("{}##draft", label), *icon, &self.commands.keys.of(o), false) { order = Some(o.to_string()); }
             ui.tip(tip);
         }
+        ui.heading("Corners");
+        for (label, icon, o, tip) in EDGES.iter() { if ui.tool(&format!("{}##edge", label), *icon, &self.commands.keys.of(o), false) { order = Some(o.to_string()); } ui.tip(tip); }
         ui.heading("Rules");
         for (law, icon, tip) in RULES.iter() {
             let o = format!("app.sketch_rule kind={}", law.name());
@@ -65,6 +69,18 @@ impl BeeModel {
                 if ui.number("Depth", &mut d, 0.01, -1.0e4, 1.0e4) && d != 0.0 { b.depth = exact(d); round = true; }
                 ui.tip("Less than 0: to the other side");
                 round |= ui.checkbox("Both sides", &mut b.both);
+                // As fine as the solid is thin.
+                let step = (b.depth.abs() as f32 * 0.005).max(1.0e-5).min(1.0);
+                for (name, v, tip) in [("Round above", &mut b.top, "How far all edges are rounded where the solid ends"), ("Round below", &mut b.bottom, "How far all edges are rounded on the sketch's own plane, where the solid begins")].iter_mut() {
+                    let mut w = **v as f32;
+                    if ui.number_to(name, &mut w, step, 0.0, 1.0e4, 4) { **v = exact(w); round = true; }
+                    ui.tip(tip);
+                }
+                if b.top > 0.0 || b.bottom > 0.0 {
+                    round |= ui.checkbox("Cut off straight", &mut b.slant);
+                    ui.tip("A chamfer in place of a round edge");
+                    round |= ui.checkbox("Also around holes", &mut b.holes);
+                }
             }
             Make::Turn => {
                 let mut a = b.angle as f32;
@@ -84,7 +100,7 @@ impl BeeModel {
         for i in sizes.iter() {
             let r = &k.rules[*i];
             let mut v = r.value as f32;
-            let what = match r.law { Law::Long => format!("Line {}", r.a + 1), Law::Radius => format!("Radius {}", r.a + 1), Law::Angle => format!("Angle {} {}", r.a + 1, r.b + 1), Law::Off => format!("Point {}, line {}", r.a + 1, r.b + 1), l => format!("{} {} {}", l.name(), r.a + 1, r.b + 1) };
+            let what = match r.law { Law::Long => format!("Line {}", r.a + 1), Law::Radius => format!("Radius {}", r.a + 1), Law::Round | Law::Chamfer => format!("{} {}", r.law.name(), r.a + 1), Law::Angle => format!("Angle {} {}", r.a + 1, r.b + 1), Law::Off => format!("Point {}, line {}", r.a + 1, r.b + 1), l => format!("{} {} {}", l.name(), r.a + 1, r.b + 1) };
             if ui.number(&format!("{}##size{}", what, i), &mut v, if r.law == Law::Angle { 0.5 } else { 0.005 }, 1.0e-4, if r.law == Law::Angle { 180.0 } else { 1.0e5 }) { self.model.sketch_size(id, *i, exact(v)); }
         }
         let (free, _) = self.sketch_free();
@@ -109,6 +125,8 @@ impl BeeModel {
         ui.picture(Icon::Measure); self.item(ui, "Size…", "app.sketch_size");
         ui.picture(Icon::Constraint); self.item(ui, "Guide, or not", "app.sketch_guide");
         ui.picture(Icon::Trash); self.item(ui, "Delete", "app.sketch_delete");
+        ui.group("Corners");
+        for (label, icon, o, _) in EDGES.iter() { ui.picture(*icon); self.item(ui, &format!("{}…", label), o); }
         ui.group("Rules");
         for (law, icon, _) in RULES.iter() { ui.picture(*icon); self.item(ui, law.name(), &format!("app.sketch_rule kind={}", law.name())); }
         ui.group("");
@@ -170,10 +188,10 @@ impl BeeModel {
     pub fn sketch_hint(&self) -> String {
         let k = |o: &str| self.commands.keys.of(o);
         let d = match self.model.drafting() { Some(d) => d, None => return String::new() };
-        if let Some(r) = &d.asks { return format!("{}: type its value and Enter{}    Esc: leave it", r.law.name(), if r.law == Law::Angle { ", in degrees" } else { ", sums too: 1+0.5, 12cm" }); }
+        if let Some(r) = &d.asks { return format!("{}: type its value and Enter{}    Esc: leave it", r.law.name(), if r.law == Law::Angle { ", in degrees" } else if r.law.is_edge() { ": as proposed, or another; 0 makes it sharp" } else { ", sums too: 1+0.5, 12cm" }); }
         match d.pen {
             Pen::Choose => { let chosen: Vec<String> = d.traits.iter().map(|t| match self.model.drafted().and_then(|s| s.traits.get(*t as usize).map(|x| (x.is, s.size(*t)))) { Some((Draft::Line(_, _), l)) => format!("line {} m", brief((l * 1.0e4).round() / 1.0e4)), Some((_, r)) => format!("radius {} m", brief((r * 1.0e4).round() / 1.0e4)), None => String::new() }).collect();
-                format!("{}Click: choose, + Shift: more    Drag: move    {} {} {} {}: line, rectangle, circle, arc    {}: size    {} {}: level, upright    {}: guide    {}: delete    {}: look straight at it    {}: done", if chosen.is_empty() { String::new() } else { format!("[{}]    ", chosen.join(", ")) }, k(EACH[1].2), k(EACH[2].2), k(EACH[3].2), k(EACH[4].2), k("app.sketch_size"), k("app.sketch_rule kind=Level"), k("app.sketch_rule kind=Upright"), k("app.sketch_guide"), k("app.sketch_delete"), k("app.sketch_look"), k("mesh.edit")) }
+                format!("{}Click: choose, + Shift: more    Drag: move    {} {} {} {}: line, rectangle, circle, arc    {}: size    {} {}: level, upright    {} {}: round, cut corners    {}: guide    {}: delete    {}: look straight at it    {}: done", if chosen.is_empty() { String::new() } else { format!("[{}]    ", chosen.join(", ")) }, k(EACH[1].2), k(EACH[2].2), k(EACH[3].2), k(EACH[4].2), k("app.sketch_size"), k("app.sketch_rule kind=Level"), k("app.sketch_rule kind=Upright"), k(EDGES[0].2), k(EDGES[1].2), k("app.sketch_guide"), k("app.sketch_delete"), k("app.sketch_look"), k("mesh.edit")) }
             Pen::Line => "Click: the next place    0-9: its length, then Enter    A click on the first point closes it    Esc or right click: stop".to_string(),
             Pen::Box => if d.wide.is_some() { "0-9: its height, then Enter    Click: where the pointer is    Esc: another width".to_string() } else { "Click two corners    0-9: its width, then Enter, and its height    Esc: stop".to_string() },
             Pen::Circle => "Click its middle, then its edge    0-9: its radius, then Enter    Esc: stop".to_string(),

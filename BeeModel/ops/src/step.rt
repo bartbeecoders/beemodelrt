@@ -1,8 +1,8 @@
 //! What goes into a STEP file: the solid of a sketch exactly as it was drawn, everything else with the flat faces that it has.
 use crate::document::Snapshot;
 use crate::exchange::How;
-use bee_exchange::{write_step, Solid, StepBody, Wall};
-use bee_scene::{ring, Make, Mesh, ObjectId, Side, Sketch, Spot, Vec3};
+use bee_exchange::{write_step, Bend, Rim, Solid, StepBody, Wall};
+use bee_scene::{corner, ring, smooth, Make, Mesh, ObjectId, Region, Side, Sketch, Spot, Vec3};
 
 /// More of them would make a file that no CAD program opens.
 const MOST: usize = 200_000;
@@ -50,11 +50,43 @@ impl Snapshot {
 fn exact(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<Vec<Solid>>, String> {
     let b = &k.body;
     if b.make == Make::Turn { return turned(k, at, size, mirror); }
-    let (low, high) = if b.both { (-b.depth.abs() * 0.5, b.depth.abs() * 0.5) } else { (b.depth.min(0.0), b.depth.max(0.0)) };
-    let (low, high) = if mirror { (-high, -low) } else { (low, high) };
+    let ((low, high), (under, over)) = (k.span(), k.rims());
+    let ((low, high), (under, over)) = if mirror { ((-high, -low), (over, under)) } else { ((low, high), (under, over)) };
     let p = |s: Spot| [s[0] * size, s[1] * size];
     let walls = |l: &Vec<Side>| l.iter().map(|s| match *s { Side::Line { from, to } => Wall::Line { from: p(from), to: p(to) }, Side::Arc { middle, radius, from, to, left } => Wall::Arc { middle: p(middle), radius: radius * size, from: p(from), to: p(to), left } }).collect::<Vec<Wall>>();
-    Ok(k.regions()?.iter().map(|r| vec![Solid::Up { at, loops: std::iter::once(&r.outer).chain(r.holes.iter()).map(walls).collect(), low: low * size, high: high * size }]).collect())
+    let rim = |r: &Region, d: f64, above: bool| -> Result<Option<Rim>, String> {
+        if !(d > 0.0) { return Ok(None); }
+        let end = k.rim(r, d)?;
+        let bends = |l: &Vec<Side>| -> Result<Vec<Bend>, String> { (0..l.len()).map(|i| bend(&l[(i + l.len() - 1) % l.len()], &l[i], d, b.slant, if above { (high - d, 1.0) } else { (low + d, -1.0) }, size)).collect() };
+        let mut loops = vec![Some((walls(&end.outer), bends(&r.outer)?))];
+        for (h, e) in r.holes.iter().zip(end.holes.iter()) { loops.push(if b.holes { Some((walls(e), bends(h)?)) } else { None }); }
+        Ok(Some(Rim { size: d * size, flat: b.slant, loops }))
+    };
+    k.regions()?.iter().map(|r| Ok(vec![Solid::Up { at, loops: std::iter::once(&r.outer).chain(r.holes.iter()).map(walls).collect(), low: low * size, high: high * size, under: rim(r, under, false)?, over: rim(r, over, true)? }])).collect()
+}
+/// How the rounded edges over two walls meet. `z`: where they begin, and which way they go from there.
+fn bend(a: &Side, b: &Side, d: f64, flat: bool, z: (f64, f64), size: f64) -> Result<Bend, String> {
+    if smooth(a, b) { return Ok(Bend::Circle); }
+    if let (Side::Line { .. }, Side::Line { .. }) = (a, b) { return Ok(Bend::Ellipse); }
+    // In small parts, each by where it begins and ends and which way it goes there.
+    const PARTS: usize = 24;
+    let end = if flat { 1.0 } else { std::f64::consts::FRAC_PI_2 };
+    let at = |t: f64| -> Option<[f64; 3]> { let (x, y) = if flat { (t, t) } else { (1.0 - t.cos(), t.sin()) }; let q = corner(a, b, d * x)?; Some([q[0] * size, q[1] * size, (z.0 + z.1 * d * y) * size]) };
+    let h = end * 1.0e-4;
+    let place = |t: f64| at(t).ok_or_else(|| "there is no room to round the edge above or below".to_string());
+    let slope = |t: f64| -> Result<[f64; 3], String> { let (s, u) = (at(t - h).map(|p| (p, t - h)).unwrap_or((place(t)?, t)), at(t + h).map(|p| (p, t + h)).unwrap_or((place(t)?, t))); let w = (u.1 - s.1).max(h * 0.5); let v = less(u.0, s.0); Ok([v[0] / w, v[1] / w, v[2] / w]) };
+    let step = end / PARTS as f64;
+    let mut out = vec![place(0.0)?];
+    for i in 0..PARTS {
+        let (t, u) = (step * i as f64, step * (i + 1) as f64);
+        let (p, v, q, w) = (place(t)?, slope(t)?, place(u)?, slope(u)?);
+        let by = step / 3.0;
+        out.push([p[0] + v[0] * by, p[1] + v[1] * by, p[2] + v[2] * by]);
+        out.push([q[0] - w[0] * by, q[1] - w[1] * by, q[2] - w[2] * by]);
+        out.push(q);
+    }
+    if z.1 < 0.0 { out.reverse(); }
+    Ok(Bend::Free(out))
 }
 /// Around its own axis: from the side that the outline is on, towards where the sketch looks.
 fn turned(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<Vec<Solid>>, String> {

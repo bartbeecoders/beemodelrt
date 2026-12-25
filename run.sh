@@ -15,7 +15,7 @@
 #   ./run.sh nodes           the same with things made of patterns, and the node editor (BeeModel/app/nodes.txt)
 #   ./run.sh blender         the same with a file from Blender, whose materials are nodes (BeeModel/app/blender.txt)
 #   ./run.sh animation       the same with a mill, a ball that bounces and a lamp that goes on, which move (BeeModel/app/animation.txt)
-#   ./run.sh cad             three parts made of sketches with sizes, to change and to draw on (BeeModel/app/cad.txt)
+#   ./run.sh cad             four parts made of sketches with sizes and rounded edges, to change and to draw on (BeeModel/app/cad.txt)
 #   ./run.sh sculpt          a ball of clay that has become a face, and one that is still a ball, to sculpt (BeeModel/app/sculpt.txt)
 #   ./run.sh bones           a figure that walks and waves, and a worm, with bones in them (BeeModel/app/bones.txt)
 #   ./run.sh weights         a figure with a backpack, whose bone weights were painted (BeeModel/app/weights.txt)

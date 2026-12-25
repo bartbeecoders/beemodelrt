@@ -3,6 +3,7 @@
 //! metres and in twice the usual precision.
 use crate::math::Vec3;
 use crate::mesh::{ears, Mesh};
+use crate::round::{ends, inset, rounded, smooth, touch, Cut};
 
 pub type Spot = [f64; 2];
 /// By the numbers of points.
@@ -19,16 +20,19 @@ pub enum Law {
     /** Point `a` is on `b`. */ On, /** Point `a` is in the middle of line `b`. */ Middle,
     /** How long line `a` is. */ Long, /** Between points `a` and `b`; and only sideways, or up. */ Far, Across, Up,
     /** From point `a` to line `b`. */ Off, /** Of a circle or an arc. */ Radius, /** Between lines, in degrees. */ Angle,
+    /** The corner at point `a` is an arc as wide as this, or cut off as far from it. Nothing moves for that. */ Round, Chamfer,
 }
-pub const LAWS: &[&str] = &["Level", "Upright", "Parallel", "Square", "Equal", "Touch", "Fixed", "On", "Middle", "Long", "Far", "Across", "Up", "Off", "Radius", "Angle"];
-const EACH: [Law; 16] = [Law::Level, Law::Upright, Law::Parallel, Law::Square, Law::Equal, Law::Touch, Law::Fixed, Law::On, Law::Middle, Law::Long, Law::Far, Law::Across, Law::Up, Law::Off, Law::Radius, Law::Angle];
+pub const LAWS: &[&str] = &["Level", "Upright", "Parallel", "Square", "Equal", "Touch", "Fixed", "On", "Middle", "Long", "Far", "Across", "Up", "Off", "Radius", "Angle", "Round", "Chamfer"];
+const EACH: [Law; 18] = [Law::Level, Law::Upright, Law::Parallel, Law::Square, Law::Equal, Law::Touch, Law::Fixed, Law::On, Law::Middle, Law::Long, Law::Far, Law::Across, Law::Up, Law::Off, Law::Radius, Law::Angle, Law::Round, Law::Chamfer];
 impl Law {
     pub fn of(name: &str) -> Option<Law> { LAWS.iter().position(|n| *n == name).and_then(|i| EACH.get(i).copied()) }
     pub fn name(self) -> &'static str { LAWS[self as usize] }
     /// It has a value that can be set.
-    pub fn is_size(self) -> bool { match self { Law::Long | Law::Far | Law::Across | Law::Up | Law::Off | Law::Radius | Law::Angle => true, _ => false } }
+    pub fn is_size(self) -> bool { match self { Law::Long | Law::Far | Law::Across | Law::Up | Law::Off | Law::Radius | Law::Angle | Law::Round | Law::Chamfer => true, _ => false } }
+    /// It says what a corner of the solid is like, and nothing about where the lines are.
+    pub fn is_edge(self) -> bool { self == Law::Round || self == Law::Chamfer }
     /// What `a` and `b` are the numbers of: 0 nothing, 1 a point, 2 a trait.
-    pub fn takes(self) -> (u8, u8) { match self { Law::Level | Law::Upright | Law::Long | Law::Radius => (2, 0), Law::Parallel | Law::Square | Law::Equal | Law::Touch | Law::Angle => (2, 2), Law::Fixed => (1, 0), Law::On | Law::Middle | Law::Off => (1, 2), Law::Far | Law::Across | Law::Up => (1, 1) } }
+    pub fn takes(self) -> (u8, u8) { match self { Law::Level | Law::Upright | Law::Long | Law::Radius => (2, 0), Law::Parallel | Law::Square | Law::Equal | Law::Touch | Law::Angle => (2, 2), Law::Fixed | Law::Round | Law::Chamfer => (1, 0), Law::On | Law::Middle | Law::Off => (1, 2), Law::Far | Law::Across | Law::Up => (1, 1) } }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rule { pub law: Law, pub a: u32, pub b: u32, pub value: f64, pub more: f64 }
@@ -38,7 +42,8 @@ impl Rule { pub fn new(law: Law, a: u32, b: u32) -> Rule { Rule { law, a, b, val
 pub enum Make { /** One flat side. */ Flat, Extrude, /** Around an axis. */ Turn }
 pub const MAKES: &[&str] = &["Flat", "Extrude", "Turn"];
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Body { pub make: Make, /** Less than none: to the other side. */ pub depth: f64, /** Half of it to each side. */ pub both: bool, /** How far around, in degrees. */ pub angle: f64, /** Around the sketch's own X, or Y. */ pub around_x: bool, /** In how many straight parts a circle is shown. */ pub steps: u32 }
+pub struct Body { pub make: Make, /** Less than none: to the other side. */ pub depth: f64, /** Half of it to each side. */ pub both: bool, /** How far around, in degrees. */ pub angle: f64, /** Around the sketch's own X, or Y. */ pub around_x: bool, /** In how many straight parts a circle is shown. */ pub steps: u32,
+    /** Of a solid with a depth: how far its edges are rounded where it ends, and where it begins. */ pub top: f64, pub bottom: f64, /** They are cut off straight instead. */ pub slant: bool, /** Also those of holes. */ pub holes: bool }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sketch { pub points: Vec<Spot>, pub traits: Vec<Trait>, pub rules: Vec<Rule>, pub body: Body }
@@ -55,14 +60,14 @@ const ROUND: u32 = 256;
 /// More than this would take long to solve.
 const MOST: usize = 300;
 const WIDEST: f64 = 1.0e5;
-fn less(a: Spot, b: Spot) -> Spot { [a[0] - b[0], a[1] - b[1]] }
-fn dot(a: Spot, b: Spot) -> f64 { a[0] * b[0] + a[1] * b[1] }
-fn turn(a: Spot, b: Spot) -> f64 { a[0] * b[1] - a[1] * b[0] }
-fn long(a: Spot) -> f64 { dot(a, a).sqrt() }
-fn full(a: f64) -> f64 { let t = std::f64::consts::TAU; let a = a % t; if a < 0.0 { a + t } else { a } }
+pub(crate) fn less(a: Spot, b: Spot) -> Spot { [a[0] - b[0], a[1] - b[1]] }
+pub(crate) fn dot(a: Spot, b: Spot) -> f64 { a[0] * b[0] + a[1] * b[1] }
+pub(crate) fn turn(a: Spot, b: Spot) -> f64 { a[0] * b[1] - a[1] * b[0] }
+pub(crate) fn long(a: Spot) -> f64 { dot(a, a).sqrt() }
+pub(crate) fn full(a: f64) -> f64 { let t = std::f64::consts::TAU; let a = a % t; if a < 0.0 { a + t } else { a } }
 
 /// Whether two straight parts have a place in common, also just an end.
-fn cross(a: Spot, b: Spot, c: Spot, d: Spot) -> bool {
+pub(crate) fn cross(a: Spot, b: Spot, c: Spot, d: Spot) -> bool {
     if (0..2).any(|i| a[i].max(b[i]) < c[i].min(d[i]) || c[i].max(d[i]) < a[i].min(b[i])) { return false; }
     let side = |a: Spot, b: Spot, c: Spot| turn(less(b, a), less(c, a));
     side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0
@@ -80,7 +85,7 @@ struct Numbers { x: Vec<f64>, /** Where a circle's is. */ wide: Vec<usize>, poin
 enum Must { Rule(usize, u8), Arc(usize) }
 
 impl Sketch {
-    pub fn new() -> Sketch { Sketch { points: Vec::new(), traits: Vec::new(), rules: Vec::new(), body: Body { make: Make::Extrude, depth: 1.0, both: false, angle: 360.0, around_x: false, steps: 64 } } }
+    pub fn new() -> Sketch { Sketch { points: Vec::new(), traits: Vec::new(), rules: Vec::new(), body: Body { make: Make::Extrude, depth: 1.0, both: false, angle: 360.0, around_x: false, steps: 64, top: 0.0, bottom: 0.0, slant: false, holes: true } } }
     /// Every number is one that can be used, and everything that something is of is there.
     pub fn is_sound(&self) -> bool {
         let ok = |v: f64| v.abs() <= WIDEST;
@@ -89,7 +94,7 @@ impl Sketch {
         self.points.len() <= MOST && self.traits.len() <= MOST && self.rules.len() <= MOST * 2 && self.points.iter().all(|p| ok(p[0]) && ok(p[1]))
             && self.traits.iter().all(|t| match t.is { Draft::Line(a, b) => a < p && b < p && a != b, Draft::Circle(c, r) => c < p && r > 0.0 && ok(r), Draft::Arc(c, a, b) => c < p && a < p && b < p && a != b && a != c && b != c })
             && self.rules.iter().all(|r| self.fits(r) && ok(r.value) && ok(r.more) && r.a < if r.law.takes().0 == 1 { p } else { t } && match r.law.takes().1 { 0 => true, 1 => r.b < p, _ => r.b < t })
-            && ok(b.depth) && b.angle > 0.0 && b.angle <= 360.0 && b.steps >= 3 && b.steps <= 1024
+            && ok(b.depth) && b.angle > 0.0 && b.angle <= 360.0 && b.steps >= 3 && b.steps <= 1024 && [b.top, b.bottom].iter().all(|v| *v >= 0.0 && ok(*v))
     }
     /// A rule is of points and traits that are there, and of a kind that it can be of.
     pub fn fits(&self, r: &Rule) -> bool {
@@ -102,7 +107,7 @@ impl Sketch {
             Law::Parallel | Law::Square | Law::Angle => r.a != r.b && line(r.a) && line(r.b),
             Law::Equal => r.a != r.b && (line(r.a) && line(r.b) || round(r.a) && round(r.b)),
             Law::Touch => r.a != r.b && (round(r.a) && (line(r.b) || round(r.b)) || line(r.a) && round(r.b)),
-            Law::Fixed => point(r.a),
+            Law::Fixed | Law::Round | Law::Chamfer => point(r.a),
             Law::On => point(r.a) && (line(r.b) || round(r.b)) && !self.ends(r.b).contains(&r.a),
             Law::Off | Law::Middle => point(r.a) && line(r.b) && !self.ends(r.b).contains(&r.a),
             Law::Far | Law::Across | Law::Up => r.a != r.b && point(r.a) && point(r.b),
@@ -157,7 +162,7 @@ impl Sketch {
     fn musts(&self) -> Vec<Must> {
         let mut out = Vec::new();
         for (i, t) in self.traits.iter().enumerate() { if let Draft::Arc(_, _, _) = t.is { out.push(Must::Arc(i)); } }
-        for (i, r) in self.rules.iter().enumerate() { out.push(Must::Rule(i, 0)); if r.law == Law::Fixed || r.law == Law::Middle { out.push(Must::Rule(i, 1)); } }
+        for (i, r) in self.rules.iter().enumerate() { if r.law.is_edge() { continue; } out.push(Must::Rule(i, 0)); if r.law == Law::Fixed || r.law == Law::Middle { out.push(Must::Rule(i, 1)); } }
         out
     }
     /// The numbers that an equation is about.
@@ -236,6 +241,7 @@ impl Sketch {
             Law::Long | Law::Radius => size(r.a) - r.value,
             Law::Far => long(less(at(r.b), at(r.a))) - r.value,
             Law::Across | Law::Up | Law::Off => n.sign[i] * self.sided(n, r) - r.value,
+            Law::Round | Law::Chamfer => 0.0,
             Law::Angle => { let v = n.sign[i] * self.sided(n, r) - r.value.to_radians(); let pi = std::f64::consts::PI; (if v > pi { v - 2.0 * pi } else if v < -pi { v + 2.0 * pi } else { v }) * scale }
         }
     }
@@ -323,6 +329,7 @@ impl Sketch {
             Law::Parallel | Law::Square | Law::Angle => "that is for two lines", _ => "that is for a point and a line that it isn't an end of",
         }.to_string()); }
         if r.law.is_size() && !(r.value > 0.0 && r.value <= if r.law == Law::Angle { 180.0 } else { WIDEST }) { return Err(too(r.law, r.value)); }
+        if r.law.is_edge() { return self.edge(r); }
         let old = self.clone();
         let free = self.freedom().0;
         self.rules.push(r);
@@ -330,10 +337,22 @@ impl Sketch {
         if self.freedom().0 >= free { *self = old; return Err("that is so already, by the other rules".to_string()); }
         Ok(())
     }
+    /// A corner that is rounded or cut off, instead of what it was.
+    fn edge(&mut self, r: Rule) -> Result<(), String> {
+        if !self.traits.iter().any(|t| !t.guide && match t.is { Draft::Line(a, b) | Draft::Arc(_, a, b) => a == r.a || b == r.a, _ => false }) { return Err("that is for a corner of the outline".to_string()); }
+        // The others keep their numbers.
+        match self.rules.iter().position(|q| q.law.is_edge() && q.a == r.a) { Some(i) => self.rules[i] = r, None => self.rules.push(r) }
+        Ok(())
+    }
+    /// A point has one corner: the first that is said of it counts.
+    fn one_edge_each(&mut self) { let mut had: Vec<u32> = Vec::new(); self.rules.retain(|r| { if !r.law.is_edge() { return true; } let new = !had.contains(&r.a); had.push(r.a); new }); }
+    /// Whether this differs from another only in how large the solid is and what its edges are like.
+    pub fn only_edges(&self, o: &Sketch) -> bool { let (a, b) = (&self.body, &o.body); self.points == o.points && self.traits == o.traits && a.make == b.make && a.angle == b.angle && a.around_x == b.around_x }
     pub fn set_size(&mut self, rule: usize, value: f64) -> Result<(), String> {
         let old = self.clone();
         let r = match self.rules.get_mut(rule) { Some(r) if r.law.is_size() => r, _ => return Err("there is no such size".to_string()) };
         if !(value > 0.0 && value <= if r.law == Law::Angle { 180.0 } else { WIDEST }) { return Err(too(r.law, value)); }
+        if r.law.is_edge() { r.value = value; return Ok(()); }
         // In steps, so that a large change doesn't turn anything over.
         let from = r.value;
         let steps = ((value / from).ln().abs() * 8.0).ceil().max(1.0).min(200.0) as usize;
@@ -350,6 +369,7 @@ impl Sketch {
         let to = |p: u32| if p == b { a } else { p };
         for t in self.traits.iter_mut() { t.is = match t.is { Draft::Line(p, q) => Draft::Line(to(p), to(q)), Draft::Circle(c, r) => Draft::Circle(to(c), r), Draft::Arc(c, p, q) => Draft::Arc(to(c), to(p), to(q)) }; }
         for r in self.rules.iter_mut() { let (x, y) = r.law.takes(); if x == 1 { r.a = to(r.a); } if y == 1 { r.b = to(r.b); } }
+        self.one_edge_each();
         // One of the two may have been fixed elsewhere.
         let fixed = self.rules.iter().any(|r| r.law == Law::Fixed && r.a == a);
         let mut had = false;
@@ -425,13 +445,112 @@ impl Sketch {
             Draft::Arc(c, a, b) => { let (from, to) = if back { (b, a) } else { (a, b) }; Side::Arc { middle: self.at(c), radius: self.size(t as u32), from: self.at(from), to: self.at(to), left: !back } }
         }
     }
+    /// An outline with its corners as they are to be, and which of its sides are those.
+    fn outline(&self, l: &[(usize, bool)]) -> Result<(Vec<Side>, Vec<bool>), String> {
+        let sides: Vec<Side> = l.iter().map(|(t, b)| self.side(*t, *b)).collect();
+        let mut cuts = Vec::new();
+        let mut of = Vec::new();
+        for (side, (t, back)) in l.iter().enumerate() {
+            let p = match self.traits[*t].is { Draft::Line(a, b) | Draft::Arc(_, a, b) => if *back { b } else { a }, Draft::Circle(_, _) => continue };
+            if let Some(r) = self.rules.iter().find(|r| r.law.is_edge() && r.a == p) { cuts.push(Cut { side, size: r.value, flat: r.law == Law::Chamfer }); of.push(p); }
+        }
+        rounded(&sides, &cuts).map_err(|k| format!("there is no room for the {} corner at {:.4}, {:.4} (point {}): make it smaller", if cuts[k].flat { "cut" } else { "rounded" }, self.at(of[k])[0], self.at(of[k])[1], of[k] + 1))
+    }
+    /// The arcs and lines that its corners have become, for showing them.
+    pub fn edges(&self) -> Vec<Side> {
+        let mut out = Vec::new();
+        if let Ok(all) = self.loops() { for l in all.iter() { if let Ok((sides, new)) = self.outline(l) { for (s, n) in sides.iter().zip(new.iter()) { if *n { out.push(*s); } } } } }
+        out
+    }
+    /// Two sides of an outline meet at this point, and not smoothly.
+    pub fn is_corner(&self, p: u32) -> bool {
+        if let Ok(all) = self.loops() { for l in all.iter() { for i in 0..l.len() {
+            let ((t, back), (u, b)) = (l[(i + l.len() - 1) % l.len()], l[i]);
+            let from = match self.traits[u].is { Draft::Line(x, y) | Draft::Arc(_, x, y) => if b { y } else { x }, _ => continue };
+            if from == p { return !smooth(&self.side(t, back), &self.side(u, b)); }
+        } } }
+        // It is open there still.
+        self.loops().is_err()
+    }
+    /// How far the edges below and above are rounded: only a solid with a depth has those.
+    pub fn rims(&self) -> (f64, f64) { if self.body.make == Make::Extrude { (self.body.bottom, self.body.top) } else { (0.0, 0.0) } }
+    /// From where to where it goes up.
+    pub fn span(&self) -> (f64, f64) { let b = &self.body; if b.both { (-b.depth.abs() * 0.5, b.depth.abs() * 0.5) } else { (b.depth.min(0.0), b.depth.max(0.0)) } }
+    /// A part of the plane as it is where the edge of its solid is rounded by so much inward.
+    fn within(&self, r: &Region, d: f64) -> Option<Region> { Some(Region { outer: inset(&r.outer, d)?, holes: r.holes.iter().map(|h| if self.body.holes { inset(h, d) } else { Some(h.clone()) }).collect::<Option<Vec<Vec<Side>>>>()? }) }
+    /// The same for the face that is left at the end, if there is room for it: nothing crosses or grows past something else.
+    fn shrunk(&self, r: &Region, d: f64, steps: u32) -> Option<Region> {
+        let n = self.within(r, d)?;
+        let all: Vec<Vec<Spot>> = std::iter::once(&n.outer).chain(n.holes.iter()).map(|l| { let mut r = ring(l, steps); r.dedup(); while r.len() > 1 && r[0] == r[r.len() - 1] { r.pop(); } r }).collect();
+        if all.iter().any(|r| r.len() < 3) || crosses(&all.iter().map(|a| a.as_slice()).collect::<Vec<&[Spot]>>()) { return None; }
+        // Between straight parts there may be room that the true circles don't have.
+        let mut sides: Vec<(f64, f64, f64, f64, usize, usize)> = Vec::new();
+        for (i, l) in std::iter::once(&n.outer).chain(n.holes.iter()).enumerate() { for (k, s) in l.iter().enumerate() {
+            let (p, q) = ends(s);
+            let box_of = match *s { Side::Line { .. } => (p[0].min(q[0]), p[0].max(q[0]), p[1].min(q[1]), p[1].max(q[1])), Side::Arc { middle: c, radius: r, .. } => (c[0] - r, c[0] + r, c[1] - r, c[1] + r) };
+            sides.push((box_of.0, box_of.1, box_of.2, box_of.3, i, k));
+        } }
+        sides.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let of = |i: usize| if i == 0 { &n.outer } else { &n.holes[i - 1] };
+        for (x, p) in sides.iter().enumerate() { for q in sides[x + 1..].iter() {
+            if q.0 > p.1 { break; }
+            let l = of(p.4).len();
+            // Those that follow each other meet anyway, also over one that has come to a place.
+            let next = p.4 == q.4 && { let far = (p.5 + l - q.5) % l; far <= 2 || far + 2 >= l };
+            if q.2 <= p.3 && q.3 >= p.2 && !next && touch(&of(p.4)[p.5], &of(q.4)[q.5]) { return None; }
+        } }
+        // One that has grown past another touches it nowhere either.
+        for i in 1..all.len() { if !inside(all[i][0], &all[0]) || (1..all.len()).any(|j| i != j && inside(all[i][0], &all[j])) { return None; } }
+        Some(n)
+    }
+    /// How far its edge can be rounded, below `d`: a number of three digits, for which there is room; or 0.
+    fn room(&self, r: &Region, d: f64) -> f64 {
+        let (mut a, mut b) = (0.0, d);
+        for _ in 0..16 { let m = (a + b) * 0.5; if self.shrunk(r, m, self.body.steps.min(64)).is_some() { a = m; } else { b = m; } }
+        if !(a > 0.0) { return 0.0; }
+        let k = 10.0f64.powf(2.0 - a.log10().floor());
+        let mut v = (a * k * (1.0 + 1.0e-4)).floor();
+        // What is said has to be true. It isn't always so that less fits if more does.
+        for i in 0..24 { if v < 1.0 { break; } if self.shrunk(r, v / k, self.body.steps).is_some() { return v / k; } v = if i < 3 { v - 1.0 } else { (v * 0.8).floor() }; }
+        0.0
+    }
+    pub fn rim(&self, r: &Region, d: f64) -> Result<Region, String> {
+        if let Some(n) = self.shrunk(r, d, self.body.steps) { return Ok(n); }
+        let v = self.room(r, d);
+        Err(if v > 0.0 { format!("the edge above or below is rounded by {:.4}, and there is room for {} at most: the narrowest place and the smallest rounded corner decide that", d, v) } else { "there is no room to round the edge above or below".to_string() })
+    }
+    /// Above and below as far as there is room, but no further than they are.
+    pub fn eased(&self) -> Option<Body> {
+        let mut b = self.body;
+        for r in self.regions().ok()?.iter() { for v in [&mut b.top, &mut b.bottom].iter_mut() { if **v > 0.0 && self.shrunk(r, **v, b.steps).is_none() { **v = self.room(r, **v); } } }
+        let (low, high) = self.span();
+        let deep = (high - low) * 0.999;
+        if b.top + b.bottom > deep { if b.top >= b.bottom { b.top = (deep - b.bottom).max(0.0); } else { b.bottom = (deep - b.top).max(0.0); } }
+        Some(b)
+    }
+    /// The heights at which a solid with rounded edges has corners, from below, with how far its outline is inward there.
+    fn floors(&self, corners: usize, curved: bool) -> Result<Vec<(f64, f64)>, String> {
+        let ((low, high), (b, t)) = (self.span(), self.rims());
+        if !(high - low > 1.0e-9) { return Err("a solid needs a depth".to_string()); }
+        if b + t > 0.0 && !(b + t < (high - low) * (1.0 - 1.0e-6)) { return Err(format!("the edges above and below together have to be less than the depth, which is {:.4}", high - low)); }
+        // As round as the circles are, but not beyond what one can see or hold.
+        // What is cut off straight has none between, but where it meets a round wall at a corner: that goes along a curve.
+        let n = if self.body.slant && !curved { 1 } else { ((self.body.steps / 4) as usize).max(1).min(32).min(1_000_000 / corners.max(1)).max(1) };
+        let at = |k: usize| (k as f64 / n as f64 * std::f64::consts::FRAC_PI_2).sin_cos();
+        let mut out = Vec::new();
+        if b > 0.0 { for k in 0..n { let (s, c) = at(k); out.push(if self.body.slant { let f = k as f64 / n as f64; (low + b * f, b * (1.0 - f)) } else { (low + b * (1.0 - c), b * (1.0 - s)) }); } }
+        out.push((low + b, 0.0));
+        out.push((high - t, 0.0));
+        if t > 0.0 { for k in 1..=n { let (s, c) = at(k); out.push(if k == n { (high, t) } else if self.body.slant { let f = k as f64 / n as f64; (high - t + t * f, t * f) } else { (high - t + t * s, t * (1.0 - c)) }); } }
+        Ok(out)
+    }
     /// The parts of the plane that its outlines go around: one in another is a hole, and one in that is a part again.
     pub fn regions(&self) -> Result<Vec<Region>, String> {
         // As it will be made, and as nearly round as it is in a STEP file.
         let steps = self.body.steps;
         let mut all: Vec<(Vec<Side>, Vec<Spot>)> = Vec::new();
         for l in self.loops()?.iter() {
-            let mut sides: Vec<Side> = l.iter().map(|(t, b)| self.side(*t, *b)).collect();
+            let mut sides = self.outline(l)?.0;
             if ring(&sides, steps).windows(2).map(|w| turn(w[0], w[1])).sum::<f64>() + { let r = ring(&sides, steps); turn(r[r.len() - 1], r[0]) } < 0.0 { sides = around(&sides); }
             let r = ring(&sides, steps);
             all.push((sides, r));
@@ -443,6 +562,12 @@ impl Sketch {
             if crosses(&finer.iter().map(|a| a.as_slice()).collect::<Vec<&[Spot]>>()) { return crossed(); }
         }
         let within = |i: usize, j: usize| i != j && inside(all[i].1[0], &all[j].1);
+        // A corner that is cut off past a hole would let it out, or take in what was beside it.
+        if self.rules.iter().any(|r| r.law.is_edge()) {
+            let sharp: Vec<Vec<Spot>> = self.loops()?.iter().map(|l| ring(&l.iter().map(|(t, b)| self.side(*t, *b)).collect::<Vec<Side>>(), steps)).collect();
+            // Of each a place that is still on it.
+            for i in 0..all.len() { for j in 0..all.len() { if i != j && inside(sharp[i][0], &sharp[j]) != within(i, j) { return Err("a corner is rounded or cut off past another outline: make it smaller".to_string()); } } }
+        }
         let deep: Vec<usize> = (0..all.len()).map(|i| (0..all.len()).filter(|j| within(i, *j)).count()).collect();
         let mut out = Vec::new();
         for i in 0..all.len() { if deep[i] % 2 == 0 { out.push(Region { outer: all[i].0.clone(), holes: (0..all.len()).filter(|j| deep[*j] == deep[i] + 1 && within(*j, i)).map(|j| around(&all[j].0)).collect() }); } }
@@ -453,8 +578,7 @@ impl Sketch {
         let regions = self.regions()?;
         let b = &self.body;
         let mut m = Pile { points: Vec::new(), starts: vec![0], corners: Vec::new() };
-        let (low, high) = if b.both { (-b.depth.abs() * 0.5, b.depth.abs() * 0.5) } else { (b.depth.min(0.0), b.depth.max(0.0)) };
-        if b.make == Make::Extrude && !(high - low > 1.0e-9) { return Err("a solid needs a depth".to_string()); }
+        let floors = if b.make == Make::Extrude { let curved = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(r.holes.iter())).any(|l| (0..l.len()).any(|i| { let (p, q) = (&l[(i + l.len() - 1) % l.len()], &l[i]); let line = |s: &Side| matches!(s, Side::Line { .. }); !(line(p) && line(q)) && !smooth(p, q) && l.len() > 1 })); self.floors(regions.iter().map(|r| ring(&r.outer, b.steps).len() + r.holes.iter().map(|h| ring(h, b.steps).len()).sum::<usize>()).sum(), curved)? } else { Vec::new() };
         // How far a place is from the axis, and to which side.
         let off = |p: Spot| if b.around_x { p[1] } else { p[0] };
         let edge = self.extent() * 1.0e-7;
@@ -465,18 +589,37 @@ impl Sketch {
         }
         for r in regions.iter() {
             let rings: Vec<Vec<Spot>> = std::iter::once(&r.outer).chain(r.holes.iter()).map(|l| ring(l, b.steps)).collect();
+            // Each height has the same corners, also where they have come to one place.
+            let (bottom, top) = self.rims();
+            for d in [bottom, top].iter() { if *d > 0.0 { self.rim(r, *d)?; } }
+            let counts: Vec<Vec<usize>> = std::iter::once(&r.outer).chain(r.holes.iter()).map(|l| l.iter().map(|s| parts(s, b.steps)).collect()).collect();
+            let mut heights: Vec<(f64, Vec<Vec<Spot>>)> = Vec::with_capacity(floors.len());
+            for (z, d) in floors.iter() {
+                if *d == 0.0 { heights.push((*z, rings.clone())); continue; }
+                let n = self.within(r, *d).ok_or_else(|| "there is no room to round the edge above or below".to_string())?;
+                heights.push((*z, std::iter::once(&n.outer).chain(n.holes.iter()).zip(counts.iter()).map(|(l, c)| ring_of(l, c)).collect()));
+            }
             let caps = tiled(&rings);
             let all: Vec<Spot> = rings.iter().flat_map(|r| r.iter().copied()).collect();
             // The layers of points, from the first to the last: they go towards +Z.
-            let (count, closed) = match b.make { Make::Flat => (1, false), Make::Extrude => (2, false), Make::Turn => if b.angle >= 360.0 { (b.steps as usize, true) } else { ((b.steps as f64 * b.angle / 360.0).ceil() as usize + 1, false) } };
+            let (count, closed) = match b.make { Make::Flat => (1, false), Make::Extrude => (heights.len(), false), Make::Turn => if b.angle >= 360.0 { (b.steps as usize, true) } else { ((b.steps as f64 * b.angle / 360.0).ceil() as usize + 1, false) } };
             let count = if b.make == Make::Turn { count.max(if closed { 3 } else { 2 }) } else { count };
             let mut layers: Vec<Vec<u32>> = Vec::with_capacity(count);
             for k in 0..count {
                 let mut layer: Vec<u32> = Vec::with_capacity(all.len());
+                if let Some((z, rings)) = heights.get(k) {
+                    for r in rings.iter() { let from = layer.len(); for (i, k) in owners(r).iter().enumerate() {
+                        // What has come to one place is one corner.
+                        if *k != i { let l = layer[from + *k]; layer.push(l); continue; }
+                        m.points.push([r[i][0], r[i][1], *z]);
+                        layer.push(m.points.len() as u32 - 1);
+                    } }
+                    layers.push(layer);
+                    continue;
+                }
                 for (i, p) in all.iter().enumerate() {
                     let q = match b.make {
-                        Make::Flat => [p[0], p[1], 0.0],
-                        Make::Extrude => [p[0], p[1], if k == 0 { low } else { high }],
+                        Make::Flat | Make::Extrude => [p[0], p[1], 0.0],
                         Make::Turn => {
                             // On the axis it stays where it is.
                             if off(*p).abs() <= edge { if let Some(l) = layers.first() { layer.push(l[i]); continue; } m.points.push(if b.around_x { [p[0], 0.0, 0.0] } else { [0.0, p[1], 0.0] }); layer.push(m.points.len() as u32 - 1); continue; }
@@ -495,20 +638,27 @@ impl Sketch {
                 for r in rings.iter() { for i in 0..r.len() { let (a, b) = (from + i, from + (i + 1) % r.len()); m.face(&[l[a], l[b], h[b], h[a]]); } from += r.len(); }
             }
             if b.make == Make::Flat { for f in caps.iter() { m.face(&f.iter().map(|i| layers[0][*i as usize]).collect::<Vec<u32>>()); } }
-            else if !closed { for f in caps.iter() {
-                m.face(&f.iter().rev().map(|i| layers[0][*i as usize]).collect::<Vec<u32>>());
-                m.face(&f.iter().map(|i| layers[count - 1][*i as usize]).collect::<Vec<u32>>());
-            } }
+            else if !closed {
+                // Where the edge is rounded the face at the end is a smaller one.
+                for (k, d) in [(0, bottom), (count - 1, top)].iter() {
+                    let (own, to) = match heights.get(*k) { Some((_, rings)) if *d > 0.0 => { let (r, to) = apart(rings); (tiled(&r), to) } _ => (caps.clone(), (0..all.len()).collect()) };
+                    for f in own.iter() { let mut c: Vec<u32> = f.iter().map(|i| layers[*k][to[*i as usize]]).collect(); if *k == 0 { c.reverse(); } m.face(&c); }
+                }
+            }
         }
         match Mesh::from_parts(m.points.iter().map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect(), m.starts, m.corners) { Some(m) if m.count() > 0 => Ok(m), _ => Err("nothing comes of it".to_string()) }
     }
 
     // ---- in a file
     pub fn words(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = vec![1, self.points.len() as u32, self.traits.len() as u32, self.rules.len() as u32, self.body.make as u32, self.body.both as u32 | (self.body.around_x as u32) << 1, self.body.steps];
+        // Older programs can read what they know of.
+        let b = &self.body;
+        let edged = b.top > 0.0 || b.bottom > 0.0 || b.slant || !b.holes;
+        let mut out: Vec<u32> = vec![1 + edged as u32, self.points.len() as u32, self.traits.len() as u32, self.rules.len() as u32, self.body.make as u32, self.body.both as u32 | (b.around_x as u32) << 1 | (b.slant as u32) << 2 | (!b.holes as u32) << 3, self.body.steps];
         let put = |out: &mut Vec<u32>, v: f64| { let b = v.to_bits(); out.push(b as u32); out.push((b >> 32) as u32); };
         put(&mut out, self.body.depth);
         put(&mut out, self.body.angle);
+        if edged { put(&mut out, b.top); put(&mut out, b.bottom); }
         for p in self.points.iter() { put(&mut out, p[0]); put(&mut out, p[1]); }
         for t in self.traits.iter() { let (k, a, b, c, r) = match t.is { Draft::Line(a, b) => (0, a, b, 0, 0.0), Draft::Circle(c, r) => (1, c, 0, 0, r), Draft::Arc(c, a, b) => (2, c, a, b, 0.0) }; out.extend_from_slice(&[k | (t.guide as u32) << 8, a, b, c]); put(&mut out, r); }
         for r in self.rules.iter() { out.extend_from_slice(&[r.law as u32, r.a, r.b]); put(&mut out, r.value); put(&mut out, r.more); }
@@ -517,15 +667,18 @@ impl Sketch {
     pub fn of_words(w: &[u32]) -> Option<Sketch> {
         let mut at = 0;
         let mut next = || { let v = w.get(at).copied(); at += 1; v };
-        if next()? != 1 { return None; }
+        let kind = next()?;
+        if kind != 1 && kind != 2 { return None; }
         let (p, t, r, make, marks, steps) = (next()?, next()?, next()?, next()?, next()?, next()?);
         let mut real = |next: &mut dyn FnMut() -> Option<u32>| -> Option<f64> { let (a, b) = (next()?, next()?); Some(f64::from_bits(a as u64 | (b as u64) << 32)) };
         if p.max(t).max(r) as usize > MOST * 2 { return None; }
         let mut s = Sketch::new();
-        s.body = Body { make: match make { 0 => Make::Flat, 1 => Make::Extrude, 2 => Make::Turn, _ => return None }, depth: real(&mut next)?, both: marks & 1 != 0, angle: real(&mut next)?, around_x: marks & 2 != 0, steps };
+        s.body = Body { make: match make { 0 => Make::Flat, 1 => Make::Extrude, 2 => Make::Turn, _ => return None }, depth: real(&mut next)?, both: marks & 1 != 0, angle: real(&mut next)?, around_x: marks & 2 != 0, steps, slant: marks & 4 != 0, holes: marks & 8 == 0, top: 0.0, bottom: 0.0 };
+        if kind == 2 { s.body.top = real(&mut next)?; s.body.bottom = real(&mut next)?; }
         for _ in 0..p { s.points.push([real(&mut next)?, real(&mut next)?]); }
         for _ in 0..t { let (k, a, b, c) = (next()?, next()?, next()?, next()?); let wide = real(&mut next)?; s.traits.push(Trait { is: match k & 255 { 0 => Draft::Line(a, b), 1 => Draft::Circle(a, wide), 2 => Draft::Arc(a, b, c), _ => return None }, guide: k & 256 != 0 }); }
         for _ in 0..r { let (k, a, b) = (next()?, next()?, next()?); s.rules.push(Rule { law: *EACH.get(k as usize)?, a, b, value: real(&mut next)?, more: real(&mut next)? }); }
+        s.one_edge_each();
         if s.is_sound() { Some(s) } else { None }
     }
 }
@@ -543,22 +696,48 @@ impl Pile {
 }
 /// The same outline the other way around.
 fn around(l: &[Side]) -> Vec<Side> { l.iter().rev().map(|s| match *s { Side::Line { from, to } => Side::Line { from: to, to: from }, Side::Arc { middle, radius, from, to, left } => Side::Arc { middle, radius, from: to, to: from, left: !left } }).collect() }
+/// How far around an arc goes. A whole circle begins where it ends.
+fn sweep(middle: Spot, from: Spot, to: Spot, left: bool) -> f64 {
+    if from == to { return std::f64::consts::TAU; }
+    let (a, b) = (less(from, middle), less(to, middle));
+    let (a, b) = (a[1].atan2(a[0]), b[1].atan2(b[0]));
+    full(if left { b - a } else { a - b })
+}
+/// In how many straight parts a side is made.
+fn parts(s: &Side, steps: u32) -> usize { match *s { Side::Line { .. } => 1, Side::Arc { middle, from, to, left, .. } => ((steps as f64 * sweep(middle, from, to, left) / std::f64::consts::TAU - 1.0e-9).ceil() as usize).max(if from == to { 3 } else { 2 }) } }
 /// An outline in straight parts: the places where each begins.
-pub fn ring(l: &[Side], steps: u32) -> Vec<Spot> {
+pub fn ring(l: &[Side], steps: u32) -> Vec<Spot> { ring_of(l, &l.iter().map(|s| parts(s, steps)).collect::<Vec<usize>>()) }
+/// The same with so many parts for each side.
+fn ring_of(l: &[Side], counts: &[usize]) -> Vec<Spot> {
     let mut out = Vec::new();
-    for s in l.iter() { match *s {
+    for (s, n) in l.iter().zip(counts.iter()) { match *s {
         Side::Line { from, .. } => out.push(from),
         Side::Arc { middle, radius, from, to, left } => {
-            let (a, b) = (less(from, middle), less(to, middle));
-            let from_at = a[1].atan2(a[0]);
-            let mut long = full(if left { b[1].atan2(b[0]) - from_at } else { from_at - b[1].atan2(b[0]) });
-            if from == to { long = std::f64::consts::TAU; }
-            let n = ((steps as f64 * long / std::f64::consts::TAU - 1.0e-9).ceil() as usize).max(if from == to { 3 } else { 2 });
+            let a = less(from, middle);
+            let (from_at, long) = (a[1].atan2(a[0]), sweep(middle, from, to, left));
             out.push(from);
-            for k in 1..n { let t = from_at + long * k as f64 / n as f64 * if left { 1.0 } else { -1.0 }; out.push([middle[0] + radius * t.cos(), middle[1] + radius * t.sin()]); }
+            for k in 1..*n { let t = from_at + long * k as f64 / *n as f64 * if left { 1.0 } else { -1.0 }; out.push(if radius > 0.0 { [middle[0] + radius * t.cos(), middle[1] + radius * t.sin()] } else { from }); }
         }
     } }
     out
+}
+/// For each corner of a ring the first of those that follow each other at the same place.
+fn owners(r: &[Spot]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::with_capacity(r.len());
+    for i in 0..r.len() { out.push(if i > 0 && r[i] == r[i - 1] { out[i - 1] } else { i }); }
+    for i in (1..r.len()).rev() { if r[i] != r[0] { break; } out[i] = 0; }
+    out
+}
+/// Rings without corners that are at one place, and which corner of all of them each is.
+fn apart(rings: &[Vec<Spot>]) -> (Vec<Vec<Spot>>, Vec<usize>) {
+    let (mut out, mut to, mut at) = (Vec::with_capacity(rings.len()), Vec::new(), 0);
+    for r in rings.iter() {
+        let mut own: Vec<Spot> = Vec::with_capacity(r.len());
+        for (i, k) in owners(r).iter().enumerate() { if *k == i { own.push(r[i]); to.push(at + i); } }
+        at += r.len();
+        out.push(own);
+    }
+    (out, to)
 }
 /// Whether any two parts of these outlines cross or touch, but for those that follow each other.
 fn crosses(all: &[&[Spot]]) -> bool {
@@ -641,6 +820,8 @@ fn shortest(j: &[Vec<(usize, f64)>], w: &[f64], ease: &[f64], soft: f64) -> Opti
 mod tests {
     use super::*;
     use crate::topo::Topo;
+    /// As the commands do it: what makes the solid go away isn't taken.
+    fn try_it(s: &mut Sketch, f: &dyn Fn(&mut Sketch) -> Result<(), String>) -> Result<(), String> { let mut n = s.clone(); f(&mut n)?; assert!(n.only_edges(s)); n.mesh()?; *s = n; Ok(()) }
     pub fn plate() -> Sketch {
         let mut s = Sketch::new();
         let p: Vec<u32> = [[0.0, 0.0], [3.9, 0.1], [4.1, 2.2], [-0.1, 1.9]].iter().map(|p| s.point(*p)).collect();
@@ -819,6 +1000,164 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(s.regions().map(|r| r.len()), Ok(300));
         assert!(t.elapsed().as_secs() < 8);
+    }
+    #[test]
+    fn corners_are_rounded_or_cut() {
+        let pi = std::f64::consts::PI;
+        let mut s = plate();
+        s.body.steps = 1024;
+        s.keep_to(Rule { value: 0.5, ..Rule::new(Law::Round, 0, 0) }).unwrap();
+        s.keep_to(Rule { value: 0.5, ..Rule::new(Law::Chamfer, 2, 0) }).unwrap();
+        assert_eq!((s.freedom().0, s.edges().len()), (0, 2));
+        let v = 8.0 - (1.0 - pi / 4.0) * 0.25 - 0.125;
+        assert!((closed(&s.mesh().unwrap(), 0) - v).abs() < 1.0e-4);
+        // The other kind takes its place; what has no room is refused and changes nothing; a size of the plate carries it along.
+        s.keep_to(Rule { value: 0.5, ..Rule::new(Law::Round, 2, 0) }).unwrap();
+        assert_eq!(s.rules.iter().filter(|r| r.law.is_edge()).count(), 2);
+        let was = s.clone();
+        assert!(try_it(&mut s, &|s| s.keep_to(Rule { value: 1.8, ..Rule::new(Law::Round, 1, 0) })).unwrap_err().contains("no room"));
+        assert!(try_it(&mut s, &|s| s.set_size(s.rules.len() - 1, 2.5)).unwrap_err().contains("no room"));
+        assert!(s == was);
+        s.set_size(5, 8.0).unwrap();
+        assert!((closed(&s.mesh().unwrap(), 0) - (16.0 - (2.0 - pi / 2.0) * 0.25)).abs() < 1.0e-3);
+        assert_eq!(Sketch::of_words(&s.words()), Some(s.clone()));
+        assert_eq!(s.words()[0], 1);
+        // Not where nothing ends.
+        let c = s.point([1.0, 1.0]);
+        s.draw(Draft::Circle(c, 0.2), false);
+        assert!(s.keep_to(Rule { value: 0.1, ..Rule::new(Law::Round, c, 0) }).is_err());
+        // What turns has its edges there too: a cylinder with a round one.
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..4 { s.draw(Draft::Line(p[i], p[(i + 1) % 4]), false); }
+        s.keep_to(Rule { value: 1.0, ..Rule::new(Law::Round, 2, 0) }).unwrap();
+        s.body.make = Make::Turn; s.body.steps = 256;
+        assert!((closed(&s.mesh().unwrap(), 0) - pi * (1.0 + 2.0 / 3.0)).abs() < 1.0e-2);
+    }
+    /// The volume that is gone where an edge above is rounded, by Pappus: along a straight edge, less for each corner that turns.
+    #[test]
+    fn edges_above_and_below_are_rounded() {
+        let pi = std::f64::consts::PI;
+        // A disc: its edge goes around at some distance from the middle.
+        let mut s = Sketch::new();
+        let c = s.point([0.0, 0.0]);
+        s.draw(Draft::Circle(c, 1.0), false);
+        s.body = Body { steps: 256, depth: 1.0, top: 0.25, ..s.body };
+        let r = 0.25f64;
+        // Between a square and the quarter circle in it, and how far the middle of that is from the corner.
+        let (gone, from) = (r * r * (1.0 - pi / 4.0), r * (1.0 - (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi)) );
+        let from = r - from;
+        let ring_of = 2.0 * pi * (1.0 - from.min(r - from)) * gone;
+        assert!((closed(&s.mesh().unwrap(), 0) - (pi - ring_of)).abs() < 2.0e-3, "{} {}", closed(&s.mesh().unwrap(), 0), pi - ring_of);
+        s.body.bottom = 0.25;
+        assert!((closed(&s.mesh().unwrap(), 0) - (pi - 2.0 * ring_of)).abs() < 2.0e-3);
+        // Cut off: a cone.
+        s.body = Body { slant: true, bottom: 0.0, top: 0.5, ..s.body };
+        assert!((closed(&s.mesh().unwrap(), 0) - pi * (0.5 + 0.5 * (1.0 + 0.5 + 0.25) / 3.0)).abs() < 2.0e-3);
+        // A box with all its edges round, and a ball's eighth at each corner.
+        let mut s = plate();
+        for p in 0..4 { s.keep_to(Rule { value: 0.3, ..Rule::new(Law::Round, p, 0) }).unwrap(); }
+        s.body = Body { steps: 256, depth: 1.0, top: 0.3, bottom: 0.3, ..s.body };
+        let (a, b, c, r) = (3.4, 1.4, 0.4, 0.3);
+        let v = a * b * c + 2.0 * r * (a * b + b * c + a * c) + pi * r * r * (a + b + c) + 4.0 / 3.0 * pi * r * r * r;
+        assert!((closed(&s.mesh().unwrap(), 0) - v).abs() < 1.0e-3, "{} {}", closed(&s.mesh().unwrap(), 0), v);
+        assert_eq!(Sketch::of_words(&s.words()), Some(s.clone()));
+        let w = s.words();
+        for i in 0..w.len() { assert!(Sketch::of_words(&w[..i]).is_none()); for v in [0u32, 7, u32::MAX, 0x3fd0_0000, 0x7ff0_0000].iter() { let mut w = w.clone(); w[i] = *v; if let Some(s) = Sketch::of_words(&w) { let _ = s.mesh(); } } }
+        // Larger than the corners are: it says how large it may be, and that is true. Nothing is changed.
+        let was = s.clone();
+        let e = try_it(&mut s, &|s| { s.body.top = 0.4; Ok(()) }).unwrap_err();
+        assert!(e.contains("0.3 at most"), "{}", e);
+        assert!(try_it(&mut s, &|s| { s.body.bottom = 0.7; Ok(()) }).unwrap_err().contains("depth"));
+        assert!(s == was);
+        // Sharp corners inward and outward, holes, and one without its edge.
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [3.0, 0.0], [3.0, 1.0], [1.0, 1.0], [1.0, 3.0], [0.0, 3.0]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..6 { s.draw(Draft::Line(p[i], p[(i + 1) % 6]), false); }
+        let c = s.point([0.5, 0.5]);
+        s.draw(Draft::Circle(c, 0.2), false);
+        s.body = Body { top: 0.1, bottom: 0.05, ..s.body };
+        let v = closed(&s.mesh().unwrap(), 1);
+        s.body.holes = false;
+        assert!(closed(&s.mesh().unwrap(), 1) > v + 1.0e-4);
+        s.body.slant = true;
+        closed(&s.mesh().unwrap(), 1);
+        s.body.both = true; s.body.depth = -0.4;
+        closed(&s.mesh().unwrap(), 1);
+        // A hole that grows as far as the edge.
+        s.body.holes = true; s.body.top = 0.16;
+        assert!(s.mesh().unwrap_err().contains("0.15 at most") || s.mesh().unwrap_err().contains("0.149"), "{:?}", s.mesh().map(|_| ()));
+    }
+    #[test]
+    fn what_is_said_to_fit_does() {
+        // Flanges of whole millimetres with holes for bolts: the largest edge is asked for, and then given.
+        let mut seed = 7u64;
+        let mut any = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+        for _ in 0..200 {
+            let mut s = Sketch::new();
+            let c = s.point([0.0, 0.0]);
+            let r = 0.05 + any(100) as f64 * 0.001;
+            s.draw(Draft::Circle(c, r), false);
+            let (n, h, t) = (2 + any(5), 0.004 + any(5) as f64 * 0.001, any(360) as f64);
+            for i in 0..n { let a = (t + 360.0 * i as f64 / n as f64).to_radians(); let c = s.point([(r - 0.012) * a.cos(), (r - 0.012) * a.sin()]); s.draw(Draft::Circle(c, h), false); }
+            s.body.top = 0.05;
+            let b = s.eased().unwrap();
+            assert!(b.top > 0.0 && b.top < 0.01, "{:?}", b);
+            let e = s.mesh().map(|_| ()).unwrap_err();
+            assert!(e.contains(&format!("for {} at most", b.top)), "{} {}", e, b.top);
+            s.body = b;
+            assert!(s.mesh().is_ok());
+        }
+    }
+    #[test]
+    fn what_a_tester_found() {
+        // A corner that goes past a hole, and one inward that takes in what is beside it.
+        let mut s = plate();
+        let c = s.point([0.15, 0.15]);
+        s.draw(Draft::Circle(c, 0.1), false);
+        assert!(try_it(&mut s, &|s| s.keep_to(Rule { value: 1.5, ..Rule::new(Law::Round, 0, 0) })).unwrap_err().contains("past"));
+        assert!(try_it(&mut s, &|s| s.keep_to(Rule { value: 0.1, ..Rule::new(Law::Round, 0, 0) })).is_ok());
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 4.0], [2.0, 2.0], [0.0, 2.0]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..6 { s.draw(Draft::Line(p[i], p[(i + 1) % 6]), false); }
+        let c = s.point([1.6, 2.4]);
+        s.draw(Draft::Circle(c, 0.2), false);
+        assert!(try_it(&mut s, &|s| s.keep_to(Rule { value: 1.9, ..Rule::new(Law::Round, 4, 0) })).unwrap_err().contains("past"));
+        // 0.2 between two holes, where their straight parts have a little more.
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[-3.0, -3.0], [6.0, -3.0], [6.0, 3.0], [-3.0, 3.0]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..4 { s.draw(Draft::Line(p[i], p[(i + 1) % 4]), false); }
+        let t = std::f64::consts::PI / 64.0;
+        for p in [[0.0, 0.0], [2.2 * t.cos(), 2.2 * t.sin()]].iter() { let c = s.point(*p); s.draw(Draft::Circle(c, 1.0), false); }
+        assert!(try_it(&mut s, &|s| { s.body.top = 0.1001; Ok(()) }).is_err());
+        assert!(try_it(&mut s, &|s| { s.body.top = 0.0999; Ok(()) }).is_ok());
+        // Cut off where a line and an arc meet: by its exact volume.
+        let mut s = Sketch::new();
+        s.arc([1.2, -0.5], [-1.2, -0.5], [0.0, 0.7], false).unwrap();
+        let (a, b) = (s.point([-1.2, -0.5]), s.point([1.2, -0.5]));
+        s.draw(Draft::Line(a, b), false);
+        s.body = Body { steps: 512, slant: true, bottom: 0.5, ..s.body };
+        assert!((closed(&s.mesh().unwrap(), 0) - 1.64640).abs() < 1.0e-3);
+        // The one that takes most is named.
+        let mut s = plate();
+        for p in 0..4 { s.keep_to(Rule { value: 0.4, ..Rule::new(Law::Chamfer, p, 0) }).unwrap(); }
+        for p in 0..4 { let i = s.rules.iter().position(|r| r.law.is_edge() && r.a == p).unwrap(); let e = try_it(&mut s, &|s| s.set_size(i, 9.0)).unwrap_err(); assert!(e.contains(&format!("(point {})", p + 1)), "{}", e); }
+    }
+    #[test]
+    fn a_point_has_one_corner() {
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.5, 0.8]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..3 { s.draw(Draft::Line(p[i], p[i + 1]), false); }
+        for (p, v) in [(0, 0.1), (3, 0.3)].iter() { s.keep_to(Rule { value: *v, ..Rule::new(Law::Round, *p, 0) }).unwrap(); }
+        s.keep_to(Rule { value: 2.0, ..Rule::new(Law::Long, 0, 0) }).unwrap();
+        // Another size keeps its number.
+        s.keep_to(Rule { value: 0.2, ..Rule::new(Law::Chamfer, 0, 0) }).unwrap();
+        assert!(s.rules[0].law == Law::Chamfer && s.rules[2].law == Law::Long);
+        assert!(s.join(p[0], p[3]));
+        assert_eq!(s.rules.iter().filter(|r| r.law.is_edge()).count(), 1);
+        let mut two = s.clone();
+        two.rules.push(Rule { value: 0.1, ..Rule::new(Law::Round, 0, 0) });
+        assert_eq!(Sketch::of_words(&two.words()), Some(s));
     }
     #[test]
     fn two_ends_become_one() {
