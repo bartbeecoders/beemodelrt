@@ -55,13 +55,14 @@ int64_t bee_run_write(int32_t f, const uint8_t *in, size_t n) {
     return r;
 }
 void bee_run_close(int32_t f) { if (f >= 0) close(f); }
-// It has ended, and its number is free again. What it started and left behind ends too, while the number is still its own.
+// 1: it has ended well; 2: it has ended otherwise, or nobody knows. Its number is free again. What it started and left behind ends too, while the number is still its own.
 int32_t bee_run_ended(int32_t pid) {
-    if (pid <= 1) return 1;
+    if (pid <= 1) return 2;
     siginfo_t i = {}; int s;
-    if (waitid(P_PID, (id_t)pid, &i, WEXITED | WNOHANG | WNOWAIT)) { if (errno == ECHILD) return 1; } else if (i.si_pid != pid) return 0;
+    if (waitid(P_PID, (id_t)pid, &i, WEXITED | WNOHANG | WNOWAIT)) { if (errno == ECHILD) return 2; } else if (i.si_pid != pid) return 0;
     kill(-pid, SIGKILL);
-    pid_t r = waitpid(pid, &s, WNOHANG); return r == pid || (r < 0 && errno == ECHILD);
+    pid_t r = waitpid(pid, &s, WNOHANG); 
+    return r == pid ? (WIFEXITED(s) && WEXITSTATUS(s) == 0 ? 1 : 2) : r < 0 && errno == ECHILD ? 2 : 0;
 }
 // Asks it to end; `now`: ends it. Only while bee_run_ended says no.
 void bee_run_stop(int32_t pid, int32_t now) { if (pid > 1) kill(-pid, now ? SIGKILL : SIGTERM); }

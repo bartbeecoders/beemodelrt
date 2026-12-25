@@ -1,0 +1,644 @@
+//! Sketches, by commands and with the pointer: drawing on a plane, rules and sizes, and the solid that comes of it.
+use crate::command::Run;
+use crate::model::{Doc, Eye, Model};
+use crate::table::named;
+use bee_calc::work_out;
+use std::sync::Arc;
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{ring, Draft, Law, Make, Mat4, Mesh, Names, Object, ObjectId, Rule, Scene, Side, Sketch, Spot, Vec3, LAWS, MAKES};
+
+const PLANES: &[&str] = &["XY", "XZ", "YZ", "Face"];
+const fn arg(name: &'static str, kind: Kind, needed: bool, about: &'static str) -> Arg { Arg { name, kind, needed, about } }
+const NAME: Arg = arg("name", Kind::Text, false, "of which object; without it, the active one");
+const GUIDE: Arg = arg("guide", Kind::Flag, false, "it is there to hold on to, and no part of the outline");
+pub const NEW_ARGS: &[Arg] = &[arg("plane", Kind::OneOf(PLANES), false, "which way it lies: XY flat (usual), XZ upright seen from the front, YZ upright seen from the right; Face on the faces that are selected in edit mode"), arg("at", Kind::Vector, false, "where its 0,0 is in the scene"), arg("way", Kind::Vector, false, "instead of a plane: where it looks to, as a face does"), arg("name", Kind::Text, false, "what to call it")];
+pub const LINE_ARGS: &[Arg] = &[arg("from", Kind::Text, true, "where it begins on the plane, as in 0,0"), arg("to", Kind::Text, true, "where it ends, as in 2.5,1; at a place where a point is already it joins that"), GUIDE, NAME];
+pub const BOX_ARGS: &[Arg] = &[arg("from", Kind::Text, true, "one corner, as in 0,0"), arg("to", Kind::Text, true, "the corner across"), GUIDE, NAME];
+pub const CIRCLE_ARGS: &[Arg] = &[arg("at", Kind::Text, true, "its middle on the plane, as in 1,0.5"), arg("radius", Kind::Text, true, "as in 0.25 or 25cm"), GUIDE, NAME];
+pub const ARC_ARGS: &[Arg] = &[arg("from", Kind::Text, true, "where it begins"), arg("to", Kind::Text, true, "where it ends"), arg("by", Kind::Text, true, "a place that it goes through"), GUIDE, NAME];
+pub const RULE_ARGS: &[Arg] = &[
+    arg("kind", Kind::OneOf(LAWS), true, "of lines: Level, Upright, Parallel, Square, Equal, Long (its length), Angle (degrees); Touch (a circle and what it touches); Radius; of points: Fixed, On (a line or circle), Middle (of a line), Far, Across, Up (between two), Off (from a line)"),
+    arg("a", Kind::Whole, true, "the number of a line, circle or arc, or of a point for the rules that are of points; see sketch.list"), arg("b", Kind::Whole, false, "the number of the other one: a point for Far, Across and Up"), arg("value", Kind::Text, false, "for a size; without it, what it is now"), NAME];
+pub const SIZE_ARGS: &[Arg] = &[arg("index", Kind::Whole, true, "which rule: see sketch.list"), arg("value", Kind::Text, true, "as in 0.25, 25cm or 2*1.5; an angle in degrees"), NAME];
+pub const DROP_ARGS: &[Arg] = &[arg("trait", Kind::Whole, false, "the number of a line, circle or arc"), arg("rule", Kind::Whole, false, "or that of a rule"), NAME];
+pub const BODY_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(MAKES), false, "Flat, Extrude, or Turn around an axis"), arg("depth", Kind::Text, false, "of Extrude, as in 0.5 or 12mm; less than 0: to the other side"), arg("both", Kind::Flag, false, "half of the depth to each side"), arg("angle", Kind::Text, false, "of Turn, in degrees"), arg("axis", Kind::OneOf(&["X", "Y"]), false, "of Turn: the sketch's own X or Y"), arg("steps", Kind::Whole, false, "in how many straight parts a circle is shown, from 3 to 1024"), NAME];
+pub const WHICH_ARGS: &[Arg] = &[NAME];
+
+fn target(s: &Scene, g: &Given) -> Result<ObjectId, String> {
+    let id = match g.text("name") { Some(n) => named(s, n)?, None => s.active().ok_or_else(|| "select a sketch first".to_string())? };
+    match s.get(id) { Some(o) if o.sketch().is_some() => Ok(id), Some(o) => Err(format!("{} isn't made of a sketch: sketch.new begins one", o.name)), None => Err("it is gone".to_string()) }
+}
+fn sketch(s: &Scene, id: ObjectId) -> Result<Sketch, String> { s.get(id).and_then(|o| o.sketch()).map(|k| (**k).clone()).ok_or_else(|| "it isn't made of a sketch any more".to_string()) }
+/// A length: sums and units too.
+fn length(t: &str) -> Result<f64, String> { match work_out(t) { Some(v) if v.is_finite() && v.abs() <= 1.0e5 => Ok(v), Some(v) if v.is_finite() => Err(format!("{} is too large for a sketch", t)), _ => Err(format!("\"{}\" isn't a length", t)) } }
+/// Another size, from what it is now. What the other rules set already can't be set again.
+fn sized(k: &mut Sketch, r: Rule, value: f64) -> Result<(), String> {
+    let v = now(k, &r);
+    let old = k.clone();
+    // At 0 it has to get its size at once.
+    let r = Rule { value: if v > 0.0 { v } else { value }, ..r };
+    if let Err(e) = k.keep_to(r) { return Err(if v > 0.0 && (v - value).abs() > value.abs().max(v) * 1.0e-6 && e.starts_with("that is so") { format!("the other rules make it {} already, so nothing was changed", brief(v)) } else { e }); }
+    let r = k.set_size(k.rules.len() - 1, value);
+    if r.is_err() { *k = old; }
+    r
+}
+fn spot(g: &Given, name: &str) -> Result<Spot, String> {
+    let t = g.text(name).unwrap_or("");
+    let p: Vec<&str> = t.split(',').collect();
+    match p[..] { [x, y] => Ok([length(x)?, length(y)?]), _ => Err(format!("{} is two numbers, as in 1.5,2", name)) }
+}
+/// The object gets this sketch, and what comes of it. Gives why there is no solid, if there is none.
+fn put(d: &mut Doc, id: ObjectId, k: Sketch) -> Result<Option<String>, String> {
+    if !k.is_sound() { return Err("that is too much for one sketch, or too large".to_string()); }
+    let (mesh, why) = match k.mesh() { Ok(m) => (m, None), Err(e) => (Mesh::empty(), Some(e)) };
+    if !d.scene.draw(id, k, mesh) { return Err("it is gone".to_string()); }
+    Ok(why)
+}
+fn says(what: &str, why: Option<String>) -> String { match why { Some(w) => format!("{}. No solid yet: {}", what, w), None => what.to_string() } }
+
+/// The turn with which an object's own Z looks that way, and its X is level.
+pub(crate) fn turned(way: Vec3) -> Vec3 {
+    let z = way.unit();
+    let x = if z.z.abs() > 0.9999 { Vec3::axis(0) } else { Vec3::axis(2).cross(z).unit() };
+    let y = z.cross(x);
+    let mut m = Mat4::identity();
+    for (i, v) in [x, y, z].iter().enumerate() { m.m[i * 4] = v.x; m.m[i * 4 + 1] = v.y; m.m[i * 4 + 2] = v.z; }
+    let e = m.euler(Vec3::zero());
+    // Without the noise of whole degrees.
+    let one = |v: f32| if (v - v.round()).abs() < 1.0e-3 { v.round() + 0.0 } else { v };
+    Vec3::new(one(e.x), one(e.y), one(e.z))
+}
+fn new(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    // Of the faces that are chosen, all as one: where they are, and which way they look.
+    let face = if g.text("plane") == Some("Face") {
+        let e = d.edited()?;
+        let m = d.scene.shared(e.mesh).ok_or_else(|| "it is gone".to_string())?;
+        let (mut at, mut n, mut all) = (Vec3::zero(), Vec3::zero(), 0.0f32);
+        let mut cut = Vec::new();
+        for (f, on) in e.chosen.faces(m, &e.topo).iter().enumerate() { if *on { let c = m.face(f); m.cut(f, &mut cut); for t in cut.iter() {
+            let p = |i: usize| e.to.point(m.points()[c[t[i] as usize] as usize]);
+            let w = p(1).minus(p(0)).cross(p(2).minus(p(0)));
+            n = n.plus(w); all += w.length(); at = at.plus(p(0).plus(p(1)).plus(p(2)).times(w.length() / 3.0));
+        } } }
+        if !(all > 0.0 && n.length() > all * 0.1) { return Err("select a face first, in edit mode".to_string()); }
+        Some((at.times(1.0 / all), n))
+    } else { None };
+    let v = |n: &str| g.vector(n).map(|v| Vec3::new(v[0], v[1], v[2]));
+    let way = match (v("way"), g.text("plane")) { (None, _) if face.is_some() => face.map(|f| f.1).unwrap_or(Vec3::axis(2)), (Some(w), _) => { if !(w.length() > 1.0e-6) { return Err("that looks nowhere".to_string()); } w } (None, Some("XZ")) => Vec3::new(0.0, -1.0, 0.0), (None, Some("YZ")) => Vec3::axis(0), _ => Vec3::axis(2) };
+    d.scene.set_editing(None);
+    let mesh = d.scene.add_mesh(Mesh::empty());
+    let mut o = Object::new(&Names::of(&d.scene).take(g.text("name").unwrap_or("Sketch")), mesh);
+    o.at = v("at").or(face.map(|f| f.0)).unwrap_or(Vec3::zero());
+    o.turn = turned(way);
+    let name = o.name.clone();
+    let id = d.scene.add(o);
+    d.scene.drawn_as(id, Sketch::new());
+    d.scene.select_only(&[id]);
+    d.scene.set_active(Some(id));
+    Ok(format!("{}: draw an outline on it", name))
+}
+pub const NEW: Run = Run::Edit(new);
+/// Four lines that stay level and upright.
+fn four(k: &mut Sketch, a: Spot, b: Spot, guide: bool) -> Result<u32, String> {
+    if !((a[0] - b[0]).abs() > 1.0e-6 && (a[1] - b[1]).abs() > 1.0e-6) { return Err("the two corners have to be apart, sideways and up".to_string()); }
+    let first = k.traits.len() as u32;
+    let p: Vec<u32> = [a, [b[0], a[1]], b, [a[0], b[1]]].iter().map(|p| k.point(*p)).collect();
+    for i in 0..4 { k.draw(Draft::Line(p[i], p[(i + 1) % 4]), guide); }
+    for i in 0..4 { let _ = k.keep_to(Rule::new(if i % 2 == 0 { Law::Level } else { Law::Upright }, first + i, 0)); }
+    Ok(first)
+}
+fn draw(d: &mut Doc, g: &Given, what: &str, f: &dyn Fn(&mut Sketch, bool) -> Result<(), String>) -> Result<String, String> {
+    let id = target(&d.scene, g)?;
+    let mut k = sketch(&d.scene, id)?;
+    f(&mut k, g.flag("guide").unwrap_or(false))?;
+    let n = k.traits.len();
+    let why = put(d, id, k)?;
+    Ok(says(&format!("{} {}", what, n), why))
+}
+fn straight(k: &mut Sketch, a: Spot, b: Spot, guide: bool) -> Result<u32, String> { let (a, b) = (k.point(a), k.point(b)); if a == b { return Err("a line has to go somewhere".to_string()); } if k.traits.iter().any(|t| t.is == Draft::Line(a, b) || t.is == Draft::Line(b, a)) { return Err("there is a line already".to_string()); } Ok(k.draw(Draft::Line(a, b), guide)) }
+fn line(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let (a, b) = (spot(g, "from")?, spot(g, "to")?); draw(d, g, "Line", &|k, guide| straight(k, a, b, guide).map(|_| ())) }
+pub const LINE: Run = Run::Edit(line);
+fn boxed(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let (a, b) = (spot(g, "from")?, spot(g, "to")?); draw(d, g, "Rectangle, with line", &|k, guide| four(k, a, b, guide).map(|_| ())) }
+pub const BOX: Run = Run::Edit(boxed);
+fn circle(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (c, r) = (spot(g, "at")?, length(g.text("radius").unwrap_or(""))?);
+    if !(r > 1.0e-6) { return Err("the radius is more than 0".to_string()); }
+    draw(d, g, "Circle", &|k, guide| { let c = k.point(c); k.draw(Draft::Circle(c, r), guide); Ok(()) })
+}
+pub const CIRCLE: Run = Run::Edit(circle);
+fn arc(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let (a, b, by) = (spot(g, "from")?, spot(g, "to")?, spot(g, "by")?); draw(d, g, "Arc", &|k, guide| k.arc(a, b, by, guide).map(|_| ()).ok_or_else(|| "those three are in one line".to_string())) }
+pub const ARC: Run = Run::Edit(arc);
+/// What a size is now.
+fn now(k: &Sketch, r: &Rule) -> f64 {
+    let ends = |t: u32| { let e = k.ends(t); (k.at(e.first().copied().unwrap_or(0)), k.at(e.get(1).copied().unwrap_or(0))) };
+    let way = |t: u32| { let (a, b) = ends(t); [b[0] - a[0], b[1] - a[1]] };
+    match r.law {
+        Law::Long | Law::Radius => k.size(r.a),
+        Law::Far => { let (a, b) = (k.at(r.a), k.at(r.b)); ((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])).sqrt() }
+        Law::Across => (k.at(r.a)[0] - k.at(r.b)[0]).abs(),
+        Law::Up => (k.at(r.a)[1] - k.at(r.b)[1]).abs(),
+        Law::Off => { let ((a, _), d, p) = (ends(r.b), way(r.b), k.at(r.a)); (d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0])).abs() / (d[0] * d[0] + d[1] * d[1]).sqrt().max(1.0e-12) }
+        Law::Angle => { let (d, e) = (way(r.a), way(r.b)); let d = if r.more == 1.0 { [-d[0], -d[1]] } else { d }; (d[0] * e[1] - d[1] * e[0]).atan2(d[0] * e[0] + d[1] * e[1]).abs().to_degrees() }
+        _ => 0.0,
+    }
+}
+fn rule(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, g)?;
+    let mut k = sketch(&d.scene, id)?;
+    let law = g.text("kind").and_then(Law::of).ok_or_else(|| "which rule?".to_string())?;
+    let (x, y) = law.takes();
+    let which = |n: &str, of: u8| -> Result<u32, String> { let most = if of == 1 { k.points.len() } else { k.traits.len() }; match g.whole(n) { Some(i) if i >= 1 && i as usize <= most => Ok(i as u32 - 1), Some(i) => Err(format!("there is no {} {}", if of == 1 { "point" } else { "line or circle" }, i)), None => Err(format!("{} takes a and b", law.name())) } };
+    let mut r = Rule::new(law, which("a", x)?, if y == 0 { 0 } else { which("b", y)? });
+    if law == Law::Angle { r = k.angle(r.a, r.b); }
+    if law == Law::Fixed { let p = k.at(r.a); r.value = p[0]; r.more = p[1]; }
+    if law.is_size() { r.value = match g.text("value") { Some(t) => length(t)?, None => now(&k, &r) }; }
+    else if g.text("value").is_some() { return Err(format!("{} has no value", law.name())); }
+    if law.is_size() { let v = r.value; if !(v > 0.0) { return Err("a size is more than 0".to_string()); } sized(&mut k, r, v)?; } else { k.keep_to(r)?; }
+    let n = k.rules.len();
+    let why = put(d, id, k)?;
+    Ok(says(&format!("{}, rule {}", law.name(), n), why))
+}
+pub const RULE: Run = Run::Edit(rule);
+fn size(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, g)?;
+    let mut k = sketch(&d.scene, id)?;
+    let i = g.whole("index").unwrap_or(0);
+    if i < 1 { return Err("there is no such size".to_string()); }
+    k.set_size(i as usize - 1, length(g.text("value").unwrap_or(""))?)?;
+    let why = put(d, id, k)?;
+    Ok(says("Changed", why))
+}
+pub const SIZE: Run = Run::Edit(size);
+fn drop(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, g)?;
+    let mut k = sketch(&d.scene, id)?;
+    let which = |n: &str, most: usize| -> Result<Vec<u32>, String> { match g.whole(n) { Some(i) if i >= 1 && i as usize <= most => Ok(vec![i as u32 - 1]), Some(i) => Err(format!("there is no {} {}", n, i)), None => Ok(Vec::new()) } };
+    let (t, r) = (which("trait", k.traits.len())?, which("rule", k.rules.len())?);
+    if t.is_empty() && r.is_empty() { return Err("which trait, or which rule?".to_string()); }
+    k.drop(&t, &r);
+    let why = put(d, id, k)?;
+    Ok(says("Deleted", why))
+}
+pub const DROP: Run = Run::Edit(drop);
+fn body(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, g)?;
+    let mut k = sketch(&d.scene, id)?;
+    let b = &mut k.body;
+    match g.text("kind") { Some("Flat") => b.make = Make::Flat, Some("Extrude") => b.make = Make::Extrude, Some("Turn") => b.make = Make::Turn, _ => {} }
+    if let Some(t) = g.text("depth") { let v = length(t)?; if v == 0.0 { return Err("a solid needs a depth".to_string()); } b.depth = v; }
+    if let Some(v) = g.flag("both") { b.both = v; }
+    if let Some(t) = g.text("angle") { let v = length(t)?; if !(v > 0.0 && v <= 360.0) { return Err("the angle is more than 0 and at most 360".to_string()); } b.angle = v; }
+    if let Some(a) = g.text("axis") { b.around_x = a == "X"; }
+    if let Some(n) = g.whole("steps") { if n < 3 || n > 1024 { return Err("3 to 1024 steps".to_string()); } b.steps = n as u32; }
+    let name = MAKES[b.make as usize];
+    let why = put(d, id, k)?;
+    Ok(says(name, why))
+}
+pub const BODY: Run = Run::Edit(body);
+fn apply(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let id = target(&d.scene, g)?; d.scene.undraw(id); Ok("It is an ordinary mesh now".to_string()) }
+pub const APPLY: Run = Run::Edit(apply);
+fn list(m: &Model, g: &Given) -> Result<String, String> {
+    let id = target(m.scene(), g)?;
+    let k = sketch(m.scene(), id)?;
+    let mut out = String::new();
+    let (free, still) = k.freedom();
+    for (i, p) in k.points.iter().enumerate() { out.push_str(&format!("point {}: {},{}{}\n", i + 1, brief(p[0]), brief(p[1]), if still[i] { " (can't move)" } else { "" })); }
+    for (i, t) in k.traits.iter().enumerate() { out.push_str(&format!("trait {}: {}{}\n", i + 1, match t.is { Draft::Line(a, b) => format!("line from point {} to {}", a + 1, b + 1), Draft::Circle(c, r) => format!("circle around point {}, radius {}", c + 1, brief(r)), Draft::Arc(c, a, b) => format!("arc around point {}, counterclockwise from {} to {}", c + 1, a + 1, b + 1) }, if t.guide { ", a guide" } else { "" })); }
+    for (i, r) in k.rules.iter().enumerate() { out.push_str(&format!("rule {}: {}\n", i + 1, rule_told(r))); }
+    let b = &k.body;
+    out.push_str(&match b.make { Make::Flat => "Flat".to_string(), Make::Extrude => format!("Extrude, {} m{}", brief(b.depth), if b.both { ", half to each side" } else { "" }), Make::Turn => format!("Turn {} degrees around {}", brief(b.angle), if b.around_x { "X" } else { "Y" }) });
+    out.push_str(&format!("\n{}", if k.points.is_empty() { "Nothing is drawn yet".to_string() } else if free == 0 { "Nothing in it can move any more".to_string() } else { format!("It can still be moved in {} way{}", free, if free == 1 { "" } else { "s" }) }));
+    if let Err(e) = k.mesh() { out.push_str(&format!("\nNo solid: {}", e)); }
+    Ok(out)
+}
+pub const LIST: Run = Run::Look(list);
+/// A number without what is only noise.
+pub fn brief(v: f64) -> String { let t = format!("{:.6}", v); let t = t.trim_end_matches('0').trim_end_matches('.'); if t == "-0" || t.is_empty() { "0".to_string() } else { t.to_string() } }
+/// A rule in words, with numbers from 1.
+pub fn rule_told(r: &Rule) -> String {
+    let (a, b) = r.law.takes();
+    let of = |k: u8, i: u32| match k { 1 => format!(" point {}", i + 1), 2 => format!(" trait {}", i + 1), _ => String::new() };
+    format!("{}{}{}{}", r.law.name(), of(a, r.a), of(b, r.b), if r.law.is_size() { format!(" = {}", brief(r.value)) } else { String::new() })
+}
+
+// ---- with the pointer
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pen { Choose, Line, Box, Circle, Arc }
+pub const PENS: &[&str] = &["Choose", "Line", "Rectangle", "Circle", "Arc"];
+/// Where the pointer is on the sketch, with what it holds on to there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold { pub at: Spot, pub point: Option<u32>, pub on: Option<u32>, pub level: bool, pub upright: bool }
+/// Drawing with the pointer.
+pub struct Drafting {
+    pub id: ObjectId, pub pen: Pen, /** The places that were clicked for what is being drawn. */ pub clicks: Vec<Spot>,
+    /// What is chosen.
+    pub points: Vec<u32>, pub traits: Vec<u32>,
+    pub typed: String,
+    /// A size that waits for its value.
+    pub asks: Option<Rule>,
+    /// What is pulled, from where, and as it was before.
+    pull: Option<(Vec<u32>, Spot, Sketch)>, pub hold: Option<Hold>,
+    /** The circle whose edge is pulled. */ round: Option<u32>,
+    /// How wide the rectangle that is drawn has to be, if that was typed.
+    pub wide: Option<f64>,
+    /// The sketch that all this is about.
+    seen: Option<Arc<Sketch>>,
+    /// How the view was before, and how it was put.
+    back: Option<(bee_scene::Camera, bee_scene::Camera)>,
+}
+/// What the view draws over the sketch, in points of the view.
+pub struct Look { /** Lines, each in one manner: 0 free, 1 can't move, 2 a guide, 3 chosen, 4 being drawn. */ pub lines: Vec<(Vec<(f32, f32)>, u8)>, pub dots: Vec<((f32, f32), u8)>, /** Sizes and rules: where, what, and which rule. */ pub notes: Vec<((f32, f32), String, u32)>, pub free: usize }
+
+impl Model {
+    /// As long as its sketch is there and active.
+    pub fn drafting(&self) -> Option<&Drafting> { match &self.drafting { Some(d) if self.scene().active() == Some(d.id) && self.scene().get(d.id).map(|o| o.sketch().is_some() && o.visible) == Some(true) && !self.editing() => Some(d), _ => None } }
+    pub fn drafts(&self) -> bool { self.drafting().is_some() }
+    pub fn drafted(&self) -> Option<Sketch> { self.drafting().and_then(|d| sketch(self.scene(), d.id).ok()) }
+    pub fn draft_start(&mut self) -> Result<(), String> {
+        let id = match self.scene().active() { Some(i) if self.scene().get(i).map(|o| o.sketch().is_some()) == Some(true) => i, _ => return Err("select a sketch first".to_string()) };
+        let seen = self.scene().get(id).and_then(|o| o.sketch()).cloned();
+        let empty = seen.as_ref().map(|k| k.traits.is_empty()) == Some(true);
+        self.drafting = Some(Drafting { id, pen: if empty { Pen::Line } else { Pen::Choose }, clicks: Vec::new(), points: Vec::new(), traits: Vec::new(), typed: String::new(), asks: None, pull: None, hold: None, round: None, wide: None, seen, back: None });
+        // From aside there is little to see of it: it is turned to, and back when that is over.
+        let c = self.eye.camera;
+        let (p, y) = (c.pitch.to_radians(), c.yaw.to_radians());
+        let n = self.scene().get(id).map(|o| self.scene().place(o).direction(Vec3::axis(2)).unit()).unwrap_or(Vec3::axis(2));
+        if Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), p.sin()).dot(n) < 0.97 { self.draft_view()?; let to = self.eye.camera; if let Some(d) = &mut self.drafting { d.back = Some((c, to)); } }
+        Ok(())
+    }
+    /// Ends it if its sketch is no longer what one works on.
+    pub fn draft_check(&mut self) { if self.drafting.is_some() && !self.drafts() { self.draft_end(); } self.draft_fresh(); }
+    /// Something else may have changed the sketch, as undo does: what was chosen may not be there any more, or be another line.
+    pub(crate) fn draft_fresh(&mut self) {
+        let k = match self.drafting().and_then(|d| self.scene().get(d.id)).and_then(|o| o.sketch()) { Some(k) => k.clone(), None => return };
+        let d = match &mut self.drafting { Some(d) => d, None => return };
+        let was = match &d.seen { Some(s) if Arc::ptr_eq(s, &k) => return, Some(s) => s.clone(), None => k.clone() };
+        // Lines that only came or went at the end leave the others their numbers.
+        let same = k.traits.iter().zip(was.traits.iter()).all(|(a, b)| match (a.is, b.is) { (Draft::Circle(c, _), Draft::Circle(e, _)) => c == e, (a, b) => a == b });
+        if !same { d.points.clear(); d.traits.clear(); d.asks = None; d.typed.clear(); d.hold = None; }
+        d.points.retain(|p| (*p as usize) < k.points.len());
+        d.traits.retain(|t| (*t as usize) < k.traits.len());
+        if d.asks.map(|r| !k.fits(&r)) == Some(true) { d.asks = None; d.typed.clear(); }
+        if d.hold.map(|h| h.point.map(|p| p as usize >= k.points.len()) == Some(true) || h.on.map(|t| t as usize >= k.traits.len()) == Some(true)) == Some(true) { d.hold = None; }
+        d.seen = Some(k);
+    }
+    /// The view looks straight at it, with all of it in sight.
+    pub fn draft_view(&mut self) -> Result<(), String> {
+        let k = self.drafted().ok_or_else(|| "select a sketch first".to_string())?;
+        let to = match self.drafting().and_then(|d| self.scene().get(d.id)) { Some(o) => self.scene().place(o), None => return Err("it is gone".to_string()) };
+        let n = to.direction(Vec3::axis(2)).unit();
+        let (mut low, mut high) = ([0.0f64; 2], [0.0f64; 2]);
+        for t in 0..k.traits.len() as u32 { for p in row(&k, t).iter() { for i in 0..2 { low[i] = low[i].min(p[i]); high[i] = high[i].max(p[i]); } } }
+        let middle = half(low, high);
+        let wide = (high[0] - low[0]).max(high[1] - low[1]).max(if k.traits.is_empty() { 4.0 } else { 0.01 }) as f32;
+        self.eye.leave();
+        let c = &mut self.eye.camera;
+        c.target = to.point(Vec3::new(middle[0] as f32, middle[1] as f32, 0.0));
+        c.pitch = n.z.max(-1.0).min(1.0).asin().to_degrees();
+        c.yaw = if n.z.abs() > 0.9999 { -90.0 } else { n.y.atan2(n.x).to_degrees() };
+        c.flat = true;
+        c.distance = wide * 2.2;
+        Ok(())
+    }
+    /// From the panel, as one drags a value: one step to undo when that is over.
+    fn sketch_tweak(&mut self, id: ObjectId, name: &str, f: &dyn Fn(&mut Sketch) -> Result<(), String>) {
+        if self.transform.is_some() { return; }
+        let r = sketch(self.scene(), id).and_then(|mut k| { f(&mut k)?; put(&mut self.doc, id, k) });
+        match r { Ok(_) => self.tweaks_as(name), Err(e) => self.said = (e, true) }
+    }
+    pub fn sketch_body(&mut self, id: ObjectId, b: bee_scene::Body) { self.sketch_tweak(id, "Solid", &|k| { k.body = b; Ok(()) }); }
+    pub fn sketch_size(&mut self, id: ObjectId, rule: usize, v: f64) { self.sketch_tweak(id, "Size", &|k| k.set_size(rule, v)); }
+    pub fn draft_end(&mut self) { if let Some(d) = self.drafting.take() { if d.pull.is_some() { self.drop_tweak(); } if let Some((was, put)) = d.back { if self.eye.camera == put { self.eye.camera = was; } } } }
+    pub fn draft_pen(&mut self, p: Pen) { if self.drafts() { if let Some(d) = &mut self.drafting { d.pen = p; d.clicks.clear(); d.typed.clear(); d.asks = None; d.wide = None; if p != Pen::Choose { d.points.clear(); d.traits.clear(); } } } }
+    /// Where a place of the view is on the sketch, in its own lengths.
+    fn draft_flat(&self, at: (f32, f32)) -> Option<Spot> {
+        let d = self.drafting()?;
+        let back = self.scene().place(self.scene().get(d.id)?).inverse()?;
+        let r = self.eye.camera.ray(at.0, at.1, self.size.0, self.size.1);
+        let (p, v) = (back.point(r.from), back.direction(r.dir));
+        if v.z.abs() < 1.0e-6 * v.length() { return None; }
+        let t = -(p.z as f64) / v.z as f64;
+        if !(t > 0.0) { return None; }
+        Some([p.x as f64 + v.x as f64 * t, p.y as f64 + v.y as f64 * t])
+    }
+    fn draft_pixel(&self, to: &Mat4, p: Spot) -> Option<(f32, f32)> { self.eye.camera.pixel(to.point(Vec3::new(p[0] as f32, p[1] as f32, 0.0)), self.size.0, self.size.1) }
+    /// What is under the pointer: a point first, and then a line. Seen from the last click it may be level or upright.
+    fn draft_under(&self, at: (f32, f32)) -> Option<Hold> {
+        let d = self.drafting()?;
+        let k = sketch(self.scene(), d.id).ok()?;
+        let to = self.scene().place(self.scene().get(d.id)?);
+        let raw = self.draft_flat(at)?;
+        let far = |p: Spot| match self.draft_pixel(&to, p) { Some(q) => ((q.0 - at.0) * (q.0 - at.0) + (q.1 - at.1) * (q.1 - at.1)).sqrt() / self.point, None => f32::INFINITY };
+        let mut h = Hold { at: raw, point: None, on: None, level: false, upright: false };
+        let mut best = 9.0;
+        for (i, p) in k.points.iter().enumerate() { let f = far(*p); if f < best { best = f; h.point = Some(i as u32); h.at = *p; } }
+        if h.point.is_some() {
+            // The last line of an outline is level or upright too, if it is nearly so.
+            if d.pen == Pen::Line { if let Some(l) = d.clicks.last() { let (x, y) = ((h.at[0] - l[0]).abs(), (h.at[1] - l[1]).abs()); h.level = y < x * 0.05; h.upright = x < y * 0.05; } }
+            return Some(h);
+        }
+        // The origin, and what is being drawn.
+        if far([0.0; 2]) < 9.0 { h.at = [0.0; 2]; return Some(h); }
+        if let Some(c) = d.clicks.iter().find(|c| far(**c) < 9.0) { h.at = *c; return Some(h); }
+        let mut best = 7.0;
+        for t in 0..k.traits.len() as u32 { let p = nearest(&k, t, raw); let f = far(p); if f < best { best = f; h.on = Some(t); h.at = p; } }
+        if h.on.is_some() { return Some(h); }
+        if self.snap { let s = 0.1; h.at = [(raw[0] / s).round() * s, (raw[1] / s).round() * s]; }
+        if d.pen == Pen::Line { if let Some(l) = d.clicks.last() {
+            let (x, y) = (h.at[0] - l[0], h.at[1] - l[1]);
+            if y.abs() < x.abs() * 0.05 { h.at[1] = l[1]; h.level = true; } else if x.abs() < y.abs() * 0.05 { h.at[0] = l[0]; h.upright = true; }
+        } }
+        Some(h)
+    }
+    /// The pointer is there now.
+    pub fn draft_to(&mut self, at: (f32, f32)) {
+        self.pointer = at;
+        if !self.drafts() { return; }
+        self.draft_fresh();
+        let h = match self.draft_meets(at) { Some((p, q)) => Some(Hold { at: q, point: Some(p), on: None, level: false, upright: false }), None => self.draft_under(at) };
+        let raw = self.draft_flat(at);
+        let (id, round, pull) = match &mut self.drafting { Some(d) => { d.hold = h; (d.id, d.round, d.pull.as_ref().map(|p| (p.0.clone(), p.1, p.2.clone()))) } None => return };
+        if let (Some((points, from, was)), Some(raw)) = (pull, raw) {
+            let mut k = was;
+            // The edge of a circle: that is how wide it is.
+            if let Some(t) = round {
+                if let Draft::Circle(c, _) = k.traits[t as usize].is { let m = k.at(c); let r = ((raw[0] - m[0]) * (raw[0] - m[0]) + (raw[1] - m[1]) * (raw[1] - m[1])).sqrt(); if r > 1.0e-6 { k.traits[t as usize].is = Draft::Circle(c, r); } }
+                if k.solve() && put(&mut self.doc, id, k).is_ok() { self.tweaks_as("Radius in the sketch"); }
+                return;
+            }
+            // From how it was, so that nothing adds up; what the rules don't allow stays as it was last.
+            if k.pull(&points, [raw[0] - from[0], raw[1] - from[1]]) && put(&mut self.doc, id, k).is_ok() { self.tweaks_as("Move in the sketch"); }
+        }
+    }
+    /// The other point that a pulled one is over, where it would become one with it.
+    fn draft_meets(&self, at: (f32, f32)) -> Option<(u32, Spot)> {
+        let d = self.drafting()?;
+        let p = match &d.pull { Some((p, _, _)) if p.len() == 1 && d.round.is_none() => p[0], _ => return None };
+        let k = self.scene().get(d.id)?.sketch()?;
+        let to = self.scene().place(self.scene().get(d.id)?);
+        // The middle of a circle may lie where it likes.
+        let ends = |i: u32| k.traits.iter().any(|t| match t.is { Draft::Line(a, b) | Draft::Arc(_, a, b) => a == i || b == i, _ => false });
+        if !ends(p) { return None; }
+        let mut best = (9.0 * self.point, None);
+        for i in 0..k.points.len() as u32 { if i != p && ends(i) { if let Some(q) = self.draft_pixel(&to, k.at(i)) { let f = ((q.0 - at.0) * (q.0 - at.0) + (q.1 - at.1) * (q.1 - at.1)).sqrt(); if f < best.0 { best = (f, Some((i, k.at(i)))); } } } }
+        best.1
+    }
+    /// One step to undo on the sketch that is drawn on.
+    fn draft_edit(&mut self, name: &str, f: &dyn Fn(&mut Sketch) -> Result<(), String>) -> Result<(), String> {
+        let id = match self.drafting() { Some(d) => d.id, None => return Err("select a sketch first".to_string()) };
+        let r = self.edit(name, |d, _| { let mut k = sketch(&d.scene, id)?; f(&mut k)?; let why = put(d, id, k)?; Ok(match why { Some(w) => format!("No solid yet: {}", w), None => String::new() }) });
+        self.said = match &r { Ok(s) => (s.clone(), false), Err(e) => (e.clone(), true) };
+        r.map(|_| ())
+    }
+    /// The button went down. `more`: with what is chosen already.
+    pub fn draft_press(&mut self, at: (f32, f32), more: bool) {
+        self.draft_to(at);
+        let (pen, h) = match self.drafting() { Some(d) => match d.hold { Some(h) => (d.pen, h), None => return }, None => return };
+        if pen != Pen::Choose { return self.draft_click(h, None); }
+        let k = match self.drafted() { Some(k) => k, None => return };
+        let raw = self.draft_flat(at).unwrap_or(h.at);
+        if let Some(d) = &mut self.drafting {
+            d.asks = None; d.typed.clear();
+            let had = match (h.point, h.on) { (Some(p), _) => d.points.contains(&p), (None, Some(t)) => d.traits.contains(&t), _ => false };
+            if !more && !had { d.points.clear(); d.traits.clear(); }
+            match (h.point, h.on) {
+                (Some(p), _) => if had && more { d.points.retain(|q| *q != p); } else if !had { d.points.push(p); },
+                (None, Some(t)) => if had && more { d.traits.retain(|q| *q != t); } else if !had { d.traits.push(t); },
+                _ => { if !more { d.points.clear(); d.traits.clear(); } return; }
+            }
+            if more { return; }
+            let mut all = match (h.point, h.on) { (Some(p), _) => vec![p], (None, Some(t)) => k.ends(t), _ => Vec::new() };
+            all.sort();
+            d.round = match (h.point, h.on) { (None, Some(t)) if matches!(k.traits[t as usize].is, Draft::Circle(_, _)) => Some(t), _ => None };
+            d.pull = Some((all, raw, k));
+        }
+    }
+    pub fn draft_release(&mut self) {
+        // An end that is let go on another one is joined to it.
+        if let (Some((to, _)), Some(p)) = (self.draft_meets(self.pointer), self.drafting.as_ref().and_then(|d| d.pull.as_ref()).map(|p| p.0[0])) {
+            let id = match self.drafting() { Some(d) => d.id, None => return };
+            if let Ok(mut k) = sketch(self.scene(), id) { if k.join(to, p) && put(&mut self.doc, id, k).is_ok() { self.tweaks_as("Join in the sketch"); if let Some(d) = &mut self.drafting { d.points.clear(); d.traits.clear(); d.hold = None; } } }
+        }
+        if let Some(d) = &mut self.drafting { if d.pull.take().is_some() { d.round = None; self.end_tweak(); } }
+        self.draft_fresh();
+    }
+    pub fn draft_pulls(&self) -> bool { self.drafting.as_ref().map(|d| d.pull.is_some()) == Some(true) }
+    /// A place for what is being drawn. `long`: how long it has to be, if that was typed.
+    fn draft_click(&mut self, h: Hold, long: Option<f64>) {
+        let (pen, clicks) = match self.drafting() { Some(d) => (d.pen, d.clicks.clone()), None => return };
+        let mut now = clicks.clone();
+        let mut h = h;
+        let wide = match (pen, self.drafting()) { (Pen::Box, Some(d)) => d.wide, _ => None };
+        if let (Pen::Box, Some(l)) = (pen, clicks.last()) {
+            if long.is_some() || wide.is_some() {
+                let side = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
+                if let Some(v) = wide { h.at[0] = l[0] + side(h.at[0] - l[0]) * v; }
+                if let Some(v) = long { h.at[1] = l[1] + side(h.at[1] - l[1]) * v; }
+                h.point = None; h.on = None;
+            }
+        } else if let (Some(v), Some(l)) = (long, clicks.last()) {
+            let d = [h.at[0] - l[0], h.at[1] - l[1]];
+            let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if !(n > 0.0) { self.said = ("move the pointer to where it goes first".to_string(), true); return; }
+            h.at = [l[0] + d[0] / n * v, l[1] + d[1] / n * v];
+            h.point = None; h.on = None;
+        }
+        now.push(h.at);
+        // What it holds on to becomes a rule; one that is so already isn't needed.
+        let hold = move |k: &mut Sketch, p: Spot| { let i = k.point(p); if let Some(t) = h.on { let _ = k.keep_to(Rule::new(Law::On, i, t)); } if p == [0.0; 2] { let _ = k.keep_to(Rule::new(Law::Fixed, i, 0)); } };
+        let need = match pen { Pen::Line | Pen::Box | Pen::Circle => 2, Pen::Arc => 3, Pen::Choose => return };
+        if now.len() < need {
+            if let Some(d) = &mut self.drafting { d.clicks = now; d.typed.clear(); }
+            return;
+        }
+        let (a, b) = (now[0], now[1]);
+        let r = match pen {
+            Pen::Line => { let (level, upright) = (h.level, h.upright); self.draft_edit("Line", &|k| { let t = straight(k, a, b, false)?; hold(k, b); if a == [0.0; 2] { hold(k, a); } if level { let _ = k.keep_to(Rule::new(Law::Level, t, 0)); } if upright { let _ = k.keep_to(Rule::new(Law::Upright, t, 0)); } if let Some(v) = long { k.keep_to(Rule { value: v, ..Rule::new(Law::Long, t, 0) })?; } Ok(()) }) }
+            Pen::Box => self.draft_edit("Rectangle", &|k| { let t = four(k, a, b, false)?; for (v, t) in [(wide, t), (long, t + 1)].iter() { if let Some(v) = v { k.keep_to(Rule { value: *v, ..Rule::new(Law::Long, *t, 0) })?; } } for p in [a, b].iter() { if *p == [0.0; 2] { hold(k, *p); } } Ok(()) }),
+            Pen::Circle => { let r = long.unwrap_or(((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])).sqrt()); self.draft_edit("Circle", &|k| { if !(r > 1.0e-6) { return Err("move the pointer away first".to_string()); } let c = k.point(a); if a == [0.0; 2] { hold(k, a); } let t = k.draw(Draft::Circle(c, r), false); if long.is_some() { k.keep_to(Rule { value: r, ..Rule::new(Law::Radius, t, 0) })?; } Ok(()) }) }
+            Pen::Arc => { let by = now[2]; self.draft_edit("Arc", &|k| k.arc(a, b, by, false).map(|_| ()).ok_or_else(|| "those three are in one line".to_string())) }
+            Pen::Choose => return,
+        };
+        if r.is_err() { return; }
+        // Lines go on from the last one, until they come to a point that was there.
+        let closed = pen != Pen::Line || h.point.is_some();
+        if let Some(d) = &mut self.drafting { d.clicks = if closed { Vec::new() } else { vec![b] }; d.typed.clear(); d.wide = None; }
+    }
+    /// Whether a key was for this: digits for a length, Enter, Backspace, Escape.
+    pub fn draft_key(&mut self, key: &str, letter: Option<char>) -> bool {
+        if !self.drafts() { return false; }
+        self.draft_fresh();
+        let d = match &mut self.drafting { Some(d) => d, None => return false };
+        let busy = !d.clicks.is_empty() || d.asks.is_some();
+        if key == "Escape" && d.pull.take().is_some() { self.drop_tweak(); return true; }
+        if key == "Escape" {
+            if d.asks.is_some() || !d.typed.is_empty() { d.asks = None; d.typed.clear(); } else if d.wide.is_some() { d.wide = None; } else if !d.clicks.is_empty() { d.clicks.clear(); } else if d.pen != Pen::Choose { d.pen = Pen::Choose; } else if !d.points.is_empty() || !d.traits.is_empty() { d.points.clear(); d.traits.clear(); } else { return false; }
+            return true;
+        }
+        if !busy { return false; }
+        if key == "Backspace" { d.typed.pop(); return true; }
+        // All of it, as in a field: what is typed next takes its place.
+        if key == "ctrl+A" { d.typed.clear(); return true; }
+        // From the width of a rectangle to its height.
+        let next = key == "Tab" && d.pen == Pen::Box && d.asks.is_none() && !d.typed.is_empty();
+        if next || key == "Return" || key == "Enter" || key == "Num Enter" {
+            let (typed, asks, hold) = (d.typed.clone(), d.asks, d.hold);
+            if typed.is_empty() && d.wide.is_some() && asks.is_none() { if let Some(h) = hold { self.draft_click(h, None); } return true; }
+            if typed.is_empty() { d.clicks.clear(); d.asks = None; return true; }
+            let v = match length(&typed) { Ok(v) if v > 0.0 => v, Ok(_) => { self.said = ("a size is more than 0".to_string(), true); return true; } Err(e) => { self.said = (e, true); return true; } };
+            match asks {
+                Some(r) => if self.draft_edit("Size", &|k| { match k.rules.iter().position(|q| q.law == r.law && (q.a == r.a && q.b == r.b || q.a == r.b && q.b == r.a && r.law.takes().0 == r.law.takes().1)) { Some(i) => k.set_size(i, v), None => sized(k, r, v) } }).is_ok() { if let Some(d) = &mut self.drafting { d.asks = None; d.typed.clear(); } },
+                None if d.pen == Pen::Box && d.wide.is_none() => { d.wide = Some(v); d.typed.clear(); }
+                None => if let Some(h) = hold { self.draft_click(h, Some(v)); },
+            }
+            return true;
+        }
+        if let Some(c) = letter { if c.is_ascii_digit() || ".,+-*/() ".contains(c) || !d.typed.is_empty() && c.is_ascii_alphabetic() { d.typed.push(if c == ',' { '.' } else { c }); return true; } }
+        false
+    }
+    /// A rule for what is chosen.
+    pub fn draft_rule(&mut self, law: Law) -> Result<(), String> {
+        let (p, t) = match self.drafting() { Some(d) => (d.points.clone(), d.traits.clone()), None => return Err("select a sketch first".to_string()) };
+        let k = self.drafted().ok_or_else(|| "select a sketch first".to_string())?;
+        let all: Vec<Rule> = match law.takes() {
+            _ if law == Law::Angle && t.len() == 2 => vec![k.angle(t[0], t[1])],
+            (2, 0) => t.iter().map(|t| Rule::new(law, *t, 0)).collect(),
+            (1, 0) => p.iter().map(|p| { let at = k.at(*p); Rule { value: at[0], more: at[1], ..Rule::new(law, *p, 0) } }).collect(),
+            (2, 2) => t.iter().skip(1).map(|o| Rule::new(law, t[0], *o)).collect(),
+            (1, 2) => match t.first() { Some(t) => p.iter().map(|p| Rule::new(law, *p, *t)).collect(), None => Vec::new() },
+            _ => p.iter().skip(1).map(|o| Rule::new(law, p[0], *o)).collect(),
+        };
+        if all.is_empty() { return Err(match law.takes() { (2, 0) => "choose a line or a circle first", (1, 0) => "choose a point first", (2, 2) => "choose two lines or circles first, the second with Shift", (1, 2) => "choose a point and a line first, the second with Shift", _ => "choose two points first, the second with Shift" }.to_string()); }
+        if law.is_size() { return self.draft_ask(all[0]); }
+        self.draft_edit(law.name(), &|k| { for r in all.iter() { k.keep_to(*r)?; } Ok(()) })
+    }
+    /// The size that what is chosen has, whichever that is.
+    pub fn draft_size(&mut self) -> Result<(), String> {
+        let (p, t) = match self.drafting() { Some(d) => (d.points.clone(), d.traits.clone()), None => return Err("select a sketch first".to_string()) };
+        let k = self.drafted().ok_or_else(|| "select a sketch first".to_string())?;
+        let round = |t: u32| !matches!(k.traits[t as usize].is, Draft::Line(_, _));
+        let r = match (&p[..], &t[..]) {
+            ([], [t]) => Rule::new(if round(*t) { Law::Radius } else { Law::Long }, *t, 0),
+            ([a, b], []) => Rule::new(Law::Far, *a, *b),
+            ([p], [t]) if !round(*t) => Rule::new(Law::Off, *p, *t),
+            ([], [a, b]) if !round(*a) && !round(*b) => { let r = k.angle(*a, *b); let v = now(&k, &r); if v < 0.5 || v > 179.5 { Rule::new(Law::Off, k.ends(*a)[0], *b) } else { r } }
+            ([], [a, b]) if round(*a) && round(*b) => Rule::new(Law::Far, k.ends(*a)[0], k.ends(*b)[0]),
+            ([], [a, b]) => { let (c, l) = if round(*a) { (*a, *b) } else { (*b, *a) }; Rule::new(Law::Off, k.ends(c)[0], l) }
+            _ => return Err("choose a line, a circle, two points, two lines, or a point and a line first".to_string()),
+        };
+        self.draft_ask(r)
+    }
+    fn draft_ask(&mut self, r: Rule) -> Result<(), String> {
+        let k = self.drafted().ok_or_else(|| "select a sketch first".to_string())?;
+        let v = now(&k, &r);
+        if !(v > 0.0) { return Err("there is nothing between them".to_string()); }
+        if let Some(d) = &mut self.drafting { d.asks = Some(Rule { value: v, ..r }); d.typed.clear(); }
+        Ok(())
+    }
+    /// A size that is there is asked again.
+    pub fn draft_again(&mut self, rule: u32) { if let Some(r) = self.drafted().and_then(|k| k.rules.get(rule as usize).copied()) { if r.law.is_size() { let _ = self.draft_ask(r); } } }
+    pub fn draft_delete(&mut self) -> Result<(), String> {
+        let (p, mut t) = match self.drafting() { Some(d) => (d.points.clone(), d.traits.clone()), None => return Err("select a sketch first".to_string()) };
+        let k = self.drafted().ok_or_else(|| "select a sketch first".to_string())?;
+        // With a point goes what ends there.
+        for i in 0..k.traits.len() as u32 { if k.ends(i).iter().any(|e| p.contains(e)) && !t.contains(&i) { t.push(i); } }
+        if t.is_empty() { return Err("choose something first".to_string()); }
+        self.draft_edit("Delete", &|k| { k.drop(&t, &[]); Ok(()) })?;
+        if let Some(d) = &mut self.drafting { d.points.clear(); d.traits.clear(); }
+        Ok(())
+    }
+    pub fn draft_guide(&mut self) -> Result<(), String> {
+        let t = match self.drafting() { Some(d) => d.traits.clone(), None => return Err("select a sketch first".to_string()) };
+        if t.is_empty() { return Err("choose a line or a circle first".to_string()); }
+        self.draft_edit("Guide", &|k| { let on = !t.iter().all(|t| k.traits[*t as usize].guide); for t in t.iter() { k.traits[*t as usize].guide = on; } Ok(()) })
+    }
+    /// All of it as the view shows it. `free`: which points can't move, if that is known already.
+    pub fn draft_look(&self, still: &[bool], free: usize) -> Option<Look> {
+        let d = self.drafting()?;
+        let k = sketch(self.scene(), d.id).ok()?;
+        let to = self.scene().place(self.scene().get(d.id)?);
+        let mut l = Look { lines: Vec::new(), dots: Vec::new(), notes: Vec::new(), free };
+        let mut path = |all: &[Spot], how: u8, l: &mut Look| { let mut row = Vec::new(); for p in all.iter() { match self.draft_pixel(&to, *p) { Some(q) => row.push(q), None => if row.len() > 1 { l.lines.push((std::mem::take(&mut row), how)); } else { row.clear(); } } } if row.len() > 1 { l.lines.push((row, how)); } };
+        let fixed = |p: u32| still.get(p as usize) == Some(&true);
+        for t in 0..k.traits.len() as u32 {
+            let e = k.ends(t);
+            let how = if d.traits.contains(&t) { 3 } else if k.traits[t as usize].guide { 2 } else if e.iter().all(|p| fixed(*p)) && (e.len() > 1 || k.rules.iter().any(|r| r.law == Law::Radius && r.a == t)) { 1 } else { 0 };
+            path(&row(&k, t), how, &mut l);
+        }
+        for i in 0..k.points.len() as u32 { if let Some(q) = self.draft_pixel(&to, k.at(i)) { l.dots.push((q, if d.points.contains(&i) { 3 } else if fixed(i) { 1 } else { 0 })); } }
+        // What is being drawn, up to the pointer.
+        if let (Some(h), Some(a)) = (d.hold, d.clicks.first()) {
+            let mut b = d.clicks.get(1).copied().unwrap_or(h.at);
+            if let (Pen::Box, Some(v)) = (d.pen, d.wide) { b[0] = a[0] + if b[0] < a[0] { -v } else { v }; }
+            match d.pen {
+                Pen::Line => path(&[*a, h.at], 4, &mut l),
+                Pen::Box => path(&[*a, [b[0], a[1]], b, [a[0], b[1]], *a], 4, &mut l),
+                Pen::Circle => { let r = ((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])).sqrt(); path(&(0..=64).map(|i| { let t = i as f64 / 64.0 * std::f64::consts::TAU; [a[0] + r * t.cos(), a[1] + r * t.sin()] }).collect::<Vec<Spot>>(), 4, &mut l); }
+                Pen::Arc => if d.clicks.len() < 2 { path(&[*a, h.at], 4, &mut l); } else { let mut s = Sketch::new(); match s.arc(*a, b, h.at, false) { Some(t) => path(&row(&s, t), 4, &mut l), None => path(&[*a, b], 4, &mut l) } },
+                Pen::Choose => {}
+            }
+        }
+        if let Some(h) = d.hold { if h.point.is_some() || h.on.is_some() || d.pen != Pen::Choose { if let Some(q) = self.draft_pixel(&to, h.at) { l.dots.push((q, 4)); } } }
+        // How many are at one place already, so that they are beside each other.
+        let mut had: Vec<((i32, i32), usize)> = Vec::new();
+        let asks = d.asks.filter(|r| k.fits(r)).map(|r| (u32::MAX, r));
+        for (i, r) in k.rules.iter().enumerate().map(|(i, r)| (i as u32, *r)).filter(|(_, r)| asks.map(|(_, q)| q.law == r.law && q.a == r.a && q.b == r.b) != Some(true)).chain(asks.into_iter()) {
+            let p = middle(&k, &r);
+            let text = if i == u32::MAX { if d.typed.is_empty() { format!("{}?", brief(r.value)) } else { format!("{}_", d.typed) } } else { match r.law { Law::Level => "—".to_string(), Law::Upright => "|".to_string(), Law::Parallel => "//".to_string(), Law::Square => "L".to_string(), Law::Equal => "=".to_string(), Law::Touch => "T".to_string(), Law::Fixed => "x".to_string(), Law::On => "o".to_string(), Law::Middle => "m".to_string(), Law::Angle => format!("{}°", brief((r.value * 100.0).round() / 100.0)), Law::Radius => format!("R {}", brief((r.value * 1.0e4).round() / 1.0e4)), _ => brief((r.value * 1.0e4).round() / 1.0e4) } };
+            if let Some(q) = self.draft_pixel(&to, p) {
+                let cell = ((q.0 / 12.0) as i32, (q.1 / 12.0) as i32);
+                let n = match had.iter_mut().find(|h| h.0 == cell) { Some(h) => { h.1 += 1; h.1 } None => { had.push((cell, 0)); 0 } };
+                l.notes.push(((q.0 + 8.0 + n as f32 * 16.0, q.1 - 10.0), text, i));
+            }
+        }
+        if d.asks.is_none() && !d.typed.is_empty() { if let Some(q) = d.hold.and_then(|h| self.draft_pixel(&to, h.at)) { l.notes.push(((q.0 + 12.0, q.1 + 8.0), if d.pen == Pen::Box { if d.wide.is_some() { format!("height {}_", d.typed) } else { format!("width {}_", d.typed) } } else { format!("{}_", d.typed) }, u32::MAX)); } }
+        else if let (Some(h), Some(a)) = (d.hold, d.clicks.last()) { if d.pen == Pen::Box { if let Some(q) = self.draft_pixel(&to, h.at) { l.notes.push(((q.0 + 12.0, q.1 + 8.0), format!("{:.3} × {:.3}", d.wide.unwrap_or((a[0] - h.at[0]).abs()), (a[1] - h.at[1]).abs()), u32::MAX - 1)); } } if d.pen == Pen::Line || d.pen == Pen::Circle { if let Some(q) = self.draft_pixel(&to, h.at) { let v = ((a[0] - h.at[0]) * (a[0] - h.at[0]) + (a[1] - h.at[1]) * (a[1] - h.at[1])).sqrt(); l.notes.push(((q.0 + 12.0, q.1 + 8.0), format!("{:.3}{}", v, if h.level { " —" } else if h.upright { " |" } else { "" }), u32::MAX - 1)); } } }
+        Some(l)
+    }
+}
+impl Model {
+    /// Those sketches that make nothing yet, while one doesn't draw on them: they wouldn't be seen otherwise.
+    pub fn bare_sketches(&self) -> Vec<ObjectId> { let s = self.scene(); s.ids().iter().filter(|i| s.get(**i).map(|o| o.sketch().map(|k| !k.traits.is_empty()) == Some(true) && s.shown(**i).count() == 0) == Some(true)).map(|i| *i).collect() }
+    /// The lines of one of them in the view, and whether it is selected.
+    pub fn bare_lines(&self, id: ObjectId) -> (Vec<Vec<(f32, f32)>>, bool) {
+        let s = self.scene();
+        let (o, k) = match s.get(id) { Some(o) if o.visible => match o.sketch() { Some(k) => (o, k), None => return (Vec::new(), false) }, _ => return (Vec::new(), false) };
+        if self.drafting().map(|d| d.id == id) == Some(true) { return (Vec::new(), false); }
+        let to = s.place(o);
+        ((0..k.traits.len() as u32).filter_map(|t| row(k, t).iter().map(|p| self.draft_pixel(&to, *p)).collect::<Option<Vec<(f32, f32)>>>()).collect(), s.is_selected(id))
+    }
+}
+/// A trait in straight parts, open or closed.
+fn row(k: &Sketch, t: u32) -> Vec<Spot> {
+    match k.traits[t as usize].is {
+        Draft::Line(a, b) => vec![k.at(a), k.at(b)],
+        Draft::Circle(c, r) => { let c = k.at(c); let p = [c[0] + r, c[1]]; let mut out = ring(&[Side::Arc { middle: c, radius: r, from: p, to: p, left: true }], 96); out.push(p); out }
+        Draft::Arc(c, a, b) => { let mut out = ring(&[Side::Arc { middle: k.at(c), radius: k.size(t), from: k.at(a), to: k.at(b), left: true }], 96); out.push(k.at(b)); out }
+    }
+}
+/// The place on a trait that is nearest to another.
+fn nearest(k: &Sketch, t: u32, p: Spot) -> Spot {
+    match k.traits[t as usize].is {
+        Draft::Line(a, b) => { let (a, b) = (k.at(a), k.at(b)); let d = [b[0] - a[0], b[1] - a[1]]; let f = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1.0e-300)).max(0.0).min(1.0); [a[0] + d[0] * f, a[1] + d[1] * f] }
+        Draft::Circle(c, _) | Draft::Arc(c, _, _) => {
+            let (c, r) = (k.at(c), k.size(t));
+            let d = [p[0] - c[0], p[1] - c[1]];
+            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let q = if l > 0.0 { [c[0] + d[0] / l * r, c[1] + d[1] / l * r] } else { [c[0] + r, c[1]] };
+            if let Draft::Arc(_, a, b) = k.traits[t as usize].is {
+                let (a, b) = (k.at(a), k.at(b));
+                let at = |p: Spot| (p[1] - c[1]).atan2(p[0] - c[0]);
+                let round = |v: f64| if v < 0.0 { v + std::f64::consts::TAU } else { v };
+                if round(at(q) - at(a)) > round(at(b) - at(a)) { let far = |x: Spot| (x[0] - p[0]) * (x[0] - p[0]) + (x[1] - p[1]) * (x[1] - p[1]); return if far(a) < far(b) { a } else { b }; }
+            }
+            q
+        }
+    }
+}
+/// Where a rule is shown.
+fn middle(k: &Sketch, r: &Rule) -> Spot {
+    let of = |t: u32| { let l = row(k, t); if l.len() == 2 { half(l[0], l[1]) } else { l[l.len() / 8] } };
+    let (a, b) = r.law.takes();
+    match (a, b) { (1, 1) => half(k.at(r.a), k.at(r.b)), (1, 2) if r.law == Law::Off => half(k.at(r.a), nearest(k, r.b, k.at(r.a))), (1, _) => k.at(r.a), (_, 2) if r.law == Law::Angle => half(of(r.a), of(r.b)), _ => of(r.a) }
+}
+fn half(a: Spot, b: Spot) -> Spot { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5] }

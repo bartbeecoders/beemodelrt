@@ -16,6 +16,7 @@ mod curves;
 mod tools;
 mod painter;
 mod chisel;
+mod sketcher;
 mod nodes;
 mod uv;
 mod view_3d;
@@ -50,6 +51,10 @@ struct BeeModel {
     curve: curves::Curves,
     /// A value of the brush that follows the pointer.
     gauge: Option<painter::Gauge>,
+    /// How free the active sketch is, and which of its points can't move; and why it is no solid.
+    /// The sketches of which nothing is made yet, at that version of the scene.
+    kept_bare: (u64, Vec<ObjectId>),
+    kept_free: ((u64, Option<ObjectId>), (usize, std::sync::Arc<Vec<bool>>), Result<(), String>),
     kept_mask: Option<((u64, Option<ObjectId>), Option<(ObjectId, std::sync::Arc<Vec<bool>>)>)>,
     /// The page Painting was just opened: its view shows materials.
     lead: bool,
@@ -155,7 +160,7 @@ struct BeeModel {
 /// Modifiers of so many objects are worked out at once.
 const THREADS: usize = 8;
 /// The step of the plan, and which delivery of it: 0.13.0 is the first delivery of step 13. It goes up with each one.
-pub const VERSION: &str = "0.20.0";
+pub const VERSION: &str = "0.21.0";
 /// With the commit it was built from, if run.sh started it; a + says that there were changes since that commit.
 fn version() -> String {
     match std::env::var("BEEMODEL_COMMIT") { Ok(c) if !c.is_empty() && c.len() <= 41 && c.chars().all(|c| c.is_ascii_hexdigit() || c == '+') => format!("{} ({})", VERSION, c), _ => VERSION.to_string() }
@@ -166,7 +171,7 @@ const CALLED: Called = Called { app: "BeeModel", what: "scene", end: ".bee", fol
 
 impl BeeModel {
     fn new() -> BeeModel {
-        BeeModel { kept_mask: None, gauge: None, lead: false, back: None, uv: uv::Uv::new(), nodes: nodes::Nodes::new(), time: timeline::Timeline::new(), curve: curves::Curves::new(), renaming_folder: None, folder: None, shut: HashSet::new(), sorted: u64::MAX, load: None, onto: None, closed: HashSet::new(), nowhere: false, seek: String::new(), lines: None, menus: 0.0, page_shown: 0, tool: Tool::Select, pages: pages::all(), page: 0, page_menu: 0, naming_page: None, follows: None, tabs: HashMap::new(), grid: true, slid: false, overlays: true, edges: (None, 0), render: render::Render::new(), renaming_material: None, slot: (0, 0, 0), jobs: Vec::new(), folded: Vec::new(), modifier: None, adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new(), assistant: assistant::Assistant::new() }
+        BeeModel { kept_bare: (u64::MAX, Vec::new()), kept_free: ((u64::MAX, None), (0, std::sync::Arc::new(Vec::new())), Ok(())), kept_mask: None, gauge: None, lead: false, back: None, uv: uv::Uv::new(), nodes: nodes::Nodes::new(), time: timeline::Timeline::new(), curve: curves::Curves::new(), renaming_folder: None, folder: None, shut: HashSet::new(), sorted: u64::MAX, load: None, onto: None, closed: HashSet::new(), nowhere: false, seek: String::new(), lines: None, menus: 0.0, page_shown: 0, tool: Tool::Select, pages: pages::all(), page: 0, page_menu: 0, naming_page: None, follows: None, tabs: HashMap::new(), grid: true, slid: false, overlays: true, edges: (None, 0), render: render::Render::new(), renaming_material: None, slot: (0, 0, 0), jobs: Vec::new(), folded: Vec::new(), modifier: None, adjusts: true, rolled: 0.0, adjusted: String::new(), version: format!("BeeModel {}", version()), model: Model::new(), view: None, areas: Areas::new(0), fitted: Some((0.0, String::new())), shown: Vec::new(), at: None, drag: Drag::None, x: 0.0, y: 0.0, area: Rect::new(0.0, 0.0, 1.0, 1.0), last: None, told: 0, fov: 40.0, said: (String::new(), 0.0), commands: actions::commands(), renaming: None, renaming_group: None, opened: HashSet::new(), renaming_in: 0, filters: HashMap::new(), filter_in: None, scale: 1.0, files: Files::new(CALLED), exchange: Exchange::new(), ai: ai::Ai::new(), assistant: assistant::Assistant::new() }
     }
     /// Brings what modifiers do up to date: what is small at once, the rest on threads. Until that is there the last
     /// result shows. `true` if something new can be seen.
@@ -288,6 +293,8 @@ let fill = self.commands.keys.of("app.fill");
     fn add_items(&mut self, ui: &mut Ui) {
         for (label, icon, order) in tools::ADDS.iter() { ui.picture(*icon); self.item(ui, label, order); }
         ui.group("");
+        self.new_sketch_items(ui);
+        ui.group("");
         for (label, icon, order) in tools::LAMPS.iter() { ui.picture(*icon); self.item(ui, label, order); }
     }
     fn object_items(&mut self, ui: &mut Ui) {
@@ -343,6 +350,7 @@ let fill = self.commands.keys.of("app.fill");
             let net = self.node_hint();
             let time = self.time_hint();
             let paints = if self.sculpts() { self.chisel_hint() } else { self.paint_hint() };
+            let draws = self.sketch_hint();
             let find = self.commands.keys.of("app.search");
             let view = format!("Click or drag: select    Right click: menu    {}: any command    {}: add    Middle drag: orbit, + Shift: pan    {}: shading    {}: fill the window    Drag a corner: split or join", find, self.commands.keys.of("app.add"), self.commands.keys.of("app.shading_menu"), self.commands.keys.of("app.fill"));
             let hint = if self.files.browser.is_open() { if self.files.browser.saves() { "Type: its name    Enter: write it    Ctrl+F: search    Alt+Up: folder above    Ctrl+D: favourite    Ctrl+N: new folder    Right click: more    Esc: leave" } else { "Type: search    Up Down Enter: choose    Alt+Up: folder above    Alt+Left: back    Ctrl+D: favourite    Right click: more    Esc: leave" } } else if self.render.open { "Wheel: zoom    Drag: move    Home: fit    F12: render again    Esc: back to the editors" } else { match self.place() {
@@ -350,6 +358,7 @@ let fill = self.commands.keys.of("app.fill");
                 "Tools" => "Click a tool: a drag in the view does that    Click a shape: it is added",
                 "Properties" => "Drag a value sideways, with Shift for small steps    Click it to type, sums too: 2*1.5, 10cm    Tab: the next one",
                 "Keys" => "Click a key to change it    Right click: more",
+                "3D View" if self.model.drafts() => draws.as_str(),
                 "3D View" if self.brushes() => paints.as_str(),
                 "UV editor" if self.paints() => paints.as_str(),
                 "UV editor" => flat.as_str(),
@@ -371,6 +380,8 @@ impl App for BeeModel {
     fn pass(&mut self, ui: &mut Ui, stats: &Stats) {
         // The shape is changed in edit mode, and that isn't painting; after it that goes on.
         let edits = self.model.editing();
+        self.model.draft_check();
+        if self.model.drafts() && self.tool != Tool::Select { self.choose_tool(Tool::Select); }
         if edits && self.brushes() { let t = self.tool; self.choose_tool(Tool::Select); self.back = Some(t); }
         if !edits { if let Some(t) = self.back.take() { self.choose_tool(t); } }
         let c = ui.draw.clip();
@@ -429,6 +440,7 @@ impl App for BeeModel {
         if ui.popup("object") { self.object_items(ui); ui.end_menu(); }
         if ui.popup("mesh") { self.mesh_items(ui); ui.end_menu(); }
         if ui.popup("paint") { self.paint_items(ui); ui.end_menu(); }
+        if ui.popup("sketch") { self.sketch_items(ui); ui.end_menu(); }
         if ui.popup("sculpt") { self.chisel_items(ui); ui.end_menu(); }
         if ui.popup("time") { self.time_items(ui); ui.end_menu(); }
         if ui.popup("keys") { ui.group("Insert keys"); self.key_items(ui); ui.end_menu(); }
@@ -463,7 +475,7 @@ impl App for BeeModel {
         self.told = match &self.view { Some(v) => v.left_out + v.bare, None => 0 };
         self.status(ui, Rect::new(0.0, c.h - STATUS, c.w, STATUS));
         if let Some((_, text)) = &self.fitted { if *text != "" && self.areas.write(EDITORS) != *text { self.fitted = None; } }
-        if !ui.holds() && !self.model.paints() && !self.model.sculpts() && !self.curve.pulls() { self.model.end_tweak(); }
+        if !ui.holds() && !self.model.paints() && !self.model.sculpts() && !self.model.draft_pulls() && !self.curve.pulls() { self.model.end_tweak(); }
         if self.drag == Drag::Orbit || self.drag == Drag::Pan || self.drag == Drag::Zoom || self.model.transform.is_some() || self.uv.pans() || self.nodes.pans() || self.time.pans() || self.curve.pans() { ui.cursor = 4; }
     }
     fn event(&mut self, event: Event, ui: &mut Ui) {
@@ -493,14 +505,20 @@ impl App for BeeModel {
                 if down && self.commands.asks_key() { if let Some(w) = self.commands.press(&c) { self.model.said = (w, true); } return; }
                 if down && c == "Escape" && ui.holds() { ui.let_go(); self.model.drop_tweak(); self.areas.cancel(); self.model.eye.camera.fov = self.fov; let was = self.adjusted.clone(); if self.model.last().map(|l| l != was) == Some(true) { self.model.again(&was); } return; }
                 if !down || ui.holds() { return; }
+                if self.model.drafts() && self.place() == "3D View" {
+                    let bare = if c.ends_with("+") { "+".to_string() } else { c.rsplit('+').next().unwrap_or("").trim_start_matches("Num ").to_string() };
+                    let one = if c.contains("ctrl+") || c.contains("alt+") || bare.chars().count() != 1 { None } else { bare.chars().next().map(|c| c.to_ascii_lowercase()) };
+                    if self.model.draft_key(if ["Escape", "Backspace", "Tab", "ctrl+A"].contains(&c.as_str()) { c.as_str() } else if bare == "Enter" { "Enter" } else { "" }, one) { if c == "Escape" { self.drag = Drag::None; } return; }
+                }
                 if c == "Escape" && self.model.plays() { self.model.stop(true); return; }
                 if c == "Escape" { if self.drag == Drag::Paint { self.model.paint_drop(); } if self.drag == Drag::Sculpt { self.model.sculpt_drop(); } self.drag = Drag::None; return; }
                 if self.drag != Drag::None { return; }
                 let place = self.place();
                 let paints = self.paints() && !self.model.editing() && (place == "3D View" || place == "UV editor");
                 let sculpts = self.sculpts() && !self.model.editing() && place == "3D View";
-                let mode = if sculpts { "Sculpting" } else if paints { "Painting" } else if place == "3D View" && self.model.editing() { "Edit mode" } else { "" };
-                if let Some(o) = self.commands.keys.find_in(mode, place, &c, if sculpts { chisel::in_sculpting } else if paints { painter::in_painting } else { in_a_mode }) { let o = o.to_string(); let at = match self.at { Some(id) if place == "Outliner" => id, _ => 0 }; self.order_in(ui, at, &o); }
+                let sketches = self.model.drafts() && place == "3D View";
+                let mode = if sketches { "Sketch" } else if sculpts { "Sculpting" } else if paints { "Painting" } else if place == "3D View" && self.model.editing() { "Edit mode" } else { "" };
+                if let Some(o) = self.commands.keys.find_in(mode, place, &c, if sketches { sketcher::in_sketching } else if sculpts { chisel::in_sculpting } else if paints { painter::in_painting } else { in_a_mode }) { let o = o.to_string(); let at = match self.at { Some(id) if place == "Outliner" => id, _ => 0 }; self.order_in(ui, at, &o); }
             }
             // Only these go on while their key is held.
             Event::Repeat(sym, mods) => {
@@ -553,6 +571,7 @@ impl App for BeeModel {
     fn tick(&mut self, ui: &mut Ui) -> Option<f32> {
         if self.results() { ui.again = true; }
         if self.render_tick() { ui.again = true; }
+        if self.render.leaves == 2 && self.render.reel.is_none() { self.render.leaves = 0; let _ = self.close(ui); }
         let (next, other) = self.files.tick(ui, &mut self.model);
         if let Some(o) = other { self.traded(ui, o); }
         let (new, soon) = self.assistant_tick();
@@ -573,6 +592,7 @@ impl App for BeeModel {
         self.model.finish(false);
         self.model.end_tweak();
         self.keep_name(ui);
+        if self.film_holds() { return false; }
         self.files.close(ui, &mut self.model)
     }
     fn ending(&mut self, ui: &mut Ui) { self.model.finish(false); self.model.end_tweak(); self.keep_name(ui); self.files.ending(&self.model); }
@@ -581,7 +601,7 @@ impl App for BeeModel {
         let own = |i: usize| if i == self.page { (&self.areas, self.fitted.is_some()) } else { match self.pages.get(i) { Some(p) => (&p.areas, p.fitted.is_some()), None => (&self.areas, false) } };
         let usual = pages::are_usual(&self.pages) && (0..self.pages.len()).all(|i| own(i).1);
         if usual && self.page == 0 { return String::new(); }
-        let mut out = format!("BeeModel layout 6\nshown {}\n", self.page);
+        let mut out = format!("BeeModel layout 7\nshown {}\n", self.page);
         let mut views: Vec<u32> = Vec::new();
         for (i, p) in self.pages.iter().enumerate() {
             let (areas, fits) = own(i);
@@ -609,7 +629,7 @@ impl App for BeeModel {
                 if areas.count() > 1 { self.pages.push(Page { name: "Mine".to_string(), kind: None, areas, fitted: None }); }
                 views = 2;
             }
-            Some(&"BeeModel layout 2") | Some(&"BeeModel layout 3") | Some(&"BeeModel layout 4") | Some(&"BeeModel layout 5") | Some(&"BeeModel layout 6") => {
+            Some(&"BeeModel layout 2") | Some(&"BeeModel layout 3") | Some(&"BeeModel layout 4") | Some(&"BeeModel layout 5") | Some(&"BeeModel layout 6") | Some(&"BeeModel layout 7") => {
                 let mut pages: Vec<Page> = Vec::new();
                 let mut i = 2;
                 while let Some(l) = all.get(i) {
@@ -626,8 +646,10 @@ impl App for BeeModel {
                 self.page = all.get(1).and_then(|l| l.strip_prefix("shown ")).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(pages.len() - 1);
                 if all.first() == Some(&"BeeModel layout 2") { self.page = pages::with_flat(&mut pages, self.page); }
                 if all.first() == Some(&"BeeModel layout 2") || all.first() == Some(&"BeeModel layout 3") { self.page = pages::with_paint(&mut pages, self.page); }
-                if all.first() != Some(&"BeeModel layout 6") { self.page = pages::with_clay(&mut pages, self.page); }
-                if all.first() != Some(&"BeeModel layout 5") && all.first() != Some(&"BeeModel layout 6") { self.page = pages::with_time(&mut pages, self.page); }
+                let before = |n: u32| all.first().and_then(|l| l.strip_prefix("BeeModel layout ")).and_then(|v| v.parse::<u32>().ok()).map(|v| v < n) == Some(true);
+                if before(6) { self.page = pages::with_clay(&mut pages, self.page); }
+                if before(7) { self.page = pages::with_cad(&mut pages, self.page); }
+                if before(5) { self.page = pages::with_time(&mut pages, self.page); }
                 self.pages = pages;
                 let p = &mut self.pages[self.page];
                 self.areas = std::mem::replace(&mut p.areas, Areas::new(0));

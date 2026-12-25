@@ -1,0 +1,194 @@
+//! Sketches in the window: the pens, the rules, the sizes, and what is drawn over the view. What it does is in bee_ops.
+use crate::BeeModel;
+use bee_ops::{brief, rule_told, Pen, PENS};
+use bee_scene::{Draft, Law, Make, ObjectId, MAKES};
+use bee_shell::{Color, Icon, Rect, Ui};
+
+const EACH: [(Pen, Icon, &str, &str); 5] = [
+    (Pen::Choose, Icon::Select, "app.sketch_pen kind=Choose", "Click a line or a point to choose it, with Shift for more; drag to move it, as far as the rules allow"),
+    (Pen::Line, Icon::Edge, "app.sketch_pen kind=Line", "Click from place to place; type a length. Nearly level or upright becomes that"),
+    (Pen::Box, Icon::Plane, "app.sketch_pen kind=Rectangle", "Click two corners; or type its width and its height, with Enter after each"),
+    (Pen::Circle, Icon::Sphere, "app.sketch_pen kind=Circle", "Click its middle, then its edge; or type its radius"),
+    (Pen::Arc, Icon::Curve, "app.sketch_pen kind=Arc", "Click where it begins, where it ends, and a place between"),
+];
+const RULES: [(Law, Icon, &str); 9] = [
+    (Law::Level, Icon::Minus, "The chosen lines are level"), (Law::Upright, Icon::ChevronUp, "The chosen lines are upright"),
+    (Law::Parallel, Icon::SplitV, "Lines run beside each other"), (Law::Square, Icon::Inset, "Lines are at a right angle"),
+    (Law::Equal, Icon::Duplicate, "Lines are as long, or circles as wide, as the one chosen first"), (Law::Touch, Icon::Snap, "A circle or an arc touches a line, or another one"),
+    (Law::Middle, Icon::Pivot, "A point is in the middle of a line"), (Law::On, Icon::Link, "A point is on a line or a circle"), (Law::Fixed, Icon::Lock, "A point stays where it is"),
+];
+/// While one sketches, only these keys of the view go on.
+pub fn in_sketching(order: &str) -> bool { order.starts_with("view.") || order.starts_with("app.") || order.starts_with("sketch.") || order == "mesh.edit" }
+pub fn pen_of(name: &str) -> Option<Pen> { PENS.iter().position(|n| *n == name).map(|i| EACH[i].0) }
+/// Without the noise that the shorter number has: 0.1 is 0.1.
+fn exact(v: f32) -> f64 { format!("{}", v).parse::<f64>().unwrap_or(v as f64) }
+
+impl BeeModel {
+    /// For the Tools editor, while one sketches.
+    pub fn sketch_panel(&mut self, ui: &mut Ui) {
+        let pen = match self.model.drafting() { Some(d) => d.pen, None => return };
+        let mut order: Option<String> = None;
+        ui.heading("Draw");
+        for (i, (p, icon, o, tip)) in EACH.iter().enumerate() {
+            if ui.tool(&format!("{}##pen", PENS[i]), *icon, &self.commands.keys.of(o), *p == pen) { order = Some(o.to_string()); }
+            ui.tip(tip);
+        }
+        ui.heading("What is chosen");
+        for (label, icon, o, tip) in [("Size", Icon::Measure, "app.sketch_size", "How long a line is, how wide a circle, how far two points are from each other, or an angle: type it"), ("Guide", Icon::Constraint, "app.sketch_guide", "It is there to hold on to, and no part of the outline"), ("Delete", Icon::Trash, "app.sketch_delete", "And the rules that it has")].iter() {
+            if ui.tool(&format!("{}##draft", label), *icon, &self.commands.keys.of(o), false) { order = Some(o.to_string()); }
+            ui.tip(tip);
+        }
+        ui.heading("Rules");
+        for (law, icon, tip) in RULES.iter() {
+            let o = format!("app.sketch_rule kind={}", law.name());
+            if ui.tool(&format!("{}##law", law.name()), *icon, &self.commands.keys.of(&o), false) { order = Some(o); }
+            ui.tip(tip);
+        }
+        ui.heading("Solid");
+        if let Some(id) = self.model.scene().active() { self.sketch_values(ui, id); }
+        if let Some(o) = order { self.order(ui, &o); }
+    }
+    /// The sizes of a sketch and what is made of it: here, and in Properties.
+    pub fn sketch_values(&mut self, ui: &mut Ui, id: ObjectId) {
+        let k = match self.model.scene().get(id).and_then(|o| o.sketch()) { Some(k) => k.clone(), None => return };
+        let mut b = k.body;
+        let mut order: Option<String> = None;
+        if ui.named_chooser("Make", MAKES[b.make as usize]) {
+            for (i, n) in MAKES.iter().enumerate() { if ui.item_if(n, "", true, b.make as usize == i) { order = Some(format!("sketch.body kind={}", n)); } }
+            ui.end_menu();
+        }
+        ui.tip("A flat shape, a solid with a depth, or one that turns around an axis");
+        let mut round = false;
+        match b.make {
+            Make::Extrude => {
+                let mut d = b.depth as f32;
+                if ui.number("Depth", &mut d, 0.01, -1.0e4, 1.0e4) && d != 0.0 { b.depth = exact(d); round = true; }
+                ui.tip("Less than 0: to the other side");
+                round |= ui.checkbox("Both sides", &mut b.both);
+            }
+            Make::Turn => {
+                let mut a = b.angle as f32;
+                if ui.number("Angle", &mut a, 0.5, 1.0, 360.0) { b.angle = exact(a); round = true; }
+                let mut x = b.around_x;
+                if ui.checkbox("Around X", &mut x) { b.around_x = x; round = true; }
+                ui.tip("The sketch's own X; otherwise its Y");
+            }
+            Make::Flat => {}
+        }
+        let mut n = b.steps as i32;
+        if ui.whole("Steps", &mut n, 0.2, 3, 1024) { b.steps = n as u32; round = true; }
+        ui.tip("In how many straight parts a circle is shown. In a STEP file it is round");
+        if round { self.model.sketch_body(id, b); }
+        let sizes: Vec<usize> = (0..k.rules.len()).filter(|i| k.rules[*i].law.is_size()).collect();
+        if !sizes.is_empty() { ui.heading("Sizes"); }
+        for i in sizes.iter() {
+            let r = &k.rules[*i];
+            let mut v = r.value as f32;
+            let what = match r.law { Law::Long => format!("Line {}", r.a + 1), Law::Radius => format!("Radius {}", r.a + 1), Law::Angle => format!("Angle {} {}", r.a + 1, r.b + 1), Law::Off => format!("Point {}, line {}", r.a + 1, r.b + 1), l => format!("{} {} {}", l.name(), r.a + 1, r.b + 1) };
+            if ui.number(&format!("{}##size{}", what, i), &mut v, if r.law == Law::Angle { 0.5 } else { 0.005 }, 1.0e-4, if r.law == Law::Angle { 180.0 } else { 1.0e5 }) { self.model.sketch_size(id, *i, exact(v)); }
+        }
+        let (free, _) = self.sketch_free();
+        if !k.traits.is_empty() && self.model.scene().active() == Some(id) { ui.fact("Can still move", &if free == 0 { "no: all is set".to_string() } else { format!("{} way{}", free, if free == 1 { "" } else { "s" }) }); }
+        if let Err(e) = &self.kept_free.2 { let e = e.clone(); for l in ui.wrap(&format!("No solid: {}", e), 200.0).iter() { ui.label(l); } }
+        if let Some(o) = order { self.order(ui, &o); }
+    }
+    /// How free the active sketch is and which points aren't: found out once for each change, and not while something is pulled.
+    pub fn sketch_free(&mut self) -> (usize, std::sync::Arc<Vec<bool>>) {
+        let v = (self.model.scene().version(), self.model.scene().active());
+        if self.kept_free.0 != v && !self.model.draft_pulls() && !self.model.tweaks() || self.kept_free.0.1 != v.1 {
+            let k = v.1.and_then(|id| self.model.scene().get(id)).and_then(|o| o.sketch()).cloned();
+            let (free, wrong) = match &k { Some(k) => (k.freedom(), k.regions().map(|_| ())), None => ((0, Vec::new()), Ok(())) };
+            self.kept_free = (v, (free.0, std::sync::Arc::new(free.1)), wrong);
+        }
+        (self.kept_free.1.0, self.kept_free.1.1.clone())
+    }
+    pub fn sketch_items(&mut self, ui: &mut Ui) {
+        ui.group("Sketch");
+        for (i, (_, icon, o, _)) in EACH.iter().enumerate() { ui.picture(*icon); self.item(ui, PENS[i], o); }
+        ui.group("");
+        ui.picture(Icon::Measure); self.item(ui, "Size…", "app.sketch_size");
+        ui.picture(Icon::Constraint); self.item(ui, "Guide, or not", "app.sketch_guide");
+        ui.picture(Icon::Trash); self.item(ui, "Delete", "app.sketch_delete");
+        ui.group("Rules");
+        for (law, icon, _) in RULES.iter() { ui.picture(*icon); self.item(ui, law.name(), &format!("app.sketch_rule kind={}", law.name())); }
+        ui.group("");
+        self.item(ui, "Look straight at it", "app.sketch_look");
+        self.item(ui, "Done", "mesh.edit");
+    }
+    pub fn new_sketch_items(&mut self, ui: &mut Ui) {
+        for (label, plane) in [("Sketch, flat", "XY"), ("Sketch, from the front", "XZ"), ("Sketch, from the right", "YZ")].iter() { ui.picture(Icon::Sketch); self.item(ui, label, &format!("app.sketch plane={}", plane)); }
+    }
+    /// For the header: which pen it is.
+    pub fn sketch_switches(&mut self, ui: &mut Ui) {
+        let pen = match self.model.drafting() { Some(d) => d.pen, None => return };
+        for (i, (p, icon, o, tip)) in EACH.iter().enumerate() { if ui.switch(&format!("{}##pens", PENS[i]), *icon, *p == pen) { self.order(ui, o); } ui.tip(&format!("{}: {}. {}", PENS[i], self.commands.keys.of(o), tip)); }
+    }
+    /// Sketches of which nothing is made yet, while one does something else.
+    pub fn sketch_ghosts(&mut self, ui: &mut Ui, a: Rect) {
+        let v = self.model.scene().version();
+        if self.kept_bare.0 != v { self.kept_bare = (v, self.model.bare_sketches()); }
+        for id in self.kept_bare.1.iter().take(100) {
+            let (rows, on) = self.model.bare_lines(*id);
+            for r in rows.iter() { for w in r.windows(2) { ui.draw.line((w[0].0 + a.x, w[0].1 + a.y), (w[1].0 + a.x, w[1].1 + a.y), 1.4, if on { Color::hex(0xffa833) } else { Color::hex(0xc8ccd0) }); } }
+        }
+    }
+    /// Over the view.
+    pub fn sketch_over(&mut self, ui: &mut Ui, a: Rect) {
+        let (free, still) = self.sketch_free();
+        let l = match self.model.draft_look(&still, free) { Some(l) => l, None => return };
+        let colour = |how: u8| match how { 0 => Color::hex(0xffffff), 1 => Color::hex(0x6fe08a), 2 => Color::hex(0xb58cff), 3 => Color::hex(0xffa833), _ => Color::hex(0xffd040) };
+        for (row, how) in l.lines.iter() {
+            let c = colour(*how);
+            // How far along it is, for the dashes of a guide.
+            let mut far = 0.0f32;
+            for w in row.windows(2) {
+                let (p, q) = ((w[0].0 + a.x, w[0].1 + a.y), (w[1].0 + a.x, w[1].1 + a.y));
+                let d = ((q.0 - p.0) * (q.0 - p.0) + (q.1 - p.1) * (q.1 - p.1)).sqrt();
+                if *how != 2 || d > 20000.0 { ui.draw.line(p, q, if *how == 3 { 2.5 } else { 1.7 }, c); continue; }
+                let mut t = 0.0f32;
+                while t < d {
+                    let part = (far + t) % 10.0;
+                    let next = (t + if part < 6.0 { 6.0 - part } else { 10.0 - part }).min(d).max(t + 0.01);
+                    if part < 6.0 { let on = |k: f32| (p.0 + (q.0 - p.0) * k / d, p.1 + (q.1 - p.1) * k / d); ui.draw.line(on(t), on(next), 1.4, c); }
+                    t = next;
+                }
+                far += d;
+            }
+        }
+        for (p, how) in l.dots.iter() { let r = if *how == 4 { 4.5 } else { 3.5 }; ui.draw.rect(Rect::new(p.0 + a.x - r - 1.0, p.1 + a.y - r - 1.0, r * 2.0 + 2.0, r * 2.0 + 2.0), r + 1.0, Color::hex(0x1d1d1d)); ui.draw.rect(Rect::new(p.0 + a.x - r, p.1 + a.y - r, r * 2.0, r * 2.0), r, colour(*how)); }
+        let mut again = None;
+        for (p, text, rule) in l.notes.iter() {
+            let r = Rect::new(p.0 + a.x, p.1 + a.y, ui.text_width(text) + 8.0, 17.0);
+            let own = *rule >= u32::MAX - 1;
+            let size = !own && text.chars().any(|c| c.is_ascii_digit());
+            let hot = if size { let (hot, clicked) = ui.spot(r, &format!("{}##note{}", text, rule)); if clicked { again = Some(*rule); } ui.tip("Click to give it another value"); hot } else { false };
+            ui.draw.rect(r, 4.0, if *rule == u32::MAX { Color::hex(0x6b4a00) } else if hot { Color::hex(0x3d5a80) } else { Color::hex(0x101418).fade(0.75) });
+            ui.text_middle(r, text, if own { colour(4) } else if size { Color::hex(0x9ecbff) } else { Color::hex(0xd3dae1) });
+        }
+        if let Some(r) = again { self.model.draft_again(r); }
+    }
+    pub fn sketch_hint(&self) -> String {
+        let k = |o: &str| self.commands.keys.of(o);
+        let d = match self.model.drafting() { Some(d) => d, None => return String::new() };
+        if let Some(r) = &d.asks { return format!("{}: type its value and Enter{}    Esc: leave it", r.law.name(), if r.law == Law::Angle { ", in degrees" } else { ", sums too: 1+0.5, 12cm" }); }
+        match d.pen {
+            Pen::Choose => { let chosen: Vec<String> = d.traits.iter().map(|t| match self.model.drafted().and_then(|s| s.traits.get(*t as usize).map(|x| (x.is, s.size(*t)))) { Some((Draft::Line(_, _), l)) => format!("line {} m", brief((l * 1.0e4).round() / 1.0e4)), Some((_, r)) => format!("radius {} m", brief((r * 1.0e4).round() / 1.0e4)), None => String::new() }).collect();
+                format!("{}Click: choose, + Shift: more    Drag: move    {} {} {} {}: line, rectangle, circle, arc    {}: size    {} {}: level, upright    {}: guide    {}: delete    {}: look straight at it    {}: done", if chosen.is_empty() { String::new() } else { format!("[{}]    ", chosen.join(", ")) }, k(EACH[1].2), k(EACH[2].2), k(EACH[3].2), k(EACH[4].2), k("app.sketch_size"), k("app.sketch_rule kind=Level"), k("app.sketch_rule kind=Upright"), k("app.sketch_guide"), k("app.sketch_delete"), k("app.sketch_look"), k("mesh.edit")) }
+            Pen::Line => "Click: the next place    0-9: its length, then Enter    A click on the first point closes it    Esc or right click: stop".to_string(),
+            Pen::Box => if d.wide.is_some() { "0-9: its height, then Enter    Click: where the pointer is    Esc: another width".to_string() } else { "Click two corners    0-9: its width, then Enter, and its height    Esc: stop".to_string() },
+            Pen::Circle => "Click its middle, then its edge    0-9: its radius, then Enter    Esc: stop".to_string(),
+            Pen::Arc => "Click where it begins, where it ends, and a place between    Esc: stop".to_string(),
+        }
+    }
+    /// For Properties: which rules there are, to take one away.
+    pub fn sketch_rules(&mut self, ui: &mut Ui, id: ObjectId) {
+        let k = match self.model.scene().get(id).and_then(|o| o.sketch()) { Some(k) => k.clone(), None => return };
+        let mut gone = None;
+        for (i, r) in k.rules.iter().enumerate() {
+            let line = ui.row(20.0);
+            ui.label_in(Rect::new(line.x, line.y, line.w - 24.0, line.h), &rule_told(r));
+            if ui.mark_in(Rect::new(line.x + line.w - 20.0, line.y, 18.0, 18.0), &format!("Without this rule##{}", i), Icon::Close, false) { gone = Some(i); }
+        }
+        if let Some(i) = gone { self.order(ui, &format!("sketch.delete rule={}", i + 1)); }
+    }
+}

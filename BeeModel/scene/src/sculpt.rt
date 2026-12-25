@@ -55,9 +55,12 @@ pub struct Clay {
     seen: Vec<u32>, round: u32,
     /// How many points the mesh has.
     long: usize,
+    /// As it was before its faces came and went: what it was of, and its mask.
+    before: Option<Before>,
 }
+struct Before { of: Arc<Faces>, around: Arc<Around>, mask: Vec<f32> }
 /// Triangles that can be cut and joined. One that is gone has the same corner three times.
-struct Loose { faces: Vec<[u32; 3]>, /** Of each point. */ around: Vec<Vec<u32>>, /** What each face is made of. */ parts: Option<Vec<u16>>, /** In which box a point and a face are. */ point_in: Vec<u32>, face_in: Vec<u32> }
+struct Loose { faces: Vec<[u32; 3]>, /** Of each point. */ around: Vec<Vec<u32>>, /** What each face is made of. */ parts: Option<Vec<u16>>, /** In which box a point and a face are. */ point_in: Vec<u32>, face_in: Vec<u32>, /** Somebody has it as a mesh. */ told: bool }
 /// What a stroke that holds has in its hand: a point, how much it goes along, and with which of the mirrors.
 pub struct Held { points: Vec<(u32, f32, u8)>, was: Vec<(u32, Vec3)> }
 
@@ -127,17 +130,24 @@ impl Clay {
         let f = m.faces();
         let mut sides = divided((0..m.count() as u32).collect(), &|k| points[f.corners[f.starts[k as usize] as usize] as usize]);
         for l in sides.iter_mut() { bound(l, &points, &|k| &f.corners[f.starts[k as usize] as usize..f.starts[k as usize + 1] as usize]); }
-        let mut c = Clay { of: m.faces_kept().clone(), around, loose: None, normals: vec![Vec3::zero(); points.len()], seen: vec![0; points.len().max(m.count())], round: 0, long: points.len(), points, leaves, sides, mask };
+        let mut c = Clay { of: m.faces_kept().clone(), around, loose: None, normals: vec![Vec3::zero(); points.len()], seen: vec![0; points.len().max(m.count())], round: 0, long: points.len(), points, leaves, sides, mask, before: None };
         for i in 0..c.points.len() { c.normals[i] = c.normal(i); }
         c
     }
     /// The same for a mesh that may be another now. What doesn't have to be found out again isn't.
     pub fn again(self, m: &Mesh) -> Clay {
-        if self.loose.is_some() || !Arc::ptr_eq(&self.of, m.faces_kept()) || self.points.len() != m.points().len() { return Clay::of(m); }
+        if self.loose.is_some() || !Arc::ptr_eq(&self.of, m.faces_kept()) || self.points.len() != m.points().len() {
+            // The stroke that changed them was undone: the mask is there again too.
+            return match self.before { Some(b) if Arc::ptr_eq(&b.of, m.faces_kept()) && b.mask.len() == m.points().len() => Clay::with(m, b.around, b.mask), _ => Clay::of(m) };
+        }
         if self.points.as_slice() == m.points() { return self; }
         Clay::with(m, self.around, self.mask)
     }
-    pub fn fits(&self, m: &Mesh) -> bool { Arc::ptr_eq(&self.of, m.faces_kept()) && self.long == m.points().len() }
+    pub fn fits(&self, m: &Mesh) -> bool {
+        // Its faces are triangles now, but the mesh doesn't know yet.
+        if let (Some(l), Some(b)) = (&self.loose, &self.before) { if !l.told { return Arc::ptr_eq(&b.of, m.faces_kept()) && b.mask.len() == m.points().len(); } }
+        Arc::ptr_eq(&self.of, m.faces_kept()) && self.long == m.points().len()
+    }
     pub fn points(&self) -> &[Vec3] { &self.points }
     pub fn is_masked(&self) -> bool { self.mask.iter().any(|m| *m > 0.0) }
     fn face(&self, k: u32) -> &[u32] { if let Some(l) = &self.loose { return &l.faces[k as usize]; } &self.of.corners[self.of.starts[k as usize] as usize..self.of.starts[k as usize + 1] as usize] }
@@ -319,10 +329,14 @@ impl Clay {
     /// They are this far from where they were; `by` is for the first of the mirrors, along the mesh's own axes.
     pub fn pull(&mut self, to: &Mat4, h: &Held, by: Vec3) -> Vec<u32> {
         let mut new: Vec<(u32, Vec3)> = h.was.clone();
+        let mut full = vec![0.0f32; new.len()];
         let mut at = 0;
+        for (i, w, _) in h.points.iter() { while new[at].0 != *i { at += 1; } full[at] += w; }
+        at = 0;
         for (i, w, k) in h.points.iter() {
             while new[at].0 != *i { at += 1; }
-            new[at].1 = new[at].1.plus(mirrored(by, *k).times(*w));
+            // Where several of the mirrors hold the same point they share it, or it would run ahead.
+            new[at].1 = new[at].1.plus(mirrored(by, *k).times(*w / full[at].max(1.0)));
         }
         self.moved(&new, to)
     }
@@ -332,11 +346,13 @@ impl Clay {
         let (mut starts, mut corners, mut from, mut cut) = (vec![0u32], Vec::with_capacity(m.corners() * 2), Vec::new(), Vec::new());
         for f in 0..m.count() { let c = m.face(f); m.cut(f, &mut cut); for t in cut.iter() { for k in t.iter() { corners.push(c[*k as usize]); } starts.push(corners.len() as u32); from.push(f as u32); } }
         let whole = match Mesh::from_parts(self.points.clone(), starts, corners) { Some(w) => w, None => return };
+        let before = Before { of: self.of.clone(), around: self.around.clone(), mask: self.mask.clone() };
         *self = Clay::with(&whole, Arc::new(Around::of(whole.faces(), whole.points().len())), std::mem::take(&mut self.mask));
+        self.before = Some(before);
         let f = whole.faces();
         let faces: Vec<[u32; 3]> = f.corners.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         let around = (0..self.points.len()).map(|p| self.around.faces(p).to_vec()).collect();
-        let mut l = Loose { point_in: vec![0; self.points.len()], face_in: vec![0; faces.len()], faces, around, parts: m.parts().map(|_| from.iter().map(|f| m.part(*f as usize)).collect()) };
+        let mut l = Loose { point_in: vec![0; self.points.len()], face_in: vec![0; faces.len()], faces, around, told: false, parts: m.parts().map(|_| from.iter().map(|f| m.part(*f as usize)).collect()) };
         for (k, b) in self.leaves.iter().enumerate() { for i in b.all.iter() { l.point_in[*i as usize] = k as u32; } }
         for (k, b) in self.sides.iter().enumerate() { for i in b.all.iter() { l.face_in[*i as usize] = k as u32; } }
         self.loose = Some(l);
@@ -348,13 +364,17 @@ impl Clay {
     fn edges(&self, to: &Mat4, at: Vec3, radius: f32, long: f32, short: f32) -> (Vec<(f32, u32, u32)>, Vec<(f32, u32, u32)>) {
         let l = match &self.loose { Some(l) => l, None => return (Vec::new(), Vec::new()) };
         let (middle, k) = (to.point(at), shortest(to));
-        let near = |p: u32| { let d = to.point(self.points[p as usize]).minus(middle); d.dot(d) < radius * radius };
+        // Also one that is so large that none of its corners is.
+        let near = |c: [u32; 3]| { let p = |i: usize| to.point(self.points[c[i] as usize]).minus(middle); let d = nearest(p(0), p(1), p(2)); d.dot(d) < radius * radius };
+        let kept = |p: u32, q: u32| self.mask[p as usize] >= 0.5 && self.mask[q as usize] >= 0.5;
         let (mut a, mut b) = (Vec::new(), Vec::new());
         for s in self.sides.iter() { if !reaches(s, at, radius, k) { continue; } for f in s.all.iter() {
             let c = l.faces[*f as usize];
-            if c[0] == c[1] || !(near(c[0]) || near(c[1]) || near(c[2])) { continue; }
+            if c[0] == c[1] || !near(c) { continue; }
             for i in 0..3 {
                 let (p, q) = (c[i].min(c[(i + 1) % 3]), c[i].max(c[(i + 1) % 3]));
+                // What is masked stays as it is.
+                if kept(p, q) { continue; }
                 let d = self.long(to, p, q);
                 if d > long { a.push((d, p, q)); } else if d < short { b.push((d, p, q)); }
             }
@@ -370,7 +390,8 @@ impl Clay {
     pub fn refine(&mut self, to: &Mat4, at: Vec3, radius: f32, detail: f32) -> bool {
         if self.loose.is_none() || !(detail > 0.0) || !(radius > 0.0) || !at.is_finite() { return false; }
         let mut touched: Vec<u32> = Vec::new();
-        for _ in 0..8 {
+        // A large face is halved many times until its parts are small.
+        for _ in 0..40 {
             let (long, _) = self.edges(to, at, radius, detail, 0.0);
             if long.is_empty() || self.points.len() > MOST { break; }
             for (_, a, b) in long.into_iter().take(20000) { self.split(a, b, &mut touched); }
@@ -424,6 +445,7 @@ impl Clay {
     }
     /// Both ends of an edge become one, unless the surface would no longer be one, or fold.
     fn join(&mut self, a: u32, b: u32, touched: &mut Vec<u32>) {
+        if self.mask[a as usize] > 0.0 || self.mask[b as usize] > 0.0 { return; }
         let (mut na, mut nb) = (Vec::new(), Vec::new());
         if self.near(a as usize, &mut na) || self.near(b as usize, &mut nb) { return; }
         let l = match &mut self.loose { Some(l) => l, None => return };
@@ -482,7 +504,7 @@ impl Clay {
         } }
     }
     /// As a mesh, without what is gone.
-    pub fn mesh(&mut self) -> Option<Mesh> { let (m, _) = self.told()?; self.of = m.faces_kept().clone(); self.long = m.points().len(); Some(m) }
+    pub fn mesh(&mut self) -> Option<Mesh> { let (m, _) = self.told()?; self.of = m.faces_kept().clone(); self.long = m.points().len(); if let Some(l) = &mut self.loose { l.told = true; } Some(m) }
     fn told(&self) -> Option<(Mesh, Vec<f32>)> {
         let l = self.loose.as_ref()?;
         let mut to = vec![u32::MAX; self.points.len()];
@@ -497,9 +519,12 @@ impl Clay {
     }
     /// The stroke is over: as it is of this mesh, which `mesh` gave.
     pub fn firm(self, m: &Mesh) -> Clay {
-        if self.loose.is_none() { return self; }
+        match &self.loose { None => return self, Some(l) if !l.told => return self.again(m), _ => {} }
         let mask = match self.told() { Some((_, k)) if k.len() == m.points().len() => k, _ => vec![0.0; m.points().len()] };
-        Clay::with(m, Arc::new(Around::of(m.faces(), m.points().len())), mask)
+        let before = self.before;
+        let mut c = Clay::with(m, Arc::new(Around::of(m.faces(), m.points().len())), mask);
+        c.before = before;
+        c
     }
     /// 0: nothing is masked. 1: the other way around. 2: softer at its edge.
     pub fn mask_all(&mut self, how: u32) {
@@ -510,7 +535,10 @@ impl Clay {
         }
     }
     /// The faces that are more masked than not.
-    pub fn masked(&self) -> Vec<bool> { (0..self.of.starts.len().saturating_sub(1) as u32).map(|k| { let c = self.face(k); c.iter().map(|i| self.mask[*i as usize]).sum::<f32>() > 0.5 * c.len() as f32 }).collect() }
+    pub fn masked(&self) -> Vec<bool> {
+        if let Some(l) = &self.loose { return l.faces.iter().filter(|c| c[0] != c[1]).map(|c| c.iter().map(|i| self.mask[*i as usize]).sum::<f32>() > 1.5).collect(); }
+        (0..self.of.starts.len().saturating_sub(1) as u32).map(|k| { let c = self.face(k); c.iter().map(|i| self.mask[*i as usize]).sum::<f32>() > 0.5 * c.len() as f32 }).collect()
+    }
 }
 fn bound<'a>(l: &mut Leaf, points: &[Vec3], face: &dyn Fn(u32) -> &'a [u32]) {
     let first = points[face(l.all[0])[0] as usize];
@@ -518,6 +546,16 @@ fn bound<'a>(l: &mut Leaf, points: &[Vec3], face: &dyn Fn(u32) -> &'a [u32]) {
     for k in l.all.iter() { for c in face(*k).iter() { a = low(a, points[*c as usize]); b = high(b, points[*c as usize]); } }
     l.low = a;
     l.high = b;
+}
+/// The place on a triangle that is nearest to 0.
+fn nearest(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let n = b.minus(a).cross(c.minus(a));
+    // Above its inside: straight down.
+    if n.dot(n) > 0.0 && a.cross(b).dot(n) >= 0.0 && b.cross(c).dot(n) >= 0.0 && c.cross(a).dot(n) >= 0.0 { return n.times(a.dot(n) / n.dot(n)); }
+    let on = |a: Vec3, b: Vec3| { let d = b.minus(a); a.plus(d.times((-a.dot(d) / d.dot(d).max(1.0e-30)).max(0.0).min(1.0))) };
+    let mut best = on(a, b);
+    for p in [on(b, c), on(c, a)].iter() { if p.dot(*p) < best.dot(best) { best = *p; } }
+    best
 }
 /// How long the shortest step along one of its axes is in the scene; less for one that is slanted.
 fn shortest(to: &Mat4) -> f32 {

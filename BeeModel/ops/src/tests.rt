@@ -2482,7 +2482,8 @@ fn movement_of_others_comes_in_and_goes_out() {
     let g = bee_exchange::read_gltf(&out.data, "x", &[]).unwrap();
     let there = g.things.iter().find(|t| t.name == "Goes").unwrap();
     let (long, first) = (there.places.len(), there.places[0]);
-    assert!(long == 25 && first.1[12].abs() < 1.0e-4 && (there.places[12].1[12] - 3.0).abs() < 1.0e-3 && (there.places[24].1[12] - 6.0).abs() < 1.0e-3, "{} {:?}", long, there.places[12]);
+    // From 1/30 of a second to 31/30, as it is read at 24 frames a second: half way is between two of those.
+    assert!(long == 26 && first.1[12].abs() < 1.0e-4 && there.places[12].1[12] < 3.0 && there.places[13].1[12] > 3.0 && (there.places[25].1[12] - 6.0).abs() < 1.0e-3, "{} {:?}", long, there.places[12]);
 }
 
 fn clay() -> Model {
@@ -2533,6 +2534,233 @@ fn sculpting_is_one_step_and_the_mirror_does_the_same() {
     assert!(m.sculpt_start(false, false).is_err() && !m.sculpts() && shape(&m) == was);
 }
 #[test]
+fn on_the_plane_of_a_mirror_a_brush_works_once() {
+    let mut m = Model::new();
+    for (kind, extra) in [("Grab", ""), ("Hook", ""), ("Draw", " strength=1"), ("Hook", " detail=0.05")].iter() {
+        let mut high = Vec::new();
+        for mirror in ["None", "X", "XY"].iter() {
+            m.run_text("select.all").unwrap(); let _ = m.run_text("object.delete");
+            m.run_text("object.add kind=Sphere name=S at=0,0,0").unwrap();
+            m.run_text("sculpt.refine").unwrap();
+            m.run_text(&format!("sculpt.stroke kind={} at=0,0,1 to=0,0,{} radius=0.4 mirror={}{}", kind, if *kind == "Draw" { 1.0 } else { 1.5 }, mirror, extra)).unwrap();
+            high.push(shape(&m).points().iter().map(|p| p.z).fold(0.0f32, |a, b| a.max(b)));
+        }
+        assert!(high[0] > 1.01 && (high[1] - high[0]).abs() < 0.02 && (high[2] - high[0]).abs() < 0.03, "{} {:?}", kind, high);
+    }
+}
+#[test]
+fn detail_comes_on_large_faces_and_a_hook_has_it_too() {
+    let mut m = clay();
+    let n = shape(&m).count();
+    m.run_text("sculpt.brush kind=Hook radius=60 strength=1 mirror=None adds=true detail=6").unwrap();
+    m.sculpt_start(false, false).unwrap();
+    for i in 1..20 { m.sculpt_to((400.0, 300.0 - 8.0 * i as f32)); m.sculpt_now(); }
+    m.sculpt_end();
+    assert!(shape(&m).count() > n && shape(&m).points().iter().any(|p| p.length() > 1.3) && m.run_text("history.list").unwrap().contains("Hook"));
+    m.run_text("select.all").unwrap(); m.run_text("object.delete").unwrap();
+    m.run_text("object.add kind=Cube name=P at=0,0,0 size=2,2,2").unwrap();
+    m.run_text("sculpt.stroke kind=Draw at=0.3,-1,0.3 to=0.6,-1,0.3 radius=0.3 detail=0.04 strength=1").unwrap();
+    let is = shape(&m);
+    assert!(is.count() > 300 && is.is_closed() && is.points().iter().any(|p| p.y < -1.05) && is.points().iter().filter(|p| p.y > 0.9).count() < 60, "{}", is.count());
+    // Told what is the matter.
+    m.run_text("object.set locked=true").unwrap();
+    m.pointer = (400.0, 300.0);
+    assert!(m.sculpt_start(false, false).unwrap_err().contains("locked"));
+    m.run_text("object.set locked=false scale=1,1,0").unwrap();
+    m.eye.camera = bee_scene::Camera::new();
+    assert!(m.sculpt_start(false, false).unwrap_err().contains("flat"));
+    m.run_text("object.add kind=Plane name=Skin at=9,0,0").unwrap();
+    assert!(m.run_text("sculpt.remesh").unwrap_err().contains("skin"));
+}
+#[test]
+fn a_glb_has_the_frames_when_they_are_and_says_what_it_leaves_out() {
+    let mut m = Model::new();
+    let _ = m.run_text("select.all"); let _ = m.run_text("object.delete");
+    for o in ["object.add kind=Cube name=A at=0,0,0", "key.insert what=Location frame=1 to=0,0,0", "key.insert what=Location frame=25 to=24,0,0"].iter() { m.run_text(o).unwrap(); }
+    let out = |m: &Model| m.snapshot().export(Form::Glb, &How { selected: false, y_up: true, scale: 1.0 }, "x").unwrap();
+    let e = out(&m);
+    assert!(e.moving == 1 && e.unmoved == 0);
+    // The first of its times is that of frame 1.
+    let first = (1.0f32 / 24.0).to_le_bytes();
+    assert!(e.data.windows(8).any(|w| w[..4] == first && w[4..] == (2.0f32 / 24.0).to_le_bytes()));
+    // What turns on something that is stretched can't be told there.
+    let mut m = Model::new();
+    let _ = m.run_text("select.all"); let _ = m.run_text("object.delete");
+    for o in ["object.add kind=Cube name=A at=0,0,0", "object.add kind=Cube name=Kid at=3,0,0", "object.parent name=Kid to=A", "object.set name=A scale=3,1,1", "select.object name=Kid", "key.insert what=Rotation frame=1 to=0,0,0", "key.insert what=Rotation frame=20 to=0,0,90"].iter() { m.run_text(o).unwrap_or_else(|e| panic!("{}: {}", o, e)); }
+    let e = out(&m);
+    assert!(e.moving == 0 && e.unmoved == 1, "{} {}", e.moving, e.unmoved);
+}
+#[test]
+fn a_sketch_makes_a_solid_and_stays_in_the_file() {
+    let mut m = Model::new();
+    for o in ["sketch.new plane=XZ name=Plate at=1,2,3", "sketch.rectangle from=0,0 to=4,2", "sketch.circle at=1,1 radius=0.3", "sketch.body kind=Extrude depth=500mm", "sketch.rule kind=Long a=1", "sketch.rule kind=Radius a=5"].iter() { m.run_text(o).unwrap_or_else(|e| panic!("{}: {}", o, e)); }
+    let s = shape(&m);
+    let v = s.volume();
+    assert!(s.is_closed() && (v - (8.0 - 0.2827) * 0.5).abs() < 0.01, "{}", v);
+    let l = m.run_text("sketch.list").unwrap();
+    assert!(l.contains("Long trait 1 = 4") && l.contains("Extrude, 0.5 m"), "{}", l);
+    let n = l.lines().find(|l| l.contains("Long")).unwrap().split(|c| c == ' ' || c == ':').nth(1).unwrap().to_string();
+    m.run_text(&format!("sketch.size index={} value=2*3", n)).unwrap();
+    assert!((shape(&m).volume() - (12.0 - 0.2827) * 0.5).abs() < 0.01);
+    // It looks to the front, up is up.
+    let o = m.scene().get(m.scene().active().unwrap()).unwrap().clone();
+    let to = m.scene().place(&o);
+    assert!(to.direction(Vec3::axis(2)).minus(Vec3::new(0.0, -1.0, 0.0)).length() < 1.0e-5 && to.direction(Vec3::axis(1)).minus(Vec3::axis(2)).length() < 1.0e-5);
+    m.undo();
+    assert!((shape(&m).volume() - (8.0 - 0.2827) * 0.5).abs() < 0.01);
+    m.redo();
+    let mut n2 = Model::new();
+    n2.open(crate::Opened::read(&m.snapshot().write("")).unwrap());
+    let k = |m: &Model| m.scene().ids().iter().filter_map(|i| m.scene().get(*i)).find(|o| o.name == "Plate").and_then(|o| o.sketch().cloned()).unwrap();
+    assert!(*k(&n2) == *k(&m));
+    n2.run_text("sketch.body name=Plate depth=1").unwrap();
+    // Another edit of its mesh ends the sketch, and so does its command; a copy has one of its own.
+    m.run_text("object.duplicate").unwrap();
+    m.run_text("sketch.body depth=2").unwrap();
+    assert!(m.run_text("sketch.list name=Plate").unwrap().contains("Extrude, 0.5 m") && m.run_text("sketch.list").unwrap().contains("Extrude, 2 m"));
+    m.run_text("sculpt.refine").unwrap();
+    assert!(m.run_text("sketch.list").unwrap_err().contains("isn't made of a sketch"));
+    m.undo();
+    m.run_text("sketch.apply").unwrap();
+    assert!(m.run_text("sketch.list").is_err());
+    // An open outline is no mistake: it has no solid yet.
+    m.run_text("sketch.new").unwrap();
+    assert!(m.run_text("sketch.line from=0,0 to=1,0").unwrap().contains("No solid yet"));
+    assert!(m.run_text("sketch.line from=0,0 to=0,0").is_err() && m.run_text("sketch.circle at=0,0 radius=x").is_err() && m.run_text("sketch.rule kind=Long a=7").is_err());
+}
+#[test]
+fn a_step_file_is_whole_and_in_millimetres() {
+    let mut m = Model::new();
+    let _ = m.run_text("select.all"); let _ = m.run_text("object.delete");
+    for o in ["sketch.new plane=XZ name=\"Plaat 'é'\" at=1,0,0", "sketch.rectangle from=0,0 to=4,2", "sketch.circle at=1,1 radius=0.3", "sketch.arc from=2.5,1 to=3.5,1 by=3,1.5", "sketch.line from=2.5,1 to=3.5,1", "sketch.body depth=0.5"].iter() { m.run_text(o).unwrap_or_else(|e| panic!("{}: {}", o, e)); }
+    // A pin with a round end, a quarter of a ring, and most of a cone with a hole along it.
+    for o in ["sketch.new name=Pin at=20,0,0", "sketch.line from=0,0 to=-1,0", "sketch.line from=-1,0 to=-1,2", "sketch.arc from=-1,2 to=0,3 by=-0.70710678,2.70710678", "sketch.line from=0,3 to=0,0", "sketch.body kind=Turn",
+        "sketch.new name=Ring at=30,0,0", "sketch.circle at=0,3 radius=1", "sketch.body kind=Turn axis=X angle=90",
+        "sketch.new name=Cone at=40,0,0", "sketch.line from=1,0 to=3,0", "sketch.line from=3,0 to=1,2", "sketch.line from=1,2 to=1,0", "sketch.body kind=Turn angle=270"].iter() { m.run_text(o).unwrap_or_else(|e| panic!("{}: {}", o, e)); }
+    for o in ["object.add kind=Cube name=Cube at=9,0,0", "object.add kind=Sphere name=Ball at=0,9,0 size=1,2,3", "object.add kind=Plane name=Skin at=0,-9,0"].iter() { m.run_text(o).unwrap(); }
+    let e = m.snapshot().export(Form::Step, &How { selected: false, y_up: false, scale: 1.0 }, "x").unwrap();
+    assert!(e.objects == 7 && e.flat == 3);
+    let text = String::from_utf8(e.data).unwrap();
+    let mut lines: HashMap<u32, &str> = HashMap::new();
+    for l in text.lines() { if let Some(l) = l.strip_prefix("#") { let (n, r) = l.split_once('=').unwrap(); assert!(lines.insert(n.parse().unwrap(), r).is_none()); } }
+    let refs = |l: &str| -> Vec<u32> { l.split('#').skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok())).collect() };
+    for l in lines.values() { for r in refs(l).iter() { assert!(lines.contains_key(r) || l.contains("Context"), "{}", l); } }
+    // Each edge of a closed shell is gone along once each way, and the loops go from end to end.
+    let mut solids = 0;
+    for shell in lines.values().filter(|l| l.starts_with("CLOSED_SHELL")) {
+        solids += 1;
+        let mut uses: HashMap<(u32, bool), u32> = HashMap::new();
+        for f in refs(shell).iter() { let f = refs(lines[f]); for b in f[..f.len() - 1].iter() {
+            let l = refs(lines[&refs(lines[b])[0]]);
+            let ends: Vec<(u32, u32)> = l.iter().map(|o| { let e = refs(lines[o])[0]; let same = lines[o].contains(".T."); *uses.entry((e, same)).or_insert(0) += 1; let v = refs(lines[&e]); if same { (v[0], v[1]) } else { (v[1], v[0]) } }).collect();
+            for i in 0..ends.len() { assert_eq!(ends[i].1, ends[(i + 1) % ends.len()].0); }
+        } }
+        for (e, same) in uses.keys() { assert!(uses[&(*e, *same)] == 1 && uses.get(&(*e, !*same)) == Some(&1)); }
+    }
+    assert!(solids == 6 && text.contains("OPEN_SHELL") && text.matches("CYLINDRICAL_SURFACE").count() == 4 && text.contains("CONICAL_") && text.contains("SPHERICAL_") && text.contains("TOROIDAL_") && text.contains("CIRCLE('',") && text.contains("300.)") && text.contains("Plaat ''\\X2\\00E9\\X0\\''"));
+    assert!(text.contains("(1000.,0.,0.)") && text.contains("(5000.,-500.,2000.)"), "{}", text.lines().filter(|l| l.contains("CARTESIAN")).take(12).collect::<Vec<&str>>().join("\n"));
+}
+#[test]
+fn what_is_chosen_in_a_sketch_may_go() {
+    let mut m = Model::new();
+    let go = |m: &mut Model, all: &[&str]| for o in all.iter() { m.run_text(o).unwrap_or_else(|e| panic!("{}: {}", o, e)); };
+    go(&mut m, &["select.all", "object.delete", "sketch.new", "sketch.line from=0,0 to=2,0", "sketch.line from=2,0 to=2,2", "sketch.line from=2,2 to=0,0"]);
+    m.draft_start().unwrap();
+    m.draft_view().unwrap();
+    let still = Vec::new();
+    let at = |m: &Model, x: f32, y: f32| { let o = m.scene().get(m.scene().active().unwrap()).unwrap(); m.eye.camera.pixel(m.scene().place(o).point(Vec3::new(x, y, 0.0)), 800.0, 600.0).unwrap() };
+    // The last line, with its size asked for, and then it is undone.
+    let p = at(&m, 1.0, 1.0);
+    m.draft_press(p, false); m.draft_release();
+    assert!(m.drafting().unwrap().traits == [2]);
+    m.draft_size().unwrap();
+    go(&mut m, &["edit.undo"]);
+    assert!(m.drafting().unwrap().traits.is_empty() && m.drafting().unwrap().asks.is_none());
+    assert!(m.draft_look(&still, 0).is_some() && m.draft_size().is_err() && m.draft_guide().is_err());
+    // One before the chosen one goes: that has another number then.
+    let p = at(&m, 2.0, 1.0);
+    m.draft_press(p, false); m.draft_release();
+    assert!(m.drafting().unwrap().traits == [1]);
+    go(&mut m, &["sketch.delete trait=1"]);
+    assert!(m.drafting().unwrap().traits.is_empty());
+    // Something else during a pull ends it.
+    let (p, q) = (at(&m, 2.0, 1.0), at(&m, 2.5, 1.0));
+    m.draft_press(p, false); m.draft_to(q);
+    go(&mut m, &["sketch.circle at=5,5 radius=1"]);
+    m.draft_to(p);
+    assert!(!m.draft_pulls() && m.drafted().unwrap().traits.len() == 2);
+}
+#[test]
+fn a_rectangle_gets_the_sizes_that_are_typed() {
+    let mut m = Model::new();
+    for o in ["select.all", "object.delete", "sketch.new"].iter() { m.run_text(o).unwrap(); }
+    m.draft_start().unwrap();
+    m.draft_view().unwrap();
+    m.draft_pen(Pen::Box);
+    m.draft_press((300.0, 300.0), false);
+    m.draft_to((500.0, 200.0));
+    for c in "1+0.5".chars() { m.draft_key("", Some(c)); }
+    m.draft_key("Tab", None);
+    for c in "75cm".chars() { m.draft_key("", Some(c)); }
+    m.draft_key("Enter", None);
+    let k = m.drafted().unwrap();
+    let sizes: Vec<f64> = k.rules.iter().filter(|r| r.law == bee_scene::Law::Long).map(|r| r.value).collect();
+    assert_eq!(sizes, [1.5, 0.75]);
+    assert!((k.size(0) - 1.5).abs() < 1.0e-9 && (k.size(1) - 0.75).abs() < 1.0e-9);
+}
+#[test]
+fn a_hollow_is_no_solid_of_its_own_in_step() {
+    let mut m = Model::new();
+    for o in ["select.all", "object.delete", "object.add kind=Cube name=Shell", "modifier.add kind=Solidify", "sketch.new name=Ring at=9,0,0", "sketch.circle at=3,0 radius=1", "sketch.circle at=3,0 radius=0.5", "sketch.body kind=Turn"].iter() { m.run_text(o).unwrap_or_else(|e| panic!("{}: {}", o, e)); }
+    let e = m.snapshot().export(Form::Step, &How { selected: false, y_up: false, scale: 1.0 }, "x").unwrap();
+    let text = String::from_utf8(e.data).unwrap();
+    assert!(e.flat == 1 && e.open == 0 && text.matches("BREP_WITH_VOIDS").count() == 2 && !text.contains("MANIFOLD_SOLID_BREP") && text.matches("TOROIDAL_SURFACE").count() == 2, "{} {}", e.flat, e.open);
+}
+#[test]
+fn one_draws_on_a_sketch_with_the_pointer() {
+    let mut m = Model::new();
+    m.run_text("sketch.new").unwrap();
+    m.eye.camera.target = Vec3::zero(); m.eye.camera.yaw = -90.0; m.eye.camera.pitch = 90.0; m.eye.camera.distance = 10.0;
+    m.run_text("mesh.edit").unwrap();
+    assert!(m.drafts());
+    let at = |m: &Model, x: f32, y: f32| m.eye.camera.pixel(Vec3::new(x, y, 0.0), m.size.0, m.size.1).unwrap();
+    let click = |m: &mut Model, x: f32, y: f32| { let p = at(m, x, y); m.draft_press(p, false); m.draft_release(); };
+    // Around, and back to where it began: level, upright, and with a typed length.
+    click(&mut m, 0.0, 0.0);
+    let p = at(&m, 1.0, 0.01); m.draft_to(p);
+    for c in "2.5".chars() { assert!(m.draft_key("", Some(c))); }
+    assert!(m.draft_key("Return", None));
+    click(&mut m, 2.51, 1.0);
+    click(&mut m, 0.0, 1.0);
+    click(&mut m, 0.0, 0.0);
+    let k = m.drafted().unwrap();
+    assert!(k.traits.len() == 4 && k.points.len() == 4, "{:?}", k.points);
+    assert!((k.points[1][0] - 2.5).abs() < 1.0e-6 && k.points[1][1].abs() < 1.0e-6);
+    assert!(shape(&m).is_closed() && shape(&m).count() == 6);
+    // A corner is pulled; one step to undo. The size stays.
+    assert!(m.draft_key("Escape", None));
+    let was = m.history().state();
+    let p = at(&m, k.points[2][0] as f32, k.points[2][1] as f32); m.draft_press(p, false);
+    let q = at(&m, 2.5, 1.5); m.draft_to(q); m.draft_release();
+    let k = m.drafted().unwrap();
+    assert!((k.points[2][1] - 1.5).abs() < 0.02 && (k.size(0) - 2.5).abs() < 1.0e-6 && m.history().state() != was, "{:?} {:?} {}", k.points, k.rules, m.said.0);
+    m.undo();
+    assert!((m.drafted().unwrap().points[2][1] - 1.0).abs() < 0.02);
+    // A size for what is chosen, then another one.
+    let p = at(&m, 1.2, 0.0); m.draft_press(p, false); m.draft_release();
+    m.draft_size().unwrap();
+    for c in "4".chars() { m.draft_key("", Some(c)); }
+    m.draft_key("Return", None);
+    assert!((m.drafted().unwrap().size(0) - 4.0).abs() < 1.0e-6, "{}", m.said.0);
+    let (free, still) = m.drafted().unwrap().freedom();
+    let l = m.draft_look(&still, free).unwrap();
+    assert!(l.lines.len() == 4 && l.notes.iter().any(|n| n.1 == "4"));
+    m.draft_delete().unwrap();
+    assert!(m.drafted().unwrap().traits.len() == 3 && shape(&m).count() == 0);
+    m.run_text("mesh.edit").unwrap();
+    assert!(!m.drafts());
+}
+#[test]
 fn a_mask_holds_and_detail_comes_where_one_sculpts() {
     let mut m = clay();
     let was = shape(&m);
@@ -2543,10 +2771,23 @@ fn a_mask_holds_and_detail_comes_where_one_sculpts() {
     m.run_text("sculpt.brush kind=Draw radius=30 adds=true detail=3").unwrap();
     m.sculpt_start(false, false).unwrap();
     m.sculpt_end();
+    // All of it is masked there: nothing is moved, nor cut.
+    assert!(shape(&m) == was && m.sculpt_mask().is_some());
+    m.run_text("sculpt.brush radius=100").unwrap();
+    let kept = m.sculpt_mask().unwrap().1.iter().filter(|f| **f).count();
+    m.sculpt_start(false, false).unwrap();
+    m.sculpt_drop();
+    assert!(shape(&m) == was && m.sculpt_mask().unwrap().1.iter().filter(|f| **f).count() == kept);
+    m.sculpt_start(false, false).unwrap();
+    assert!(m.sculpt_mask().is_some());
+    m.sculpt_end();
     let is = shape(&m);
-    assert!(is.count() > was.count() * 2);
-    // It is cut finer, but not moved: the mask went along with the new faces.
-    assert!(is.points().iter().all(|p| p.length() < 1.02) && m.sculpt_mask().is_some());
+    assert!(is.count() > was.count() * 2 && m.sculpt_mask().is_some());
+    m.undo();
+    m.sculpt_start(false, false).unwrap();
+    m.sculpt_end();
+    assert!(m.sculpt_mask().is_some());
+    m.run_text("sculpt.brush radius=30").unwrap();
     m.run_text("sculpt.mask how=Clear").unwrap();
     assert!(m.sculpt_mask().is_none());
     m.sculpt_start(false, false).unwrap();

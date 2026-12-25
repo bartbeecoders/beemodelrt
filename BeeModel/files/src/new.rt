@@ -26,6 +26,7 @@
 //!           object, its slot from 0 and its net from 0
 //!     KEYS  only if something moves: the frame that is shown f32, how many numbers have keys, and for each: its object, which of its numbers, how many
 //!           keys, and for each of those 7 words: frame, value, marks u32 (0 constant, 1 linear, 2 Bezier; 16 handles put by hand, 32 selected; 64 with 16: in one line, without: each straight to the next key; in the first key also what is before it << 8 and what is after the last << 12: 0 it stays, 1 straight on, 2 again, 3 again from there, 4 to and fro), its left handle and its right one, two f32 each
+//!     DRAW  only if something is made of a sketch: how many, and for each: its object, how many words, and those u32 each
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
@@ -51,6 +52,7 @@ const SLOT: u32 = 0x544f_4c53;
 const PICT: u32 = 0x5443_4950;
 const NETS: u32 = 0x5354_454e;
 const KEYS: u32 = 0x5359_454b;
+const DRAW: u32 = 0x5741_5244;
 const END: u32 = 0x2044_4e45;
 const RECORD: u32 = 60;
 const LONG: u32 = 68;
@@ -196,6 +198,12 @@ impl Writer {
         self.out.extend_from_slice(&b);
         self.round();
     }
+    /// What things are made of: a thing, and the words of its sketch.
+    pub fn sketches(&mut self, all: &[(u32, Vec<u32>)]) {
+        let mut b: Vec<u8> = Vec::new();
+        for (t, w) in all.iter() { put(&mut b, *t); put(&mut b, w.len() as u32); for v in w.iter() { put(&mut b, *v); } }
+        self.some(DRAW, all.len() as u32, &b);
+    }
     pub fn tracks(&mut self, frame: f32, all: &[Track]) {
         if all.is_empty() { return; }
         let mut b: Vec<u8> = Vec::new();
@@ -245,6 +253,7 @@ pub fn write(f: &File) -> Vec<u8> {
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
+    w.sketches(&f.sketches);
     w.tracks(f.frame, &f.tracks);
     for (n, d) in f.pictures.iter() { w.picture(n, d); }
     w.done()
@@ -258,7 +267,7 @@ pub(crate) fn of(d: &[u8]) -> Option<String> {
 }
 
 pub fn read(d: &[u8]) -> Option<File> {
-    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), frame: 1.0, tracks: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), sketches: Vec::new(), frame: 1.0, tracks: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
     let mut at = 8usize;
     let (mut objects, mut active): (Option<&[u8]>, u32) = (None, 0);
     let mut grouped: Option<&[u8]> = None;
@@ -270,6 +279,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut slots: Option<&[u8]> = None;
     let mut nets: Option<&[u8]> = None;
     let mut keys: Option<&[u8]> = None;
+    let mut drawn: Option<&[u8]> = None;
     loop {
         let (kind, size) = (word(d, at)?, long(d, at.checked_add(8)?)?);
         // Not used yet: what a later version says there isn't lost without a word.
@@ -314,6 +324,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             SCEN => setup = Some(c),
             NETS => nets = Some(c),
             KEYS => keys = Some(c),
+            DRAW => drawn = Some(c),
             _ => lose(&mut f.lost, "parts that this version doesn't know"),
         }
         at = from.checked_add((size as usize).checked_add(7)? / 8 * 8)?;
@@ -435,6 +446,18 @@ pub fn read(d: &[u8]) -> Option<File> {
             let (thing, slot, net) = (word(m, at.checked_add(4)?)?, word(m, at.checked_add(8)?)?, word(m, at.checked_add(12)?)?);
             at = at.checked_add(12)?;
             match places.get(thing as usize) { Some(p) if *p > 0 && (net as usize) < f.nets.len() => f.wears.push([*p - 1, slot, net]), _ => lose(&mut f.lost, "materials of what isn't there") }
+        }
+    }
+    if let Some(m) = drawn {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let (thing, long) = (word(m, at)?, (word(m, at.checked_add(4)?)? as usize).checked_mul(4)?);
+            let from = at.checked_add(8)?;
+            let d = part(m, from, long)?;
+            let mut words: Vec<u32> = Vec::with_capacity(d.len() / 4);
+            for w in d.chunks_exact(4) { words.push(word(w, 0)?); }
+            match places.get(thing as usize) { Some(p) if *p > 0 => f.sketches.push((*p - 1, words)), _ => lose(&mut f.lost, "sketches of what isn't there") }
+            at = from.checked_add(long)?;
         }
     }
     if let Some(m) = keys {

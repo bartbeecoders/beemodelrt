@@ -65,13 +65,18 @@ pub struct Object {
     /// Its keys: see `keys`. And the frame that it was set for last.
     pub(crate) moves: Option<Arc<crate::keys::Motion>>,
     pub(crate) posed: f32,
+    /// What its mesh is made of, if that is a sketch.
+    pub(crate) sketch: Option<Arc<crate::sketch::Sketch>>,
 }
 
 impl Object {
     pub fn new(name: &str, mesh: MeshId) -> Object {
-        Object { name: name.to_string(), mesh, selected: false, hung: None, moves: None, posed: 1.0, folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, net: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), more: Arc::new(Vec::new()), what: What::Mesh }
+        Object { name: name.to_string(), mesh, selected: false, hung: None, moves: None, posed: 1.0, sketch: None, folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, net: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), more: Arc::new(Vec::new()), what: What::Mesh }
     }
     pub fn mesh(&self) -> MeshId { self.mesh }
+    /// A copy that is of no sketch.
+    pub fn undrawn(mut self) -> Object { self.sketch = None; self }
+    pub fn sketch(&self) -> Option<&Arc<crate::sketch::Sketch>> { self.sketch.as_ref() }
     /// A copy that is added has this mesh instead.
     pub fn with_mesh(mut self, mesh: MeshId) -> Object { self.mesh = mesh; self.selected = false; self }
     /// To change its modifiers.
@@ -456,9 +461,33 @@ impl Scene {
         m.users = 0;
         MeshId(self.meshes.add(m))
     }
-    /// Changes a mesh, for every object that has it.
+    /// The mesh of an object is made of this sketch from now on, and that of all that share it.
+    pub fn draw(&mut self, id: ObjectId, s: crate::sketch::Sketch, mesh: Mesh) -> bool {
+        let of = match self.get(id) { Some(o) if o.is_mesh() => o.mesh, _ => return false };
+        self.edit_mesh(of, |m| *m = if m.count() == mesh.count() { let p = m.parts().map(|p| p.of().to_vec()); mesh.with_parts(p) } else { mesh });
+        let s = Arc::new(s);
+        for i in self.ids.clone().iter() { if self.get(*i).map(|o| o.mesh == of) == Some(true) { if let Some(o) = self.edit(*i) { o.sketch = Some(s.clone()); } } }
+        true
+    }
+    /// The same from a file, where the mesh is there already.
+    pub fn drawn_as(&mut self, id: ObjectId, s: crate::sketch::Sketch) { if let Some(o) = self.edit(id) { o.sketch = Some(Arc::new(s)); } }
+    /// It is an ordinary mesh from now on, as are all that share it.
+    pub fn undraw(&mut self, id: ObjectId) { let of = match self.get(id) { Some(o) => o.mesh, None => return }; for i in self.drawn(of).iter() { if let Some(o) = self.edit(*i) { o.sketch = None; } } }
+    fn drawn(&self, of: MeshId) -> Vec<ObjectId> { self.ids.iter().filter(|i| self.get(**i).map(|o| o.mesh == of && o.sketch.is_some()) == Some(true)).map(|i| *i).collect() }
+    /// Changes a mesh, for every object that has it. One that is made of a sketch isn't any more, if its shape is another then.
     pub fn edit_mesh<F: FnOnce(&mut Mesh)>(&mut self, id: MeshId, f: F) -> bool {
         self.touch();
+        let drawn = self.drawn(id);
+        if !drawn.is_empty() {
+            let was = match self.shared(id) { Some(m) => m.clone(), None => return false };
+            self.change(id, f);
+            let same = match self.shared(id) { Some(m) => m.points() == was.points() && *m.faces() == *was.faces(), None => true };
+            if !same { for i in drawn.iter() { if let Some(o) = self.edit(*i) { o.sketch = None; } } }
+            return true;
+        }
+        self.change(id, f)
+    }
+    fn change<F: FnOnce(&mut Mesh)>(&mut self, id: MeshId, f: F) -> bool {
         self.stamp += 1;
         let stamp = self.stamp;
         match self.meshes.edit(id.0) { Some(m) => { f(&mut m.mesh); m.mesh.stamp = stamp; m.ball = m.mesh.bounds(); true } None => false }
@@ -483,6 +512,10 @@ impl Scene {
         let old = match self.get(id) { Some(o) => o.mesh, None => return false };
         if old == mesh || self.meshes.get(mesh.0).is_none() { return false; }
         self.touch();
+        // A copy of the same shape is of the same sketch.
+        let same = match (self.shared(old), self.shared(mesh)) { (Some(a), Some(b)) => a.points() == b.points() && *a.faces() == *b.faces(), _ => false };
+        let of = self.drawn(mesh).first().and_then(|i| self.get(*i)).and_then(|o| o.sketch.clone());
+        if !same { if let Some(o) = self.objects.edit(id.0) { o.sketch = of; } }
         if let Some(m) = self.meshes.edit(mesh.0) { m.users += 1; }
         let left = match self.meshes.edit(old.0) { Some(m) => { m.users = m.users.saturating_sub(1); m.users } None => 1 };
         if left == 0 { self.meshes.remove(&[old.0]); }

@@ -26,7 +26,7 @@ pub struct Picture { pub w: u32, pub h: u32, pub rgb: Vec<u8> }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Progress { pub rays: u32, pub of: u32, pub seconds: f32, pub done: bool, /** The grain is being taken out. */ pub cleaning: bool, pub ready: bool, /** Without a light of its own the scene got some. */ pub lit: bool, pub triangles: usize }
 
-struct Shared { film: Exposed, stop: AtomicBool, over: AtomicBool, ready: AtomicBool, lit: AtomicBool, triangles: AtomicUsize, tiles: AtomicU64, of: u32, millis: AtomicU64, how: Mutex<(f32, Film, bool)>, /** Whether the grain goes out at the end. */ denoise: bool, cleaning: AtomicBool, /** Little enough grain is left before all rays were there. */ enough: AtomicBool, /** For a GPU: the scene, once it is ready to be taken; what that sends; and how many rays it is at. */ handed: Mutex<Handed>, fed: Mutex<Option<Fed>>, picture: Mutex<Option<Picture>>, /** How often a picture was asked for; and which asking the last one answered. */ asked: AtomicU64, answered: Mutex<u64>, noise: f32 }
+struct Shared { film: Exposed, stop: AtomicBool, over: AtomicBool, ready: AtomicBool, lit: AtomicBool, triangles: AtomicUsize, tiles: AtomicU64, of: u32, millis: AtomicU64, how: Mutex<(f32, Film, bool)>, /** Whether the grain goes out at the end. */ denoise: bool, cleaning: AtomicBool, /** Little enough grain is left before all rays were there. */ enough: AtomicBool, /** It was stopped before all of it was there. */ short: AtomicBool, /** For a GPU: the scene, once it is ready to be taken; what that sends; and how many rays it is at. */ handed: Mutex<Handed>, fed: Mutex<Option<Fed>>, picture: Mutex<Option<Picture>>, /** How often a picture was asked for; and which asking the last one answered. */ asked: AtomicU64, answered: Mutex<u64>, noise: f32 }
 /// Who works at it: this one's threads, or somebody else, who is asked first and may say no.
 enum Handed { No, Ready(Scene, Camera), Taken, Refused }
 /// Eight numbers a pixel for each half of the rays, as trace.glsl has them: the light of all rays, their number, and packed what is there.
@@ -190,7 +190,7 @@ impl Making {
     pub fn start(scene: Scene, view: Camera, ask: bool, threads: usize, wake: fn()) -> Making {
         let set = scene.setup().clone();
         let (w, h) = (set.width as usize, set.height as usize);
-        let shared = Arc::new(Shared { film: Exposed::new(w, h), stop: AtomicBool::new(false), over: AtomicBool::new(false), ready: AtomicBool::new(false), lit: AtomicBool::new(false), triangles: AtomicUsize::new(0), tiles: AtomicU64::new(0), of: set.samples, millis: AtomicU64::new(0), how: Mutex::new((set.exposure, set.film, set.denoise)), denoise: set.denoise, cleaning: AtomicBool::new(false), enough: AtomicBool::new(false), handed: Mutex::new(Handed::No), fed: Mutex::new(None), picture: Mutex::new(None), asked: AtomicU64::new(0), answered: Mutex::new(0), noise: set.noise });
+        let shared = Arc::new(Shared { film: Exposed::new(w, h), stop: AtomicBool::new(false), over: AtomicBool::new(false), ready: AtomicBool::new(false), lit: AtomicBool::new(false), triangles: AtomicUsize::new(0), tiles: AtomicU64::new(0), of: set.samples, millis: AtomicU64::new(0), how: Mutex::new((set.exposure, set.film, set.denoise)), denoise: set.denoise, cleaning: AtomicBool::new(false), enough: AtomicBool::new(false), short: AtomicBool::new(false), handed: Mutex::new(Handed::No), fed: Mutex::new(None), picture: Mutex::new(None), asked: AtomicU64::new(0), answered: Mutex::new(0), noise: set.noise });
         let began = Instant::now();
         let s = shared.clone();
         std::thread::spawn(move || {
@@ -259,7 +259,7 @@ impl Making {
         let n = s.film.tiles.len() as u64;
         let done = s.tiles.load(Ordering::Relaxed);
         let _ = self.began;
-        Progress { rays: (done / n.max(1)) as u32, of: s.of, seconds: s.millis.load(Ordering::Relaxed) as f32 / 1000.0, cleaning: s.cleaning.load(Ordering::SeqCst), done: self.is_over() && (done >= n * s.of as u64 || s.enough.load(Ordering::SeqCst)), ready: s.ready.load(Ordering::SeqCst), lit: s.lit.load(Ordering::SeqCst), triangles: s.triangles.load(Ordering::SeqCst) }
+        Progress { rays: (done / n.max(1)) as u32, of: s.of, seconds: s.millis.load(Ordering::Relaxed) as f32 / 1000.0, cleaning: s.cleaning.load(Ordering::SeqCst), done: self.is_over() && !s.short.load(Ordering::SeqCst) && (done >= n * s.of as u64 || s.enough.load(Ordering::SeqCst)), ready: s.ready.load(Ordering::SeqCst), lit: s.lit.load(Ordering::SeqCst), triangles: s.triangles.load(Ordering::SeqCst) }
     }
     /// What there is to see, if that is new.
     pub fn picture(&self) -> Option<Picture> { match self.shared.picture.lock() { Ok(mut p) => p.take(), Err(_) => None } }
@@ -286,6 +286,7 @@ impl Shared {
             self.cleaning.store(false, Ordering::SeqCst);
             self.millis.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
+        if self.denoise && self.stop.load(Ordering::SeqCst) { self.short.store(true, Ordering::SeqCst); }
         self.renew();
         self.over.store(true, Ordering::SeqCst);
         wake();
@@ -304,7 +305,8 @@ impl Shared {
                 self.renew();
                 wake();
             }
-            if self.stop.load(Ordering::SeqCst) { break; }
+            // What it is at isn't here yet.
+            if self.stop.load(Ordering::SeqCst) { self.short.store(true, Ordering::SeqCst); break; }
         }
         let n = match std::thread::available_parallelism() { Ok(n) => n.get().saturating_sub(1).max(1), Err(_) => 4 };
         self.end(began, n, wake);

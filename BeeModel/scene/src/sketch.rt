@@ -1,0 +1,834 @@
+//! A sketch: lines, circles and arcs on a plane, the rules that they keep to, and the solid that is made of them. The solid is
+//! always made anew from the sketch, so that a size can be changed afterwards. The plane is the object's own XY; lengths are in
+//! metres and in twice the usual precision.
+use crate::math::Vec3;
+use crate::mesh::{ears, Mesh};
+
+pub type Spot = [f64; 2];
+/// By the numbers of points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Draft { Line(u32, u32), /** Its middle, and how wide. */ Circle(u32, f64), /** Its middle, and counterclockwise from here to there. */ Arc(u32, u32, u32) }
+/// `guide`: it is there to hold on to, and no part of the shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trait { pub is: Draft, pub guide: bool }
+/// What a rule says. `a` and `b` are the numbers of traits, or of points where that is said.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Law {
+    Level, Upright, Parallel, Square, Equal, Touch,
+    /** Point `a` is at `value`, `more`. */ Fixed,
+    /** Point `a` is on `b`. */ On, /** Point `a` is in the middle of line `b`. */ Middle,
+    /** How long line `a` is. */ Long, /** Between points `a` and `b`; and only sideways, or up. */ Far, Across, Up,
+    /** From point `a` to line `b`. */ Off, /** Of a circle or an arc. */ Radius, /** Between lines, in degrees. */ Angle,
+}
+pub const LAWS: &[&str] = &["Level", "Upright", "Parallel", "Square", "Equal", "Touch", "Fixed", "On", "Middle", "Long", "Far", "Across", "Up", "Off", "Radius", "Angle"];
+const EACH: [Law; 16] = [Law::Level, Law::Upright, Law::Parallel, Law::Square, Law::Equal, Law::Touch, Law::Fixed, Law::On, Law::Middle, Law::Long, Law::Far, Law::Across, Law::Up, Law::Off, Law::Radius, Law::Angle];
+impl Law {
+    pub fn of(name: &str) -> Option<Law> { LAWS.iter().position(|n| *n == name).and_then(|i| EACH.get(i).copied()) }
+    pub fn name(self) -> &'static str { LAWS[self as usize] }
+    /// It has a value that can be set.
+    pub fn is_size(self) -> bool { match self { Law::Long | Law::Far | Law::Across | Law::Up | Law::Off | Law::Radius | Law::Angle => true, _ => false } }
+    /// What `a` and `b` are the numbers of: 0 nothing, 1 a point, 2 a trait.
+    pub fn takes(self) -> (u8, u8) { match self { Law::Level | Law::Upright | Law::Long | Law::Radius => (2, 0), Law::Parallel | Law::Square | Law::Equal | Law::Touch | Law::Angle => (2, 2), Law::Fixed => (1, 0), Law::On | Law::Middle | Law::Off => (1, 2), Law::Far | Law::Across | Law::Up => (1, 1) } }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rule { pub law: Law, pub a: u32, pub b: u32, pub value: f64, pub more: f64 }
+impl Rule { pub fn new(law: Law, a: u32, b: u32) -> Rule { Rule { law, a, b, value: 0.0, more: 0.0 } } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Make { /** One flat side. */ Flat, Extrude, /** Around an axis. */ Turn }
+pub const MAKES: &[&str] = &["Flat", "Extrude", "Turn"];
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Body { pub make: Make, /** Less than none: to the other side. */ pub depth: f64, /** Half of it to each side. */ pub both: bool, /** How far around, in degrees. */ pub angle: f64, /** Around the sketch's own X, or Y. */ pub around_x: bool, /** In how many straight parts a circle is shown. */ pub steps: u32 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sketch { pub points: Vec<Spot>, pub traits: Vec<Trait>, pub rules: Vec<Rule>, pub body: Body }
+
+/// One side of an outline, exactly. `left`: counterclockwise. A whole circle has `from` and `to` at the same place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Side { Line { from: Spot, to: Spot }, Arc { middle: Spot, radius: f64, from: Spot, to: Spot, left: bool } }
+/// A part of the plane: around it counterclockwise, and around each of its holes clockwise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region { pub outer: Vec<Side>, pub holes: Vec<Vec<Side>> }
+
+/// In so many parts a circle is nearly itself.
+const ROUND: u32 = 256;
+/// More than this would take long to solve.
+const MOST: usize = 300;
+const WIDEST: f64 = 1.0e5;
+fn less(a: Spot, b: Spot) -> Spot { [a[0] - b[0], a[1] - b[1]] }
+fn dot(a: Spot, b: Spot) -> f64 { a[0] * b[0] + a[1] * b[1] }
+fn turn(a: Spot, b: Spot) -> f64 { a[0] * b[1] - a[1] * b[0] }
+fn long(a: Spot) -> f64 { dot(a, a).sqrt() }
+fn full(a: f64) -> f64 { let t = std::f64::consts::TAU; let a = a % t; if a < 0.0 { a + t } else { a } }
+
+/// Whether two straight parts have a place in common, also just an end.
+fn cross(a: Spot, b: Spot, c: Spot, d: Spot) -> bool {
+    if (0..2).any(|i| a[i].max(b[i]) < c[i].min(d[i]) || c[i].max(d[i]) < a[i].min(b[i])) { return false; }
+    let side = |a: Spot, b: Spot, c: Spot| turn(less(b, a), less(c, a));
+    side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0
+}
+fn inside(p: Spot, ring: &[Spot]) -> bool {
+    let mut is = false;
+    for i in 0..ring.len() { let (a, b) = (ring[i], ring[(i + 1) % ring.len()]); if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { is = !is; } }
+    is
+}
+
+/// The numbers that are looked for: the places of the points, and how wide the circles are.
+struct Numbers { x: Vec<f64>, /** Where a circle's is. */ wide: Vec<usize>, points: usize, /** For each rule, to which side its size is. */ sign: Vec<f64> }
+/// One equation: rule `r`, its part `k`; or what holds of an arc by itself.
+#[derive(Clone, Copy)]
+enum Must { Rule(usize, u8), Arc(usize) }
+
+impl Sketch {
+    pub fn new() -> Sketch { Sketch { points: Vec::new(), traits: Vec::new(), rules: Vec::new(), body: Body { make: Make::Extrude, depth: 1.0, both: false, angle: 360.0, around_x: false, steps: 64 } } }
+    /// Every number is one that can be used, and everything that something is of is there.
+    pub fn is_sound(&self) -> bool {
+        let ok = |v: f64| v.abs() <= WIDEST;
+        let (p, t) = (self.points.len() as u32, self.traits.len() as u32);
+        let b = &self.body;
+        self.points.len() <= MOST && self.traits.len() <= MOST && self.rules.len() <= MOST * 2 && self.points.iter().all(|p| ok(p[0]) && ok(p[1]))
+            && self.traits.iter().all(|t| match t.is { Draft::Line(a, b) => a < p && b < p && a != b, Draft::Circle(c, r) => c < p && r > 0.0 && ok(r), Draft::Arc(c, a, b) => c < p && a < p && b < p && a != b && a != c && b != c })
+            && self.rules.iter().all(|r| self.fits(r) && ok(r.value) && ok(r.more) && r.a < if r.law.takes().0 == 1 { p } else { t } && match r.law.takes().1 { 0 => true, 1 => r.b < p, _ => r.b < t })
+            && ok(b.depth) && b.angle > 0.0 && b.angle <= 360.0 && b.steps >= 3 && b.steps <= 1024
+    }
+    /// A rule is of points and traits that are there, and of a kind that it can be of.
+    pub fn fits(&self, r: &Rule) -> bool {
+        let point = |i: u32| (i as usize) < self.points.len();
+        let line = |i: u32| match self.traits.get(i as usize) { Some(t) => matches!(t.is, Draft::Line(_, _)), None => false };
+        let round = |i: u32| match self.traits.get(i as usize) { Some(t) => !matches!(t.is, Draft::Line(_, _)), None => false };
+        match r.law {
+            Law::Level | Law::Upright | Law::Long => line(r.a),
+            Law::Radius => round(r.a),
+            Law::Parallel | Law::Square | Law::Angle => r.a != r.b && line(r.a) && line(r.b),
+            Law::Equal => r.a != r.b && (line(r.a) && line(r.b) || round(r.a) && round(r.b)),
+            Law::Touch => r.a != r.b && (round(r.a) && (line(r.b) || round(r.b)) || line(r.a) && round(r.b)),
+            Law::Fixed => point(r.a),
+            Law::On => point(r.a) && (line(r.b) || round(r.b)) && !self.ends(r.b).contains(&r.a),
+            Law::Off | Law::Middle => point(r.a) && line(r.b) && !self.ends(r.b).contains(&r.a),
+            Law::Far | Law::Across | Law::Up => r.a != r.b && point(r.a) && point(r.b),
+        }
+    }
+    /// The points of a trait.
+    pub fn ends(&self, t: u32) -> Vec<u32> { match self.traits.get(t as usize) { Some(t) => match t.is { Draft::Line(a, b) => vec![a, b], Draft::Circle(c, _) => vec![c], Draft::Arc(c, a, b) => vec![c, a, b] }, None => Vec::new() } }
+    pub fn at(&self, p: u32) -> Spot { self.points.get(p as usize).copied().unwrap_or([0.0; 2]) }
+    /// How long a line is, or how wide a circle from its middle.
+    pub fn size(&self, t: u32) -> f64 { match self.traits.get(t as usize) { Some(t) => match t.is { Draft::Line(a, b) => long(less(self.at(a), self.at(b))), Draft::Circle(_, r) => r, Draft::Arc(c, a, _) => long(less(self.at(a), self.at(c))) }, None => 0.0 } }
+    /// How large it is at least one way; never nothing.
+    pub fn extent(&self) -> f64 {
+        let (mut a, mut b) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut take = |p: Spot, r: f64| for i in 0..2 { a[i] = a[i].min(p[i] - r); b[i] = b[i].max(p[i] + r); };
+        for p in self.points.iter() { take(*p, 0.0); }
+        for t in self.traits.iter() { if let Draft::Circle(c, r) = t.is { take(self.at(c), r); } }
+        let d = (b[0] - a[0]).max(b[1] - a[1]);
+        if d > 1.0e-6 && d.is_finite() { d } else { 1.0 }
+    }
+    /// The point at this place, or a new one.
+    pub fn point(&mut self, p: Spot) -> u32 {
+        let near = self.extent() * 1.0e-7;
+        if let Some(i) = self.points.iter().position(|q| long(less(*q, p)) <= near) { return i as u32; }
+        self.points.push(p);
+        self.points.len() as u32 - 1
+    }
+    pub fn draw(&mut self, is: Draft, guide: bool) -> u32 { self.traits.push(Trait { is, guide }); self.traits.len() as u32 - 1 }
+    /// An arc from `a` to `b` through `by`; `None` if they are in one line.
+    pub fn arc(&mut self, a: Spot, b: Spot, by: Spot, guide: bool) -> Option<u32> {
+        let (p, q) = (less(b, a), less(by, a));
+        let d = 2.0 * turn(p, q);
+        if !(d.abs() > 1.0e-9 * long(p).max(long(q)).powi(2)) { return None; }
+        let c = [a[0] + (q[1] * dot(p, p) - p[1] * dot(q, q)) / d, a[1] + (p[0] * dot(q, q) - q[0] * dot(p, p)) / d];
+        let (a, b) = (self.point(a), self.point(b));
+        // It is a point of its own, also where another is.
+        self.points.push(c);
+        let c = self.points.len() as u32 - 1;
+        // `d` is more than none if `by` is to the left of the way from a to b: then the arc goes clockwise.
+        Some(self.draw(if d > 0.0 { Draft::Arc(c, b, a) } else { Draft::Arc(c, a, b) }, guide))
+    }
+
+    // ---- rules
+    fn numbers(&self) -> Numbers {
+        let mut x: Vec<f64> = self.points.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut wide = vec![usize::MAX; self.traits.len()];
+        for (i, t) in self.traits.iter().enumerate() { if let Draft::Circle(_, r) = t.is { wide[i] = x.len(); x.push(r); } }
+        let mut n = Numbers { x, wide, points: self.points.len(), sign: Vec::new() };
+        // On which side something is now: it stays there, and at nothing between the two it begins on the left.
+        n.sign = self.rules.iter().map(|r| if self.sided(&n, r) < 0.0 { -1.0 } else { 1.0 }).collect();
+        n
+    }
+    fn musts(&self) -> Vec<Must> {
+        let mut out = Vec::new();
+        for (i, t) in self.traits.iter().enumerate() { if let Draft::Arc(_, _, _) = t.is { out.push(Must::Arc(i)); } }
+        for (i, r) in self.rules.iter().enumerate() { out.push(Must::Rule(i, 0)); if r.law == Law::Fixed || r.law == Law::Middle { out.push(Must::Rule(i, 1)); } }
+        out
+    }
+    /// The numbers that an equation is about.
+    fn about(&self, n: &Numbers, m: Must) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut point = |p: u32| { out.push(p as usize * 2); out.push(p as usize * 2 + 1); };
+        let (mut wide, mut of) = (Vec::new(), Vec::new());
+        match m {
+            Must::Arc(t) => of.push(t as u32),
+            Must::Rule(r, _) => { let r = &self.rules[r]; let (a, b) = r.law.takes(); if a == 1 { point(r.a); } else { of.push(r.a); } if b == 1 { point(r.b); } else if b == 2 { of.push(r.b); } }
+        }
+        for t in of.iter() { for p in self.ends(*t).iter() { point(*p); } if n.wide[*t as usize] != usize::MAX { wide.push(n.wide[*t as usize]); } }
+        out.extend(wide);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+    /// For sizes that are the same to both sides: with which side it is.
+    fn sided(&self, n: &Numbers, r: &Rule) -> f64 {
+        let at = |p: u32| -> Spot { [n.x[p as usize * 2], n.x[p as usize * 2 + 1]] };
+        let line = |t: u32| match self.traits[t as usize].is { Draft::Line(a, b) => (at(a), less(at(b), at(a))), Draft::Circle(c, _) | Draft::Arc(c, _, _) => (at(c), [0.0; 2]) };
+        let is_line = |t: u32| matches!(self.traits[t as usize].is, Draft::Line(_, _));
+        // From a point to a line, to its left or right.
+        let off = |p: Spot, t: u32| { let (a, d) = line(t); turn(d, less(p, a)) / long(d).max(1.0e-12) };
+        match r.law {
+            Law::Touch => if is_line(r.a) { off(line(r.b).0, r.a) } else if is_line(r.b) { off(line(r.a).0, r.b) } else { 0.0 },
+            Law::Across => at(r.b)[0] - at(r.a)[0],
+            Law::Up => at(r.b)[1] - at(r.a)[1],
+            Law::Off => off(at(r.a), r.b),
+            Law::Angle => { let (d, e) = (line(r.a).1, line(r.b).1); let d = if r.more == 1.0 { [-d[0], -d[1]] } else { d }; turn(d, e).atan2(dot(d, e)) }
+            _ => 0.0,
+        }
+    }
+    /// The angle between two lines as one sees it, in the corner where they meet: whether one of them counts as drawn the other way for that.
+    pub fn angle(&self, a: u32, b: u32) -> Rule {
+        let mut r = Rule::new(Law::Angle, a, b);
+        if let (Some(Draft::Line(p, q)), Some(Draft::Line(s, t))) = (self.traits.get(a as usize).map(|t| t.is), self.traits.get(b as usize).map(|t| t.is)) {
+            let (d, e) = (less(self.at(q), self.at(p)), less(self.at(t), self.at(s)));
+            let k = turn(d, e);
+            let turned = if p == s || q == t { false } else if p == t || q == s { true } else if k.abs() <= 1.0e-9 * long(d) * long(e) { dot(d, e) < 0.0 } else {
+                // Each counts from where they would meet.
+                let u = turn(less(self.at(s), self.at(p)), e) / k;
+                let v = turn(less(self.at(s), self.at(p)), d) / k;
+                (u > 0.5) != (v > 0.5)
+            };
+            if turned { r.more = 1.0; }
+        }
+        r
+    }
+    /// How far from right an equation is, as a length. `scale`: how long something of the sketch is, for angles.
+    fn wrong(&self, n: &Numbers, m: Must, scale: f64) -> f64 {
+        let at = |p: u32| -> Spot { [n.x[p as usize * 2], n.x[p as usize * 2 + 1]] };
+        let line = |t: u32| match self.traits[t as usize].is { Draft::Line(a, b) => (at(a), less(at(b), at(a))), Draft::Circle(c, _) => (at(c), [0.0; 2]), Draft::Arc(c, a, _) => (at(c), less(at(a), at(c))) };
+        let is_line = |t: u32| matches!(self.traits[t as usize].is, Draft::Line(_, _));
+        let size = |t: u32| if n.wide[t as usize] != usize::MAX { n.x[n.wide[t as usize]] } else { long(line(t).1) };
+        // From a point to a line, to its left or right.
+        let off = |p: Spot, t: u32| { let (a, d) = line(t); turn(d, less(p, a)) / long(d).max(1.0e-12) };
+        let i;
+        let (r, k) = match m { Must::Arc(t) => return match self.traits[t].is { Draft::Arc(c, a, b) => long(less(at(a), at(c))) - long(less(at(b), at(c))), _ => 0.0 }, Must::Rule(r, k) => { i = r; (&self.rules[r], k) } };
+        let two = || (line(r.a).1, line(r.b).1);
+        match r.law {
+            Law::Level => line(r.a).1[1],
+            Law::Upright => line(r.a).1[0],
+            Law::Parallel => { let (d, e) = two(); turn(d, e) / long(d).max(1.0e-12) }
+            Law::Square => { let (d, e) = two(); dot(d, e) / long(d).max(1.0e-12) }
+            Law::Equal => size(r.a) - size(r.b),
+            Law::Touch => if is_line(r.a) || is_line(r.b) { let c = if is_line(r.a) { r.b } else { r.a }; n.sign[i] * self.sided(n, r) - size(c) } else {
+                // Beside each other, or one in the other: whichever is nearer.
+                let (d, a, b) = (long(less(line(r.a).0, line(r.b).0)), size(r.a), size(r.b));
+                let (x, y) = (d - (a + b), d - (a - b).abs());
+                if x.abs() <= y.abs() { x } else { y }
+            },
+            Law::Fixed => if k == 0 { at(r.a)[0] - r.value } else { at(r.a)[1] - r.more },
+            Law::On => if is_line(r.b) { off(at(r.a), r.b) } else { long(less(at(r.a), line(r.b).0)) - size(r.b) },
+            Law::Middle => { let (a, d) = line(r.b); at(r.a)[k as usize] - a[k as usize] - d[k as usize] * 0.5 }
+            Law::Long | Law::Radius => size(r.a) - r.value,
+            Law::Far => long(less(at(r.b), at(r.a))) - r.value,
+            Law::Across | Law::Up | Law::Off => n.sign[i] * self.sided(n, r) - r.value,
+            Law::Angle => { let v = n.sign[i] * self.sided(n, r) - r.value.to_radians(); let pi = std::f64::consts::PI; (if v > pi { v - 2.0 * pi } else if v < -pi { v + 2.0 * pi } else { v }) * scale }
+        }
+    }
+    /// How each equation changes with each of its numbers.
+    fn slopes(&self, n: &mut Numbers, all: &[Must], scale: f64) -> Vec<Vec<(usize, f64)>> {
+        let h = scale * 1.0e-6;
+        all.iter().map(|m| self.about(n, *m).into_iter().map(|i| {
+            let was = n.x[i];
+            n.x[i] = was + h;
+            let a = self.wrong(n, *m, scale);
+            n.x[i] = was - h;
+            let b = self.wrong(n, *m, scale);
+            n.x[i] = was;
+            (i, (a - b) / (2.0 * h))
+        }).collect()).collect()
+    }
+    /// Moves everything as little as it takes to keep to the rules. `false`, and nothing is changed, if that can't be.
+    pub fn solve(&mut self) -> bool { self.solve_for(&[]) }
+    /// These points stay where they are if anything else can move instead.
+    fn solve_for(&mut self, held: &[u32]) -> bool {
+        let all = self.musts();
+        let mut n = self.numbers();
+        let mut ease = vec![1.0f64; n.x.len()];
+        for p in held.iter() { for i in 0..2 { if let Some(e) = ease.get_mut(*p as usize * 2 + i) { *e = 1.0e-4; } } }
+        let scale = self.extent();
+        let close = scale * 1.0e-9;
+        let size = |w: &[f64]| w.iter().map(|v| v * v).sum::<f64>();
+        let look = |n: &Numbers| all.iter().map(|m| self.wrong(n, *m, scale)).collect::<Vec<f64>>();
+        let mut w = look(&n);
+        let mut soft = 1.0e-9;
+        for _ in 0..200 {
+            if w.iter().all(|v| v.abs() <= close * 1.0e-3) { break; }
+            let j = self.slopes(&mut n, &all, scale);
+            let mut better = false;
+            while soft < 1.0e6 {
+                // The smallest step that puts all of them right: J x = -w, with x = transposed J times y.
+                let step = match shortest(&j, &w, &ease, soft) { Some(s) => s, None => { soft = soft * 10.0; continue; } };
+                let was = n.x.clone();
+                for (x, s) in n.x.iter_mut().zip(step.iter()) { *x += s; }
+                let new = look(&n);
+                if size(&new) < size(&w) { w = new; soft = (soft * 0.1).max(1.0e-12); better = true; break; }
+                n.x = was;
+                soft = soft * 10.0;
+            }
+            if !better { break; }
+        }
+        if !w.iter().all(|v| v.abs() <= close) || !n.x.iter().all(|v| v.abs() <= WIDEST) { return false; }
+        // A line that has shrunk to nothing keeps to many a rule, but that isn't meant.
+        let old = self.clone();
+        for i in 0..n.points { self.points[i] = [n.x[i * 2], n.x[i * 2 + 1]]; }
+        for (i, t) in self.traits.iter_mut().enumerate() { if let Draft::Circle(_, r) = &mut t.is { *r = n.x[n.wide[i]]; } }
+        if (0..self.traits.len() as u32).any(|t| !(self.size(t) > scale * 1.0e-6)) { *self = old; return false; }
+        true
+    }
+    /// In how many ways it can still be moved, and which points can't be any more.
+    pub fn freedom(&self) -> (usize, Vec<bool>) {
+        let all = self.musts();
+        let mut n = self.numbers();
+        let count = n.x.len();
+        let j = self.slopes(&mut n, &all, self.extent());
+        let mut rows: Vec<Vec<f64>> = j.iter().map(|r| { let mut out = vec![0.0; count]; let k = r.iter().map(|v| v.1.abs()).fold(1.0e-12f64, |a: f64, b: f64| a.max(b)); for (i, v) in r.iter() { out[*i] = v / k; } out }).collect();
+        // Row by row, the largest number first.
+        let mut owner = vec![usize::MAX; count];
+        let mut rank = 0;
+        for _ in 0..rows.len() {
+            let mut best = (1.0e-6, 0, 0);
+            for r in rank..rows.len() { for c in 0..count { if owner[c] == usize::MAX && rows[r][c].abs() > best.0 { best = (rows[r][c].abs(), r, c); } } }
+            if best.0 <= 1.0e-6 { break; }
+            rows.swap(rank, best.1);
+            let top = rows[rank][best.2];
+            for v in rows[rank].iter_mut() { *v /= top; }
+            let row = rows[rank].clone();
+            for (r, other) in rows.iter_mut().enumerate() { if r != rank && other[best.2] != 0.0 { let k = other[best.2]; for (v, u) in other.iter_mut().zip(row.iter()) { *v -= k * u; } } }
+            owner[best.2] = rank;
+            rank += 1;
+        }
+        // One that depends on none of the free ones is where it has to be.
+        let still = |c: usize| owner[c] != usize::MAX && (0..count).all(|f| owner[f] != usize::MAX || rows[owner[c]][f].abs() < 1.0e-6);
+        (count - rank, (0..self.points.len()).map(|p| still(p * 2) && still(p * 2 + 1)).collect())
+    }
+    /// With another rule. `Err`: why not, and then nothing is changed.
+    pub fn keep_to(&mut self, r: Rule) -> Result<(), String> {
+        if !self.fits(&r) { return Err(match r.law {
+            Law::Level | Law::Upright | Law::Long => "that is for a line", Law::Radius => "that is for a circle or an arc", Law::Touch => "that is for a circle or an arc, and what it touches", Law::Equal => "that is for two lines, or two circles or arcs",
+            Law::Parallel | Law::Square | Law::Angle => "that is for two lines", _ => "that is for a point and a line that it isn't an end of",
+        }.to_string()); }
+        if r.law.is_size() && !(r.value > 0.0 && r.value <= if r.law == Law::Angle { 180.0 } else { WIDEST }) { return Err(too(r.law, r.value)); }
+        let old = self.clone();
+        let free = self.freedom().0;
+        self.rules.push(r);
+        if !self.solve() { *self = old; return Err("that goes against the other rules, so nothing was changed".to_string()); }
+        if self.freedom().0 >= free { *self = old; return Err("that is so already, by the other rules".to_string()); }
+        Ok(())
+    }
+    pub fn set_size(&mut self, rule: usize, value: f64) -> Result<(), String> {
+        let old = self.clone();
+        let r = match self.rules.get_mut(rule) { Some(r) if r.law.is_size() => r, _ => return Err("there is no such size".to_string()) };
+        if !(value > 0.0 && value <= if r.law == Law::Angle { 180.0 } else { WIDEST }) { return Err(too(r.law, value)); }
+        // In steps, so that a large change doesn't turn anything over.
+        let from = r.value;
+        let steps = ((value / from).ln().abs() * 8.0).ceil().max(1.0).min(200.0) as usize;
+        for i in 1..=steps {
+            self.rules[rule].value = if i == steps { value } else { from * (value / from).powf(i as f64 / steps as f64) };
+            if !self.solve() { *self = old; return Err("the other rules don't allow that size".to_string()); }
+        }
+        Ok(())
+    }
+    /// Two points become one: `b` goes to where `a` is. `false`, and nothing is changed, if that can't be.
+    pub fn join(&mut self, a: u32, b: u32) -> bool {
+        if a == b || a as usize >= self.points.len() || b as usize >= self.points.len() { return false; }
+        let old = self.clone();
+        let to = |p: u32| if p == b { a } else { p };
+        for t in self.traits.iter_mut() { t.is = match t.is { Draft::Line(p, q) => Draft::Line(to(p), to(q)), Draft::Circle(c, r) => Draft::Circle(to(c), r), Draft::Arc(c, p, q) => Draft::Arc(to(c), to(p), to(q)) }; }
+        for r in self.rules.iter_mut() { let (x, y) = r.law.takes(); if x == 1 { r.a = to(r.a); } if y == 1 { r.b = to(r.b); } }
+        // One of the two may have been fixed elsewhere.
+        let fixed = self.rules.iter().any(|r| r.law == Law::Fixed && r.a == a);
+        let mut had = false;
+        self.rules.retain(|r| { let again = fixed && had && r.law == Law::Fixed && r.a == a; if r.law == Law::Fixed && r.a == a { had = true; } !again });
+        let gone: Vec<u32> = (0..self.rules.len()).filter(|i| !self.fits(&self.rules[*i])).map(|i| i as u32).collect();
+        self.drop(&[], &gone);
+        if self.is_sound() && self.solve() { return true; }
+        *self = old;
+        false
+    }
+    /// These points go where the pointer pulls them, as far as the rules allow.
+    pub fn pull(&mut self, points: &[u32], by: Spot) -> bool {
+        let old = self.clone();
+        for p in points.iter() { if let Some(p) = self.points.get_mut(*p as usize) { *p = [p[0] + by[0], p[1] + by[1]]; } }
+        if self.solve_for(points) { return true; }
+        *self = old;
+        false
+    }
+    /// Without these traits and rules, and without the points that nothing has then.
+    pub fn drop(&mut self, traits: &[u32], rules: &[u32]) {
+        let gone = |r: &Rule| { let (a, b) = r.law.takes(); a == 2 && traits.contains(&r.a) || b == 2 && traits.contains(&r.b) };
+        let mut i = 0;
+        self.rules.retain(|r| { i += 1; !rules.contains(&(i - 1)) && !gone(r) });
+        let mut to = vec![u32::MAX; self.traits.len()];
+        let mut n = 0;
+        for (i, t) in to.iter_mut().enumerate() { if !traits.contains(&(i as u32)) { *t = n; n += 1; } }
+        let mut i = 0;
+        self.traits.retain(|_| { i += 1; !traits.contains(&(i - 1)) });
+        let mut used = vec![false; self.points.len()];
+        for t in 0..self.traits.len() as u32 { for p in self.ends(t).iter() { used[*p as usize] = true; } }
+        let mut spot = vec![u32::MAX; used.len()];
+        let mut n = 0;
+        for (i, u) in used.iter().enumerate() { if *u { spot[i] = n; n += 1; } }
+        self.rules.retain(|r| { let (a, b) = r.law.takes(); !(a == 1 && !used[r.a as usize] || b == 1 && !used[r.b as usize]) });
+        for r in self.rules.iter_mut() { let (a, b) = r.law.takes(); r.a = if a == 1 { spot[r.a as usize] } else { to[r.a as usize] }; r.b = match b { 0 => r.b, 1 => spot[r.b as usize], _ => to[r.b as usize] }; }
+        for t in self.traits.iter_mut() { t.is = match t.is { Draft::Line(a, b) => Draft::Line(spot[a as usize], spot[b as usize]), Draft::Circle(c, r) => Draft::Circle(spot[c as usize], r), Draft::Arc(c, a, b) => Draft::Arc(spot[c as usize], spot[a as usize], spot[b as usize]) }; }
+        let mut i = 0;
+        self.points.retain(|_| { i += 1; used[i - 1] });
+    }
+
+    // ---- the shape
+    /// Its closed outlines, each a row of traits, with those that are gone along backwards.
+    fn loops(&self) -> Result<Vec<Vec<(usize, bool)>>, String> {
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); self.points.len()];
+        let ends = |i: usize| match self.traits[i].is { Draft::Line(a, b) | Draft::Arc(_, a, b) => Some((a as usize, b as usize)), Draft::Circle(_, _) => None };
+        let mut out = Vec::new();
+        for (i, t) in self.traits.iter().enumerate() { if t.guide { continue; } match ends(i) { Some((a, b)) => { at[a].push(i); at[b].push(i); } None => out.push(vec![(i, false)]) } }
+        let open = at.iter().filter(|l| l.len() == 1).count();
+        if at.iter().any(|l| l.len() > 2) { return Err("more than two lines meet in one point: make those that aren't part of the outline guides".to_string()); }
+        if open > 0 { return Err(format!("the outline is open at {} place{}", open, if open == 1 { "" } else { "s" })); }
+        let mut had = vec![false; self.traits.len()];
+        for i in 0..self.traits.len() {
+            if had[i] || self.traits[i].guide { continue; }
+            let (first, mut now) = match ends(i) { Some(e) => e, None => continue };
+            let mut row = vec![(i, false)];
+            had[i] = true;
+            while now != first {
+                let next = match at[now].iter().find(|t| !had[**t]) { Some(t) => *t, None => return Err("the outline isn't closed".to_string()) };
+                had[next] = true;
+                let (a, b) = match ends(next) { Some(e) => e, None => return Err("the outline isn't closed".to_string()) };
+                row.push((next, a != now));
+                now = if a == now { b } else { a };
+            }
+            out.push(row);
+        }
+        if out.is_empty() { return Err("there is no closed outline yet".to_string()); }
+        Ok(out)
+    }
+    fn side(&self, t: usize, back: bool) -> Side {
+        match self.traits[t].is {
+            Draft::Line(a, b) => { let (a, b) = if back { (b, a) } else { (a, b) }; Side::Line { from: self.at(a), to: self.at(b) } }
+            Draft::Circle(c, r) => { let c = self.at(c); let p = [c[0] + r, c[1]]; Side::Arc { middle: c, radius: r, from: p, to: p, left: !back } }
+            Draft::Arc(c, a, b) => { let (from, to) = if back { (b, a) } else { (a, b) }; Side::Arc { middle: self.at(c), radius: self.size(t as u32), from: self.at(from), to: self.at(to), left: !back } }
+        }
+    }
+    /// The parts of the plane that its outlines go around: one in another is a hole, and one in that is a part again.
+    pub fn regions(&self) -> Result<Vec<Region>, String> {
+        // As it will be made, and as nearly round as it is in a STEP file.
+        let steps = self.body.steps;
+        let mut all: Vec<(Vec<Side>, Vec<Spot>)> = Vec::new();
+        for l in self.loops()?.iter() {
+            let mut sides: Vec<Side> = l.iter().map(|(t, b)| self.side(*t, *b)).collect();
+            if ring(&sides, steps).windows(2).map(|w| turn(w[0], w[1])).sum::<f64>() + { let r = ring(&sides, steps); turn(r[r.len() - 1], r[0]) } < 0.0 { sides = around(&sides); }
+            let r = ring(&sides, steps);
+            all.push((sides, r));
+        }
+        let crossed = || Err("lines of the outline cross or touch".to_string());
+        if crosses(&all.iter().map(|a| a.1.as_slice()).collect::<Vec<&[Spot]>>()) { return crossed(); }
+        if steps < ROUND && self.traits.iter().any(|t| !t.guide && !matches!(t.is, Draft::Line(_, _))) {
+            let finer: Vec<Vec<Spot>> = all.iter().map(|a| ring(&a.0, ROUND)).collect();
+            if crosses(&finer.iter().map(|a| a.as_slice()).collect::<Vec<&[Spot]>>()) { return crossed(); }
+        }
+        let within = |i: usize, j: usize| i != j && inside(all[i].1[0], &all[j].1);
+        let deep: Vec<usize> = (0..all.len()).map(|i| (0..all.len()).filter(|j| within(i, *j)).count()).collect();
+        let mut out = Vec::new();
+        for i in 0..all.len() { if deep[i] % 2 == 0 { out.push(Region { outer: all[i].0.clone(), holes: (0..all.len()).filter(|j| deep[*j] == deep[i] + 1 && within(*j, i)).map(|j| around(&all[j].0)).collect() }); } }
+        Ok(out)
+    }
+    /// The solid, or the flat shape.
+    pub fn mesh(&self) -> Result<Mesh, String> {
+        let regions = self.regions()?;
+        let b = &self.body;
+        let mut m = Pile { points: Vec::new(), starts: vec![0], corners: Vec::new() };
+        let (low, high) = if b.both { (-b.depth.abs() * 0.5, b.depth.abs() * 0.5) } else { (b.depth.min(0.0), b.depth.max(0.0)) };
+        if b.make == Make::Extrude && !(high - low > 1.0e-9) { return Err("a solid needs a depth".to_string()); }
+        // How far a place is from the axis, and to which side.
+        let off = |p: Spot| if b.around_x { p[1] } else { p[0] };
+        let edge = self.extent() * 1.0e-7;
+        if b.make == Make::Turn {
+            // By its true circles: an arc may reach over the axis between two of its corners.
+            let all: Vec<f64> = regions.iter().flat_map(|r| ring(&r.outer, b.steps.max(ROUND))).map(|p| off(p)).collect();
+            if all.iter().any(|v| *v > edge) && all.iter().any(|v| *v < -edge) { return Err(format!("the outline has to stay on one side of the {} axis to turn around it", if b.around_x { "X" } else { "Y" })); }
+        }
+        for r in regions.iter() {
+            let rings: Vec<Vec<Spot>> = std::iter::once(&r.outer).chain(r.holes.iter()).map(|l| ring(l, b.steps)).collect();
+            let caps = tiled(&rings);
+            let all: Vec<Spot> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+            // The layers of points, from the first to the last: they go towards +Z.
+            let (count, closed) = match b.make { Make::Flat => (1, false), Make::Extrude => (2, false), Make::Turn => if b.angle >= 360.0 { (b.steps as usize, true) } else { ((b.steps as f64 * b.angle / 360.0).ceil() as usize + 1, false) } };
+            let count = if b.make == Make::Turn { count.max(if closed { 3 } else { 2 }) } else { count };
+            let mut layers: Vec<Vec<u32>> = Vec::with_capacity(count);
+            for k in 0..count {
+                let mut layer: Vec<u32> = Vec::with_capacity(all.len());
+                for (i, p) in all.iter().enumerate() {
+                    let q = match b.make {
+                        Make::Flat => [p[0], p[1], 0.0],
+                        Make::Extrude => [p[0], p[1], if k == 0 { low } else { high }],
+                        Make::Turn => {
+                            // On the axis it stays where it is.
+                            if off(*p).abs() <= edge { if let Some(l) = layers.first() { layer.push(l[i]); continue; } m.points.push(if b.around_x { [p[0], 0.0, 0.0] } else { [0.0, p[1], 0.0] }); layer.push(m.points.len() as u32 - 1); continue; }
+                            let a = (b.angle * k as f64 / if closed { count } else { count - 1 } as f64).to_radians();
+                            if b.around_x { [p[0], p[1] * a.cos(), p[1].abs() * a.sin()] } else { [p[0] * a.cos(), p[1], p[0].abs() * a.sin()] }
+                        }
+                    };
+                    m.points.push(q);
+                    layer.push(m.points.len() as u32 - 1);
+                }
+                layers.push(layer);
+            }
+            for k in 0..if closed { count } else { count - 1 } {
+                let (l, h) = (&layers[k], &layers[(k + 1) % count]);
+                let mut from = 0;
+                for r in rings.iter() { for i in 0..r.len() { let (a, b) = (from + i, from + (i + 1) % r.len()); m.face(&[l[a], l[b], h[b], h[a]]); } from += r.len(); }
+            }
+            if b.make == Make::Flat { for f in caps.iter() { m.face(&f.iter().map(|i| layers[0][*i as usize]).collect::<Vec<u32>>()); } }
+            else if !closed { for f in caps.iter() {
+                m.face(&f.iter().rev().map(|i| layers[0][*i as usize]).collect::<Vec<u32>>());
+                m.face(&f.iter().map(|i| layers[count - 1][*i as usize]).collect::<Vec<u32>>());
+            } }
+        }
+        match Mesh::from_parts(m.points.iter().map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect(), m.starts, m.corners) { Some(m) if m.count() > 0 => Ok(m), _ => Err("nothing comes of it".to_string()) }
+    }
+
+    // ---- in a file
+    pub fn words(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = vec![1, self.points.len() as u32, self.traits.len() as u32, self.rules.len() as u32, self.body.make as u32, self.body.both as u32 | (self.body.around_x as u32) << 1, self.body.steps];
+        let put = |out: &mut Vec<u32>, v: f64| { let b = v.to_bits(); out.push(b as u32); out.push((b >> 32) as u32); };
+        put(&mut out, self.body.depth);
+        put(&mut out, self.body.angle);
+        for p in self.points.iter() { put(&mut out, p[0]); put(&mut out, p[1]); }
+        for t in self.traits.iter() { let (k, a, b, c, r) = match t.is { Draft::Line(a, b) => (0, a, b, 0, 0.0), Draft::Circle(c, r) => (1, c, 0, 0, r), Draft::Arc(c, a, b) => (2, c, a, b, 0.0) }; out.extend_from_slice(&[k | (t.guide as u32) << 8, a, b, c]); put(&mut out, r); }
+        for r in self.rules.iter() { out.extend_from_slice(&[r.law as u32, r.a, r.b]); put(&mut out, r.value); put(&mut out, r.more); }
+        out
+    }
+    pub fn of_words(w: &[u32]) -> Option<Sketch> {
+        let mut at = 0;
+        let mut next = || { let v = w.get(at).copied(); at += 1; v };
+        if next()? != 1 { return None; }
+        let (p, t, r, make, marks, steps) = (next()?, next()?, next()?, next()?, next()?, next()?);
+        let mut real = |next: &mut dyn FnMut() -> Option<u32>| -> Option<f64> { let (a, b) = (next()?, next()?); Some(f64::from_bits(a as u64 | (b as u64) << 32)) };
+        if p.max(t).max(r) as usize > MOST * 2 { return None; }
+        let mut s = Sketch::new();
+        s.body = Body { make: match make { 0 => Make::Flat, 1 => Make::Extrude, 2 => Make::Turn, _ => return None }, depth: real(&mut next)?, both: marks & 1 != 0, angle: real(&mut next)?, around_x: marks & 2 != 0, steps };
+        for _ in 0..p { s.points.push([real(&mut next)?, real(&mut next)?]); }
+        for _ in 0..t { let (k, a, b, c) = (next()?, next()?, next()?, next()?); let wide = real(&mut next)?; s.traits.push(Trait { is: match k & 255 { 0 => Draft::Line(a, b), 1 => Draft::Circle(a, wide), 2 => Draft::Arc(a, b, c), _ => return None }, guide: k & 256 != 0 }); }
+        for _ in 0..r { let (k, a, b) = (next()?, next()?, next()?); s.rules.push(Rule { law: *EACH.get(k as usize)?, a, b, value: real(&mut next)?, more: real(&mut next)? }); }
+        if s.is_sound() { Some(s) } else { None }
+    }
+}
+
+/// A mesh as it is put together.
+struct Pile { points: Vec<[f64; 3]>, starts: Vec<u32>, corners: Vec<u32> }
+impl Pile {
+    /// Without corners that are one; and nothing if that leaves no face.
+    fn face(&mut self, c: &[u32]) {
+        let from = self.corners.len();
+        for i in c.iter() { if self.corners.len() == from || self.corners[self.corners.len() - 1] != *i { self.corners.push(*i); } }
+        while self.corners.len() > from + 1 && self.corners[self.corners.len() - 1] == self.corners[from] { self.corners.pop(); }
+        if self.corners.len() < from + 3 { self.corners.truncate(from); } else { self.starts.push(self.corners.len() as u32); }
+    }
+}
+/// The same outline the other way around.
+fn around(l: &[Side]) -> Vec<Side> { l.iter().rev().map(|s| match *s { Side::Line { from, to } => Side::Line { from: to, to: from }, Side::Arc { middle, radius, from, to, left } => Side::Arc { middle, radius, from: to, to: from, left: !left } }).collect() }
+/// An outline in straight parts: the places where each begins.
+pub fn ring(l: &[Side], steps: u32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for s in l.iter() { match *s {
+        Side::Line { from, .. } => out.push(from),
+        Side::Arc { middle, radius, from, to, left } => {
+            let (a, b) = (less(from, middle), less(to, middle));
+            let from_at = a[1].atan2(a[0]);
+            let mut long = full(if left { b[1].atan2(b[0]) - from_at } else { from_at - b[1].atan2(b[0]) });
+            if from == to { long = std::f64::consts::TAU; }
+            let n = ((steps as f64 * long / std::f64::consts::TAU - 1.0e-9).ceil() as usize).max(if from == to { 3 } else { 2 });
+            out.push(from);
+            for k in 1..n { let t = from_at + long * k as f64 / n as f64 * if left { 1.0 } else { -1.0 }; out.push([middle[0] + radius * t.cos(), middle[1] + radius * t.sin()]); }
+        }
+    } }
+    out
+}
+/// Whether any two parts of these outlines cross or touch, but for those that follow each other.
+fn crosses(all: &[&[Spot]]) -> bool {
+    // From left to right, so that each is only compared with those that are beside it.
+    let mut parts: Vec<(f64, f64, f64, f64, u32, u32)> = Vec::new();
+    for (i, r) in all.iter().enumerate() { for k in 0..r.len() { let (a, b) = (r[k], r[(k + 1) % r.len()]); parts.push((a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1]), i as u32, k as u32)); } }
+    parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (n, p) in parts.iter().enumerate() {
+        for q in parts[n + 1..].iter() {
+            if q.0 > p.1 { break; }
+            if q.2 > p.3 || q.3 < p.2 { continue; }
+            let (r, s, k, l) = (all[p.4 as usize], all[q.4 as usize], p.5 as usize, q.5 as usize);
+            if p.4 == q.4 && ((k + 1) % r.len() == l || (l + 1) % r.len() == k) { continue; }
+            if cross(r[k], r[(k + 1) % r.len()], s[l], s[(l + 1) % s.len()]) { return true; }
+        }
+    }
+    false
+}
+fn too(law: Law, v: f64) -> String { if law == Law::Angle { "an angle is more than 0 and at most 180 degrees" } else if v > 0.0 { "that is too large for a sketch" } else { "a size is more than 0" }.to_string() }
+/// Faces for an outline with holes: one, or triangles.
+fn tiled(rings: &[Vec<Spot>]) -> Vec<Vec<u32>> {
+    let mut poly: Vec<u32> = (0..rings[0].len() as u32).collect();
+    if rings.len() == 1 { return vec![poly]; }
+    let all: Vec<Spot> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    let mut holes: Vec<Vec<u32>> = Vec::new();
+    let mut from = rings[0].len() as u32;
+    for r in rings.iter().skip(1) {
+        // Each begins at its rightmost corner.
+        let k = (0..r.len()).fold(0, |b, i| if r[i][0] > r[b][0] { i } else { b });
+        holes.push((0..r.len()).map(|i| from + ((k + i) % r.len()) as u32).collect());
+        from += r.len() as u32;
+    }
+    holes.sort_by(|a, b| all[b[0] as usize][0].total_cmp(&all[a[0] as usize][0]));
+    for h in 0..holes.len() {
+        let p = all[holes[h][0] as usize];
+        let clear = |q: Spot, poly: &[u32]| { let free = |l: &[u32]| (0..l.len()).all(|k| { let (a, b) = (all[l[k] as usize], all[l[(k + 1) % l.len()] as usize]); a == p || b == p || a == q || b == q || !cross(p, q, a, b) }); free(poly) && holes[h..].iter().all(|l| free(l)) };
+        let mut order: Vec<usize> = (0..poly.len()).collect();
+        order.sort_by(|a, b| long(less(all[poly[*a] as usize], p)).total_cmp(&long(less(all[poly[*b] as usize], p))));
+        // It comes from inside the polygon there: a corner that is there twice has two sides.
+        let opens = |i: usize| { let n = poly.len(); let (a, b, c) = (all[poly[(i + n - 1) % n] as usize], all[poly[i] as usize], all[poly[(i + 1) % n] as usize]); let (x, y, d) = (less(b, a), less(c, b), less(p, b)); if turn(x, y) > 0.0 { turn(x, d) > 0.0 && turn(y, d) > 0.0 } else { turn(x, d) > 0.0 || turn(y, d) > 0.0 } };
+        let best = order.iter().find(|i| opens(**i) && clear(all[poly[**i] as usize], &poly)).or(order.first()).copied().unwrap_or(0);
+        let mut new = poly[..best + 1].to_vec();
+        new.extend_from_slice(&holes[h]);
+        new.push(holes[h][0]);
+        new.extend_from_slice(&poly[best..]);
+        poly = new;
+    }
+    let mut cut = Vec::new();
+    ears(&poly.iter().map(|i| (all[*i as usize][0], all[*i as usize][1])).collect::<Vec<(f64, f64)>>(), &mut cut);
+    cut.iter().map(|t| t.iter().map(|k| poly[*k as usize]).collect()).collect()
+}
+/// The shortest x with J x = -w, as far as `soft` lets it: (J Jt + soft) y = -w, and x = Jt y.
+/// `ease`: how easily each number changes.
+fn shortest(j: &[Vec<(usize, f64)>], w: &[f64], ease: &[f64], soft: f64) -> Option<Vec<f64>> {
+    let (m, count) = (j.len(), ease.len());
+    let mut a = vec![0.0f64; m * m];
+    let mut wide = vec![0.0; count];
+    for r in 0..m {
+        for (i, v) in j[r].iter() { wide[*i] = *v; }
+        for c in 0..=r { a[r * m + c] = j[c].iter().map(|(i, v)| wide[*i] * v * ease[*i]).sum(); }
+        for (i, _) in j[r].iter() { wide[*i] = 0.0; }
+    }
+    let most = (0..m).map(|i| a[i * m + i]).fold(1.0e-30f64, |a: f64, b: f64| a.max(b));
+    for i in 0..m { a[i * m + i] += soft * most; }
+    // Cholesky's way.
+    for r in 0..m { for c in 0..=r {
+        let mut s = a[r * m + c];
+        for k in 0..c { s -= a[r * m + k] * a[c * m + k]; }
+        if r == c { if !(s > 0.0) { return None; } a[r * m + r] = s.sqrt(); } else { a[r * m + c] = s / a[c * m + c]; }
+    } }
+    let mut y = vec![0.0; m];
+    for r in 0..m { let mut s = -w[r]; for k in 0..r { s -= a[r * m + k] * y[k]; } y[r] = s / a[r * m + r]; }
+    for r in (0..m).rev() { let mut s = y[r]; for k in r + 1..m { s -= a[k * m + r] * y[k]; } y[r] = s / a[r * m + r]; }
+    let mut x = vec![0.0; count];
+    for r in 0..m { for (i, v) in j[r].iter() { x[*i] += v * y[r] * ease[*i]; } }
+    if x.iter().all(|v| v.is_finite()) { Some(x) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topo::Topo;
+    pub fn plate() -> Sketch {
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [3.9, 0.1], [4.1, 2.2], [-0.1, 1.9]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..4 { s.draw(Draft::Line(p[i], p[(i + 1) % 4]), false); }
+        for r in [Rule { law: Law::Fixed, a: 0, b: 0, value: 0.0, more: 0.0 }, Rule::new(Law::Level, 0, 0), Rule::new(Law::Level, 2, 0), Rule::new(Law::Upright, 1, 0), Rule::new(Law::Upright, 3, 0), Rule { value: 4.0, ..Rule::new(Law::Long, 0, 0) }, Rule { value: 2.0, ..Rule::new(Law::Long, 1, 0) }].iter() { s.keep_to(*r).unwrap(); }
+        s
+    }
+    fn closed(m: &Mesh, holes: i64) -> f64 {
+        let t = Topo::of(m);
+        assert!((0..t.edges.len() as u32).all(|e| t.uses(e).len() == 2));
+        assert_eq!(m.points().len() as i64 - t.edges.len() as i64 + m.count() as i64, 2 - 2 * holes);
+        let mut v = 0.0f64;
+        let mut cut = Vec::new();
+        for f in 0..m.count() { let c = m.face(f); assert!(m.cut(f, &mut cut)); for t in cut.iter() { let p = |i: usize| m.points()[c[t[i] as usize] as usize]; v += p(0).dot(p(1).cross(p(2))) as f64 / 6.0; } }
+        v
+    }
+    #[test]
+    fn rules_hold_and_say_when_they_cant() {
+        let mut s = plate();
+        for (p, q) in s.points.iter().zip([[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]].iter()) { assert!(long(less(*p, *q)) < 1.0e-9, "{:?}", s.points); }
+        assert_eq!(s.freedom(), (0, vec![true; 4]));
+        let was = s.clone();
+        assert!(s.keep_to(Rule { value: 5.0, ..Rule::new(Law::Long, 2, 0) }).unwrap_err().contains("against"));
+        assert!(s.keep_to(Rule::new(Law::Parallel, 0, 2)).unwrap_err().contains("already"));
+        assert!(s.keep_to(Rule::new(Law::Touch, 0, 2)).is_err() && s.keep_to(Rule::new(Law::Radius, 0, 0)).is_err());
+        assert!(s == was);
+        s.set_size(5, 0.01).unwrap();
+        s.set_size(5, 7.5).unwrap();
+        assert!(long(less(s.points[2], [7.5, 2.0])) < 1.0e-9);
+        // Nothing can be pulled; without a size it can, and the rest goes along.
+        s.pull(&[2], [1.0, 1.0]);
+        assert!(long(less(s.points[2], [7.5, 2.0])) < 1.0e-8);
+        s.drop(&[], &[5]);
+        assert_eq!(s.freedom().0, 1);
+        assert!(s.pull(&[2], [1.0, 1.0]));
+        assert!(s.points[2][0] > 7.9 && (s.points[2][1] - 2.0).abs() < 1.0e-8 && (s.points[1][0] - s.points[2][0]).abs() < 1.0e-8);
+    }
+    #[test]
+    fn each_law_is_kept() {
+        let mut s = Sketch::new();
+        let (a, b, c, d) = (s.point([0.0, 0.0]), s.point([3.0, 0.5]), s.point([0.5, 2.0]), s.point([3.0, 3.0]));
+        let (l, m) = (s.draw(Draft::Line(a, b), false), s.draw(Draft::Line(c, d), false));
+        let e = s.point([5.0, 5.0]);
+        let o = s.draw(Draft::Circle(e, 1.0), false);
+        let g = s.arc([6.0, 0.0], [8.0, 0.0], [7.0, 1.2], false).unwrap();
+        for (law, a, b, v) in [(Law::Angle, l, m, 30.0), (Law::Touch, o, m, 0.0), (Law::Radius, o, 0, 0.7), (Law::Equal, o, g, 0.0), (Law::Far, a, c, 2.5), (Law::Middle, e, l, 0.0)].iter() {
+            let r = s.keep_to(Rule { value: *v, ..Rule::new(*law, *a, *b) });
+            if *law == Law::Middle { continue; }
+            r.unwrap();
+            let n = s.numbers();
+            for m in s.musts().iter() { assert!(s.wrong(&n, *m, 1.0).abs() < 1.0e-7, "{:?}", law); }
+        }
+        assert!((s.size(g) - 0.7).abs() < 1.0e-8);
+        for law in [Law::Square, Law::Parallel].iter() { let mut s = Sketch::new(); let p: Vec<u32> = [[0.0, 0.0], [1.0, 0.3], [0.2, 1.0], [1.5, 1.9]].iter().map(|p| s.point(*p)).collect(); s.draw(Draft::Line(p[0], p[1]), false); s.draw(Draft::Line(p[2], p[3]), false); s.keep_to(Rule::new(*law, 0, 1)).unwrap(); let (d, e) = (less(s.points[1], s.points[0]), less(s.points[3], s.points[2])); assert!(if *law == Law::Square { dot(d, e) } else { turn(d, e) }.abs() < 1.0e-8); }
+        assert!(s.is_sound());
+        assert_eq!(Sketch::of_words(&s.words()), Some(s.clone()));
+        let w = s.words();
+        for i in 0..w.len() { assert!(Sketch::of_words(&w[..i]).is_none()); for v in [0u32, 7, u32::MAX, 0x7ff0_0000].iter() { let mut w = w.clone(); w[i] = *v; if let Some(s) = Sketch::of_words(&w) { let _ = (s.mesh(), s.freedom()); } } }
+    }
+    #[test]
+    fn solids_are_closed_and_as_large_as_they_should_be() {
+        let mut s = plate();
+        s.body.depth = 0.5;
+        assert!((closed(&s.mesh().unwrap(), 0) - 4.0).abs() < 1.0e-5);
+        // Two round holes, and a pin in one of them.
+        s.body.steps = 256;
+        for (p, r) in [([1.0, 1.0], 0.5), ([3.0, 1.0], 0.5)].iter() { let c = s.point(*p); s.draw(Draft::Circle(c, *r), false); }
+        let pi = std::f64::consts::PI;
+        assert!((closed(&s.mesh().unwrap(), 2) - (8.0 - 2.0 * pi * 0.25) * 0.5).abs() < 1.0e-3);
+        s.body.both = true;
+        assert!((closed(&s.mesh().unwrap(), 2) - (8.0 - 2.0 * pi * 0.25) * 0.5).abs() < 1.0e-3);
+        s.body.depth = -0.5; s.body.both = false;
+        assert!(closed(&s.mesh().unwrap(), 2) > 0.0);
+        let c = s.point([1.0, 1.0]);
+        s.draw(Draft::Circle(c, 0.2), false);
+        assert_eq!(s.regions().unwrap().len(), 2);
+        // Many holes, in rows, so that ways to them pass others.
+        let mut s = plate();
+        for i in 0..7 { for j in 0..3 { let c = s.point([0.4 + i as f64 * 0.5, 0.4 + j as f64 * 0.55]); s.draw(Draft::Circle(c, 0.15), false); } }
+        s.body.steps = 24;
+        assert!(closed(&s.mesh().unwrap(), 21) > 0.0);
+        s.body.make = Make::Flat;
+        assert!(s.mesh().unwrap().points().iter().all(|p| p.z == 0.0));
+    }
+    #[test]
+    fn it_turns_around_an_axis() {
+        let pi = std::f64::consts::PI;
+        let mut s = Sketch::new();
+        let c = s.point([2.0, 0.0]);
+        s.draw(Draft::Circle(c, 0.5), false);
+        s.body.make = Make::Turn;
+        s.body.steps = 256;
+        assert!((closed(&s.mesh().unwrap(), 1) - 2.0 * pi * pi * 2.0 * 0.25).abs() < 0.01);
+        s.body.angle = 90.0;
+        assert!((closed(&s.mesh().unwrap(), 0) - 0.5 * pi * pi * 2.0 * 0.25).abs() < 0.01);
+        s.body.around_x = true;
+        assert!(s.mesh().unwrap_err().contains("one side"));
+        // A half circle on the axis makes a ball, on either side of it.
+        for side in [1.0, -1.0].iter() { for x in [false, true].iter() {
+            let mut s = Sketch::new();
+            let at = |a: f64, b: f64| if *x { [a, b * side] } else { [b * side, a] };
+            s.arc(at(-1.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), false).unwrap();
+            let (a, b) = (s.point(at(-1.0, 0.0)), s.point(at(1.0, 0.0)));
+            s.draw(Draft::Line(a, b), false);
+            s.body = Body { make: Make::Turn, around_x: *x, steps: 128, ..s.body };
+            for angle in [360.0, 100.0].iter() { s.body.angle = *angle; let v = closed(&s.mesh().unwrap(), 0); assert!((v - 4.0 / 3.0 * pi * angle / 360.0).abs() < 0.01, "{} {} {}", side, x, v); }
+        } }
+    }
+    #[test]
+    fn what_isnt_an_outline_is_told() {
+        let mut s = plate();
+        s.drop(&[2], &[]);
+        assert!(s.mesh().unwrap_err().contains("open at 2 places"));
+        assert!(Sketch::new().mesh().is_err());
+        let mut s = plate();
+        let c = s.point([4.0, 1.0]);
+        let n = s.draw(Draft::Circle(c, 0.5), false);
+        assert!(s.mesh().unwrap_err().contains("cross"));
+        s.traits[n as usize].guide = true;
+        assert!(s.mesh().is_ok());
+        let (a, b) = (s.point([0.0, 0.0]), s.point([4.0, 2.0]));
+        s.draw(Draft::Line(a, b), false);
+        assert!(s.mesh().unwrap_err().contains("more than two"));
+    }
+    #[test]
+    fn a_size_can_begin_at_nothing() {
+        for (law, v) in [(Law::Angle, 30.0), (Law::Across, 0.5), (Law::Up, 0.5), (Law::Off, 0.5)].iter() {
+            let mut s = Sketch::new();
+            let (a, b, c, d) = (s.point([0.0, 0.0]), s.point([4.0, 0.0]), s.point([1.0, 0.0]), s.point([3.0, 0.0]));
+            let (e, f) = (s.point([1.0, 2.0]), s.point([3.0, 2.0]));
+            let l = s.draw(Draft::Line(a, b), false);
+            let m = s.draw(Draft::Line(e, f), false);
+            s.draw(Draft::Line(c, d), true);
+            let r = match law { Law::Angle => s.angle(l, m), Law::Across => Rule::new(*law, c, e), Law::Up => Rule::new(*law, c, d), _ => Rule::new(*law, c, l) };
+            let r = Rule { value: *v, ..r };
+            assert_eq!(s.keep_to(r), Ok(()), "{}", law.name());
+        }
+        let mut s = Sketch::new();
+        let (a, b, c) = (s.point([0.0, 0.0]), s.point([4.0, 0.0]), s.point([2.0, 0.0]));
+        let l = s.draw(Draft::Line(a, b), false);
+        let o = s.draw(Draft::Circle(c, 0.5), false);
+        assert_eq!(s.keep_to(Rule::new(Law::Touch, o, l)), Ok(()));
+    }
+    #[test]
+    fn an_angle_is_the_one_in_the_corner() {
+        // One line comes to the corner, the other leaves it.
+        let mut s = Sketch::new();
+        let (a, b, c) = (s.point([0.0, 0.0]), s.point([1.0, 0.0]), s.point([1.0, 1.0]));
+        let (l, m) = (s.draw(Draft::Line(a, b), false), s.draw(Draft::Line(b, c), false));
+        let r = s.angle(l, m);
+        assert_eq!(s.keep_to(Rule { value: 90.0, ..r }), Ok(()));
+        assert_eq!(s.set_size(0, 30.0), Ok(()));
+        let (d, e) = (less(s.at(a), s.at(b)), less(s.at(c), s.at(b)));
+        assert!((dot(d, e) / long(d) / long(e) - 30.0f64.to_radians().cos()).abs() < 1.0e-6);
+        assert_eq!(Sketch::of_words(&s.words()).map(|k| k.rules[0]), Some(s.rules[0]));
+    }
+    #[test]
+    fn outlines_are_judged_by_their_true_circles() {
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..4 { s.draw(Draft::Line(p[i], p[(i + 1) % 4]), false); }
+        let c = s.point([1.0, 0.45]);
+        s.draw(Draft::Circle(c, 0.5), false);
+        s.body.steps = 6;
+        assert!(s.regions().is_err());
+        // It is there by a hair, and has a volume.
+        let mut s = Sketch::new();
+        s.arc([0.0, 0.0], [1.0, 0.0], [0.5, 0.01], false);
+        let (a, b) = (s.point([0.0, 0.0]), s.point([1.0, 0.0]));
+        s.draw(Draft::Line(a, b), false);
+        assert!(s.mesh().map(|m| m.count()) == Ok(5));
+        // As many as there may be, as round as they may be.
+        let mut s = Sketch::new();
+        for i in 0..300 { let c = s.point([(i % 20) as f64, (i / 20) as f64]); s.draw(Draft::Circle(c, 0.45), false); }
+        s.body.steps = 1024;
+        let t = std::time::Instant::now();
+        assert_eq!(s.regions().map(|r| r.len()), Ok(300));
+        assert!(t.elapsed().as_secs() < 8);
+    }
+    #[test]
+    fn two_ends_become_one() {
+        let mut s = Sketch::new();
+        let p: Vec<u32> = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.3, 0.2]].iter().map(|p| s.point(*p)).collect();
+        for i in 0..3 { s.draw(Draft::Line(p[i], p[i + 1]), false); }
+        assert!(s.regions().is_err());
+        assert!(s.join(p[0], p[3]));
+        assert!(s.points.len() == 3 && s.is_sound() && s.regions().map(|r| r.len()) == Ok(1));
+        // The two ends of a line can't.
+        assert!(!s.join(0, 1));
+    }
+}
