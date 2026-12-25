@@ -27,6 +27,8 @@
 //!     KEYS  only if something moves: the frame that is shown f32, how many numbers have keys, and for each: its object, which of its numbers, how many
 //!           keys, and for each of those 7 words: frame, value, marks u32 (0 constant, 1 linear, 2 Bezier; 16 handles put by hand, 32 selected; 64 with 16: in one line, without: each straight to the next key; in the first key also what is before it << 8 and what is after the last << 12: 0 it stays, 1 straight on, 2 again, 3 again from there, 4 to and fro), its left handle and its right one, two f32 each
 //!     DRAW  only if something is made of a sketch: how many, and for each: its object, how many words, and those u32 each
+//!     PULL  behind the MESH that it is of, if it was painted how much bones pull on it: for each point four u16, which of its object's bones, and four f32, how much
+//!     WHOM  only with such a mesh: how many objects, and for each: its object, how many bones, and for each u32: its object + 1, or 0
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
@@ -48,6 +50,8 @@ const SCEN: u32 = 0x4e45_4353;
 const MAPS: u32 = 0x5350_414d;
 const MATS: u32 = 0x5354_414d;
 const SEAM: u32 = 0x4d41_4553;
+const PULL: u32 = 0x4c4c_5550;
+const WHOM: u32 = 0x4d4f_4857;
 const SLOT: u32 = 0x544f_4c53;
 const PICT: u32 = 0x5443_4950;
 const NETS: u32 = 0x5354_454e;
@@ -147,6 +151,15 @@ impl Writer {
         let mut b: Vec<u8> = Vec::new();
         let mut n = 0u32;
         for (i, t) in all.iter().enumerate() {
+            if t.pullers.is_empty() { continue; }
+            n = n.saturating_add(1);
+            put(&mut b, i as u32); put(&mut b, t.pullers.len() as u32);
+            for p in t.pullers.iter() { put(&mut b, match p { Some(p) => p.saturating_add(1), None => 0 }); }
+        }
+        self.some(WHOM, n, &b);
+        let mut b: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for (i, t) in all.iter().enumerate() {
             if let Some((name, values)) = &t.paint { n = n.saturating_add(1); stuff(&mut b, i as u32, name, values); }
         }
         self.some(PAIN, n, &b);
@@ -179,6 +192,15 @@ impl Writer {
     pub fn seams(&mut self, seams: &[[u32; 2]]) {
         self.head(SEAM, (seams.len() as u64).saturating_mul(8));
         for e in seams.iter() { for p in e.iter() { put(&mut self.out, *p); } }
+        self.round();
+    }
+    /// How much bones pull on the points of the shape that was written last.
+    pub fn pulls(&mut self, pulls: &[[(u32, f32); 4]]) {
+        self.head(PULL, (pulls.len() as u64).saturating_mul(24));
+        for p in pulls.iter() {
+            for (b, _) in p.iter() { self.out.extend_from_slice(&((*b).min(65535) as u16).to_le_bytes()); }
+            for (_, w) in p.iter() { put(&mut self.out, w.to_bits()); }
+        }
         self.round();
     }
     pub fn setup(&mut self, camera: Option<u32>, values: &[f32]) {
@@ -249,7 +271,7 @@ pub fn write(f: &File) -> Vec<u8> {
     let mut w = Writer::new();
     if !f.of.is_empty() { w.of(&f.of); }
     if let Some(v) = &f.view { w.view(v, f.active); }
-    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } }
+    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } if !s.pulls.is_empty() { w.pulls(&s.pulls); } }
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
@@ -277,6 +299,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut hangs: Option<&[u8]> = None;
     let mut paints: Option<&[u8]> = None;
     let mut slots: Option<&[u8]> = None;
+    let mut whom: Option<&[u8]> = None;
     let mut nets: Option<&[u8]> = None;
     let mut keys: Option<&[u8]> = None;
     let mut drawn: Option<&[u8]> = None;
@@ -320,6 +343,21 @@ pub fn read(d: &[u8]) -> Option<File> {
                 for w in c.chunks_exact(8) { seams.push([word(w, 0)?, word(w, 4)?]); }
                 match f.shapes.last_mut() { Some(s) if s.seams.is_empty() && seams.iter().all(|e| { let [a, b] = e; a != b && (*a as usize) < s.points.len() && (*b as usize) < s.points.len() }) => s.seams = seams, _ => lose(&mut f.lost, "seams of some shapes") }
             }
+            PULL => {
+                let mut pulls: Vec<[(u32, f32); 4]> = Vec::with_capacity(c.len() / 24);
+                let mut good = true;
+                for w in c.chunks_exact(24) {
+                    let mut p = [(0u32, 0.0f32); 4];
+                    for (i, l) in p.iter_mut().enumerate() {
+                        let v = word(w, i.checked_mul(2)? & !3)?;
+                        *l = (if i % 2 == 0 { v & 0xffff } else { v >> 16 }, real(w, i.checked_mul(4)?.checked_add(8)?)?);
+                        if !(l.1 >= 0.0 && l.1 <= 1.001) { good = false; }
+                    }
+                    pulls.push(p);
+                }
+                match f.shapes.last_mut() { Some(s) if good && s.pulls.is_empty() && pulls.len() == s.points.len() => s.pulls = pulls, _ => lose(&mut f.lost, "bone weights of some shapes") }
+            }
+            WHOM => whom = Some(c),
             PICT => { let n = word(c, 0)? as usize; let named = name(part(c, 4, n)?); f.pictures.push((named, c.get(n.checked_add(4)?..)?.to_vec())); }
             SCEN => setup = Some(c),
             NETS => nets = Some(c),
@@ -370,7 +408,7 @@ pub fn read(d: &[u8]) -> Option<File> {
         let t = Thing {
             name: name(part(c, from, long)?), shape: word(c, at)?,
             at: sound(three(c, at.checked_add(4)?)?, 0.0), turn: sound(three(c, at.checked_add(16)?)?, 0.0), scale: sound(three(c, at.checked_add(28)?)?, 1.0),
-            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(),
+            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(), pullers: Vec::new(),
         };
         at = from.checked_add(long)?;
         if t.shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }
@@ -399,6 +437,16 @@ pub fn read(d: &[u8]) -> Option<File> {
             at = next;
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "lights and cameras that aren't there"); continue; } };
             if let Some(t) = f.things.get_mut(place as usize) { t.lamp = Some((kind, v)); }
+        }
+    }
+    if let Some(m) = whom {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let (thing, n) = (word(m, at)?, word(m, at.checked_add(4)?)?);
+            at = at.checked_add(8)?;
+            let mut all: Vec<Option<u32>> = Vec::new();
+            for _ in 0..n { let p = word(m, at)?; at = at.checked_add(4)?; all.push(if p == 0 { None } else { match places.get(p.saturating_sub(1) as usize) { Some(p) if *p > 0 => Some(*p - 1), _ => None } }); }
+            match places.get(thing as usize) { Some(p) if *p > 0 => { if let Some(t) = f.things.get_mut((*p - 1) as usize) { t.pullers = all; } } _ => lose(&mut f.lost, "bone weights of some shapes") }
         }
     }
     if let Some(m) = hangs {

@@ -1,0 +1,85 @@
+//! Skeletons in Blender's files: the bones of an armature as they rest, how they are posed, and which vertex goes with which.
+use crate::dna::At;
+
+/// A bone as it rests, in the space of its armature. `up`: the one before it, which is nearer to the front of the list.
+#[derive(Clone)]
+pub struct Bony { pub name: String, pub up: Option<usize>, pub rest: [f64; 16], pub long: f32, /** Vertices go with it. */ pub bends: bool, /** Of several parts, for a curve. */ pub curved: bool, /** What hangs on it goes by how far it was moved from where it rests. */ pub loose: bool, pub hidden: bool, /** Its head stays at the end of the one before it. */ pub joined: bool, /** It doesn't turn along with that one. */ pub free: bool, /** What it takes of the size of that one, as Blender counts the ways: 0 is all. */ pub sizes: i64, /** It is moved along the axes of the skeleton. */ pub across: bool }
+impl Bony { /** It takes all from the one before it. */ pub fn plain(&self) -> bool { !self.free && self.sizes == 0 && !self.across } }
+/// More than any skeleton has.
+const MOST: usize = 20_000;
+
+/// All bones of an armature, each after the one that it hangs on.
+pub fn skeleton(a: &At) -> Vec<Bony> {
+    // In 4 and later a bone is hidden by the collections that it is in, if none of them shows.
+    let mut seen: Vec<(u64, bool)> = Vec::new();
+    for c in a.pointers("collection_array", a.int("collection_array_num").max(0) as usize).iter() {
+        let c = match a.follow(*c) { Some(c) => c, None => continue };
+        let on = c.int("flags") & 1 != 0;
+        for m in c.chain("bones").iter() { seen.push((m.pointer("bone"), on)); }
+    }
+    seen.sort_unstable();
+    let shows = |old: u64| { let mut at = seen.partition_point(|s| s.0 < old); let (mut any, mut on) = (false, false); while let Some(s) = seen.get(at) { if s.0 != old { break; } any = true; on |= s.1; at = at.saturating_add(1); } !any || on };
+    let mut out: Vec<Bony> = Vec::new();
+    let mut todo: Vec<(At, Option<usize>)> = a.chain("bonebase").into_iter().rev().map(|b| (b, None)).collect();
+    while let Some((b, up)) = todo.pop() {
+        if out.len() >= MOST { break; }
+        let ([x, y, z], [i, j, k]) = (b.three("arm_head"), b.three("arm_tail"));
+        let long = ((x - i) * (x - i) + (y - j) * (y - j) + (z - k) * (z - k)).sqrt() as f32;
+        let f = b.int("flag");
+        let me = out.len();
+        out.push(Bony { name: b.text("name"), up, rest: b.matrix("arm_mat"), long, bends: f & 0x1000 == 0, curved: b.int("segments") > 1, loose: f & 0x80_0000 != 0, hidden: f & 64 != 0 || !shows(b.old), joined: f & 16 != 0, free: f & 0x200 != 0, sizes: b.int("inherit_scale_mode"), across: f & 0x40_0000 != 0 });
+        for c in b.chain("childbase").into_iter().rev() { todo.push((c, Some(me))); }
+    }
+    out
+}
+/// The other way. `None`: it is flat.
+pub fn undone(m: &[f64; 16]) -> Option<[f64; 16]> {
+    let [a, b, c, _, d, e, f, _, g, h, i, _, x, y, z, _] = *m;
+    let (p, q, r) = (e * i - f * h, f * g - d * i, d * h - e * g);
+    let v = a * p + b * q + c * r;
+    if !(v.abs() > 1.0e-30) || !v.is_finite() { return None; }
+    let k = 1.0 / v;
+    let (a0, a1, a2) = (p * k, (c * h - b * i) * k, (b * f - c * e) * k);
+    let (b0, b1, b2) = (q * k, (a * i - c * g) * k, (c * d - a * f) * k);
+    let (c0, c1, c2) = (r * k, (b * g - a * h) * k, (a * e - b * d) * k);
+    Some([a0, a1, a2, 0.0, b0, b1, b2, 0.0, c0, c1, c2, 0.0, -(a0 * x + b0 * y + c0 * z), -(a1 * x + b1 * y + c1 * z), -(a2 * x + b2 * y + c2 * z), 1.0])
+}
+/// Whether two places are the same, as far as numbers of a file are exact. `long`: of what is there.
+pub fn alike(a: &[f64; 16], b: &[f64; 16], long: f64) -> bool {
+    let ([a0, a1, a2, _, a4, a5, a6, _, a8, a9, a10, _, ax, ay, az, _], [b0, b1, b2, _, b4, b5, b6, _, b8, b9, b10, _, bx, by, bz, _]) = (*a, *b);
+    let most = [b0, b1, b2, b4, b5, b6, b8, b9, b10].iter().fold(1.0e-9f64, |m, v| m.max(v.abs()));
+    let far = [bx, by, bz].iter().fold(long * most, |m, v| m.max(v.abs()));
+    [(a0, b0), (a1, b1), (a2, b2), (a4, b4), (a5, b5), (a6, b6), (a8, b8), (a9, b9), (a10, b10)].iter().all(|(a, b)| (a - b).abs() <= most * 2.0e-4) && [(ax, bx), (ay, by), (az, bz)].iter().all(|(a, b)| (a - b).abs() <= far * 2.0e-4)
+}
+/// Of `pose.bones["Name"].location`: the name, and what is after the dot.
+pub fn boned(path: &str) -> Option<(String, &str)> {
+    let rest = path.strip_prefix("pose.bones[\"")?;
+    let (mut name, mut back) = (String::new(), false);
+    let mut left = rest.char_indices();
+    let end = loop { let (i, c) = left.next()?; if back { name.push(c); back = false; } else if c == '\\' { back = true; } else if c == '"' { break i; } else { name.push(c); } };
+    Some((name, rest.get(end..)?.strip_prefix("\"].")?))
+}
+/// What its groups of vertices are called.
+pub fn groups(m: &At, o: &At) -> Vec<String> {
+    let l = m.chain("vertex_group_names");
+    (if l.is_empty() { o.chain("defbase") } else { l }).iter().map(|g| g.text("name")).collect()
+}
+/// How much of each group each point has: where those of a point begin in the list, and one more. Empty if there are none.
+pub fn shares(m: &At, count: usize) -> (Vec<u32>, Vec<(u32, f32)>) {
+    let nothing = (Vec::new(), Vec::new());
+    let mut all: Vec<At> = Vec::new();
+    for v in ["vdata", "vert_data"].iter() { if let Some(l) = m.sub(v) { for a in l.row("layers", l.int("totlayer").max(0) as usize).iter() { if a.int("type") == 2 { all = a.row("data", count); break; } } } }
+    if all.is_empty() { all = m.row("dvert", count); }
+    if all.len() != count || count == 0 { return nothing; }
+    let (mut starts, mut out) = (Vec::with_capacity(count), Vec::new());
+    starts.push(0u32);
+    for v in all.iter() {
+        for w in v.row("dw", v.int("totweight").max(0) as usize).iter() { let (n, k) = (w.int("def_nr"), w.float("weight")); if n >= 0 && n < 1_000_000 && k > 0.0 && k.is_finite() { out.push((n as u32, k)); } }
+        if out.len() > 500_000_000 { return nothing; }
+        starts.push(out.len() as u32);
+    }
+    if out.is_empty() { return nothing; }
+    (starts, out)
+}
+/// The numbers of a list of names, sorted by these.
+pub fn by_name(l: &[(String, usize)], name: &str) -> Option<usize> { match l.binary_search_by(|e| e.0.as_str().cmp(name)) { Ok(i) => match l.get(i) { Some(e) => Some(e.1), None => None }, Err(_) => None } }

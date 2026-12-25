@@ -1,0 +1,196 @@
+//! Painting how much each bone pulls on a shape: a stroke in the view, one from a command, or a number for some vertices.
+//! The bones that share a point always have all of it together, so there is nothing to even out afterwards.
+use crate::command::Run;
+use crate::model::{Doc, Eye, Model};
+use crate::sculpt::{line, WIDEST};
+use crate::table::named;
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{Fall, ObjectId, Pulling, Scene, Touching, Vec3, FALLS};
+
+const HANDS: &[&str] = &["Paint", "Soften"];
+/// The brush as it is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Weigh { pub soft: bool, /** In points of the screen. */ pub radius: f32, pub strength: f32, /** How much the bone gets of what is painted. */ pub weight: f32, pub fall: Fall, pub mirror: bool }
+impl Weigh {
+    pub fn new() -> Weigh { Weigh { soft: false, radius: 40.0, strength: 1.0, weight: 1.0, fall: Fall::Smooth, mirror: false } }
+    fn touching(&self, less: bool, soft: bool) -> Touching { Touching { soft: soft || self.soft, strength: self.strength, weight: if less { 0.0 } else { self.weight }, fall: self.fall, mirror: self.mirror } }
+}
+/// A stroke that is being made.
+pub struct Weighing { id: ObjectId, pulling: Pulling, touching: Touching, last: (f32, f32), todo: Vec<(f32, f32)>, any: bool }
+
+const fn arg(name: &'static str, kind: Kind, needed: bool, about: &'static str) -> Arg { Arg { name, kind, needed, about } }
+const NAME: Arg = arg("name", Kind::Text, false, "of which shape; without it, the active one, or the one that the active bone bends");
+const BONE: Arg = arg("bone", Kind::Text, false, "which bone; without it, the one that is painted");
+const MIRROR: Arg = arg("mirror", Kind::Flag, false, "the other side of the shape's own X gets the same, for the bone that is there (Arm.R for Arm.L, or the one that lies there)");
+const FALLOFF: Arg = arg("falloff", Kind::OneOf(FALLS), false, "how the brush gets less towards its edge");
+const HAND: Arg = arg("kind", Kind::OneOf(HANDS), false, "Paint gives the bone more or less, Soften evens out what is there");
+pub const SET_ARGS: &[Arg] = &[HAND, arg("radius", Kind::Number, false, "in points of the screen, from 2 to 500"), arg("strength", Kind::Number, false, "from 0 to 1"), arg("weight", Kind::Number, false, "how much the bone gets, from 0 to 1"), FALLOFF, MIRROR];
+pub const BONE_ARGS: &[Arg] = &[arg("name", Kind::Text, true, "of the bone")];
+pub const STROKE_ARGS: &[Arg] = &[arg("at", Kind::Vector, true, "where it begins, in the scene, on the surface or near it"), arg("to", Kind::Vector, false, "where it ends"), arg("radius", Kind::Number, true, "in metres"), BONE, arg("weight", Kind::Number, false, "how much the bone gets, from 0 to 1; usually 1"), arg("strength", Kind::Number, false, "from 0 to 1, usually 1"), HAND, FALLOFF, MIRROR, NAME];
+pub const PUT_ARGS: &[Arg] = &[arg("weight", Kind::Number, true, "from 0 to 1"), BONE, NAME];
+pub const AUTO_ARGS: &[Arg] = &[NAME];
+
+fn is_bound(s: &Scene, id: ObjectId) -> bool { s.get(id).map(|o| o.is_mesh() && o.modifiers.iter().any(|m| m.on && m.is_skeleton())) == Some(true) }
+/// The shape that is meant.
+fn target(s: &Scene, name: Option<&str>) -> Result<ObjectId, String> {
+    let id = match name { Some(n) => named(s, n)?, None => {
+        let a = s.active().ok_or("select a shape that is bound to bones first")?;
+        if s.get(a).map(|o| o.bone().is_some()) != Some(true) { a } else {
+            // What this bone bends: the one that is selected with it, or the only one.
+            let all: Vec<ObjectId> = s.top_bone(a).map(|t| s.bent_by(t)).unwrap_or(Vec::new()).into_iter().filter(|i| is_bound(s, *i)).collect();
+            match (all.iter().find(|i| s.is_selected(**i)), &all[..]) { (Some(i), _) | (None, [i]) => *i, (None, []) => return Err("nothing is bound to these bones: select a shape, then a bone, and choose Bind to bones".to_string()), _ => return Err("these bones bend several shapes: select one of them".to_string()) }
+        }
+    } };
+    if s.get(id).map(|o| o.is_mesh()) != Some(true) { return Err("only a shape can be painted".to_string()); }
+    if s.get(id).map(|o| o.locked) == Some(true) { return Err("it is locked: unlock it in the Outliner first".to_string()); }
+    s.benders(id)?;
+    Ok(id)
+}
+/// `None`: `last`, or the one that is active, or the first.
+fn bone(s: &Scene, id: ObjectId, name: Option<&str>, last: Option<ObjectId>) -> Result<ObjectId, String> {
+    let all = s.benders(id)?;
+    if let Some(n) = name { let b = named(s, n)?; return if all.contains(&b) { Ok(b) } else { Err(format!("{} doesn't bend it: bind it again after adding bones", n)) }; }
+    last.filter(|b| all.contains(b)).or(s.active().filter(|b| all.contains(b))).or(all.iter().copied().find(|b| s.get(id).map(|o| o.pullers.contains(&Some(*b))) == Some(true) && s.is_pulled(id))).or(all.first().copied()).ok_or("its skeleton has no bones".to_string())
+}
+fn number(g: &Given, name: &str, low: f32, high: f32) -> Result<Option<f32>, String> { match g.number(name) { Some(n) if !(n >= low && n <= high) => Err(format!("the {} is from {} to {}", name, low, high)), n => Ok(n) } }
+fn named_so(s: &Scene, id: ObjectId) -> String { s.get(id).map(|o| o.name.clone()).unwrap_or(String::new()) }
+
+fn set(m: &mut Model, g: &Given) -> Result<String, String> {
+    let mut w = m.weigh;
+    if let Some(k) = g.text("kind") { w.soft = k == "Soften"; }
+    if let Some(r) = number(g, "radius", WIDEST.0, WIDEST.1)? { w.radius = r; }
+    if let Some(v) = number(g, "strength", 0.0, 1.0)? { w.strength = v; }
+    if let Some(v) = number(g, "weight", 0.0, 1.0)? { w.weight = v; }
+    if let Some(f) = g.text("falloff").and_then(Fall::of) { w.fall = f; }
+    if let Some(v) = g.flag("mirror") { w.mirror = v; }
+    m.weigh = w;
+    Ok(format!("{}, weight {:.2}, radius {:.0}, strength {:.2}{}", HANDS[w.soft as usize], w.weight, w.radius, w.strength, if w.mirror { ", both sides" } else { "" }))
+}
+pub const SET: Run = Run::Flow(set);
+fn choose(m: &mut Model, g: &Given) -> Result<String, String> {
+    let id = target(m.scene(), None)?;
+    let b = bone(m.scene(), id, g.text("name"), None)?;
+    // The shape is active then, and not another bone.
+    m.weigh_ready()?;
+    m.weigh_bone = Some(b);
+    Ok(format!("Painting {}", named_so(m.scene(), b)))
+}
+pub const BONE_RUN: Run = Run::Flow(choose);
+fn stroke(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, g.text("name"))?;
+    let b = bone(&d.scene, id, g.text("bone"), d.bone)?;
+    let v = |n: &str| g.vector(n).map(|v| Vec3::new(v[0], v[1], v[2]));
+    let at = v("at").unwrap_or(Vec3::zero());
+    let end = v("to").unwrap_or(at);
+    if !at.is_finite() || !end.is_finite() { return Err("that isn't a place".to_string()); }
+    let radius = number(g, "radius", 1.0e-4, 1.0e4)?.unwrap_or(1.0);
+    let t = Touching { soft: g.text("kind") == Some("Soften"), strength: number(g, "strength", 0.0, 1.0)?.unwrap_or(1.0), weight: number(g, "weight", 0.0, 1.0)?.unwrap_or(1.0), fall: g.text("falloff").and_then(Fall::of).unwrap_or(Fall::Smooth), mirror: g.flag("mirror") == Some(true) };
+    let mut p = d.scene.pulling(id, b, t.mirror)?;
+    let long = end.minus(at);
+    let n = ((long.length() / (radius * 0.1)).ceil() as usize).max(1).min(1000);
+    let mut hits = 0;
+    for i in 0..n + 1 { let k = i as f32 / n as f32; hits += p.dab(&t, p.inside(at.plus(long.times(k))), radius, Vec3::zero()); if n == 1 && long.length() == 0.0 { break; } }
+    if hits == 0 { return Err("there is nothing of it within the brush: \"at\" is a place in the scene".to_string()); }
+    d.scene.put_pulls(p.mesh, Some(p.pulls().to_vec()));
+    Ok(format!("{} {}", if t.soft { "Softened around" } else { "Painted" }, named_so(&d.scene, b)))
+}
+pub const STROKE: Run = Run::Edit(stroke);
+/// The vertices that are selected in edit mode, or all.
+fn put(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = if d.scene.editing().is_some() { Some(d.edited()?) } else { None };
+    let id = match &e { Some(e) => { d.scene.benders(e.id)?; e.id } None => target(&d.scene, g.text("name"))? };
+    let b = bone(&d.scene, id, g.text("bone"), d.bone)?;
+    let w = number(g, "weight", 0.0, 1.0)?.unwrap_or(1.0);
+    let m = match d.scene.get(id).and_then(|o| d.scene.shared(o.mesh())) { Some(m) => m, None => return Err("it is gone".to_string()) };
+    let on = match &e { Some(e) => e.chosen.points(m, &e.topo), None => vec![true; m.points().len()] };
+    if !on.iter().any(|v| *v) { return Err("select vertices first".to_string()); }
+    let n = d.scene.give_pull(id, b, &on, w)?;
+    Ok(format!("{} vert{} with {:.2} of {} now", n, if n == 1 { "ex" } else { "ices" }, w, named_so(&d.scene, b)))
+}
+pub const PUT: Run = Run::Edit(put);
+fn auto(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, g.text("name"))?;
+    if !d.scene.forget_pulls(id) { return Err("nothing was painted: it is worked out already".to_string()); }
+    Ok("Which bone moves what is worked out again".to_string())
+}
+pub const AUTO: Run = Run::Edit(auto);
+fn pick(m: &mut Model, _: &Given) -> Result<String, String> {
+    let b = m.weigh_under().ok_or("there is no bone under the pointer")?;
+    m.weigh_take(b);
+    Ok(format!("Painting {}", named_so(m.scene(), b)))
+}
+pub const PICK: Run = Run::Flow(pick);
+
+impl Model {
+    pub fn weighs(&self) -> bool { self.weighing.is_some() }
+    /// The shape that is painted and the bone, or why there is none.
+    pub fn weighed(&self) -> Result<(ObjectId, ObjectId), String> { let id = target(self.scene(), None)?; Ok((id, bone(self.scene(), id, None, self.bone_painted())?)) }
+    /// The one that is active, as chosen in a list, or else the last one.
+    pub(crate) fn bone_painted(&self) -> Option<ObjectId> { let s = self.scene(); s.active().filter(|a| s.get(*a).map(|o| o.bone().is_some()) == Some(true)).or(self.weigh_bone) }
+    /// This one is painted from now on.
+    pub fn weigh_take(&mut self, b: ObjectId) { let _ = self.weigh_ready(); self.weigh_bone = Some(b); }
+    /// Before painting: the bone that was active is painted, and the shape becomes the active one.
+    pub fn weigh_ready(&mut self) -> Result<(), String> {
+        let id = target(self.scene(), None)?;
+        if let Some(a) = self.scene().active() { if a != id { self.weigh_bone = Some(a); } }
+        if self.scene().active() != Some(id) || !self.scene().is_selected(id) { self.choose_all(id, &[id], false); }
+        Ok(())
+    }
+    fn weigh_ray(&self, at: (f32, f32)) -> bee_scene::Ray { self.eye.camera.ray(at.0, at.1, self.size.0, self.size.1) }
+    /// The bone at the pointer, or else the one that has most of what is there.
+    fn weigh_under(&self) -> Option<ObjectId> {
+        let (id, _) = self.weighed().ok()?;
+        let all = self.scene().benders(id).ok()?;
+        if let Some(b) = bee_scene::pick_lamp(self.scene(), &self.eye.camera, self.pointer, self.size, 5.0 * self.point, self.point) { if all.contains(&b) { return Some(b); } }
+        let (hit, far) = bee_scene::pick(self.scene(), self.weigh_ray(self.pointer))?;
+        if hit != id { return None; }
+        let back = self.scene().place(self.scene().get(id)?).inverse()?;
+        let mut s = self.scene().clone();
+        s.fix_pulls(id).ok()?;
+        s.finish_these(Some(&[id]));
+        s.puller_at(id, back.point(self.weigh_ray(self.pointer).at(far)))
+    }
+    /// The button went down in the view. `less`: it takes away; `soft`: it evens out, whatever the brush does.
+    pub fn weigh_start(&mut self, less: bool, soft: bool) -> Result<(), String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.weigh_end();
+        self.end_tweak();
+        if self.editing() { return Err("leave edit mode first, with Tab".to_string()); }
+        self.settle();
+        self.eye.spin = false;
+        self.weigh_ready()?;
+        let (id, b) = self.weighed()?;
+        let touching = self.weigh.touching(less, soft);
+        // What comes by itself becomes what is painted on: that is a part of the stroke.
+        self.tweaks_as(if touching.soft { "Soften weights" } else { "Paint weights" });
+        let pulling = self.doc.scene.pulling(id, b, touching.mirror);
+        let pulling = match pulling { Ok(p) if p.under(self.weigh_ray(self.pointer)).is_some() => p, r => { self.drop_tweak(); return Err(match r { Err(e) => e, Ok(_) => "press on the shape itself; what a modifier made goes along".to_string() }); } };
+        self.weighing = Some(Weighing { id, pulling, touching, last: self.pointer, todo: Vec::new(), any: false });
+        let at = self.pointer;
+        self.weigh_dabs(&[at]);
+        Ok(())
+    }
+    pub fn weigh_to(&mut self, at: (f32, f32)) { if let Some(w) = &mut self.weighing { w.todo.push(at); } }
+    fn weigh_dabs(&mut self, at: &[(f32, f32)]) {
+        let rays: Vec<bee_scene::Ray> = at.iter().map(|a| self.weigh_ray(*a)).collect();
+        let (cam, high, wide) = (self.eye.camera, self.size.1, self.weigh.radius);
+        let w = match &mut self.weighing { Some(w) => w, None => return };
+        let mut n = 0;
+        for r in rays.iter() { if let Some(p) = w.pulling.under(*r) { let radius = wide * cam.pixel_size(w.pulling.place(p), high); n += w.pulling.dab(&w.touching, p, radius, r.dir.times(-1.0)); } }
+        if n == 0 { return; }
+        w.any = true;
+        self.doc.scene.put_pulls(w.pulling.mesh, Some(w.pulling.pulls().to_vec()));
+    }
+    /// Does what the pointer has asked for since. `true` if that was anything.
+    pub fn weigh_now(&mut self) -> bool {
+        let step = (self.weigh.radius * 0.1).max(1.0);
+        let (id, all) = match &mut self.weighing { Some(w) if !w.todo.is_empty() => { let l = std::mem::take(&mut w.todo); let all = line(w.last, &l, step); if let Some(p) = all.last() { w.last = *p; } (w.id, all) } _ => return false };
+        // It was deleted meanwhile, or the like.
+        if self.scene().get(id).is_none() { self.weighing = None; return true; }
+        self.weigh_dabs(&all);
+        true
+    }
+    pub fn weigh_end(&mut self) { if self.weighing.is_some() { self.weigh_now(); if let Some(w) = self.weighing.take() { if w.any { self.end_tweak(); } else { self.drop_tweak(); } } } }
+    /// As if the stroke hadn't been.
+    pub fn weigh_drop(&mut self) { if self.weighing.take().is_some() { self.drop_tweak(); } }
+}

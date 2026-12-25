@@ -1,0 +1,574 @@
+//! How much each bone pulls on each point of a mesh, as it was painted, or came in from a file. A mesh without that is bent
+//! by what is worked out: see `skin`. A mesh only knows numbers, as with the slots for materials: the object says which of
+//! its bones each number is, `Object::pullers`, so copies of a skeleton can share a mesh.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::scene::{MeshId, ObjectId, Scene};
+use crate::sculpt::{mirrored, nearest, Clay, Fall};
+use crate::skin::{heat, take, Joint, Rig};
+use crate::math::Mat4;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Up to four numbers of bones, and how much of the point each has: the largest first, together 1, or all 0 for what no bone moves.
+pub type Pull = [(u32, f32); 4];
+pub const STILL: Pull = [(0, 0.0); 4];
+/// With a number: a mirror made the point, so it goes with the bone on the other side; one bit for each axis.
+pub(crate) const OVER: u32 = 7 << 29;
+pub(crate) fn over(axis: usize) -> u32 { 1 << (29 + axis) }
+/// On which sides that is, from 0 to 7.
+pub(crate) fn side(slot: u32) -> usize { (slot >> 29) as usize }
+/// Bones of one mesh have numbers below this.
+pub const PULLERS: usize = 4000;
+
+/// So much of each of these. What they add up to stays, also if there are more than four.
+fn mixed(all: &[(&Pull, f32)]) -> Pull {
+    let mut list: Vec<(u32, f32)> = Vec::with_capacity(8);
+    for (p, k) in all.iter() { for (b, w) in p.iter() { let w = w * k; if w > 0.0 { match list.iter_mut().find(|l| l.0 == *b) { Some(l) => l.1 += w, None => list.push((*b, w)) } } } }
+    let sum: f32 = list.iter().map(|l| l.1).sum();
+    let mut out = STILL;
+    for (b, w) in list.iter() { take(&mut out, *b, *w); }
+    let left: f32 = out.iter().map(|l| l.1).sum();
+    if list.len() > 4 && left > 0.0 { for l in out.iter_mut() { l.1 *= sum / left; } }
+    out
+}
+/// With so much of `b`: the others share the rest as they did. If there are none, that goes to `rest`.
+fn with_share(p: &Pull, b: u32, w: f32, rest: Option<u32>) -> Pull {
+    let mut others: Vec<(u32, f32)> = p.iter().filter(|l| l.1 > 0.0 && l.0 != b).copied().collect();
+    let mut w = w.max(0.0).min(1.0);
+    if others.is_empty() && w < 1.0 { match rest { Some(r) if r != b => others.push((r, 1.0)), _ => w = 1.0 } }
+    // Four at most: the least of them makes room.
+    if w > 0.0 && others.len() > 3 { others.sort_by(|a, b| b.1.total_cmp(&a.1)); others.truncate(3); }
+    let sum: f32 = others.iter().map(|l| l.1).sum();
+    let mut out = STILL;
+    if w > 0.0 { take(&mut out, b, w); }
+    for (o, v) in others.iter() { take(&mut out, *o, v / sum * (1.0 - w)); }
+    out
+}
+
+/// Triangles in boxes, to find the one that is nearest to a place.
+struct Woods { triangles: Vec<[u32; 3]>, boxes: Vec<Wood> }
+struct Wood { low: Vec3, high: Vec3, from: usize, to: usize, /** Of the two that it is divided over, or 0. */ first: usize }
+impl Woods {
+    fn of(m: &Mesh) -> Woods {
+        let (mut triangles, mut cut) = (Vec::new(), Vec::new());
+        for f in 0..m.count() { let c = m.face(f); m.cut(f, &mut cut); for t in cut.iter() { triangles.push([c[t[0] as usize], c[t[1] as usize], c[t[2] as usize]]); } }
+        let p = m.points();
+        let around = |l: &[[u32; 3]]| {
+            let first = p[l[0][0] as usize];
+            let (mut a, mut b) = (first, first);
+            for t in l.iter() { for i in t.iter() { let q = p[*i as usize]; a = Vec3::new(a.x.min(q.x), a.y.min(q.y), a.z.min(q.z)); b = Vec3::new(b.x.max(q.x), b.y.max(q.y), b.z.max(q.z)); } }
+            (a, b)
+        };
+        let mut boxes: Vec<Wood> = Vec::new();
+        if triangles.is_empty() { return Woods { triangles, boxes }; }
+        let (low, high) = around(&triangles);
+        boxes.push(Wood { low, high, from: 0, to: triangles.len(), first: 0 });
+        let mut i = 0;
+        while i < boxes.len() {
+            let (from, to, long) = (boxes[i].from, boxes[i].to, boxes[i].high.minus(boxes[i].low));
+            if to - from > 6 {
+                let axis = if long.x >= long.y && long.x >= long.z { 0 } else if long.y >= long.z { 1 } else { 2 };
+                let place = |t: &[u32; 3]| p[t[0] as usize].get(axis) + p[t[1] as usize].get(axis) + p[t[2] as usize].get(axis);
+                let half = (to - from) / 2;
+                triangles[from..to].select_nth_unstable_by(half, |a, b| place(a).total_cmp(&place(b)));
+                boxes[i].first = boxes.len();
+                for (a, b) in [(from, from + half), (from + half, to)].iter() { let (low, high) = around(&triangles[*a..*b]); boxes.push(Wood { low, high, from: *a, to: *b, first: 0 }); }
+            }
+            i += 1;
+        }
+        Woods { triangles, boxes }
+    }
+    /// The nearest triangle, and how much of each of its corners is in the place on it.
+    fn nearest(&self, points: &[Vec3], p: Vec3) -> Option<([u32; 3], [f32; 3])> {
+        let far = |b: &Wood| { let mut d = 0.0; for i in 0..3 { let g = (b.low.get(i) - p.get(i)).max(p.get(i) - b.high.get(i)).max(0.0); d += g * g; } d };
+        let mut best: Option<(f32, [u32; 3], Vec3)> = None;
+        let mut todo = vec![(far(self.boxes.first()?), 0usize)];
+        while let Some((d, i)) = todo.pop() {
+            if best.map(|b| d >= b.0) == Some(true) { continue; }
+            let b = &self.boxes[i];
+            if b.first > 0 {
+                let (x, y) = ((far(&self.boxes[b.first]), b.first), (far(&self.boxes[b.first + 1]), b.first + 1));
+                // The nearer one first.
+                if x.0 < y.0 { todo.push(y); todo.push(x); } else { todo.push(x); todo.push(y); }
+                continue;
+            }
+            for t in self.triangles[b.from..b.to].iter() {
+                let at = |k: usize| points[t[k] as usize].minus(p);
+                let q = nearest(at(0), at(1), at(2));
+                let d = q.dot(q);
+                if best.map(|b| d < b.0) != Some(false) { best = Some((d, *t, q)); }
+            }
+        }
+        let (_, t, q) = best?;
+        let at = |k: usize| points[t[k] as usize].minus(p);
+        let (a, b, c) = (at(0), at(1), at(2));
+        let n = b.minus(a).cross(c.minus(a));
+        let whole = n.dot(n);
+        // A triangle that is a line: its nearest corner.
+        if !(whole > 0.0) { let mut k = 0; for i in 1..3 { if at(i).minus(q).length() < at(k).minus(q).length() { k = i; } } let mut s = [0.0; 3]; s[k] = 1.0; return Some((t, s)); }
+        let part = |u: Vec3, v: Vec3| (u.minus(q).cross(v.minus(q)).dot(n) / whole).max(0.0);
+        let s = [part(b, c), part(c, a), part(a, b)];
+        let sum = s[0] + s[1] + s[2];
+        Some((t, [s[0] / sum, s[1] / sum, s[2] / sum]))
+    }
+}
+
+impl Mesh {
+    pub fn pulls(&self) -> Option<&[Pull]> { match &self.pulls { Some(p) if p.len() == self.points.len() => Some(p.as_slice()), _ => None } }
+    /// With these, if there is one for each point and they can be; or without.
+    pub fn with_pulls(mut self, p: Option<Vec<Pull>>) -> Mesh {
+        self.stamp = 0;
+        self.pulls = match p { Some(p) if p.len() == self.points.len() && p.iter().all(|p| p.iter().all(|l| l.1 >= 0.0 && l.1 <= 1.001)) => Some(Arc::new(p)), _ => None };
+        self
+    }
+    pub(crate) fn has_pulls_of(&self, o: &Mesh) -> bool { match (&self.pulls, &o.pulls) { (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b, (None, None) => true, _ => false } }
+    /// Each point goes with one of `old`, or with that one's mirror image.
+    pub(crate) fn pulled_from(self, old: &Mesh, from: &[(u32, u32)]) -> Mesh {
+        let had = match old.pulls() { Some(p) => p, None => return self };
+        let new = from.iter().map(|(i, over)| { let mut p = had[*i as usize]; for l in p.iter_mut() { l.0 ^= *over; } p }).collect();
+        self.with_pulls(Some(new))
+    }
+    /// The points of `old` first, then one in the middle of each edge, then one in that of each face.
+    pub(crate) fn pulled_between(self, old: &Mesh, edges: &[[u32; 2]]) -> Mesh {
+        let had = match old.pulls() { Some(p) => p, None => return self };
+        let mut new = had.to_vec();
+        for e in edges.iter() { new.push(mixed(&[(&had[e[0] as usize], 0.5), (&had[e[1] as usize], 0.5)])); }
+        for f in 0..old.count() { let c = old.face(f); let k = 1.0 / c.len() as f32; new.push(mixed(&c.iter().map(|i| (&had[*i as usize], k)).collect::<Vec<(&Pull, f32)>>())); }
+        self.with_pulls(Some(new))
+    }
+    /// As `old` has it at the nearest place on it. A point that is where one was stays as that was.
+    pub(crate) fn pulled_as(self, old: &Mesh) -> Mesh {
+        let had = match old.pulls() { Some(p) if self.pulls().is_none() => p, _ => return self };
+        let key = |p: Vec3| { let b = |v: f32| if v == 0.0 { 0 } else { v.to_bits() }; [b(p.x), b(p.y), b(p.z)] };
+        // Where several lie in one place, as of two parts that touch, they stay in the same order.
+        let mut at: HashMap<[u32; 3], (u32, u32)> = HashMap::with_capacity(had.len());
+        let mut next = vec![u32::MAX; had.len()];
+        for (i, p) in old.points().iter().enumerate() { let e = at.entry(key(*p)).or_insert((i as u32, i as u32)); if e.1 != i as u32 { next[e.1 as usize] = i as u32; e.1 = i as u32; } }
+        let mut woods: Option<Woods> = None;
+        let new = self.points().iter().enumerate().map(|(i, p)| {
+            if old.points().get(i) == Some(p) { return had[i]; }
+            if let Some(k) = at.get_mut(&key(*p)) { let now = k.0; if next[now as usize] != u32::MAX { k.0 = next[now as usize]; } return had[now as usize]; }
+            match woods.get_or_insert_with(|| Woods::of(old)).nearest(old.points(), *p) { Some((t, s)) => mixed(&[(&had[t[0] as usize], s[0]), (&had[t[1] as usize], s[1]), (&had[t[2] as usize], s[2])]), None => STILL }
+        }).collect();
+        self.with_pulls(Some(new))
+    }
+}
+
+/// The name of what is on the other side: `.L` and `.R`, `_l`, `Left` and the like. A number behind it stays.
+pub(crate) fn other_side(name: &str) -> Option<String> {
+    let c: Vec<char> = name.chars().collect();
+    let mut end = c.len();
+    while end > 0 && c[end - 1].is_ascii_digit() { end -= 1; }
+    let end = if end > 1 && end < c.len() && c[end - 1] == '.' { end - 1 } else { c.len() };
+    let is_gap = |k: char| k == '.' || k == '_' || k == '-' || k == ' ';
+    let turn = |k: char| match k { 'L' => Some('R'), 'R' => Some('L'), 'l' => Some('r'), 'r' => Some('l'), _ => None };
+    let mut out = c.clone();
+    if end > 2 && is_gap(c[end - 2]) { if let Some(k) = turn(c[end - 1]) { out[end - 1] = k; return Some(out.into_iter().collect()); } }
+    if end > 2 && is_gap(c[1]) { if let Some(k) = turn(c[0]) { out[0] = k; return Some(out.into_iter().collect()); } }
+    let (body, tail): (String, String) = (c[..end].iter().collect(), c[end..].iter().collect());
+    for (a, b) in [("Left", "Right"), ("left", "right"), ("LEFT", "RIGHT")].iter() { for (a, b) in [(a, b), (b, a)].iter() {
+        if let Some(r) = body.strip_prefix(**a) { return Some(format!("{}{}{}", b, r, tail)); }
+        if let Some(r) = body.strip_suffix(**a) { return Some(format!("{}{}{}", r, b, tail)); }
+    } }
+    None
+}
+/// The bone that is on the other side of an axis of the mesh from each. Of X it goes by its name, and else by where it is.
+pub(crate) fn pairs(names: &[&str], joints: &[Joint], to: &Mat4, axis: usize) -> Vec<Option<u32>> {
+    let at: HashMap<&str, u32> = names.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
+    let ends: Vec<(Vec3, Vec3)> = joints.iter().map(|j| (to.point(j.rest.point(Vec3::zero())), to.point(j.rest.point(Vec3::new(0.0, j.long, 0.0))))).collect();
+    (0..joints.len()).map(|i| {
+        if let (0, Some(k)) = (axis, other_side(names[i]).and_then(|n| at.get(n.as_str()).copied())) { return Some(k); }
+        let (a, b) = (mirrored(ends[i].0, 1 << axis), mirrored(ends[i].1, 1 << axis));
+        let far = |k: usize| ends[k].0.minus(a).length() + ends[k].1.minus(b).length();
+        let best = (0..joints.len()).min_by(|x, y| far(*x).total_cmp(&far(*y)))?;
+        if far(best) <= a.minus(b).length() * 0.1 { Some(best as u32) } else { None }
+    }).collect()
+}
+
+/// The same for all sides: of each bone the one that a point goes with that was mirrored across X (1), Y (2) and Z (4).
+pub(crate) fn over_all(names: &[&str], joints: &[Joint], to: &Mat4) -> Vec<[u32; 8]> {
+    let each: Vec<Vec<Option<u32>>> = (0..3).map(|a| pairs(names, joints, to, a)).collect();
+    (0..joints.len()).map(|i| { let mut l = [i as u32; 8]; for (s, v) in l.iter_mut().enumerate() { for a in 0..3 { if s >> a & 1 != 0 { if let Some(k) = each[a][*v as usize] { *v = k; } } } } l }).collect()
+}
+
+/// The same by names alone: across one axis or all three it is the one on the other side, across two it is itself. `has`: those that may be it.
+pub(crate) fn over_names(names: &[&str], has: &[bool]) -> Vec<[u32; 8]> {
+    let at: HashMap<&str, u32> = names.iter().enumerate().filter(|(i, _)| has[*i]).map(|(i, n)| (*n, i as u32)).collect();
+    names.iter().enumerate().map(|(i, n)| { let to = other_side(n).and_then(|n| at.get(n.as_str()).copied()).unwrap_or(i as u32); let mut l = [i as u32; 8]; for (s, v) in l.iter_mut().enumerate() { if s.count_ones() % 2 == 1 { *v = to; } } l }).collect()
+}
+
+/// A brush for this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touching { /** Evens out what is there, rather than giving the bone more or less. */ pub soft: bool, pub strength: f32, /** What it goes to under the brush. */ pub weight: f32, pub fall: Fall, /** The other side of X gets the same, with the bone that is there. */ pub mirror: bool }
+/// A mesh whose pulls are being painted: it is as the bones bend it now.
+pub struct Pulling {
+    pub mesh: MeshId, clay: Clay, to: Mat4, back: Mat4,
+    /// As it was before the stroke, and how far the brush has gone since, on this side and from the other one.
+    was: Vec<Pull>, now: Vec<Pull>, gone: Vec<[f32; 2]>,
+    /// The bone, and who has what it loses if nobody else does: on this side and on the other.
+    bones: [Option<(u32, Option<u32>)>; 2],
+}
+impl Pulling {
+    /// Where a ray meets it, in its own space.
+    pub fn under(&self, ray: crate::camera::Ray) -> Option<Vec3> { self.clay.under(&self.to, ray) }
+    pub fn place(&self, p: Vec3) -> Vec3 { self.to.point(p) }
+    pub fn inside(&self, p: Vec3) -> Vec3 { self.back.point(p) }
+    /// One touch at `at`, in its own space; `radius` is one of the scene. `eye`: towards who looks, or nothing: then all around counts.
+    pub fn dab(&mut self, t: &Touching, at: Vec3, radius: f32, eye: Vec3) -> usize {
+        let mut n = 0;
+        let look = self.back.direction(eye);
+        for side in 0..if t.mirror { 2 } else { 1 } {
+            let (b, rest) = match self.bones[side] { Some(b) => b, None => continue };
+            let k = side as u8;
+            let hits = self.clay.touched(&self.to, mirrored(at, k), radius, t.fall, mirrored(look, k));
+            n += hits.len();
+            if t.soft {
+                let mut near = Vec::new();
+                let new: Vec<(u32, Pull)> = hits.iter().map(|(p, f)| {
+                    let i = *p as usize;
+                    self.clay.near(i, &mut near);
+                    if near.is_empty() { return (*p, self.now[i]); }
+                    let k = f * t.strength;
+                    let one = k / near.len() as f32;
+                    let mut l: Vec<(&Pull, f32)> = near.iter().map(|q| (&self.now[*q as usize], one)).collect();
+                    l.push((&self.now[i], 1.0 - k));
+                    (*p, mixed(&l))
+                }).collect();
+                for (p, v) in new.into_iter() { self.now[p as usize] = v; }
+                continue;
+            }
+            for (p, f) in hits.iter() {
+                let i = *p as usize;
+                if *f <= self.gone[i][side] { continue; }
+                self.gone[i][side] = *f;
+                let mut v = self.was[i];
+                // Where the two sides meet, both have their say.
+                for s in 0..2 { if let (Some((b, rest)), true) = (self.bones[s], self.gone[i][s] > 0.0) { v = moved_to(&v, b, t, self.gone[i][s], rest); } }
+                let _ = (b, rest);
+                self.now[i] = v;
+            }
+        }
+        n
+    }
+    pub fn pulls(&self) -> &[Pull] { &self.now }
+}
+fn moved_to(p: &Pull, b: u32, t: &Touching, f: f32, rest: Option<u32>) -> Pull { let had = p.iter().find(|l| l.0 == b).map(|l| l.1).unwrap_or(0.0); with_share(p, b, had + (t.weight - had) * (f * t.strength).max(0.0).min(1.0), rest) }
+
+impl Scene {
+    /// Its first Skeleton that works, and the bones.
+    fn rigged(&self, id: ObjectId) -> Result<(usize, Rig), String> {
+        let o = self.get(id).ok_or("it is gone")?;
+        let k = o.modifiers.iter().position(|m| m.on && m.is_skeleton()).ok_or("it isn't bound to bones: select it, then a bone, and choose Bind to bones")?;
+        Ok((k, self.joints(o, &o.modifiers[k])?))
+    }
+    /// The bones that bend it, those before each first.
+    pub fn benders(&self, id: ObjectId) -> Result<Vec<ObjectId>, String> { self.rigged(id).map(|r| r.1.who) }
+    /// Which bone moves what was painted, or came from a file.
+    pub fn is_pulled(&self, id: ObjectId) -> bool { match (self.get(id), self.rigged(id)) { (Some(o), Ok((_, r))) => self.mesh(o).pulls().is_some() && r.knows(), _ => false } }
+    /// From now on it stays as it is worked out now, and can be painted. `false` if it was so already.
+    pub fn fix_pulls(&mut self, id: ObjectId) -> Result<bool, String> {
+        let (_, rig) = self.rigged(id)?;
+        let mesh = match self.get(id) { Some(o) => o.mesh(), None => return Err("it is gone".to_string()) };
+        let m = match self.shared(mesh) { Some(m) => m, None => return Err("it is gone".to_string()) };
+        if m.pulls().is_some() && rig.knows() { return Ok(false); }
+        let mut mesh = mesh;
+        if m.pulls().is_some() {
+            // Another object with the same mesh knows what the numbers are.
+            let others = self.with_mesh(mesh, id);
+            for o in others.iter() { if self.is_pulled(*o) { if let Some(l) = self.numbers_for(*o, id) { if let Some(o) = self.edit(id) { o.pullers = Arc::new(l); } return Ok(true); } } }
+            // For these bones it can't be the same: it gets a mesh of its own.
+            if others.iter().any(|o| self.is_pulled(*o)) { let own = m.clone().with_pulls(None); mesh = self.add_mesh(own); self.give_mesh(id, mesh); }
+        }
+        let new = match self.shared(mesh) { Some(m) => heat(m, &rig), None => return Err("it is gone".to_string()) };
+        self.put_pulls(mesh, Some(new));
+        if let Some(o) = self.edit(id) { o.pullers = Arc::new(rig.who.iter().map(|i| Some(*i)).collect()); }
+        self.tell_pullers(id);
+        Ok(true)
+    }
+    /// The other objects that have this mesh.
+    fn with_mesh(&self, mesh: MeshId, but: ObjectId) -> Vec<ObjectId> { if self.users(mesh) < 2 { return Vec::new(); } self.ids().iter().filter(|i| **i != but && self.get(**i).map(|o| o.mesh() == mesh) == Some(true)).copied().collect() }
+    /// What the numbers of `a` are for `b`, which has the same mesh: the same bones, or those in the same places of a copy of the skeleton.
+    fn numbers_for(&self, a: ObjectId, b: ObjectId) -> Option<Vec<Option<ObjectId>>> {
+        let (from, to) = (self.rigged(a).ok()?.1, self.rigged(b).ok()?.1);
+        let alike = from.who.len() == to.who.len() && from.joints.iter().zip(to.joints.iter()).all(|(a, b)| a.up == b.up);
+        self.get(a)?.pullers.iter().map(|p| match p { None => Some(None), Some(p) => if to.who.contains(p) { Some(Some(*p)) } else if !alike { None } else { Some(from.who.iter().position(|w| w == p).map(|i| to.who[i])) } }).collect()
+    }
+    /// The others with the same mesh have the same numbers. One that has other bones goes by itself again.
+    fn tell_pullers(&mut self, id: ObjectId) {
+        let mesh = match self.get(id) { Some(o) => o.mesh(), None => return };
+        for o in self.with_mesh(mesh, id).iter() { let l = Arc::new(self.numbers_for(id, *o).unwrap_or(Vec::new())); if let Some(o) = self.edit(*o) { if o.pullers != l { o.pullers = l; } } }
+    }
+    /// It is worked out again, for all that have this mesh. `false`: nothing was painted.
+    pub fn forget_pulls(&mut self, id: ObjectId) -> bool {
+        let mesh = match self.get(id) { Some(o) if self.mesh(o).pulls().is_some() => o.mesh(), _ => return false };
+        self.put_pulls(mesh, None);
+        for o in self.with_mesh(mesh, id).iter().chain([id].iter()) { if let Some(o) = self.edit(*o) { o.pullers = Arc::new(Vec::new()); } }
+        true
+    }
+    /// Bones that bend it, but have nothing of it and can't get anything by themselves, because it was painted before they were there.
+    pub fn idle_bones(&self, id: ObjectId) -> Vec<ObjectId> {
+        if !self.is_pulled(id) { return Vec::new(); }
+        match (self.get(id), self.rigged(id)) { (Some(o), Ok((_, r))) => r.who.into_iter().filter(|b| !o.pullers.contains(&Some(*b))).collect(), _ => Vec::new() }
+    }
+    /// `None`: it is worked out again.
+    pub fn put_pulls(&mut self, mesh: MeshId, p: Option<Vec<Pull>>) { self.change_plainly(mesh, |m| *m = m.clone().with_pulls(p)); }
+    /// The number that this bone has in it, which it gets if it had none.
+    pub fn puller(&mut self, id: ObjectId, bone: ObjectId) -> Option<u32> {
+        let o = self.get(id)?;
+        if let Some(i) = o.pullers.iter().position(|p| *p == Some(bone)) { return Some(i as u32); }
+        if o.pullers.len() >= PULLERS { return None; }
+        let n = o.pullers.len() as u32;
+        let mut l = o.pullers.to_vec();
+        l.push(Some(bone));
+        self.edit(id)?.pullers = Arc::new(l);
+        self.tell_pullers(id);
+        Some(n)
+    }
+    /// A mesh that a mirror worked on and that becomes the object's own: each point has the number of its own bone.
+    pub fn settle_pulls(&mut self, id: ObjectId, m: Mesh) -> Mesh {
+        let old = match m.pulls() { Some(p) if p.iter().any(|p| p.iter().any(|l| l.0 & OVER != 0)) => p.to_vec(), _ => return m };
+        // One that is switched off still tells which bone is on which side.
+        let rig = self.get(id).and_then(|o| o.modifiers.iter().find(|m| m.is_skeleton()).and_then(|m| self.joints(o, m).ok()));
+        let rig = match rig { Some(r) => r, None => return m.with_pulls(None) };
+        let mut to: HashMap<u32, u32> = HashMap::new();
+        let mut new = Vec::with_capacity(old.len());
+        for p in old.iter() {
+            let mut p = *p;
+            for l in p.iter_mut() { if l.0 & OVER != 0 {
+                let b = l.0;
+                l.0 = match to.get(&b) { Some(n) => *n, None => { let n = rig.of(b).and_then(|j| rig.who.get(j as usize).copied()).and_then(|b| self.puller(id, b)).unwrap_or(b & !OVER); to.insert(b, n); n } };
+            } }
+            // Both sides may be of one bone.
+            new.push(mixed(&[(&p, 1.0)]));
+        }
+        m.with_pulls(Some(new))
+    }
+    /// For several that become one in `m`, the first of which is `a`: what was painted on any of them stays, and the rest comes by itself.
+    pub fn join_pulls(&mut self, a: ObjectId, others: &[ObjectId], m: Mesh) -> Mesh {
+        if ![a].iter().chain(others.iter()).any(|i| self.is_pulled(*i)) { return m; }
+        // Bound to nothing itself, it only keeps what the others have.
+        let (who, mut new) = match self.rigged(a) {
+            Ok((_, rig)) => { let h = heat(&m, &rig); (rig.who, h) }
+            Err(_) => { let mut l: Vec<ObjectId> = Vec::new(); for i in others.iter() { if let Some(o) = self.get(*i) { for p in o.pullers.iter().flatten() { if !l.contains(p) { l.push(*p); } } } } l.truncate(PULLERS); (l, vec![STILL; m.points().len()]) }
+        };
+        let nth: HashMap<u64, u32> = who.iter().enumerate().map(|(i, w)| (w.number(), i as u32)).collect();
+        let mut first = 0;
+        for i in [a].iter().chain(others.iter()) {
+            let o = match self.get(*i) { Some(o) => o, None => return m };
+            let own = self.mesh(o);
+            if let (true, Some(p)) = (self.is_pulled(*i), own.pulls()) { for (k, p) in p.iter().enumerate() {
+                let mut s = STILL;
+                for l in p.iter() { if l.1 > 0.0 { if let Some(j) = o.pullers.get(l.0 as usize).copied().flatten().and_then(|b| nth.get(&b.number())) { take(&mut s, *j, l.1); } } }
+                if let Some(n) = new.get_mut(first + k) { *n = s; }
+            } }
+            first += own.points().len();
+        }
+        if let Some(o) = self.edit(a) { o.pullers = Arc::new(who.iter().map(|i| Some(*i)).collect()); }
+        m.with_pulls(Some(new))
+    }
+    /// For a stroke on it. What is painted is what the bones make of its own mesh now, without its other modifiers.
+    pub fn pulling(&mut self, id: ObjectId, bone: ObjectId, mirror: bool) -> Result<Pulling, String> {
+        self.fix_pulls(id)?;
+        let (k, rig) = self.rigged(id)?;
+        let j = rig.who.iter().position(|w| *w == bone).ok_or("that bone doesn't bend it")?;
+        let over = if mirror { let names: Vec<&str> = rig.who.iter().map(|w| self.get(*w).map(|o| o.name.as_str()).unwrap_or("")).collect(); pairs(&names, &rig.joints, &rig.to, 0)[j] } else { None };
+        // What a bone loses goes to the one before it, or after it if it is the first.
+        let next = |j: usize| rig.joints[j].up.or_else(|| rig.joints.iter().position(|k| k.up == Some(j)));
+        const MANY: &str = "it has too many bones";
+        let mut bones = [None, None];
+        for (side, j) in [Some(j), over.map(|o| o as usize)].iter().enumerate() { if let Some(j) = j { let b = self.puller(id, rig.who[*j]).ok_or(MANY)?; let r = match next(*j) { Some(n) => self.puller(id, rig.who[n]), None => None }; bones[side] = Some((b, r)); } }
+        let (_, rig) = self.rigged(id)?;
+        let o = self.get(id).ok_or("it is gone")?;
+        let (mesh, to) = (o.mesh(), self.place(o));
+        let back = to.inverse().ok_or("it is flat: give it a size first")?;
+        let own = self.mesh(o);
+        let clay = Clay::of(&self.bend(id, own, &o.modifiers[k])?);
+        // The shares of bones that are gone, or are of another skeleton, would only take room.
+        let was: Vec<Pull> = own.pulls().unwrap_or(&[]).iter().map(|p| { let mut n = STILL; for l in p.iter() { if l.1 > 0.0 && rig.of(l.0).is_some() { take(&mut n, l.0, l.1); } } let s: f32 = n.iter().map(|l| l.1).sum(); if s > 0.0 { for l in n.iter_mut() { l.1 /= s; } } n }).collect();
+        Ok(Pulling { mesh, clay, to, back, now: was.clone(), gone: vec![[0.0; 2]; was.len()], was, bones })
+    }
+    /// How much of each point of what it shows this bone has. `None` if that isn't told of it.
+    pub fn pull_shown(&self, id: ObjectId, bone: ObjectId) -> Option<Vec<f32>> {
+        let (_, rig) = self.rigged(id).ok()?;
+        let j = rig.who.iter().position(|w| *w == bone)? as u32;
+        Some(self.shown(id).pulls()?.iter().map(|p| { let (mut mine, mut all) = (0.0, 0.0); for l in p.iter() { if l.1 > 0.0 { if let Some(k) = rig.of(l.0) { all += l.1; if k == j { mine += l.1; } } } } if all > 0.0 { mine / all } else { 0.0 } }).collect())
+    }
+    /// The scene with this shape in the colours of `scale`, from left to right by how much this bone has. `n`: another one each time.
+    pub fn as_weights(&self, id: ObjectId, bone: ObjectId, scale: &Arc<crate::picture::Picture>, n: u64) -> Option<Scene> {
+        let mut s = self.clone();
+        if !s.is_pulled(id) { s.fix_pulls(id).ok()?; s.finish_these(Some(&[id])); }
+        let w = s.pull_shown(id, bone)?;
+        let m = s.shown(id).clone().with_parts(None);
+        let map = m.faces().corners.iter().map(|c| [0.004 + w[*c as usize].min(1.0) * 0.992, 0.5]).collect();
+        let m = m.with_map(Some(map));
+        let o = s.edit(id)?;
+        o.cover = Some(crate::cover::Cover { wrap: crate::cover::Wrap::Map, ..crate::cover::Cover::new(scale.clone()) });
+        o.net = None;
+        o.paint = crate::paint::Paint::new();
+        o.color = [1.0; 3];
+        o.metallic = 0.0;
+        o.roughness = 0.8;
+        o.more = Arc::new(Vec::new());
+        s.pretend(id, m, n);
+        Some(s)
+    }
+    /// The bone that has the most of what is at this place of what it shows, which is in its own space.
+    pub fn puller_at(&self, id: ObjectId, p: Vec3) -> Option<ObjectId> {
+        let (_, rig) = self.rigged(id).ok()?;
+        let m = self.shown(id);
+        let all = m.pulls()?;
+        let (t, s) = Woods::of(m).nearest(m.points(), p)?;
+        let v = mixed(&[(&all[t[0] as usize], s[0]), (&all[t[1] as usize], s[1]), (&all[t[2] as usize], s[2])]);
+        let best = v.iter().filter(|l| l.1 > 0.0).filter_map(|l| rig.of(l.0).map(|j| (j, l.1))).max_by(|a, b| a.1.total_cmp(&b.1))?;
+        rig.who.get(best.0 as usize).copied()
+    }
+    /// These points get so much of a bone.
+    pub fn give_pull(&mut self, id: ObjectId, bone: ObjectId, on: &[bool], weight: f32) -> Result<usize, String> {
+        let p = self.pulling(id, bone, false)?;
+        let (b, rest) = p.bones[0].ok_or("that bone doesn't bend it")?;
+        if rest.is_none() && weight < 1.0 { return Err("it has only this bone, so that has all of it".to_string()); }
+        let mut new = p.now;
+        let mut n = 0;
+        for (v, on) in new.iter_mut().zip(on.iter()) { if *on { *v = with_share(v, b, weight, rest); n += 1; } }
+        if n > 0 { self.put_pulls(p.mesh, Some(new)); }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modify::Modifier;
+    use crate::scene::Object;
+    use crate::skin::Bone;
+    use crate::lamp::What;
+    fn sum(p: &Pull) -> f32 { p.iter().map(|l| l.1).sum() }
+    /// How much of bone 1 a point has, by its height: from 0 at the bottom to 1 at the top.
+    fn by_height(m: Mesh) -> Mesh { let p = m.points().iter().map(|p| { let k = ((p.z + 1.0) * 0.5).max(0.0).min(1.0); let mut s = STILL; take(&mut s, 0, 1.0 - k); take(&mut s, 1, k); s }).collect(); m.with_pulls(Some(p)) }
+    fn one(p: &Pull, b: u32) -> f32 { p.iter().filter(|l| l.0 == b).map(|l| l.1).sum() }
+    #[test]
+    fn names_have_another_side() {
+        for (a, b) in [("Arm.L", "Arm.R"), ("arm_r", "arm_l"), ("Arm.L.001", "Arm.R.001"), ("L_Arm", "R_Arm"), ("LeftHand", "RightHand"), ("hand left", "hand right")].iter() { assert_eq!(other_side(a).as_deref(), Some(*b)); }
+        for a in ["Spine", "L", "Arm.001", "Tail", "Ball"].iter() { assert_eq!(other_side(a), None, "{}", a); }
+    }
+    #[test]
+    fn a_share_is_given_and_the_others_keep_theirs() {
+        let mut p = STILL;
+        take(&mut p, 3, 0.75);
+        take(&mut p, 5, 0.25);
+        let q = with_share(&p, 7, 0.5, None);
+        assert!((one(&q, 7) - 0.5).abs() < 1.0e-6 && (one(&q, 3) - 0.375).abs() < 1.0e-6 && (sum(&q) - 1.0).abs() < 1.0e-6);
+        // What nobody else has goes to the one before it; without one it can't be less.
+        let alone = with_share(&STILL, 4, 1.0, None);
+        assert_eq!(one(&with_share(&alone, 4, 0.25, Some(2)), 2), 0.75);
+        assert_eq!(one(&with_share(&alone, 4, 0.0, None), 4), 1.0);
+        // Never more than four.
+        let mut full = STILL;
+        for b in 0..4 { take(&mut full, b, 0.25); }
+        let q = with_share(&full, 9, 0.4, None);
+        assert!((sum(&q) - 1.0).abs() < 1.0e-6 && (one(&q, 9) - 0.4).abs() < 1.0e-6);
+    }
+    #[test]
+    fn modifiers_take_it_along() {
+        let m = by_height(Mesh::cube(2.0));
+        for (name, set) in [("Array", vec![("count", 3.0)]), ("Subdivision", vec![("levels", 2.0), ("simple", 1.0)]), ("Bevel", vec![("width", 0.2)]), ("Mirror", vec![("merge", 0.0)]), ("Remesh", vec![("size", 0.3)])].iter() {
+            let mut k = Modifier::new(name).unwrap();
+            for (n, v) in set.iter() { let i = k.place(n).unwrap(); k.values[i] = *v; }
+            let r = k.run(&m, None).unwrap();
+            let p = r.pulls().expect(name);
+            for (q, p) in r.points().iter().zip(p.iter()) { let is: f32 = p.iter().filter(|l| l.0 & !OVER == 1).map(|l| l.1).sum(); let k = ((q.z + 1.0) * 0.5).max(0.0).min(1.0); assert!((is - k).abs() < 0.02 && (sum(p) - 1.0).abs() < 1.0e-3, "{} {:?} {:?}", name, q, p); }
+        }
+    }
+    #[test]
+    fn an_edit_takes_it_along() {
+        let mut s = Scene::new();
+        let id = s.add_mesh(by_height(Mesh::cube(2.0)));
+        let _ = s.add(Object::new("Cube", id));
+        // Another mesh in its place, with other points.
+        s.edit_mesh(id, |m| *m = Mesh::uv_sphere(1.0, 16, 12));
+        let m = s.shared(id).unwrap();
+        for (q, p) in m.points().iter().zip(m.pulls().expect("they are there").iter()) { if q.z.abs() > 0.8 { assert!((one(p, 1) - (q.z + 1.0) * 0.5).abs() < 0.15, "{:?} {:?}", q, p); } }
+        s.put_pulls(id, None);
+        assert!(s.shared(id).unwrap().pulls().is_none());
+    }
+    /// Two arms along X with a bone in each, from a third one in the middle.
+    fn arms() -> (Scene, ObjectId, [ObjectId; 3]) {
+        let mut s = Scene::new();
+        let mut m = crate::modify::plainly_cut(&Mesh::cube(2.0), 4);
+        for p in m.points_mut().iter_mut() { p.x *= 4.0; }
+        let m = s.add_mesh(m);
+        let e = s.add_mesh(Mesh::empty());
+        let bar = s.add(Object::new("Bar", m));
+        let mut bone = |name: &str, x: f32, turn: f32| { let mut o = Object::new(name, e); o.at = Vec3::new(x, 0.0, 0.0); o.turn = Vec3::new(0.0, 0.0, turn); o.what = What::Bone(Bone::new(if turn == 0.0 { 0.5 } else { 3.0 })); s.add(o) };
+        let (a, l, r) = (bone("Middle", 0.0, 0.0), bone("Arm.L", 1.0, -90.0), bone("Arm.R", -1.0, 90.0));
+        s.hang(l, a).unwrap();
+        s.hang(r, a).unwrap();
+        s.settle_bones(a, true);
+        let mut k = Modifier::new("Skeleton").unwrap();
+        k.object = Some(a);
+        k.held = Some(Mat4::identity());
+        s.edit(bar).unwrap().modify().push(k);
+        s.finish();
+        (s, bar, [a, l, r])
+    }
+    #[test]
+    fn what_was_worked_out_can_be_painted() {
+        let (mut s, bar, [a, l, r]) = arms();
+        s.edit(l).unwrap().turn.z += 30.0;
+        s.finish();
+        let was = s.shown(bar).points().to_vec();
+        assert!(!s.is_pulled(bar) && s.fix_pulls(bar).unwrap() && !s.fix_pulls(bar).unwrap() && s.is_pulled(bar));
+        s.finish();
+        // Nothing moves by that.
+        for (p, q) in was.iter().zip(s.shown(bar).points().iter()) { assert!(p.minus(*q).length() < 0.05, "{:?} {:?}", p, q); }
+        s.edit(l).unwrap().turn.z -= 30.0;
+        s.finish();
+        // The end of the left arm goes to the middle bone, and that of the right one with it.
+        let mut p = s.pulling(bar, l, true).unwrap();
+        let t = Touching { soft: false, strength: 1.0, weight: 0.0, fall: Fall::Even, mirror: true };
+        assert!(p.dab(&t, Vec3::new(4.0, 0.0, 1.0), 2.0, Vec3::zero()) > 10);
+        let (mesh, new) = (p.mesh, p.pulls().to_vec());
+        s.put_pulls(mesh, Some(new));
+        s.finish();
+        let (left, right, middle) = (s.pull_shown(bar, l).unwrap(), s.pull_shown(bar, r).unwrap(), s.pull_shown(bar, a).unwrap());
+        for (i, p) in s.shown(bar).points().iter().enumerate() {
+            if p.minus(Vec3::new(4.0, 0.0, 1.0)).length() < 1.9 { assert!(left[i] < 1.0e-3 && middle[i] > 0.99, "{:?}", p); }
+            if p.minus(Vec3::new(-4.0, 0.0, 1.0)).length() < 1.9 { assert!(right[i] < 1.0e-3 && middle[i] > 0.99, "{:?}", p); }
+        }
+        assert_eq!(s.puller_at(bar, Vec3::new(4.0, 0.0, 1.0)), Some(a));
+        assert_eq!(s.puller_at(bar, Vec3::new(-2.5, 0.0, -1.0)), Some(r));
+        // All of it to one bone.
+        let n = s.shown(bar).points().len();
+        assert_eq!(s.give_pull(bar, r, &vec![true; n], 1.0).unwrap(), n);
+        s.finish();
+        assert!(s.pull_shown(bar, r).unwrap().iter().all(|w| (*w - 1.0).abs() < 1.0e-5));
+    }
+    #[test]
+    fn a_mirror_goes_with_the_other_side() {
+        let (mut s, bar, [_, l, r]) = arms();
+        // Only its left half, and a mirror for the rest.
+        let mesh = s.get(bar).unwrap().mesh();
+        s.edit_mesh(mesh, |m| { let on: Vec<bool> = (0..m.count()).map(|f| m.face(f).iter().all(|c| m.points()[*c as usize].x > -0.01)).collect(); *m = m.only(&on); });
+        s.edit(bar).unwrap().modify().insert(0, Modifier::new("Mirror").unwrap());
+        s.finish();
+        s.fix_pulls(bar).unwrap();
+        s.edit(l).unwrap().turn.z += 40.0;
+        s.finish();
+        let look = |s: &Scene| { let m = s.shown(bar); let (mut left, mut right) = (0.0f32, 0.0f32); for p in m.points().iter() { if p.x > 0.0 { left = left.max(p.y) } else { right = right.max(p.y) } } (left, right) };
+        let (left, right) = look(&s);
+        assert!(left > 2.0 && right < 1.05, "{} {}", left, right);
+        let w = s.pull_shown(bar, r).unwrap();
+        assert!(s.shown(bar).points().iter().zip(w.iter()).all(|(p, w)| p.x > -3.0 || *w > 0.9));
+        // And so when the mirror is made part of the mesh.
+        let was = s.shown(bar).points().to_vec();
+        let own = s.get(bar).unwrap().modifiers[0].run(s.mesh(s.get(bar).unwrap()), None).unwrap();
+        let own = s.settle_pulls(bar, own);
+        assert!(own.pulls().unwrap().iter().all(|p| p.iter().all(|l| l.0 & OVER == 0)));
+        let own = s.add_mesh(own);
+        s.give_mesh(bar, own);
+        s.edit(bar).unwrap().modify().remove(0);
+        s.finish();
+        assert!(was.iter().zip(s.shown(bar).points().iter()).all(|(a, b)| a.minus(*b).length() < 1.0e-4));
+    }
+}

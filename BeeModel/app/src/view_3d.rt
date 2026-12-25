@@ -8,7 +8,7 @@ use bee_shell::{Area, Icon, Color, Event, Rect, Ui, ALT, CTRL, SHIFT};
 pub const SLACK: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Drag { None, Orbit, Pan, Zoom, Press(f32, f32, i32), Box(f32, f32, i32), Tool, Paint, Sculpt, Draft }
+pub enum Drag { None, Orbit, Pan, Zoom, Press(f32, f32, i32), Box(f32, f32, i32), Tool, Paint, Sculpt, Weigh, Draft }
 
 impl BeeModel {
     /// Where the scene is in an area.
@@ -49,12 +49,13 @@ impl BeeModel {
         let ring = self.model.ring_line();
         let eye = match self.model.eye_of(id) { Some(e) => e, None => { ui.draw.pop_clip(); return; } };
         let camera = &eye.camera;
+        let weighed = if self.weighs() { self.model.weighed().ok().map(|w| w.1) } else { None };
         let s = self.model.scene();
         if self.overlays || here && self.model.transform.is_some() { for l in s.ids().iter() {
             let o = match s.get(*l) { Some(o) if o.visible && !o.is_mesh() => o, _ => continue };
             // From inside there is nothing to see of it.
             if eye.through == Some(*l) { continue; }
-            let c = if s.is_selected(*l) { Color::hex(if s.active() == Some(*l) { 0xffa833 } else { 0xed5700 }) } else { Color::hex(0xd8d8d8).fade(if s.camera() == Some(*l) || o.lens().is_none() { 0.75 } else { 0.4 }) };
+            let c = if weighed == Some(*l) { Color::hex(0xffa833) } else if s.is_selected(*l) { Color::hex(if s.active() == Some(*l) { 0xffa833 } else { 0xed5700 }) } else { Color::hex(0xd8d8d8).fade(if s.camera() == Some(*l) || o.lens().is_none() { 0.75 } else { 0.4 }) };
             for (p, q) in outline(&s.flat(o), s.setup().aspect(), camera.pixel_size(s.flat(o).at, a.h) * 20.0).iter() { if let (Some(p), Some(q)) = (camera.pixel(*p, a.w, a.h), camera.pixel(*q, a.w, a.h)) { if let Some((p, q)) = trim((p.0 + a.x, p.1 + a.y), (q.0 + a.x, q.1 + a.y), a) { ui.draw.line(p, q, 1.0, c); } } }
         } }
         // What the picture won't have is darker.
@@ -105,7 +106,7 @@ impl BeeModel {
         let eye = match self.model.eye_of(id) { Some(e) => e, None => { ui.draw.pop_clip(); return; } };
         let camera = &eye.camera;
         let name = match s.active() { Some(i) => match s.get(i) { Some(o) => o.name.clone(), None => String::new() }, None => String::new() };
-        let name = if self.model.drafts() { format!("{}, sketch", name) } else if self.model.editing() { format!("{}, edit mode", name) } else if self.paints() { format!("{}, painting", name) } else if self.sculpts() { if name.is_empty() { "Sculpting".to_string() } else { format!("{}, sculpting", name) } } else { name };
+        let name = if self.model.drafts() { format!("{}, sketch", name) } else if self.model.editing() { format!("{}, edit mode", name) } else if self.paints() { format!("{}, painting", name) } else if let (true, Ok((i, b))) = (self.weighs(), self.model.weighed()) { let n = |i: crate::ObjectId| s.get(i).map(|o| o.name.clone()).unwrap_or(String::new()); format!("{}, weights of {}", n(i), n(b)) } else if self.sculpts() { if name.is_empty() { "Sculpting".to_string() } else { format!("{}, sculpting", name) } } else { name };
         let name = if proposed { "As the AI proposes it".to_string() } else { name };
         let (text, blue, back) = (ui.theme.text, ui.theme.name, ui.theme.back);
         let mut says = title(eye).to_string();
@@ -200,6 +201,7 @@ impl BeeModel {
         match event {
             Event::Button(1, true, _) if self.drag == Drag::Paint => { self.drag = Drag::None; self.model.paint_drop(); }
             Event::Button(1, true, _) if self.drag == Drag::Sculpt => { self.drag = Drag::None; self.model.sculpt_drop(); }
+            Event::Button(1, true, _) if self.drag == Drag::Weigh => { self.drag = Drag::None; self.model.weigh_drop(); }
             Event::Button(1, true, _) if self.drag == Drag::Draft => { self.drag = Drag::None; self.model.draft_key("Escape", None); }
             // One thing at a time.
             Event::Button(_, true, _) if self.drag != Drag::None => {}
@@ -218,6 +220,14 @@ impl BeeModel {
                 self.model.pointer = self.local();
                 match self.model.sculpt_start(mods & CTRL != 0, mods & SHIFT != 0) { Ok(_) => if self.model.sculpts() { self.drag = Drag::Sculpt; }, Err(e) => self.model.said = (e, true) }
             }
+            Event::Button(0, true, mods) if self.weighs() && !self.model.editing() => {
+                self.ai.after = false;
+                self.model.pointer = self.local();
+                if mods & ALT != 0 { self.order(ui, "weight.pick"); return; }
+                match self.model.weigh_start(mods & CTRL != 0, mods & SHIFT != 0) { Ok(_) => if self.model.weighs() { self.drag = Drag::Weigh; }, Err(e) => self.model.said = (e, true) }
+            }
+            Event::Button(0, false, _) if self.drag == Drag::Weigh => { self.drag = Drag::None; self.model.weigh_end(); }
+            Event::Button(1, true, _) if self.weighs() && !self.model.editing() => ui.open_popup("weigh"),
             Event::Button(0, false, _) if self.drag == Drag::Sculpt => { self.drag = Drag::None; self.model.sculpt_end(); }
             Event::Button(1, true, _) if self.sculpts() && !self.model.editing() => ui.open_popup("sculpt"),
             Event::Button(0, false, _) if self.drag == Drag::Paint => { self.drag = Drag::None; self.model.paint_end(); }
@@ -244,6 +254,7 @@ impl BeeModel {
                 self.y = y;
                 match self.drag {
                     Drag::Paint => { let p = self.local(); self.model.paint_to(p); }
+                    Drag::Weigh => { let p = self.local(); self.model.weigh_to(p); }
                     Drag::Sculpt => { let p = self.local(); self.model.sculpt_to(p); }
                     Drag::Orbit => self.model.eye.orbit(dx, dy),
                     Drag::Pan => { self.model.eye.leave(); self.model.eye.camera.pan(dx, dy, self.area.h) }
@@ -265,7 +276,7 @@ impl BeeModel {
                 if self.model.drafts() && (self.drag == Drag::None || self.drag == Drag::Draft) { self.model.draft_to(p); }
                 self.model.moved(p.0, p.1);
             }
-            Event::Leave => if self.drag == Drag::Draft { self.drag = Drag::None; self.model.draft_release(); } else if self.drag == Drag::Sculpt { self.drag = Drag::None; self.model.sculpt_end(); } else if self.drag == Drag::Paint { self.drag = Drag::None; self.model.paint_end(); } else if self.drag != Drag::Tool { self.drag = Drag::None; },
+            Event::Leave => if self.drag == Drag::Draft { self.drag = Drag::None; self.model.draft_release(); } else if self.drag == Drag::Weigh { self.drag = Drag::None; self.model.weigh_end(); } else if self.drag == Drag::Sculpt { self.drag = Drag::None; self.model.sculpt_end(); } else if self.drag == Drag::Paint { self.drag = Drag::None; self.model.paint_end(); } else if self.drag != Drag::Tool { self.drag = Drag::None; },
             Event::Scroll(dy, _, _) => {
                 let way = self.model.transform.as_ref().map(|t| t.way);
                 if way.is_none() || way == Some(Way::Knife) { self.rolled = 0.0; self.model.eye.leave(); self.model.eye.camera.zoom(-dy / 15.0); return; }
