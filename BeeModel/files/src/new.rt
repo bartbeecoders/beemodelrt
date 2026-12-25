@@ -24,11 +24,13 @@
 //!     PICT  for each picture that is used: its name's length u32, that in UTF-8, and its file as it was. SCEN counts them from 1
 //!     NETS  only if a material is a net of nodes: how many, for each how many words and those u32 each; then how many slots are of them, and for each: its
 //!           object, its slot from 0 and its net from 0
+//!     KEYS  only if something moves: the frame that is shown f32, how many numbers have keys, and for each: its object, which of its numbers, how many
+//!           keys, and for each of those 7 words: frame, value, marks u32 (0 constant, 1 linear, 2 Bezier; 16 free handles, 32 selected), its left handle and its right one, two f32 each
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
 use crate::bytes::{long, part, put, put_long, put_three, real, sum, three, word, MAGIC};
-use crate::{far, Folder, lose, FAR, PLAIN, name, shape, sound, File, Modifier, Shape, Thing, View};
+use crate::{Key, Track, far, Folder, lose, FAR, PLAIN, name, shape, sound, File, Modifier, Shape, Thing, View};
 
 const FROM: u32 = 0x4d4f_5246;
 const VIEW: u32 = 0x5745_4956;
@@ -48,6 +50,7 @@ const SEAM: u32 = 0x4d41_4553;
 const SLOT: u32 = 0x544f_4c53;
 const PICT: u32 = 0x5443_4950;
 const NETS: u32 = 0x5354_454e;
+const KEYS: u32 = 0x5359_454b;
 const END: u32 = 0x2044_4e45;
 const RECORD: u32 = 60;
 const LONG: u32 = 68;
@@ -193,6 +196,23 @@ impl Writer {
         self.out.extend_from_slice(&b);
         self.round();
     }
+    pub fn tracks(&mut self, frame: f32, all: &[Track]) {
+        if all.is_empty() { return; }
+        let mut b: Vec<u8> = Vec::new();
+        put(&mut b, frame.to_bits());
+        put(&mut b, all.len() as u32);
+        for t in all.iter() {
+            put(&mut b, t.thing); put(&mut b, t.prop); put(&mut b, t.keys.len() as u32);
+            for k in t.keys.iter() {
+                let ([a, c], [d, e]) = (k.left, k.right);
+                put(&mut b, k.at.to_bits()); put(&mut b, k.value.to_bits()); put(&mut b, k.marks);
+                for v in [a, c, d, e].iter() { put(&mut b, v.to_bits()); }
+            }
+        }
+        self.head(KEYS, b.len() as u64);
+        self.out.extend_from_slice(&b);
+        self.round();
+    }
     pub fn picture(&mut self, name: &str, file: &[u8]) {
         self.head(PICT, 4u64.saturating_add(name.len() as u64).saturating_add(file.len() as u64));
         put(&mut self.out, name.len() as u32);
@@ -225,6 +245,7 @@ pub fn write(f: &File) -> Vec<u8> {
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
+    w.tracks(f.frame, &f.tracks);
     for (n, d) in f.pictures.iter() { w.picture(n, d); }
     w.done()
 }
@@ -237,7 +258,7 @@ pub(crate) fn of(d: &[u8]) -> Option<String> {
 }
 
 pub fn read(d: &[u8]) -> Option<File> {
-    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), frame: 1.0, tracks: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
     let mut at = 8usize;
     let (mut objects, mut active): (Option<&[u8]>, u32) = (None, 0);
     let mut grouped: Option<&[u8]> = None;
@@ -248,6 +269,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut paints: Option<&[u8]> = None;
     let mut slots: Option<&[u8]> = None;
     let mut nets: Option<&[u8]> = None;
+    let mut keys: Option<&[u8]> = None;
     loop {
         let (kind, size) = (word(d, at)?, long(d, at.checked_add(8)?)?);
         // Not used yet: what a later version says there isn't lost without a word.
@@ -291,6 +313,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             PICT => { let n = word(c, 0)? as usize; let named = name(part(c, 4, n)?); f.pictures.push((named, c.get(n.checked_add(4)?..)?.to_vec())); }
             SCEN => setup = Some(c),
             NETS => nets = Some(c),
+            KEYS => keys = Some(c),
             _ => lose(&mut f.lost, "parts that this version doesn't know"),
         }
         at = from.checked_add((size as usize).checked_add(7)? / 8 * 8)?;
@@ -412,6 +435,21 @@ pub fn read(d: &[u8]) -> Option<File> {
             let (thing, slot, net) = (word(m, at.checked_add(4)?)?, word(m, at.checked_add(8)?)?, word(m, at.checked_add(12)?)?);
             at = at.checked_add(12)?;
             match places.get(thing as usize) { Some(p) if *p > 0 && (net as usize) < f.nets.len() => f.wears.push([*p - 1, slot, net]), _ => lose(&mut f.lost, "materials of what isn't there") }
+        }
+    }
+    if let Some(m) = keys {
+        f.frame = real(m, 0)?;
+        let mut at = 8usize;
+        for _ in 0..word(m, 4)? {
+            let (thing, prop, n) = (word(m, at)?, word(m, at.checked_add(4)?)?, word(m, at.checked_add(8)?)? as usize);
+            let from = at.checked_add(12)?;
+            let long = n.checked_mul(28)?;
+            // First whether they are there: their number can be anything.
+            let d = part(m, from, long)?;
+            let mut keys: Vec<Key> = Vec::with_capacity(d.len() / 28);
+            for k in d.chunks_exact(28) { keys.push(Key { at: real(k, 0)?, value: real(k, 4)?, marks: word(k, 8)?, left: [real(k, 12)?, real(k, 16)?], right: [real(k, 20)?, real(k, 24)?] }); }
+            at = from.checked_add(long)?;
+            match places.get(thing as usize) { Some(p) if *p > 0 => f.tracks.push(Track { thing: *p - 1, prop, keys }), _ => lose(&mut f.lost, "keys of what isn't there") }
         }
     }
     if let Some(m) = setup {

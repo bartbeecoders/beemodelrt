@@ -13,6 +13,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Totals { pub objects: usize, pub selected: usize, pub points: usize, pub faces: usize }
 
+/// Those after which what they changed gets keys, if that is asked for, also if it had none.
+const MOVES: &[&str] = &["object.move", "object.rotate", "object.scale", "object.set", "object.clear", "light.set", "camera.set"];
+
 /// The document. Only `Model::edit` and the like hand it out to be changed.
 pub struct Doc {
     pub scene: Scene,
@@ -30,9 +33,12 @@ pub struct Doc {
     /// The names in use, while many commands follow each other: finding them out for each takes long.
     pub(crate) names: Option<Names>,
     pub(crate) in_a_row: bool,
+    /// What is changed gets a key; and the Timeline is about more than what is selected.
+    pub(crate) auto: bool,
+    pub(crate) all_keys: bool,
 }
 impl Doc {
-    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, flat: None, level: Level::Vertex, was: None, filled: String::new(), names: None, in_a_row: false } }
+    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, flat: None, level: Level::Vertex, was: None, filled: String::new(), names: None, in_a_row: false, auto: false, all_keys: false } }
     /// `sides`: how round it is, or 0 for the usual.
     pub fn primitive(&mut self, kind: &str, sides: u32) -> MeshId {
         for p in self.primitives.iter() { if p.0.0.as_str() == kind && p.0.1 == sides { return self.scene.add_mesh(p.1.clone()); } }
@@ -212,7 +218,10 @@ pub struct Model {
     /// What the last command had to say, and whether it is a complaint.
     pub said: (String, bool),
     /// The value that is being dragged in a panel.
-    tweaking: Option<String>,
+    pub(crate) tweaking: Option<String>,
+    pub(crate) playing: Option<crate::keys::Playing>,
+    /// Seconds, as the app counts them.
+    pub(crate) clock: f64,
     /** The scene's version when everything last showed what it should. */
     pub(crate) worked: u64,
     totals: (u64, Totals),
@@ -241,7 +250,7 @@ impl Model {
     pub fn new() -> Model {
         let mut m = Model {
             worked: u64::MAX, doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, shading: Shading::Solid, filled: Shading::Solid, aspect: 1.5, through: None }, transform: None, behind: false,
-            snap: false, pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None, tip: crate::brush::Tip::new(), painting: None, skin: None,
+            snap: false, pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, playing: None, clock: 0.0, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None, tip: crate::brush::Tip::new(), painting: None, skin: None,
         };
         m.start_anew();
         m
@@ -269,9 +278,12 @@ impl Model {
         self.painting = None;
         self.skin = None;
         self.tweaking = None;
-        let level = self.doc.level;
+        self.playing = None;
+        let (level, auto, all) = (self.doc.level, self.doc.auto, self.doc.all_keys);
         self.doc = Doc::new(scene);
         self.doc.level = level;
+        self.doc.auto = auto;
+        self.doc.all_keys = all;
         self.last = None;
         self.agent.elsewhere();
         self.other.elsewhere();
@@ -342,7 +354,7 @@ impl Model {
             Run::Look(f) => return f(self, given),
             Run::View(f) => f(&mut self.eye, &self.doc.scene, given),
             Run::Edit(_) if self.editing() && (c.id.starts_with("object.") || c.id.starts_with("select.")) => Err("that is for whole objects: Tab leaves edit mode".to_string()),
-            Run::Edit(f) | Run::Mesh(f) => self.edit(if c.id == "mesh.edit" && self.editing() { "Leave edit mode" } else { c.label }, |d, e| f(d, e, given)),
+            Run::Edit(f) | Run::Mesh(f) => self.edit(if c.id == "mesh.edit" && self.editing() { "Leave edit mode" } else { c.label }, |d, e| { let s = f(d, e, given)?; if ["key.", "time.", "material.", "select.", "folder.", "edit."].iter().any(|p| c.id.starts_with(*p)) { return Ok(s); } let w = d.keys_follow(MOVES.contains(&c.id)); Ok(w.unwrap_or(s)) }),
             Run::Flow(_) if self.editing() && c.id.starts_with("object.") => Err("that is for whole objects: Tab leaves edit mode".to_string()),
             Run::Flow(f) => if self.transform.is_some() { Err("finish or cancel the move first".to_string()) } else { self.end_tweak(); f(self, given) },
         };
@@ -447,7 +459,7 @@ impl Model {
     /// As if the drag hadn't been.
     pub fn drop_tweak(&mut self) { if self.tweaking.take().is_some() { self.doc.scene.roll_back(); } }
     pub fn end_tweak(&mut self) {
-        if let Some(name) = self.tweaking.take() { if let Err(e) = self.keep(&name) { self.said = (e, true); } }
+        if let Some(name) = self.tweaking.take() { if let Some(w) = self.doc.keys_follow(true) { self.said = (w, false); } if let Err(e) = self.keep(&name) { self.said = (e, true); } }
     }
 
     // ---- the pointer in the view
@@ -597,6 +609,7 @@ impl Model {
         if !keep || t.is_nothing() { self.doc.scene.roll_back(); return; }
         if matches!(t.way, Way::Inset | Way::Bevel | Way::Slide) { self.doc.lay(); }
         let order = t.order(&t.seen_by(self.eye.camera, self.size).0);
+        if let Some(w) = self.doc.keys_follow(true) { self.said = (w, false); }
         match self.keep(t.name) { Ok(any) => { if any && t.joins { self.history.join(); } if any || t.joins { self.did(order, true); } } Err(e) => self.said = (e, true) }
     }
     pub fn totals(&mut self) -> Totals {
