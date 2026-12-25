@@ -2484,3 +2484,94 @@ fn movement_of_others_comes_in_and_goes_out() {
     let (long, first) = (there.places.len(), there.places[0]);
     assert!(long == 25 && first.1[12].abs() < 1.0e-4 && (there.places[12].1[12] - 3.0).abs() < 1.0e-3 && (there.places[24].1[12] - 6.0).abs() < 1.0e-3, "{} {:?}", long, there.places[12]);
 }
+
+fn clay() -> Model {
+    let mut m = model();
+    for c in ["select.all", "object.delete", "object.add kind=Sphere name=Clay at=0,0,0 size=2,2,2", "sculpt.remesh size=0.08"] { m.run_text(c).unwrap(); }
+    m.eye.camera.target = Vec3::zero();
+    m.eye.camera.yaw = -90.0;
+    m.eye.camera.pitch = 0.0;
+    m.eye.camera.distance = 6.0;
+    m.pointer = (400.0, 300.0);
+    m
+}
+fn shape(m: &Model) -> bee_scene::Mesh { let s = m.scene(); s.mesh(s.get(s.active().unwrap()).unwrap()).clone() }
+#[test]
+fn sculpting_is_one_step_and_the_mirror_does_the_same() {
+    let mut m = clay();
+    let was = shape(&m);
+    let n = m.history().state();
+    m.run_text("sculpt.brush kind=Draw radius=40 strength=1 mirror=X").unwrap();
+    m.pointer = (440.0, 300.0);
+    m.sculpt_start(false, false).unwrap();
+    for i in 0..10 { m.sculpt_to((440.0 + i as f32 * 4.0, 300.0)); assert!(m.sculpt_now()); }
+    m.sculpt_end();
+    let is = shape(&m);
+    assert!(is != was && is.count() == was.count() && m.history().state() != n && !m.sculpts());
+    let out = |m: &bee_scene::Mesh, side: f32| m.points().iter().filter(|p| p.x * side > 0.0).map(|p| p.length()).fold(0.0f32, |a, b| a.max(b));
+    assert!(out(&is, 1.0) > out(&was, 1.0) + 0.03 && (out(&is, 1.0) - out(&is, -1.0)).abs() < 0.02, "{} {}", out(&is, 1.0), out(&is, -1.0));
+    m.undo();
+    assert!(shape(&m) == was);
+    // Dropped in the middle, it was never there; and Ctrl goes the other way.
+    m.sculpt_start(true, false).unwrap();
+    assert!(shape(&m).points().iter().map(|p| p.length()).fold(9.0f32, |a, b| a.min(b)) < was.points().iter().map(|p| p.length()).fold(9.0f32, |a, b| a.min(b)));
+    m.sculpt_drop();
+    assert!(shape(&m) == was);
+    // Grab and Hook follow the pointer.
+    for k in ["Grab", "Hook"].iter() {
+        m.run_text(&format!("sculpt.brush kind={} mirror=None", k)).unwrap();
+        m.pointer = (400.0, 300.0);
+        m.sculpt_start(false, false).unwrap();
+        m.sculpt_to((400.0, 200.0));
+        m.sculpt_end();
+        let up = shape(&m).points().iter().zip(was.points().iter()).map(|(a, b)| a.z - b.z).fold(0.0f32, |a, b| a.max(b));
+        assert!(up > 0.3 && up < 1.5, "{} {}", k, up);
+        m.undo();
+    }
+    // Beside everything there is nothing to sculpt; and the mesh doesn't change by a look.
+    m.pointer = (5.0, 5.0);
+    assert!(m.sculpt_start(false, false).is_err() && !m.sculpts() && shape(&m) == was);
+}
+#[test]
+fn a_mask_holds_and_detail_comes_where_one_sculpts() {
+    let mut m = clay();
+    let was = shape(&m);
+    m.run_text("sculpt.brush kind=Mask radius=60 strength=1 falloff=Even mirror=None").unwrap();
+    m.sculpt_start(false, false).unwrap();
+    m.sculpt_end();
+    assert!(shape(&m) == was && m.sculpt_mask().unwrap().1.iter().any(|f| *f));
+    m.run_text("sculpt.brush kind=Draw radius=30 adds=true detail=3").unwrap();
+    m.sculpt_start(false, false).unwrap();
+    m.sculpt_end();
+    let is = shape(&m);
+    assert!(is.count() > was.count() * 2);
+    // It is cut finer, but not moved: the mask went along with the new faces.
+    assert!(is.points().iter().all(|p| p.length() < 1.02) && m.sculpt_mask().is_some());
+    m.run_text("sculpt.mask how=Clear").unwrap();
+    assert!(m.sculpt_mask().is_none());
+    m.sculpt_start(false, false).unwrap();
+    for i in 0..5 { m.sculpt_to((400.0, 300.0 + 20.0 * i as f32)); m.sculpt_now(); }
+    m.sculpt_end();
+    assert!(shape(&m).points().iter().any(|p| p.length() > 1.03));
+    m.undo();
+    m.undo();
+    assert!(shape(&m) == was);
+}
+#[test]
+fn a_stroke_by_command_works_without_a_window() {
+    let mut m = clay();
+    let was = shape(&m);
+    m.run_text("sculpt.stroke kind=Draw at=0,-1,0 to=0.3,-1,0 radius=0.3 strength=1 mirror=X").unwrap();
+    assert!(shape(&m).points().iter().map(|p| p.y).fold(0.0f32, |a, b| a.min(b)) < -1.05);
+    m.run_text("sculpt.stroke kind=Grab at=0,0,1 to=0,0,2 radius=0.5").unwrap();
+    assert!((shape(&m).points().iter().map(|p| p.z).fold(0.0f32, |a, b| a.max(b)) - 2.0).abs() < 0.1);
+    m.run_text("sculpt.stroke kind=Hook at=1,0,0 to=2,0,0 radius=0.3 detail=0.03").unwrap();
+    assert!(shape(&m).points().iter().map(|p| p.x).fold(0.0f32, |a, b| a.max(b)) > 1.5);
+    for (c, e) in [("kind=Draw at=9,9,9 radius=0.1", "nothing"), ("kind=Draw at=0,0,1 radius=0.3 detail=0.0001", "too fine"), ("kind=Mask at=0,0,1 radius=0.3", "by hand"), ("kind=Draw at=0,0,1 radius=-1", "radius")].iter() { assert!(m.run_text(&format!("sculpt.stroke {}", c)).unwrap_err().contains(*e), "{}", c); }
+    m.run_text("sculpt.refine").unwrap();
+    m.run_text("sculpt.remesh size=0.1").unwrap();
+    for _ in 0..5 { m.undo(); }
+    assert!(shape(&m) == was);
+    m.run_text("object.add kind=Light").unwrap();
+    assert!(m.run_text("sculpt.remesh").is_err());
+}

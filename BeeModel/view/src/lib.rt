@@ -68,6 +68,8 @@ pub struct View {
     /// Pictures that aren't shown: there are too many, or there was no room.
     pub bare: usize,
     /// What of edit mode the GPU has.
+    work: Option<bee_scene::ObjectId>,
+    masked: Option<(u64, u64, [f32; 16])>,
     edit: Option<(u64, Arc<Chosen>, Mat4, /** See-through is on; and any view is wireframe. */ (bool, bool), f32)>,
     /// The triangles of the tint over what is chosen, and where those of each face begin.
     tints: (Vec<u32>, Vec<u32>),
@@ -120,7 +122,7 @@ impl View {
     /// `None` if the GPU can't. A window must be open.
     pub fn open() -> Option<View> {
         if bee_view_open() == 0 { return None; }
-        Some(View { worn: bee_scene::Worn::new(), pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
+        Some(View { worn: bee_scene::Worn::new(), pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, work: None, masked: None, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
     }
     fn slot(&mut self, mesh: &Mesh, smooth: bool, part: Option<u16>, edges: bool) -> u32 {
         let edges = edges || self.wired;
@@ -379,10 +381,12 @@ impl View {
     /// And faster than the processor.
     pub fn traces_fast(&self) -> bool { self.traced.can > 1 }
     fn tracing(&self) -> bool { if !self.traced.some { return false; } let mut s = [0u32; 3]; bee_trace_state(&mut s); s[0] != 0 }
-    /// If points of the mesh in edit mode were moved since the last frame, sends only those.
+    /// This one is sculpted: of its mesh too only what moved is sent.
+    pub fn works_on(&mut self, id: Option<bee_scene::ObjectId>) { self.work = id; }
+    /// If points of the mesh in edit mode, or of the one that is sculpted, were moved since the last frame, sends only those.
     fn follow(&mut self, scene: &Scene) {
         self.moved = None;
-        let m = match scene.editing().and_then(|i| scene.get(i)) { Some(o) if o.is_plain() => scene.mesh(o), _ => { self.kept = None; return; } };
+        let m = match scene.editing().or(self.work).and_then(|i| scene.get(i)) { Some(o) if o.is_plain() && o.is_mesh() => scene.mesh(o), _ => { self.kept = None; return; } };
         if m.points().len() < FEW { self.kept = None; return; }
         let mut k = match self.kept.take() {
             Some(k) if k.stamp == m.stamp() => { self.kept = Some(k); return; }
@@ -441,10 +445,24 @@ impl View {
             }
         }
     }
+    /// A tint over these faces, which sculpting leaves as they are. `n`: another number for other faces.
+    pub fn mask(&mut self, m: &Mesh, on: &[bool], n: u64, to: &Mat4, scale: f32) {
+        self.edit = None;
+        if self.masked == Some((m.stamp(), n, to.m)) { return; }
+        let mut points: Vec<u32> = Vec::with_capacity(m.points().len() * 4);
+        for p in m.points().iter() { points.extend_from_slice(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), 0]); }
+        let (mut tints, mut cut) = (Vec::new(), Vec::new());
+        for f in 0..m.count() { if on.get(f) == Some(&true) { let c = m.face(f); m.cut(f, &mut cut); for t in cut.iter() { for k in t.iter() { tints.push(c[*k as usize]); } } } }
+        let t = &to.m;
+        let how = [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14], 2.0, scale, 0.0];
+        let _ = bee_view_edit(&how, &points, &[], &tints, &[]);
+        self.masked = Some((m.stamp(), n, to.m));
+    }
     /// Draws the edges, vertices and what is chosen over the mesh in edit mode, from the next frame on.
     pub fn edit(&mut self, e: Option<Editing>) {
-        let e = match e { Some(e) => e, None => { if self.edit.take().is_some() { let _ = bee_view_edit(&[], &[], &[], &[], &[]); } return; } };
+        let e = match e { Some(e) => e, None => { if self.edit.take().is_some() | self.masked.take().is_some() { let _ = bee_view_edit(&[], &[], &[], &[], &[]); } return; } };
         let (m, level) = (e.mesh, e.chosen.level);
+        if self.masked.take().is_some() { self.edit = None; }
         if let Some((stamp, chosen, to, through, scale)) = &self.edit { if *stamp == m.stamp() && Arc::ptr_eq(chosen, e.chosen) && to.m == e.to.m && *through == (e.through, self.wired) && *scale == e.scale { return; } }
         if self.edit_moved(&e) { return; }
         let (on, lit) = (e.chosen.points(m, e.topo), e.chosen.edges(m, e.topo));
