@@ -1,0 +1,533 @@
+//! Keys: which value something has at which frame, and what comes between them.
+//!
+//! What a key says is written into the object when the frame changes. That is no change of the document: it isn't undone,
+//! and isn't saved as one. `posed` tells for which frame an object was set last, so that one which comes back by undo is
+//! set anew, and one that was moved by hand stays where it is until the frame changes.
+use crate::lamp::What;
+use crate::math::Vec3;
+use crate::scene::{Object, ObjectId, Scene, LIMIT};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// How it goes on from a key to the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Between { Constant, Linear, Bezier }
+pub const BETWEEN: &[&str] = &["Constant", "Linear", "Bezier"];
+impl Between {
+    pub fn of(name: &str) -> Option<Between> { match name { "Constant" => Some(Between::Constant), "Linear" => Some(Between::Linear), "Bezier" => Some(Between::Bezier), _ => None } }
+    pub fn name(self) -> &'static str { BETWEEN[self as usize] }
+}
+
+/// Values that belong together. `first`: the number of the first; these numbers are in files, so they stay as they are.
+pub struct Values { pub name: &'static str, pub first: u8, pub parts: &'static [&'static str], /** From where to where. */ pub low: f32, pub high: f32 }
+const XYZ: &[&str] = &["X", "Y", "Z"];
+const ONE: &[&str] = &[""];
+pub const VALUES: &[Values] = &[
+    Values { name: "Location", first: 0, parts: XYZ, low: -LIMIT, high: LIMIT },
+    Values { name: "Rotation", first: 3, parts: XYZ, low: -LIMIT, high: LIMIT },
+    Values { name: "Scale", first: 6, parts: XYZ, low: -LIMIT, high: LIMIT },
+    Values { name: "Colour", first: 9, parts: &["Red", "Green", "Blue"], low: 0.0, high: 1.0 },
+    Values { name: "Metallic", first: 12, parts: ONE, low: 0.0, high: 1.0 },
+    Values { name: "Roughness", first: 13, parts: ONE, low: 0.0, high: 1.0 },
+    Values { name: "Glow", first: 14, parts: ONE, low: 0.0, high: 1.0e6 },
+    Values { name: "Opacity", first: 15, parts: ONE, low: 0.0, high: 1.0 },
+    Values { name: "Power", first: 16, parts: ONE, low: 0.0, high: 1.0e9 },
+    Values { name: "Size", first: 17, parts: ONE, low: 0.0, high: 1.0e4 },
+    Values { name: "Lens", first: 18, parts: ONE, low: 1.0, high: 5000.0 },
+    Values { name: "f-stop", first: 19, parts: ONE, low: 0.0, high: 128.0 },
+    Values { name: "Focus", first: 20, parts: ONE, low: 0.001, high: 1.0e6 },
+];
+/// How many numbers there are.
+pub const PROPS: u8 = 21;
+impl Values {
+    pub fn of(name: &str) -> Option<&'static Values> { VALUES.iter().find(|v| v.name == name) }
+    /// Those that this number is one of.
+    pub fn with(prop: u8) -> Option<&'static Values> { VALUES.iter().rev().find(|v| v.first <= prop && prop < PROPS) }
+    pub fn props(&self) -> std::ops::Range<u8> { self.first..self.first + self.parts.len() as u8 }
+}
+/// As in "Location X".
+pub fn prop_name(prop: u8) -> String { match Values::with(prop) { Some(v) => format!("{} {}", v.name, v.parts[(prop - v.first) as usize]).trim_end().to_string(), None => String::new() } }
+/// Those that all have which are made of one material.
+const LOOKS: std::ops::Range<u8> = 9..16;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    pub at: f32,
+    pub value: f32,
+    pub between: Between,
+    /// Its handles stay as they are put; or else they are made to fit its neighbours.
+    pub free: bool,
+    /// From the key to its handles, in frames and in what the value is measured in. Only Bezier uses them.
+    pub left: [f32; 2],
+    pub right: [f32; 2],
+    /// It is selected.
+    pub on: bool,
+}
+impl Key {
+    pub fn new(at: f32, value: f32) -> Key { Key { at, value, between: Between::Bezier, free: false, left: [0.0; 2], right: [0.0; 2], on: false } }
+    fn is_like(&self, k: &Key) -> bool { Key { on: false, ..*self } == Key { on: false, ..*k } }
+}
+/// The keys of one number, in the order of their frames. No two are at the same one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track { pub prop: u8, pub keys: Vec<Key> }
+/// All that moves of an object, in the order of their numbers. None of them is empty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Motion { pub tracks: Vec<Track> }
+
+/// Keys nearer than this are at the same frame.
+const SAME: f32 = 1.0e-3;
+/// More than anybody needs on one number, and few enough for a file that is wrong.
+pub const KEYS_MOST: usize = 1_000_000;
+
+impl Track {
+    /// What it is at a frame. Before the first key and after the last it stays as it is there.
+    pub fn at(&self, f: f32) -> f32 {
+        let n = self.keys.partition_point(|k| k.at <= f);
+        if n == 0 { return self.keys.first().map(|k| k.value).unwrap_or(0.0); }
+        let a = &self.keys[n - 1];
+        let b = match self.keys.get(n) { Some(b) => b, None => return a.value };
+        let long = b.at - a.at;
+        if a.between == Between::Constant || !(long > 0.0) { return a.value; }
+        let t = (f - a.at) / long;
+        if a.between == Between::Linear { return a.value + (b.value - a.value) * t; }
+        // Handles that reach over each other would turn back in time: they get shorter, as in Blender.
+        let (mut r, mut l) = (a.right, b.left);
+        let sum = r[0].max(0.0) - l[0].min(0.0);
+        r[0] = r[0].max(0.0); l[0] = l[0].min(0.0);
+        if sum > long { let k = long / sum; r = [r[0] * k, r[1] * k]; l = [l[0] * k, l[1] * k]; }
+        let (x1, x2) = (r[0] / long, 1.0 + l[0] / long);
+        let t = if (x1 - 1.0 / 3.0).abs() < 1.0e-4 && (x2 - 2.0 / 3.0).abs() < 1.0e-4 { t } else { solve(x1, x2, t) };
+        curve(a.value, a.value + r[1], b.value + l[1], b.value, t)
+    }
+    fn is_like(&self, t: &Track) -> bool { self.prop == t.prop && self.keys.len() == t.keys.len() && self.keys.iter().zip(t.keys.iter()).all(|(a, b)| a.is_like(b)) }
+    pub fn find(&self, f: f32) -> Option<usize> { self.keys.iter().position(|k| (k.at - f).abs() < SAME) }
+    /// A key there: the one that is there gets another value, and keeps the rest.
+    pub fn put(&mut self, f: f32, value: f32, between: Option<Between>) {
+        match self.find(f) {
+            Some(i) => { self.keys[i].value = value; if let Some(b) = between { self.keys[i].between = b; } }
+            None => {
+                let i = self.keys.partition_point(|k| k.at < f);
+                // It goes on as the one before it does.
+                let b = between.unwrap_or(match i.checked_sub(1).and_then(|i| self.keys.get(i)).or(self.keys.first()) { Some(k) => k.between, None => Between::Bezier });
+                self.keys.insert(i, Key { between: b, ..Key::new(f, value) });
+            }
+        }
+        self.fit();
+    }
+    /// The handles that aren't free: a third of the way to each neighbour, flat where the value turns back, and never so
+    /// steep that it goes past a neighbour.
+    pub fn fit(&mut self) {
+        for i in 0..self.keys.len() {
+            let k = self.keys[i];
+            if k.free { continue; }
+            let before = if i > 0 { Some(self.keys[i - 1]) } else { None };
+            let after = self.keys.get(i + 1).copied();
+            let slope = match (before, after) {
+                (Some(a), Some(b)) => {
+                    let (p, q) = ((k.value - a.value) / (k.at - a.at), (b.value - k.value) / (b.at - k.at));
+                    if p * q > 0.0 { let s = (b.value - a.value) / (b.at - a.at); let most = 3.0 * p.abs().min(q.abs()); s.max(-most).min(most) } else { 0.0 }
+                }
+                _ => 0.0,
+            };
+            let slope = if slope.is_finite() { slope } else { 0.0 };
+            // At the ends as far as on the other side.
+            let (l, r) = (before.map(|a| a.at - k.at), after.map(|b| b.at - k.at));
+            let l = l.or(r.map(|r| -r)).unwrap_or(-3.0) / 3.0;
+            let r = r.unwrap_or(-l * 3.0) / 3.0;
+            self.keys[i].left = [l, l * slope];
+            self.keys[i].right = [r, r * slope];
+        }
+    }
+    /// In their order again, after some were moved. Of two at one frame the selected one stays.
+    fn sort(&mut self) {
+        self.keys.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let mut out: Vec<Key> = Vec::with_capacity(self.keys.len());
+        for k in self.keys.iter() {
+            match out.last_mut() { Some(l) if (k.at - l.at).abs() < SAME => if k.on || !l.on { *l = *k; }, _ => out.push(*k) }
+        }
+        self.keys = out;
+        self.fit();
+    }
+    fn is_sound(&self) -> bool {
+        let v = match Values::with(self.prop) { Some(v) => v, None => return false };
+        let far = |h: [f32; 2]| h[0].abs() <= 1.0e7 && h[1].abs() <= 1.0e12;
+        !self.keys.is_empty() && self.keys.len() <= KEYS_MOST && self.keys.iter().all(|k| k.at.abs() <= LIMIT && k.value >= v.low && k.value <= v.high && far(k.left) && far(k.right))
+            && (1..self.keys.len()).all(|i| self.keys[i].at > self.keys[i - 1].at)
+    }
+}
+fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 { let u = 1.0 - t; a * u * u * u + 3.0 * b * u * u * t + 3.0 * c * u * t * t + d * t * t * t }
+/// Where on a curve from 0 to 1, with these two between, `x` is.
+fn solve(x1: f32, x2: f32, x: f32) -> f32 {
+    let (mut low, mut high, mut t) = (0.0f32, 1.0f32, x);
+    for _ in 0..40 {
+        let far = curve(0.0, x1, x2, 1.0, t) - x;
+        if far.abs() < 1.0e-6 { break; }
+        if far > 0.0 { high = t; } else { low = t; }
+        let u = 1.0 - t;
+        let steep = 3.0 * (u * u * x1 + 2.0 * u * t * (x2 - x1) + t * t * (1.0 - x2));
+        let next = t - far / steep;
+        t = if next > low && next < high { next } else { (low + high) * 0.5 };
+    }
+    t
+}
+
+impl Motion {
+    pub fn new() -> Motion { Motion { tracks: Vec::new() } }
+    /// `None` if a file has it wrong.
+    pub fn of(tracks: Vec<Track>) -> Option<Motion> {
+        let mut m = Motion { tracks };
+        m.tracks.sort_by_key(|t| t.prop);
+        for t in m.tracks.iter_mut() { t.fit(); }
+        if m.tracks.is_empty() || !m.is_sound() { None } else { Some(m) }
+    }
+    pub fn is_sound(&self) -> bool { self.tracks.iter().all(|t| t.is_sound()) && (1..self.tracks.len()).all(|i| self.tracks[i].prop > self.tracks[i - 1].prop) }
+    /// The same, but for what is selected.
+    pub fn is_like(&self, m: &Motion) -> bool { self.tracks.len() == m.tracks.len() && self.tracks.iter().zip(m.tracks.iter()).all(|(a, b)| a.prop == b.prop && a.keys.len() == b.keys.len() && a.keys.iter().zip(b.keys.iter()).all(|(a, b)| a.is_like(b))) }
+    pub fn track(&self, prop: u8) -> Option<&Track> { self.tracks.iter().find(|t| t.prop == prop) }
+    /// To put a key on it: whoever makes one doesn't leave it empty.
+    pub fn track_of(&mut self, prop: u8) -> &mut Track {
+        let i = self.tracks.partition_point(|t| t.prop < prop);
+        if self.tracks.get(i).map(|t| t.prop) != Some(prop) { self.tracks.insert(i, Track { prop, keys: Vec::new() }); }
+        &mut self.tracks[i]
+    }
+    pub fn count(&self) -> usize { self.tracks.iter().map(|t| t.keys.len()).sum() }
+    pub fn bytes(&self) -> usize { self.tracks.iter().map(|t| 48 + t.keys.len() * std::mem::size_of::<Key>()).sum() }
+    /// The keys for which that isn't true go, and tracks without any.
+    pub fn keep<F: Fn(u8, &Key) -> bool>(&mut self, f: F) {
+        for t in self.tracks.iter_mut() { let p = t.prop; let n = t.keys.len(); t.keys.retain(|k| f(p, k)); if t.keys.len() != n { t.fit(); } }
+        self.tracks.retain(|t| !t.keys.is_empty());
+    }
+    /// Changes each key that is selected.
+    pub fn change<F: FnMut(&mut Key)>(&mut self, mut f: F) {
+        for t in self.tracks.iter_mut() { if t.keys.iter().any(|k| k.on) { for k in t.keys.iter_mut() { if k.on { f(k); } } t.sort(); } }
+    }
+    /// More of those that are selected, `by` frames further; these are selected then.
+    pub fn copy(&mut self, by: f32) {
+        for t in self.tracks.iter_mut() {
+            let new: Vec<Key> = t.keys.iter().filter(|k| k.on).map(|k| Key { at: k.at + by, ..*k }).collect();
+            if new.is_empty() { continue; }
+            for k in t.keys.iter_mut() { k.on = false; }
+            t.keys.extend(new);
+            t.sort();
+        }
+    }
+    pub fn choose<F: Fn(u8, &Key) -> bool>(&mut self, f: F) { for t in self.tracks.iter_mut() { let p = t.prop; for k in t.keys.iter_mut() { k.on = f(p, k); } } }
+}
+
+impl Object {
+    pub fn motion(&self) -> Option<&Motion> { match &self.moves { Some(m) => Some(&**m), None => None } }
+    /// Its material's keys, in place of those that it has.
+    fn give_looks(&mut self, new: Vec<Track>) {
+        let mut l: Vec<Track> = self.motion().map(|m| m.tracks.iter().filter(|t| !LOOKS.contains(&t.prop)).cloned().collect()).unwrap_or(Vec::new());
+        l.extend(new);
+        l.sort_by_key(|t| t.prop);
+        self.moves = if l.is_empty() { None } else { Some(Arc::new(Motion { tracks: l })) };
+    }
+    /// One of its numbers, if it has that.
+    pub fn value(&self, prop: u8) -> Option<f32> {
+        let mesh = self.is_mesh();
+        Some(match prop {
+            0..=2 => self.at.get(prop as usize), 3..=5 => self.turn.get(prop as usize - 3), 6..=8 => self.scale.get(prop as usize - 6),
+            9..=11 if mesh || self.light().is_some() => self.color[prop as usize - 9],
+            12 if mesh => self.metallic, 13 if mesh => self.roughness, 14 if mesh => self.paint.strength, 15 if mesh => self.paint.alpha,
+            _ => match (&self.what, prop) {
+                (What::Light(l), 16) => l.power, (What::Light(l), 17) => l.size, (What::Empty(l), 17) => *l,
+                (What::Camera(l), 18) => l.length, (What::Camera(l), 19) => l.stop, (What::Camera(l), 20) => l.focus,
+                _ => return None,
+            },
+        })
+    }
+    /// The same, but for what its keys make of it at another frame.
+    pub fn is_like_at(&self, o: &Object) -> bool {
+        if self.moves.is_none() || self.posed == o.posed { return self.is_like(o); }
+        let mut w = o.clone();
+        if let Some(m) = &self.moves { for t in m.tracks.iter() { if let Some(v) = self.value(t.prop) { w.set_value(t.prop, v); } } }
+        self.is_like(&w)
+    }
+    /// What it can't be becomes the nearest that it can.
+    pub fn set_value(&mut self, prop: u8, v: f32) {
+        let was = match (self.value(prop), Values::with(prop)) { (Some(w), Some(r)) => (w, v.max(r.low).min(r.high)), _ => return };
+        if was.0 == was.1 { return; }
+        // The nearest that it can be: a stop below 0.1 is none, and an empty has some size.
+        let v = match (&self.what, prop) { (What::Camera(_), 19) if was.1 < 0.1 => if was.1 < 0.05 { 0.0 } else { 0.1 }, (What::Empty(_), 17) => was.1.max(0.001), _ => was.1 };
+        let old = self.what.clone();
+        match prop {
+            0..=2 => self.at = self.at.with(prop as usize, v), 3..=5 => self.turn = self.turn.with(prop as usize - 3, v), 6..=8 => self.scale = self.scale.with(prop as usize - 6, v),
+            9..=11 => self.color[prop as usize - 9] = v,
+            12 => self.metallic = v, 13 => self.roughness = v, 14 => self.paint.strength = v, 15 => self.paint.alpha = v,
+            _ => match (&mut self.what, prop) {
+                (What::Light(l), 16) => l.power = v, (What::Light(l), 17) => l.size = v, (What::Empty(l), 17) => *l = v,
+                (What::Camera(l), 18) => l.length = v, (What::Camera(l), 19) => l.stop = v, (What::Camera(l), 20) => l.focus = v,
+                _ => {}
+            },
+        }
+        if !match &self.what { What::Light(l) => l.is_sound(), What::Camera(l) => l.is_sound(), What::Empty(l) => *l > 0.0, What::Mesh => true } { self.what = old; }
+    }
+}
+
+fn has_looks(o: &Object) -> bool { o.motion().map(|m| m.tracks.iter().any(|t| LOOKS.contains(&t.prop))) == Some(true) }
+
+impl Scene {
+    /// The frame that is shown.
+    pub fn frame(&self) -> f32 { self.frame }
+    /// Shows another one. `false` while something is being changed.
+    pub fn set_frame(&mut self, f: f32) -> bool {
+        if self.is_open() || !(f.abs() <= LIMIT) { return false; }
+        if self.frame == f { return true; }
+        self.frame = f;
+        self.version += 1;
+        self.pose();
+        true
+    }
+    /// The frame of a scene that is being made from a file: its values are those of that one already.
+    pub fn set_out(&mut self, f: f32) { if f.abs() <= LIMIT { self.frame = f; } }
+    /// All its keys, from a file. `false` if they can't be, and it has none then.
+    pub fn give_motion(&mut self, id: ObjectId, tracks: Vec<Track>) -> bool {
+        let (m, f) = (Motion::of(tracks), self.frame);
+        let yes = m.is_some();
+        if let Some(o) = self.edit(id) { o.moves = m.map(|m| Arc::new(m)); o.posed = f; }
+        yes
+    }
+    /// Sets what has keys as it is at this frame, but for what was set for it already.
+    pub(crate) fn pose(&mut self) {
+        if self.is_open() { return; }
+        let f = self.frame;
+        let ids: Vec<ObjectId> = self.ids().iter().filter(|i| self.get(**i).map(|o| o.moves.is_some()) == Some(true)).copied().collect();
+        if ids.is_empty() { return; }
+        let mut any = false;
+        let mut made: HashMap<String, ObjectId> = HashMap::new();
+        for id in ids.iter() {
+            if let Some(o) = self.get(*id) { if !o.material.is_empty() && has_looks(o) && !made.contains_key(&o.material) { made.insert(o.material.clone(), *id); } }
+            if self.get(*id).map(|o| o.posed) == Some(f) { continue; }
+            if let Some(o) = self.objects.put(id.0) { let m = match &o.moves { Some(m) => m.clone(), None => continue }; for t in m.tracks.iter() { o.set_value(t.prop, t.at(f)); } o.posed = f; any = true; }
+        }
+        if self.wear(&made) { any = true; }
+        if any { self.version += 1; }
+    }
+    /// All that is made of these materials looks as the one that is named for it. Only between transactions.
+    fn wear(&mut self, made: &HashMap<String, ObjectId>) -> bool {
+        if made.is_empty() { return false; }
+        let looks: HashMap<&String, crate::parts::Stuff> = made.iter().filter_map(|(n, i)| self.get(*i).map(|o| (n, o.look(0).kept()))).collect();
+        let mut new: Vec<(ObjectId, usize, crate::parts::Stuff)> = Vec::new();
+        for i in self.ids().iter() { if let Some(o) = self.get(*i) { for k in 0..o.slots() { let l = o.look(k); if l.material.is_empty() { continue; } if let Some(s) = looks.get(&l.material.to_string()) { if !l.is_as(&s.look()) { new.push((*i, k, s.clone())); } } } } }
+        let any = !new.is_empty();
+        for (i, k, s) in new.into_iter() { if let Some(o) = self.objects.put(i.0) { o.put_look(k, s); } }
+        any
+    }
+    /// After a change was undone: what shares a material with what came back looks like it, if keys are why it doesn't.
+    pub(crate) fn wear_as(&mut self, ids: &[ObjectId]) {
+        let mut made = HashMap::new();
+        for i in ids.iter() { if let Some(o) = self.get(*i) { if !o.material.is_empty() { made.insert(o.material.clone(), *i); } } }
+        if self.wear(&made) { self.version += 1; }
+    }
+    /// What was given another material in the open transaction, or is new, gets the keys of that; so all that is made of
+    /// a material has the same.
+    pub(crate) fn agree(&mut self) {
+        if !self.ids().iter().any(|i| self.get(*i).map(|o| !o.material.is_empty() && has_looks(o)) == Some(true)) && !self.objects.pairs().iter().any(|(_, a, _)| has_looks(a)) { return; }
+        let old: HashMap<ObjectId, String> = self.objects.pairs().into_iter().map(|(i, a, _)| (ObjectId(i), a.material.clone())).collect();
+        let fresh: HashSet<ObjectId> = self.objects.fresh().into_iter().map(|i| ObjectId(i)).collect();
+        let mut new: Vec<ObjectId> = Vec::new();
+        for i in self.ids().iter() { if let Some(o) = self.get(*i) { if !o.material.is_empty() && (fresh.contains(i) || old.get(i).map(|m| *m != o.material) == Some(true)) { new.push(*i); } } }
+        if new.is_empty() { return; }
+        let is_new: HashSet<ObjectId> = new.iter().copied().collect();
+        let mut keys: HashMap<String, Vec<Track>> = HashMap::new();
+        let looks = |o: &Object| -> Vec<Track> { o.motion().map(|m| m.tracks.iter().filter(|t| LOOKS.contains(&t.prop)).cloned().collect()).unwrap_or(Vec::new()) };
+        for i in self.ids().iter() { if !is_new.contains(i) { if let Some(o) = self.get(*i) { if !o.material.is_empty() && !keys.contains_key(&o.material) { keys.insert(o.material.clone(), looks(o)); } } } }
+        // Of a material that is new, the active one says how it is.
+        for i in self.active().iter().filter(|i| is_new.contains(i)).chain(new.iter()) { if let Some(o) = self.get(*i) { if !keys.contains_key(&o.material) { keys.insert(o.material.clone(), looks(o)); } } }
+        let frame = self.frame;
+        for i in new.iter() {
+            let (want, has) = match self.get(*i) { Some(o) => match keys.get(&o.material) { Some(k) => (k.clone(), looks(o)), None => continue }, None => continue };
+            if want == has { continue; }
+            if let Some(o) = self.edit(*i) { o.give_looks(want); o.posed = frame; }
+        }
+    }
+    /// Changes the keys of all of these. Those of a material that several are made of are changed once.
+    pub fn edit_all_keys<F: Fn(ObjectId, &mut Motion)>(&mut self, ids: &[ObjectId], f: F) {
+        let mut had: HashSet<String> = HashSet::new();
+        for id in ids.iter() {
+            let name = match self.get(*id) { Some(o) => o.material.clone(), None => continue };
+            let again = !name.is_empty() && !had.insert(name);
+            self.edit_keys(*id, |m| {
+                let kept: Vec<Track> = if again { m.tracks.iter().filter(|t| LOOKS.contains(&t.prop)).cloned().collect() } else { Vec::new() };
+                f(*id, m);
+                if again { m.tracks.retain(|t| !LOOKS.contains(&t.prop)); m.tracks.extend(kept); m.tracks.sort_by_key(|t| t.prop); }
+            });
+        }
+    }
+    /// Changes the keys of an object. The numbers whose keys that changed are as they say, at this frame.
+    pub fn edit_keys<F: FnOnce(&mut Motion)>(&mut self, id: ObjectId, f: F) -> bool {
+        let (mut m, name, looks) = match self.get(id) { Some(o) => (o.motion().cloned().unwrap_or_else(|| Motion::new()), o.material.clone(), has_looks(o)), None => return false };
+        let old = m.clone();
+        // Those of its material may be on another object that is made of it.
+        if !name.is_empty() && !looks {
+            let other = self.made_of(&name).into_iter().filter_map(|i| self.get(i)).find(|o| o.material == name && has_looks(o));
+            if let Some(o) = other.and_then(|o| o.motion()) { m.tracks.extend(o.tracks.iter().filter(|t| LOOKS.contains(&t.prop)).cloned()); m.tracks.sort_by_key(|t| t.prop); }
+        }
+        f(&mut m);
+        m.tracks.retain(|t| !t.keys.is_empty());
+        if m == old { return false; }
+        let frame = self.frame;
+        // What was set by hand and has no key yet stays, unless one is put at this frame.
+        let by_hand = |t: &Track| match (self.get(id).and_then(|o| o.value(t.prop)), old.track(t.prop)) { (Some(v), Some(o)) => (v - o.at(frame)).abs() > 1.0e-5 * v.abs().max(1.0) && t.find(frame).map(|i| t.keys[i].value) == o.find(frame).map(|i| o.keys[i].value), _ => false };
+        let moved: Vec<(u8, f32)> = m.tracks.iter().filter(|t| old.track(t.prop).map(|o| o.is_like(t)) != Some(true) && !by_hand(t)).map(|t| (t.prop, t.at(frame))).collect();
+        let share: Vec<Track> = m.tracks.iter().filter(|t| LOOKS.contains(&t.prop)).cloned().collect();
+        let differs = !name.is_empty() && old.tracks.iter().filter(|t| LOOKS.contains(&t.prop)).ne(share.iter());
+        if let Some(o) = self.edit(id) {
+            o.moves = if m.tracks.is_empty() { None } else { Some(Arc::new(m)) };
+            for (p, v) in moved.iter() { o.set_value(*p, *v); }
+            o.posed = frame;
+        }
+        if differs {
+            for i in self.made_of(&name).into_iter() {
+                if i == id || self.get(i).map(|o| o.material == name) != Some(true) { continue; }
+                if let Some(o) = self.edit(i) { o.give_looks(share.clone()); o.posed = frame; }
+            }
+            self.spread(id, 0);
+        }
+        true
+    }
+    /// The numbers that the open transaction changed of what was there before it.
+    pub fn moved(&self) -> Vec<(ObjectId, Vec<u8>)> {
+        let mut out: Vec<(ObjectId, Vec<u8>)> = self.objects.pairs().into_iter().filter_map(|(id, a, b)| {
+            let l: Vec<u8> = (0..PROPS).filter(|p| b.value(*p).is_some() && a.value(*p).is_some() && a.value(*p) != b.value(*p)).collect();
+            if l.is_empty() { None } else { Some((ObjectId(id), l)) }
+        }).collect();
+        // Of a new one, as a copy: what isn't where its keys say.
+        for i in self.objects.fresh().into_iter() {
+            let o = match self.objects.get(i) { Some(o) if o.moves.is_some() => o, _ => continue };
+            let l: Vec<u8> = o.motion().iter().flat_map(|m| m.tracks.iter()).filter(|t| o.value(t.prop).map(|v| (v - t.at(self.frame)).abs() > 1.0e-5 * v.abs().max(1.0)) == Some(true)).map(|t| t.prop).collect();
+            if !l.is_empty() { out.push((ObjectId(i), l)); }
+        }
+        out
+    }
+    /// The frames at which one of these has a key, in their order.
+    pub fn key_frames(&self, ids: &[ObjectId]) -> Vec<f32> {
+        let mut out: Vec<f32> = ids.iter().filter_map(|i| self.get(*i)).filter_map(|o| o.motion()).flat_map(|m| m.tracks.iter().flat_map(|t| t.keys.iter().map(|k| k.at))).collect();
+        out.sort_by(|a, b| a.total_cmp(b));
+        out.dedup_by(|a, b| (*a - *b).abs() < SAME);
+        out
+    }
+    /// All that has keys.
+    pub fn moving_ones(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.moves.is_some()) == Some(true)).copied().collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Mesh;
+    use crate::scene::History;
+    fn near(a: f32, b: f32) -> bool { (a - b).abs() < 1.0e-3 }
+    fn track(keys: &[(f32, f32)]) -> Track { let mut t = Track { prop: 0, keys: Vec::new() }; for (f, v) in keys.iter() { t.put(*f, *v, None); } t }
+    #[test]
+    fn what_comes_between() {
+        let mut t = track(&[(1.0, 0.0), (11.0, 10.0)]);
+        assert!(near(t.at(-5.0), 0.0) && near(t.at(1.0), 0.0) && near(t.at(6.0), 5.0) && near(t.at(11.0), 10.0) && near(t.at(99.0), 10.0));
+        // It starts and stops gently.
+        assert!(t.at(2.0) < 0.5 && t.at(10.0) > 9.5);
+        t.keys[0].between = Between::Linear;
+        assert!(near(t.at(2.0), 1.0));
+        t.keys[0].between = Between::Constant;
+        assert!(near(t.at(10.9), 0.0) && near(t.at(11.0), 10.0));
+        // Never past a key, whatever its neighbours are.
+        let t = track(&[(0.0, 0.0), (1.0, 1.0), (30.0, 1.1), (31.0, 9.0), (40.0, 2.0)]);
+        for i in 0..400 { let (f, v) = (i as f32 * 0.1, t.at(i as f32 * 0.1)); if f <= 30.0 { assert!(v >= -1.0e-4 && v <= 1.1001); } assert!(v <= 9.0001); if i > 0 && f <= 31.0 { assert!(v >= t.at(f - 0.1) - 1.0e-3); } }
+    }
+    #[test]
+    fn handles_that_are_long_never_go_back_in_time() {
+        let mut t = track(&[(0.0, 0.0), (10.0, 10.0)]);
+        t.keys[0].free = true; t.keys[0].right = [30.0, 0.0];
+        t.keys[1].free = true; t.keys[1].left = [-30.0, 0.0];
+        let mut was = -1.0;
+        for i in 0..101 { let v = t.at(i as f32 * 0.1); assert!(v >= was - 1.0e-3 && v.is_finite()); was = v; }
+        assert!(near(t.at(5.0), 5.0));
+        t.keys[0].right = [0.0, 0.0]; t.keys[1].left = [0.0, 0.0];
+        assert!(near(t.at(2.5), 2.5) && near(t.at(0.0), 0.0));
+    }
+    #[test]
+    fn keys_are_moved_and_copied() {
+        let mut m = Motion { tracks: vec![track(&[(1.0, 1.0), (5.0, 5.0), (9.0, 9.0)])] };
+        m.choose(|_, k| k.at == 5.0);
+        m.change(|k| k.at += 4.0);
+        // The one that came there took the place of the one that was.
+        assert!(m.count() == 2 && m.tracks[0].keys[1].value == 5.0 && m.is_sound());
+        m.copy(3.0);
+        assert!(m.count() == 3 && m.tracks[0].keys[2].on && !m.tracks[0].keys[1].on && near(m.tracks[0].at(12.0), 5.0));
+        m.keep(|_, k| k.on);
+        assert!(m.count() == 1);
+        m.keep(|_, _| false);
+        assert!(m.tracks.is_empty());
+    }
+    fn put(s: &mut Scene, name: &str) -> ObjectId { let m = s.add_mesh(Mesh::cube(1.0)); s.add(Object::new(name, m)) }
+    fn x(s: &Scene, id: ObjectId) -> f32 { s.get(id).unwrap().at.x }
+    #[test]
+    fn the_frame_is_no_change_of_the_document() {
+        let mut s = Scene::new();
+        let mut h = History::new();
+        let (a, b) = (put(&mut s, "A"), put(&mut s, "B"));
+        h.push(s.commit("Add"));
+        s.edit_keys(a, |m| { m.track_of(0).put(1.0, 0.0, Some(Between::Linear)); m.track_of(0).put(11.0, 10.0, None); });
+        assert!(!s.set_frame(3.0));
+        h.push(s.commit("Keys"));
+        let n = h.state();
+        assert!(s.set_frame(6.0) && near(x(&s, a), 5.0) && s.commit("").is_none() && h.state() == n);
+        // Undo and redo bring it back as it was at another frame: it is set for this one.
+        s.edit(b).unwrap().at.x = 7.0;
+        h.push(s.commit("Move"));
+        s.set_frame(2.0);
+        assert!(near(x(&s, a), 1.0));
+        h.undo(&mut s);
+        assert!(near(x(&s, a), 1.0) && x(&s, b) == 0.0);
+        h.undo(&mut s);
+        assert!(s.get(a).unwrap().motion().is_none());
+        s.set_frame(9.0);
+        h.redo(&mut s);
+        assert!(near(x(&s, a), 8.0));
+        // One that was moved by hand stays there until the frame changes, whatever else is undone.
+        s.edit(a).unwrap().at.x = 3.0;
+        h.push(s.commit("Move"));
+        s.edit(b).unwrap().at.x = 1.0;
+        h.push(s.commit("Move"));
+        h.undo(&mut s);
+        assert!(x(&s, a) == 3.0);
+        s.set_frame(1.0);
+        s.set_frame(9.0);
+        assert!(near(x(&s, a), 8.0));
+        // Which keys are selected is no change that has to be saved.
+        s.edit_keys(a, |m| m.choose(|_, _| true));
+        h.push(s.commit("Select"));
+        assert!(h.settled().0 != h.state() && h.settled().1 == 1);
+        // A change that is dropped leaves it as it was.
+        s.edit(a).unwrap().at.x = 99.0;
+        s.roll_back();
+        assert!(near(x(&s, a), 8.0));
+    }
+    #[test]
+    fn a_material_changes_for_all_that_is_made_of_it() {
+        let mut s = Scene::new();
+        let (a, b) = (put(&mut s, "A"), put(&mut s, "B"));
+        for i in [a, b].iter() { s.edit(*i).unwrap().material = "Red".to_string(); }
+        s.commit("");
+        s.edit_keys(a, |m| { m.track_of(13).put(0.0, 0.0, Some(Between::Linear)); m.track_of(13).put(10.0, 1.0, None); m.track_of(0).put(0.0, 4.0, None); });
+        assert!(s.get(b).unwrap().motion().unwrap().tracks.len() == 1);
+        s.commit("");
+        s.set_frame(4.0);
+        assert!(near(s.get(a).unwrap().roughness, 0.4) && near(s.get(b).unwrap().roughness, 0.4) && s.get(b).unwrap().at.x == 0.0);
+        s.edit_keys(b, |m| m.keep(|_, _| false));
+        s.commit("");
+        assert!(s.get(b).unwrap().motion().is_none() && s.get(a).unwrap().motion().unwrap().tracks.len() == 1);
+    }
+    #[test]
+    fn every_value_is_read_and_written() {
+        for v in VALUES.iter() { assert!(Values::with(v.first).map(|w| w.name) == Some(v.name) && Values::of(v.name).is_some()); }
+        assert!(prop_name(4) == "Rotation Y" && prop_name(12) == "Metallic" && Values::with(PROPS).is_none());
+        let mut o = Object::new("A", crate::MeshId::none());
+        for p in 0..PROPS {
+            if o.value(p).is_none() { assert!(p >= 16); continue; }
+            o.set_value(p, 0.25);
+            assert!(o.value(p) == Some(0.25));
+            o.set_value(p, f32::INFINITY);
+            assert!(o.is_sound());
+        }
+    }
+}

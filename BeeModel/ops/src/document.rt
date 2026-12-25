@@ -42,6 +42,7 @@ impl Snapshot {
         let mut places: HashMap<MeshId, u32> = HashMap::new();
         let (mut nets, mut wears): (Vec<std::sync::Arc<bee_scene::Net>>, Vec<[u32; 3]>) = (Vec::new(), Vec::new());
         let mut things: Vec<Thing> = Vec::new();
+        let mut tracks: Vec<bee_files::Track> = Vec::new();
         let (mut groups, mut group_at): (Vec<String>, HashMap<String, u32>) = (Vec::new(), HashMap::new());
         let index: HashMap<u64, u32> = self.scene.ids().iter().enumerate().map(|(i, id)| (id.number(), i as u32)).collect();
         let mut pictures: Vec<std::sync::Arc<bee_scene::Picture>> = Vec::new();
@@ -64,6 +65,7 @@ impl Snapshot {
                 let i = match nets.iter().position(|m| std::sync::Arc::ptr_eq(m, n) || **m == **n) { Some(i) => i, None => { nets.push(n.clone()); nets.len() - 1 } };
                 wears.push([things.len() as u32, k as u32, i as u32]);
             }
+            if let Some(m) = o.motion() { for t in m.tracks.iter() { tracks.push(bee_files::Track { thing: things.len() as u32, prop: t.prop as u32, keys: t.keys.iter().map(|k| bee_files::Key { at: k.at, value: k.value, marks: k.between as u32 | (k.free as u32) << 4 | (k.on as u32) << 5, left: k.left, right: k.right }).collect() }); } }
             things.push(Thing { name: o.name.clone(), shape, at: three(o.at), turn: three(o.turn), scale: three(o.scale), color: o.color, surface: [o.metallic, o.roughness], selected: self.scene.is_selected(*id), smooth: o.smooth, visible: o.visible, unseen: o.unseen, shadowless: o.shadowless, locked: o.locked, absent: o.absent, folder: o.folder, group,
                 paint: if o.material.is_empty() && o.paint == Paint::new() && o.cover.is_none() { None } else { Some((o.material.clone(), values(&o.look(0), &mut kept))) },
                 more: o.more.iter().map(|s| { let mut v = s.color.to_vec(); v.extend_from_slice(&[s.metallic, s.roughness]); v.extend(values(&s.look(), &mut kept)); (s.material.clone(), v) }).collect(),
@@ -75,7 +77,8 @@ impl Snapshot {
         w.things(&things, &groups, &folders);
         let s = self.scene.setup();
         let around = match &s.around { Some(p) => kept(p), None => 0.0 };
-        if *s != Setup::new() { w.setup(s.camera.and_then(|c| index.get(&c.number()).map(|i| *i)), &[s.sky[0], s.sky[1], s.sky[2], s.strength, s.width as f32, s.height as f32, s.samples as f32, s.bounces as f32, s.exposure, s.film as u32 as f32, s.noise, if s.denoise { 1.0 } else { 0.0 }, around, s.turn]); }
+        if *s != Setup::new() { w.setup(s.camera.and_then(|c| index.get(&c.number()).map(|i| *i)), &[s.sky[0], s.sky[1], s.sky[2], s.strength, s.width as f32, s.height as f32, s.samples as f32, s.bounces as f32, s.exposure, s.film as u32 as f32, s.noise, if s.denoise { 1.0 } else { 0.0 }, around, s.turn, s.start as f32, s.end as f32, s.rate]); }
+        w.tracks(self.scene.frame(), &tracks);
         if !nets.is_empty() { let nets: Vec<Vec<u32>> = nets.iter().map(|n| n.words(&mut |p| kept(p) as u32)).collect(); w.nets(&nets, &wears); }
         for p in pictures.iter() { w.picture(&p.name, p.file()); }
         w.done()
@@ -183,12 +186,22 @@ impl Opened {
         if !s.mend_hangs() { lost.push("what some things hang on"); }
         if let Some((c, v)) = &f.setup {
             let mut t = Setup::new();
-            if let [r, g, b, strength, w, h, samples, bounces, exposure, film, ..] = v[..] { t = Setup { camera: None, sky: [r, g, b], strength, around: None, turn: v.get(13).map(|t| *t).unwrap_or(0.0), width: w as u32, height: h as u32, samples: samples as u32, bounces: bounces as u32, noise: match v.get(10) { Some(n) => *n, None => 0.0 }, denoise: v.get(11).map(|d| *d) == Some(1.0), exposure, film: if film == 1.0 { Film::Standard } else { Film::Agx } }; }
+            if let [r, g, b, strength, w, h, samples, bounces, exposure, film, ..] = v[..] { t = Setup { camera: None, sky: [r, g, b], strength, around: None, turn: v.get(13).map(|t| *t).unwrap_or(0.0), width: w as u32, height: h as u32, samples: samples as u32, bounces: bounces as u32, noise: match v.get(10) { Some(n) => *n, None => 0.0 }, denoise: v.get(11).map(|d| *d) == Some(1.0), exposure, film: if film == 1.0 { Film::Standard } else { Film::Agx }, start: 1, end: 250, rate: 24.0 }; if let Some([a, b, r, ..]) = v.get(14..) { t.start = *a as i32; t.end = *b as i32; t.rate = *r; } }
             let which = v.get(12).map(|p| *p).unwrap_or(0.0);
             if which >= 1.0 { match pictures.get(which as usize - 1) { Some(Some(p)) => t.around = Some(p.clone()), _ => lost.push("the picture of the sky") } }
             if !t.is_sound() { t = Setup::new(); lost.push("settings for pictures"); }
             t.camera = match c { Some(c) => match ids.get(*c as usize) { Some(Some(i)) => Some(*i), _ => None }, None => None };
             s.edit_setup(|s| *s = t);
+        }
+        let mut moves: HashMap<u32, Vec<bee_scene::Track>> = HashMap::new();
+        for t in f.tracks.into_iter() {
+            let keys = t.keys.iter().map(|k| bee_scene::Key { at: k.at, value: k.value, between: match k.marks & 15 { 0 => bee_scene::Between::Constant, 1 => bee_scene::Between::Linear, _ => bee_scene::Between::Bezier }, free: k.marks & 16 != 0, on: k.marks & 32 != 0, left: k.left, right: k.right }).collect();
+            moves.entry(t.thing).or_insert_with(|| Vec::new()).push(bee_scene::Track { prop: t.prop.min(255) as u8, keys });
+        }
+        s.set_out(f.frame);
+        for (i, id) in ids.iter().enumerate() {
+            let id = match id { Some(id) => *id, None => continue };
+            if let Some(l) = moves.remove(&(i as u32)) { if !s.give_motion(id, l) { lost.push("keys that this version doesn't know"); } }
         }
         lost.dedup();
         s.select_only(&selected);

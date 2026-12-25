@@ -1,0 +1,231 @@
+//! Keys and time: what moves, when, and which frame is shown.
+use crate::model::{Doc, Eye, Model};
+use crate::table::{many, named, some};
+use bee_commands::{quoted, Arg, Given, Kind};
+use bee_scene::{prop_name, Between, Object, ObjectId, Track, Values, BETWEEN, LIMIT, VALUES};
+use std::collections::{HashMap, HashSet};
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+/// `Transform` is the first three; `Animated` what has keys already.
+pub const KEYED: &[&str] = &["Transform", "Animated", "Location", "Rotation", "Scale", "Colour", "Metallic", "Roughness", "Glow", "Opacity", "Power", "Size", "Lens", "f-stop", "Focus"];
+const WHAT: Arg = arg("what", Kind::OneOf(KEYED), "which values: Transform is location, rotation and scale; Animated is all that has keys already");
+const NAME: Arg = arg("name", Kind::Text, "which object; without it what is selected");
+const FRAME: Arg = arg("frame", Kind::Number, "at which frame; without it the one that is shown");
+pub(crate) const PUT_ARGS: &[Arg] = &[WHAT, NAME, FRAME, arg("to", Kind::Vector, "the value there, for a location, rotation (degrees), scale or colour (0 to 1); without it what it is now"), arg("value", Kind::Number, "the same for the others, which are one number"), arg("between", Kind::OneOf(BETWEEN), "how it goes on from there to the next key: it jumps there, goes evenly, or starts and stops gently; without it as at the key before")];
+pub(crate) const TAKE_ARGS: &[Arg] = &[WHAT, NAME, FRAME];
+pub(crate) const CLEAR_ARGS: &[Arg] = &[WHAT, NAME];
+pub(crate) const HOW_ARGS: &[Arg] = &[Arg { name: "how", kind: Kind::OneOf(&["All", "None", "Invert", "Here", "Before", "After"]), needed: true, about: "Here, Before and After are about the frame that is shown" }, arg("extend", Kind::Flag, "keep what is selected")];
+pub(crate) const BY_ARGS: &[Arg] = &[Arg { name: "by", kind: Kind::Number, needed: true, about: "so many frames later, or earlier with a minus" }];
+pub(crate) const SCALE_ARGS: &[Arg] = &[Arg { name: "by", kind: Kind::Number, needed: true, about: "2 is twice as slow, 0.5 twice as fast, seen from the frame that is shown" }];
+pub(crate) const BETWEEN_ARGS: &[Arg] = &[Arg { name: "kind", kind: Kind::OneOf(BETWEEN), needed: true, about: "it jumps to the next key, goes evenly, or starts and stops gently" }];
+pub(crate) const RANGE_ARGS: &[Arg] = &[arg("start", Kind::Whole, "the first frame"), arg("end", Kind::Whole, "the last one"), arg("rate", Kind::Number, "how many frames there are in a second: 24 as in films")];
+pub(crate) const GO_ARGS: &[Arg] = &[Arg { name: "to", kind: Kind::Number, needed: true, about: "which frame" }];
+pub(crate) const ON_ARGS: &[Arg] = &[arg("on", Kind::Flag, "without it, the other way round")];
+
+fn props(what: &str, o: &Object) -> Vec<u8> {
+    let all: Vec<u8> = match what {
+        "Transform" => (0..9).collect(),
+        "Animated" => o.motion().map(|m| m.tracks.iter().map(|t| t.prop).collect()).unwrap_or(Vec::new()),
+        _ => match Values::of(what) { Some(v) => v.props().collect(), None => Vec::new() },
+    };
+    all.into_iter().filter(|p| o.value(*p).is_some()).collect()
+}
+fn whose(d: &Doc, g: &Given) -> Result<Vec<ObjectId>, String> { match g.text("name") { Some(n) => Ok(vec![named(&d.scene, n)?]), None => some(&d.scene) } }
+fn frame(d: &Doc, g: &Given) -> Result<f32, String> { let f = g.number("frame").unwrap_or(d.scene.frame()); if f.abs() <= LIMIT { Ok(f) } else { Err("that frame is too far away".to_string()) } }
+fn keys(n: usize) -> String { if n == 1 { "1 key".to_string() } else { format!("{} keys", n) } }
+
+pub(crate) fn put(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let what = g.text("what").unwrap_or("Transform");
+    let (ids, f, between) = (whose(d, g)?, frame(d, g)?, g.text("between").and_then(Between::of));
+    let (to, value) = (g.vector("to"), g.number("value"));
+    let group = Values::of(what);
+    if to.is_some() && group.map(|v| v.parts.len() == 3) != Some(true) { return Err("\"to\" is for a location, a rotation, a scale or a colour: say which with \"what\"".to_string()); }
+    if value.is_some() && group.map(|v| v.parts.len() == 1) != Some(true) { return Err("\"value\" is for what is one number: say which with \"what\"".to_string()); }
+    if let Some(v) = group { if to.iter().flat_map(|t| t.iter()).chain(value.iter()).any(|x| !(*x >= v.low && *x <= v.high)) { return Err(format!("{} goes from {} to {}", v.name, v.low, v.high)); } }
+    let mut all: Vec<(ObjectId, Vec<(u8, f32)>)> = Vec::new();
+    for id in ids.iter() {
+        let l: Vec<(u8, f32)> = match d.scene.get(*id) { Some(o) => props(what, o).into_iter().filter_map(|p| Some((p, match (to, value, group) { (Some(t), _, Some(v)) => t[(p - v.first) as usize], (_, Some(x), _) => x, _ => if f == d.scene.frame() { o.value(p)? } else { match o.motion().and_then(|m| m.track(p)) { Some(t) => t.at(f), None => o.value(p)? } } }))).collect(), None => continue };
+        if !l.is_empty() { all.push((*id, l)); }
+    }
+    let n = all.len();
+    let these: Vec<ObjectId> = all.iter().map(|a| a.0).collect();
+    let of: HashMap<ObjectId, Vec<(u8, f32)>> = all.into_iter().collect();
+    d.scene.edit_all_keys(&these, |id, m| if let Some(l) = of.get(&id) { for (p, v) in l.iter() { m.track_of(*p).put(f, *v, between); } });
+    if n == 0 { return Err(if what == "Animated" { "nothing of it has keys yet".to_string() } else { format!("what is selected has no {}", what.to_lowercase()) }); }
+    Ok(format!("{} at frame {}: {}", if what == "Animated" { "Keys" } else { what }, f, many(n)))
+}
+/// Those at one frame go.
+pub(crate) fn take(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (ids, f) = (whose(d, g)?, frame(d, g)?);
+    let n = drop_keys(d, &ids, g.text("what"), |k| (k - f).abs() < 1.0e-3);
+    if n == 0 { return Err(format!("there is no key at frame {}", f)); }
+    Ok(format!("{} gone at frame {}", keys(n), f))
+}
+pub(crate) fn clear(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = whose(d, g)?;
+    let n = drop_keys(d, &ids, g.text("what"), |_| true);
+    if n == 0 { return Err("it has no keys".to_string()); }
+    Ok(format!("{} gone: it stays as it is at this frame", keys(n)))
+}
+fn drop_keys<F: Fn(f32) -> bool>(d: &mut Doc, ids: &[ObjectId], what: Option<&str>, f: F) -> usize {
+    let mut n = 0;
+    for id in ids.iter() {
+        let l = match d.scene.get(*id) { Some(o) if o.motion().is_some() => props(what.unwrap_or("Animated"), o), _ => continue };
+        let mut gone = 0;
+        d.scene.edit_keys(*id, |m| { let all = m.count(); m.keep(|p, k| !(l.contains(&p) && f(k.at))); gone = all - m.count(); });
+        n += gone;
+    }
+    n
+}
+/// What the commands for selected keys work on: what is selected and has keys, or all that has.
+fn animated(d: &Doc) -> Vec<ObjectId> { let all = d.scene.moving_ones(); if d.all_keys { all } else { all.into_iter().filter(|i| d.scene.is_selected(*i)).collect() } }
+/// How many are selected.
+fn on(d: &Doc) -> usize { animated(d).iter().filter_map(|i| d.scene.get(*i)).filter_map(|o| o.motion()).flat_map(|m| m.tracks.iter()).map(|t| t.keys.iter().filter(|k| k.on).count()).sum() }
+/// Changes the selected keys of all of them.
+fn chosen<F: Fn(&mut bee_scene::Motion)>(d: &mut Doc, f: F) -> Result<usize, String> {
+    let n = on(d);
+    if n == 0 { return Err("no key is selected".to_string()); }
+    let ids = animated(d);
+    d.scene.edit_all_keys(&ids, |_, m| f(m));
+    Ok(n)
+}
+pub(crate) fn remove(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { let n = chosen(d, |m| m.keep(|_, k| !k.on))?; Ok(format!("{} gone", keys(n))) }
+fn near(d: &Doc, by: f32) -> Result<(), String> {
+    let far = animated(d).iter().filter_map(|i| d.scene.get(*i)).filter_map(|o| o.motion()).flat_map(|m| m.tracks.iter()).flat_map(|t| t.keys.iter()).any(|k| k.on && !((k.at + by).abs() <= LIMIT));
+    if far { Err("that is too far away".to_string()) } else { Ok(()) }
+}
+pub(crate) fn shift(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let by = g.number("by").unwrap_or(0.0); near(d, by)?; let n = chosen(d, |m| m.change(|k| k.at += by))?; Ok(format!("Moved {} by {}", keys(n), by)) }
+pub(crate) fn copy(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let by = g.number("by").unwrap_or(0.0); near(d, by)?; let n = chosen(d, |m| m.copy(by))?; Ok(format!("Copied {}", keys(n))) }
+pub(crate) fn stretch(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (by, f) = (g.number("by").unwrap_or(1.0), d.scene.frame());
+    if !(by > 0.0 && by <= 1000.0) { return Err("by more than 0, and at most 1000".to_string()); }
+    // On whole frames, as those are what can be shown.
+    let n = chosen(d, |m| m.change(|k| { k.at = (f + (k.at - f) * by).round(); k.left[0] *= by; k.right[0] *= by; }))?;
+    let left = on(d);
+    Ok(format!("Scaled {} by {}{}", keys(n), by, if left < n { format!("; {} fell on another", n - left) } else { String::new() }))
+}
+pub(crate) fn go_on(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let b = g.text("kind").and_then(Between::of).unwrap_or(Between::Bezier);
+    let n = chosen(d, |m| m.change(|k| k.between = b))?;
+    Ok(format!("{}: {}", keys(n), b.name()))
+}
+pub(crate) fn choose(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (f, how, more) = (d.scene.frame(), g.text("how").unwrap_or("All").to_string(), g.flag("extend") == Some(true));
+    let ids = animated(d);
+    d.scene.edit_all_keys(&ids, |_, m| m.choose(|_, k| match how.as_str() { "None" => false, "Invert" => !k.on, "Here" => (k.at - f).abs() < 1.0e-3 || more && k.on, "Before" => k.at <= f || more && k.on, "After" => k.at >= f || more && k.on, _ => true }));
+    Ok(String::new())
+}
+/// Each number that has keys, with those.
+pub(crate) fn list(m: &Model, g: &Given) -> Result<String, String> {
+    let ids = match g.text("name") { Some(n) => vec![named(m.scene(), n)?], None => m.scene().moving_ones() };
+    let s = m.scene().setup();
+    let mut out = format!("frame {} of {} to {}, {} in a second", m.scene().frame(), s.start, s.end, s.rate);
+    for id in ids.iter() { if let Some(o) = m.scene().get(*id) { for t in told(o).iter() { out.push_str(&format!("\n{} {}", quoted(&o.name), t)); } } }
+    Ok(out)
+}
+/// A line for each number of it that has keys.
+pub fn told(o: &Object) -> Vec<String> {
+    let line = |t: &Track| { let l: Vec<String> = t.keys.iter().take(200).map(|k| format!("{}:{}{}{}", k.at, k.value, match k.between { Between::Constant => " jumps", Between::Linear => " evenly", Between::Bezier => "" }, if k.on { " selected" } else { "" })).collect(); format!("{} {}{}", prop_name(t.prop), l.join(", "), if t.keys.len() > 200 { format!(" and {} more", t.keys.len() - 200) } else { String::new() }) };
+    o.motion().map(|m| m.tracks.iter().map(line).collect()).unwrap_or(Vec::new())
+}
+pub(crate) fn range(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let mut s = d.scene.setup().clone();
+    if let Some(v) = g.whole("start") { s.start = v; if g.whole("end").is_none() { s.end = s.end.max(v); } }
+    if let Some(v) = g.whole("end") { s.end = v; if g.whole("start").is_none() { s.start = s.start.min(v); } }
+    if let Some(v) = g.number("rate") { s.rate = v; }
+    if !s.is_sound() { return Err("frames go from 0 to 1000000, the last isn't before the first, and there are 1 to 1000 in a second".to_string()); }
+    d.scene.edit_setup(|t| *t = s);
+    Ok(String::new())
+}
+
+impl Doc {
+    /// What was just changed gets keys at this frame, if that is asked for. Or else it says so if a change won't last.
+    /// `all`: also what had none; or else only what has some already.
+    pub(crate) fn keys_follow(&mut self, all: bool) -> Option<String> {
+        let moved = self.scene.moved();
+        if !self.auto { return moved.iter().find_map(|(id, l)| { let o = self.scene.get(*id)?; let m = o.motion()?; let p = l.iter().find(|p| m.track(**p).is_some())?; let v = Values::with(*p)?; Some(format!("{} of {} has keys: I keeps this, or it is gone at the next frame", v.name, o.name)) }); }
+        let f = self.scene.frame();
+        let mut had: HashSet<String> = HashSet::new();
+        for (id, l) in moved.iter() {
+            let o = match self.scene.get(*id) { Some(o) => o, None => continue };
+            let shared = !o.material.is_empty() && !had.insert(o.material.clone());
+            let new: Vec<(u8, f32)> = VALUES.iter().filter(|v| v.props().any(|p| l.contains(&p) && (all || o.motion().map(|m| m.track(p).is_some()) == Some(true))) && !(shared && v.first >= 9 && v.first < 16)).flat_map(|v| v.props()).filter_map(|p| o.value(p).map(|v| (p, v))).collect();
+            if !new.is_empty() { self.scene.edit_keys(*id, |m| for (p, v) in new.iter() { m.track_of(*p).put(f, *v, None); }); }
+        }
+        None
+    }
+}
+
+/// It plays: since when by the app's clock, from which frame, and which was shown before that.
+pub(crate) struct Playing { since: Option<f64>, from: f32, before: f32 }
+impl Model {
+    /// Shows another frame. That is no change of the document.
+    pub fn go(&mut self, f: f32) -> Result<String, String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        if self.paints() { self.paint_end(); }
+        self.end_tweak();
+        if !(f.abs() <= LIMIT) { return Err("that frame is too far away".to_string()); }
+        if !self.doc.scene.set_frame(f) { return Err("something is being changed".to_string()); }
+        self.show_proposed(f);
+        if let Some(p) = &mut self.playing { p.since = None; p.from = f; }
+        Ok(String::new())
+    }
+    /// What is proposed is shown at that frame too. Neither is taken for the other then.
+    pub(crate) fn show_proposed(&mut self, f: f32) {
+        self.agent.shows(f);
+        self.other.shows(f);
+        for p in [&self.agent.proposal, &self.other.proposal].iter() { if let Some(p) = p { self.doc.scene.pass(&p.scene); } }
+    }
+    pub fn plays(&self) -> bool { self.playing.is_some() }
+    pub fn play(&mut self) {
+        let (f, s) = (self.scene().frame(), self.scene().setup());
+        let from = if f >= s.start as f32 && f <= s.end as f32 { f } else { s.start as f32 };
+        self.playing = if self.playing.is_some() { None } else { Some(Playing { since: None, from, before: f }) };
+    }
+    /// `back`: to where it began.
+    pub fn stop(&mut self, back: bool) { if let Some(p) = self.playing.take() { if back { let _ = self.go(p.before); } } }
+    /// The frame that belongs to this moment. What is too slow to show them all leaves some out, so it takes as long as it should.
+    pub fn play_on(&mut self, now: f64) -> bool {
+        self.clock = now;
+        let (rate, start, end) = { let s = self.scene().setup(); (s.rate, s.start as f32, s.end as f32) };
+        let p = match &mut self.playing { Some(p) => p, None => return false };
+        // While something is moved it waits.
+        if self.transform.is_some() || self.tweaking.is_some() || self.doc.scene.is_open() { p.since = None; p.from = self.doc.scene.frame(); return false; }
+        // It begins now: the last time that this was called may be long ago.
+        let since = *p.since.get_or_insert(now);
+        let on = ((now - since).max(0.0) * rate as f64 + 1.0e-6).floor();
+        let mut f = p.from as f64 + on;
+        if f > end as f64 {
+            // Around again, and counted anew from there.
+            let long = (end - start) as f64 + 1.0;
+            f = start as f64 + (f - start as f64).rem_euclid(long).floor();
+        }
+        let f = f as f32;
+        if f == self.doc.scene.frame() { return false; }
+        if !self.doc.scene.set_frame(f) { return false; }
+        self.show_proposed(f);
+        true
+    }
+    /// How long it is, in seconds, until the next frame is due.
+    pub fn play_wait(&self) -> Option<f32> { let since = match self.playing.as_ref()?.since { Some(s) => s, None => return Some(0.001) }; let t = (self.clock - since).max(0.0) * self.scene().setup().rate as f64; Some((((t.floor() + 1.0 - t) / self.scene().setup().rate as f64) as f32).max(0.001)) }
+    /// So many frames on.
+    pub(crate) fn step(&mut self, by: f32) -> Result<String, String> { let f = self.scene().frame(); self.go(if by > 0.0 { f.floor() + by.round().max(1.0) } else { f.ceil() + by.round().min(-1.0) }) }
+    /// To the next key of what is selected, or the one before; of all if nothing that is selected has any.
+    pub(crate) fn to_key(&mut self, next: bool) -> Result<String, String> {
+        let s = self.scene();
+        let f = s.frame();
+        let mut all = s.key_frames(&s.selected());
+        if all.is_empty() { all = s.key_frames(s.ids()); }
+        match if next { all.iter().find(|k| **k > f + 1.0e-3) } else { all.iter().rev().find(|k| **k < f - 1.0e-3) } { Some(k) => { let k = *k; self.go(k) } None => Err(if all.is_empty() { "there are no keys".to_string() } else if next { "there is no key after this".to_string() } else { "there is no key before this".to_string() }) }
+    }
+    /// Changes the keys of an object as one step, as an editor does with the pointer.
+    pub fn keys<F: FnOnce(&mut Doc) -> Result<String, String>>(&mut self, name: &str, f: F) { let r = self.edit(name, |d, _| f(d)); self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) }; }
+    /// Keys are made by themselves.
+    pub fn is_auto(&self) -> bool { self.doc.auto }
+    pub(crate) fn set_auto(&mut self, on: Option<bool>) -> Result<String, String> { self.doc.auto = on.unwrap_or(!self.doc.auto); Ok(if self.doc.auto { "What you change gets a key at this frame now".to_string() } else { "No keys by themselves any more".to_string() }) }
+    /// The Timeline is about all that has keys, and not only what is selected.
+    pub fn has_all_keys(&self) -> bool { self.doc.all_keys }
+    pub(crate) fn set_all(&mut self, on: Option<bool>) -> Result<String, String> { self.doc.all_keys = on.unwrap_or(!self.doc.all_keys); Ok(String::new()) }
+    /// What the Timeline shows.
+    pub fn keyed(&self) -> Vec<ObjectId> { animated(&self.doc) }
+}
