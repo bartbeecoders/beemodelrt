@@ -16,7 +16,7 @@ pub enum Solid {
     Flat { points: Vec<[f64; 3]>, faces: Vec<Vec<u32>>, closed: bool },
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Body { pub name: String, /** As a screen shows it. */ pub color: [f32; 3], pub solids: Vec<Solid> }
+pub struct Body { pub name: String, /** As a screen shows it. */ pub color: [f32; 3], /** Each with the hollows in it after it: their faces look into the hollow. */ pub solids: Vec<Vec<Solid>> }
 
 struct Out { text: String, n: u32 }
 impl Out {
@@ -122,7 +122,7 @@ fn up(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], low: f64, high: f64)
 fn none(v: f64, size: f64) -> bool { v.abs() <= size * 1.0e-6 }
 
 /// An outline that turns around an axis. `at`: a place on it, the way of the outline's first coordinate, the way it turns from there, and the axis.
-fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec<u32> {
+fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec<Vec<u32>> {
     let [middle, first, side, axis] = *at;
     let full = angle >= std::f64::consts::TAU - 1.0e-9;
     let mix = |a: [f64; 3], s: f64, b: [f64; 3], t: f64| -> [f64; 3] { let ([a, b, c], [d, e, f]) = (a, b); [a * s + d * t, b * s + e * t, c * s + f * t] };
@@ -133,6 +133,8 @@ fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec
     let half = full || angle > std::f64::consts::PI + 1.0e-9;
     let stops: Vec<f64> = if full { vec![0.0, std::f64::consts::PI] } else if half { vec![0.0, angle * 0.5, angle] } else { vec![0.0, angle] };
     let ways: Vec<([f64; 3], [f64; 3])> = stops.iter().map(|a| (mix(first, a.cos(), side, a.sin()), mix(first, -a.sin(), side, a.cos()))).collect();
+    // A hole that goes all around touches nothing else: it is a hollow, with a surface of its own.
+    let mut shells: Vec<Vec<u32>> = Vec::new();
     let mut faces = Vec::new();
     let (mut starts, mut stopped) = (Vec::new(), Vec::new());
     for (n, l) in loops.iter().enumerate() {
@@ -222,6 +224,7 @@ fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec
             }
         }
         if !full { end.reverse(); starts.push(o.bound(&begin, n == 0)); stopped.push(o.bound(&end, n == 0)); }
+        if full { shells.push(faces); faces = Vec::new(); }
     }
     if let (false, Some((out, on)), Some((far, ahead))) = (full, ways.first().copied(), ways.last().copied()) {
         let s = o.plane(middle, mix(on, -1.0, axis, 0.0), out);
@@ -229,7 +232,8 @@ fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec
         let s = o.plane(middle, ahead, far);
         faces.push(o.face(&stopped, s, true));
     }
-    faces
+    if !faces.is_empty() { shells.push(faces); }
+    shells
 }
 
 /// Faces as they are.
@@ -284,10 +288,18 @@ pub fn write_step(name: &str, when: &str, bodies: &[Body]) -> Vec<u8> {
         let origin = o.place([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
         let (mut items, mut open) = (vec![origin], false);
         for s in b.solids.iter() {
-            let (faces, closed) = match s { Solid::Up { at, loops, low, high } => (up(&mut o, at, loops, *low, *high), true), Solid::Turn { at, loops, angle } => (turn(&mut o, at, loops, *angle), true), Solid::Flat { points, faces, closed } => (flat(&mut o, points, faces), *closed) };
-            if faces.is_empty() { continue; }
-            let shell = o.put(&format!("{}('',({}))", if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }, list(&faces)));
-            let item = if closed { o.put(&format!("MANIFOLD_SOLID_BREP('{}',#{})", called, shell)) } else { open = true; o.put(&format!("SHELL_BASED_SURFACE_MODEL('{}',(#{}))", called, shell)) };
+            let (mut shells, mut closed) = (Vec::new(), true);
+            for s in s.iter() { match s {
+                Solid::Up { at, loops, low, high } => shells.push(up(&mut o, at, loops, *low, *high)),
+                Solid::Turn { at, loops, angle } => shells.extend(turn(&mut o, at, loops, *angle)),
+                Solid::Flat { points, faces, closed: c } => { shells.push(flat(&mut o, points, faces)); closed = closed && *c; }
+            } }
+            shells.retain(|s| !s.is_empty());
+            let (faces, hollows) = match shells.split_first() { Some((f, h)) => (f, h), None => continue };
+            let shell = o.put(&format!("{}('',({}))", if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }, list(faces)));
+            let mut inner: Vec<u32> = Vec::with_capacity(hollows.len());
+            for h in hollows.iter() { let s = o.put(&format!("CLOSED_SHELL('',({}))", list(h))); inner.push(o.put(&format!("ORIENTED_CLOSED_SHELL('',*,#{},.T.)", s))); }
+            let item = if closed && !inner.is_empty() { o.put(&format!("BREP_WITH_VOIDS('{}',#{},({}))", called, shell, list(&inner))) } else if closed { o.put(&format!("MANIFOLD_SOLID_BREP('{}',#{})", called, shell)) } else { open = true; o.put(&format!("SHELL_BASED_SURFACE_MODEL('{}',(#{}))", called, shell)) };
             items.push(item);
             let [r, g, bl] = b.color;
             let c = o.put(&format!("COLOUR_RGB('',{},{},{})", real(r as f64), real(g as f64), real(bl as f64)));

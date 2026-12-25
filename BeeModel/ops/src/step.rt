@@ -2,14 +2,14 @@
 use crate::document::Snapshot;
 use crate::exchange::How;
 use bee_exchange::{write_step, Solid, StepBody, Wall};
-use bee_scene::{Make, Mesh, ObjectId, Side, Sketch, Spot, Vec3};
+use bee_scene::{ring, Make, Mesh, ObjectId, Side, Sketch, Spot, Vec3};
 
 /// More of them would make a file that no CAD program opens.
 const MOST: usize = 200_000;
 
 impl Snapshot {
-    /// `flat`: how many of them have flat faces there, as they aren't the solid of a sketch.
-    pub(crate) fn step(&self, ids: &[ObjectId], how: &How, name: &str, flat: &mut usize) -> Result<Vec<u8>, String> {
+    /// `flat`: how many of them have flat faces there, as they aren't the solid of a sketch. `open`: how many are only a surface.
+    pub(crate) fn step(&self, ids: &[ObjectId], how: &How, name: &str, flat: &mut usize, open: &mut usize) -> Result<Vec<u8>, String> {
         let s = &self.scene;
         let mut bodies = Vec::with_capacity(ids.len());
         let mut faces = 0;
@@ -21,23 +21,25 @@ impl Snapshot {
             let to = s.place(o);
             let axes = [to.direction(Vec3::axis(0)), to.direction(Vec3::axis(1)), to.direction(Vec3::axis(2))];
             let (a, b, c) = (axes[0].length(), axes[1].length(), axes[2].length());
-            // As large every way, at right angles, and no mirror image.
-            let even = a > 0.0 && (a - b).abs() < a * 1.0e-5 && (a - c).abs() < a * 1.0e-5 && axes[0].dot(axes[1]).abs() < a * a * 1.0e-5 && axes[1].dot(axes[2]).abs() < a * a * 1.0e-5 && axes[0].dot(axes[2]).abs() < a * a * 1.0e-5 && axes[0].cross(axes[1]).dot(axes[2]) > 0.0;
+            // As large every way, and at right angles.
+            let even = a > 0.0 && (a - b).abs() < a * 1.0e-5 && (a - c).abs() < a * 1.0e-5 && axes[0].dot(axes[1]).abs() < a * a * 1.0e-5 && axes[1].dot(axes[2]).abs() < a * a * 1.0e-5 && axes[0].dot(axes[2]).abs() < a * a * 1.0e-5;
+            // In a mirror image it goes up to where its own Z doesn't look.
+            let turned = axes[0].cross(axes[1]).dot(axes[2]) < 0.0;
             let mut solids = Vec::new();
             if let (Some(sketch), true, true) = (o.sketch(), even, o.modifiers.is_empty()) { if sketch.body.make != Make::Flat {
                 // Whole numbers of what a length is worth: 1 stays 1.
                 let size = if (a - 1.0).abs() < 1.0e-5 { 1.0 } else { a as f64 } * k;
                 let x = unit(put(axes[0], 1.0));
                 let z = unit(cross(x, unit(put(axes[1], 1.0))));
-                solids = exact(sketch, [put(to.point(Vec3::zero()), k), x, cross(z, x), z], size)?;
+                solids = exact(sketch, [put(to.point(Vec3::zero()), k), x, cross(z, x), z], size, turned)?;
             } }
             if solids.is_empty() {
                 *flat += 1;
                 let m = s.shown(*id);
-                let turned = axes[0].cross(axes[1]).dot(axes[2]) < 0.0;
                 let points: Vec<[f64; 3]> = m.points().iter().map(|p| put(to.point(*p), k)).collect();
                 solids = pieces(m, points, turned);
-                faces += solids.iter().map(|s| match s { Solid::Flat { faces, .. } => faces.len(), _ => 0 }).sum::<usize>();
+                faces += solids.iter().flat_map(|s| s.iter()).map(|s| match s { Solid::Flat { faces, .. } => faces.len(), _ => 0 }).sum::<usize>();
+                if solids.iter().any(|s| s.iter().any(|s| matches!(s, Solid::Flat { closed: false, .. }))) { *open += 1; }
                 if faces > MOST { return Err(format!("more than {} flat faces are too much for a STEP file: export less of it, or as GLB or STL", MOST)); }
             }
             bodies.push(StepBody { name: o.name.clone(), color: o.color, solids });
@@ -45,34 +47,41 @@ impl Snapshot {
         Ok(write_step(name, &now(), &bodies))
     }
 }
-fn exact(k: &Sketch, at: [[f64; 3]; 4], size: f64) -> Result<Vec<Solid>, String> {
+fn exact(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<Vec<Solid>>, String> {
     let b = &k.body;
-    if b.make == Make::Turn { return turned(k, at, size); }
+    if b.make == Make::Turn { return turned(k, at, size, mirror); }
     let (low, high) = if b.both { (-b.depth.abs() * 0.5, b.depth.abs() * 0.5) } else { (b.depth.min(0.0), b.depth.max(0.0)) };
+    let (low, high) = if mirror { (-high, -low) } else { (low, high) };
     let p = |s: Spot| [s[0] * size, s[1] * size];
     let walls = |l: &Vec<Side>| l.iter().map(|s| match *s { Side::Line { from, to } => Wall::Line { from: p(from), to: p(to) }, Side::Arc { middle, radius, from, to, left } => Wall::Arc { middle: p(middle), radius: radius * size, from: p(from), to: p(to), left } }).collect::<Vec<Wall>>();
-    Ok(k.regions()?.iter().map(|r| Solid::Up { at, loops: std::iter::once(&r.outer).chain(r.holes.iter()).map(walls).collect(), low: low * size, high: high * size }).collect())
+    Ok(k.regions()?.iter().map(|r| vec![Solid::Up { at, loops: std::iter::once(&r.outer).chain(r.holes.iter()).map(walls).collect(), low: low * size, high: high * size }]).collect())
 }
 /// Around its own axis: from the side that the outline is on, towards where the sketch looks.
-fn turned(k: &Sketch, at: [[f64; 3]; 4], size: f64) -> Result<Vec<Solid>, String> {
+fn turned(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<Vec<Solid>>, String> {
     let b = &k.body;
     let [middle, x, y, z] = at;
     Ok(k.regions()?.iter().map(|r| {
-        let end = |s: &Side| match *s { Side::Line { from, .. } => from, Side::Arc { from, .. } => from };
-        let far = r.outer.iter().map(|s| { let p = end(s); let p = match *s { Side::Arc { middle, .. } if r.outer.len() == 1 => middle, _ => p }; if b.around_x { p[1] } else { p[0] } }).fold(0.0f64, |a: f64, v: f64| if v.abs() > a.abs() { v } else { a });
+        // Not by its corners alone: those of half a disc are all on the axis.
+        let far = ring(&r.outer, 64).iter().map(|p| if b.around_x { p[1] } else { p[0] }).fold(0.0f64, |a: f64, v: f64| if v.abs() > a.abs() { v } else { a });
         let s = if far < 0.0 { -1.0 } else { 1.0 };
         let out = if b.around_x { y } else { x }.map(|v| v * s + 0.0);
-        let axis = cross(out, z);
-        // The two swap places, or one of them turns around: that mirrors, so all goes the other way around and still has its inside on the left.
-        let p = |q: Spot| if b.around_x { [(q[1] * s * size).max(0.0), q[0] * s * size] } else { [(q[0] * s * size).max(0.0), -q[1] * s * size] };
+        let side = if mirror { z.map(|v| 0.0 - v) } else { z };
+        let axis = cross(out, side);
+        let up = if mirror { -s } else { s };
+        // The two swap places, or one of them turns around: that mirrors, so all goes the other way around and still has its inside on the left. Twice mirrored is as it was.
+        let p = |q: Spot| if b.around_x { [(q[1] * s * size).max(0.0), q[0] * up * size] } else { [(q[0] * s * size).max(0.0), -q[1] * up * size] };
         // The middle of an arc may lie beyond the axis.
-        let m = |q: Spot| if b.around_x { [q[1] * s * size, q[0] * s * size] } else { [q[0] * s * size, -q[1] * s * size] };
-        let walls = |l: &Vec<Side>| l.iter().rev().map(|s| match *s { Side::Line { from, to } => Wall::Line { from: p(to), to: p(from) }, Side::Arc { middle, radius, from, to, left } => Wall::Arc { middle: m(middle), radius: radius * size, from: p(to), to: p(from), left } }).collect::<Vec<Wall>>();
-        Solid::Turn { at: [middle, out, z, axis], loops: std::iter::once(&r.outer).chain(r.holes.iter()).map(walls).collect(), angle: b.angle.min(360.0).to_radians() }
+        let m = |q: Spot| if b.around_x { [q[1] * s * size, q[0] * up * size] } else { [q[0] * s * size, -q[1] * up * size] };
+        let walls = |l: &Vec<Side>| {
+            let mut all: Vec<Wall> = l.iter().map(|s| match *s { Side::Line { from, to } => Wall::Line { from: p(from), to: p(to) }, Side::Arc { middle, radius, from, to, left } => Wall::Arc { middle: m(middle), radius: radius * size, from: p(from), to: p(to), left } }).collect();
+            if !mirror { all.reverse(); for w in all.iter_mut() { *w = match *w { Wall::Line { from, to } => Wall::Line { from: to, to: from }, Wall::Arc { middle, radius, from, to, left } => Wall::Arc { middle, radius, from: to, to: from, left } }; } }
+            all
+        };
+        vec![Solid::Turn { at: [middle, out, side, axis], loops: std::iter::once(&r.outer).chain(r.holes.iter()).map(walls).collect(), angle: b.angle.min(360.0).to_radians() }]
     }).collect())
 }
-/// A solid for each part that hangs together. What isn't flat is cut in triangles.
-fn pieces(m: &Mesh, points: Vec<[f64; 3]>, turned: bool) -> Vec<Solid> {
+/// A solid for each part that hangs together, with the hollows that are in it. What isn't flat is cut in triangles.
+fn pieces(m: &Mesh, points: Vec<[f64; 3]>, turned: bool) -> Vec<Vec<Solid>> {
     let mut of: Vec<u32> = (0..points.len() as u32).collect();
     fn root(of: &mut Vec<u32>, i: u32) -> u32 { let mut i = i; while of[i as usize] != i { let up = of[of[i as usize] as usize]; of[i as usize] = up; i = up; } i }
     for f in 0..m.count() { let c = m.face(f); let a = root(&mut of, c[0]); for i in c.iter() { let b = root(&mut of, *i); of[b as usize] = a; } }
@@ -95,15 +104,46 @@ fn pieces(m: &Mesh, points: Vec<[f64; 3]>, turned: bool) -> Vec<Solid> {
         if even { add(c.to_vec()); } else { m.cut(f, &mut cut); for t in cut.iter() { add(t.iter().map(|k| c[*k as usize]).collect()); } }
     }
     let mut to = vec![u32::MAX; points.len()];
-    parts.into_iter().map(|faces| {
+    let all: Vec<(Solid, f64)> = parts.into_iter().map(|faces| {
         let mut own: Vec<[f64; 3]> = Vec::new();
         let faces: Vec<Vec<u32>> = faces.into_iter().map(|f| f.iter().map(|i| { if to[*i as usize] == u32::MAX { to[*i as usize] = own.len() as u32; own.push(points[*i as usize]); } to[*i as usize] }).collect()).collect();
         let mut sides: Vec<(u32, u32)> = faces.iter().flat_map(|f| { let n = f.len(); (0..n).map(|i| (f[i], f[(i + 1) % n])).collect::<Vec<(u32, u32)>>() }).collect();
         sides.sort_unstable();
         // Each side once each way.
         let closed = sides.windows(2).all(|w| w[0] != w[1]) && sides.iter().all(|s| sides.binary_search(&(s.1, s.0)).is_ok());
-        Solid::Flat { points: own, faces, closed }
-    }).collect()
+        // Its volume, from one of its own corners: less than none if its faces look inward.
+        let o = own[0];
+        let v: f64 = faces.iter().map(|f| (1..f.len() - 1).map(|i| { let p = |i: usize| less(own[f[i] as usize], o); dot(p(0), cross(p(i), p(i + 1))) }).sum::<f64>()).sum();
+        let v = if closed { v } else { 0.0 };
+        (Solid::Flat { points: own, faces, closed }, v)
+    }).collect();
+    let mut out: Vec<Vec<Solid>> = Vec::new();
+    // Hollows go with the smallest that they are in.
+    let mut to: Vec<usize> = Vec::with_capacity(all.len());
+    for (s, v) in all.iter() { to.push(if *v < 0.0 { usize::MAX } else { out.push(vec![s.clone()]); out.len() - 1 }); }
+    for (s, v) in all.iter() {
+        if !(*v < 0.0) { continue; }
+        let p = match s { Solid::Flat { points, .. } => points[0], _ => continue };
+        let mut best: Option<(f64, usize)> = None;
+        for (i, (t, w)) in all.iter().enumerate() { if *w > -*v && best.map(|b| *w < b.0) != Some(false) && within(p, t) { best = Some((*w, to[i])); } }
+        match best {
+            Some((_, i)) => out[i].push(s.clone()),
+            // In nothing: it is only inside out.
+            None => if let Solid::Flat { points, faces, closed } = s { out.push(vec![Solid::Flat { points: points.clone(), faces: faces.iter().map(|f| f.iter().rev().copied().collect()).collect(), closed: *closed }]); },
+        }
+    }
+    out
+}
+/// Whether a place is in a solid with flat faces: how far around it those go, as seen from there.
+fn within(p: [f64; 3], s: &Solid) -> bool {
+    let (points, faces) = match s { Solid::Flat { points, faces, .. } => (points, faces), _ => return false };
+    let mut all = 0.0f64;
+    for f in faces.iter() { for i in 1..f.len() - 1 {
+        let (a, b, c) = (less(points[f[0] as usize], p), less(points[f[i] as usize], p), less(points[f[i + 1] as usize], p));
+        let (x, y, z) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
+        all += 2.0 * dot(a, cross(b, c)).atan2(x * y * z + dot(a, b) * z + dot(b, c) * x + dot(c, a) * y);
+    } }
+    all.abs() > std::f64::consts::TAU
 }
 fn less(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
