@@ -4,7 +4,7 @@ use crate::dna::{At, Blend};
 use crate::nodes::{first, hot, input, Nodes, Tex};
 use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::moves::{curves, socket, Curve, Moves};
-use crate::zstd::{unzstd, MARK};
+use crate::zstd::{unzstd, MARK, unzstd_first};
 use crate::bones::Bony;
 use std::sync::Arc;
 
@@ -533,7 +533,11 @@ impl<'a> Reader<'a> {
             (1, Some(m)) => {
                 let n = match place_of(&self.shapes, m.me()) { Some(n) => n, None => { let s = shape(&m, &mut self.world.lost); note(&mut self.shapes, m.me(), self.world.shapes.len()); self.world.shapes.push(s); self.world.shapes.len().saturating_sub(1) } };
                 if m.pointer("key") != 0 { lose(&mut self.world.lost, "shape keys"); }
-                if match self.world.shapes.get(n) { Some(s) => s.corners.is_empty(), None => true } { lose(&mut self.world.lost, "meshes without faces"); return None; }
+                if match self.world.shapes.get(n) { Some(s) => s.corners.is_empty(), None => true } {
+                    let made = o.chain("modifiers").iter().any(|m| m.kind() == "NodesModifierData");
+                    lose(&mut self.world.lost, if made { "what geometry nodes make (things that they put in place can stay hidden)" } else { "meshes without faces" });
+                    return None;
+                }
                 Kind::Shape(n)
             }
             (10, Some(l)) => {
@@ -563,12 +567,15 @@ impl<'a> Reader<'a> {
                 Kind::Light { lamp, color, power, size: match lamp { 1 => l.float("sun_angle").to_degrees(), 3 => w, _ => l.float("radius") }, height: if wide { l.float("area_sizey") } else { w }, cone: l.float("spotsize").to_degrees(), soft: l.float("spotblend") }
             }
             (11, Some(c)) => {
-                if c.int("type") != 0 { lose(&mut self.world.lost, "cameras without perspective"); }
+                if c.int("type") > 1 { lose(&mut self.world.lost, "cameras that see all around"); }
                 let (w, h) = self.size;
                 // Here a length is always for 36 mm along the longer side.
                 let wide = match c.int("sensor_fit") { 1 => c.float("sensor_x") * w.max(h) / w, 2 => c.float("sensor_y") * w.max(h) / h, _ => c.float("sensor_x") };
-                if c.float("shiftx") != 0.0 || c.float("shifty") != 0.0 { lose(&mut self.world.lost, "cameras that are shifted"); }
-                if c.float("clip_start") > 0.5 { lose(&mut self.world.lost, "cameras that don't see what is near"); }
+                // What Blender measures by is the longer side, unless it is told which.
+                let by = match c.int("sensor_fit") { 1 => w, 2 => h, _ => w.max(h) } / w.max(h);
+                let broad = if c.int("type") == 1 && by > 0.0 { (c.float("ortho_scale") / by).max(0.001).min(1.0e6) } else { 0.0 };
+                let shift = [c.float("shiftx") * by, c.float("shifty") * by].map(|v| if v.abs() <= 10.0 { v } else if v > 0.0 { 10.0 } else if v < 0.0 { -10.0 } else { 0.0 });
+                if [c.float("shiftx") * by, c.float("shifty") * by].iter().any(|v| !(v.abs() <= 10.0)) { lose(&mut self.world.lost, "how far a camera is shifted, beyond 10"); }
                 let d = c.sub("dof");
                 let (stop, mut focus) = match &d { Some(d) if d.int("flag") & 1 != 0 => (d.float("aperture_fstop"), d.float("focus_distance")), _ => (0.0, 10.0) };
                 if let Some(f) = match &d { Some(d) if stop > 0.0 => d.go("focus_object"), _ => None } {
@@ -576,7 +583,9 @@ impl<'a> Reader<'a> {
                     let ([.., x, y, z, _], [.., i, j, k, _]) = (a, b);
                     focus = ((x - i) * (x - i) + (y - j) * (y - j) + (z - k) * (z - k)).sqrt() as f32;
                 }
-                Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus }
+                // One number out of range isn't a reason to forget the others.
+                let stop = if stop > 0.0 { if stop < 0.1 || stop > 128.0 { lose(&mut self.world.lost, "an f-stop below 0.1 or above 128"); } stop.max(0.1).min(128.0) } else { 0.0 };
+                Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus, wide: broad, shift, near: c.float("clipsta").max(0.0).min(1.0e6) }
             }
             (25, Some(a)) if a.is_elsewhere() => { lose(&mut self.world.lost, "things from other files"); return None; }
             // The skeleton itself is a bone that all others hang on.
@@ -587,7 +596,7 @@ impl<'a> Reader<'a> {
             (0, _) => Kind::Empty(o.float("empty_drawsize").max(0.001).min(1.0e4)),
             _ => { lose(&mut self.world.lost, OTHER); return None; }
         };
-        if o.int("transflag") & 0xf0 != 0 || !o.chain("particlesystem").is_empty() { lose(&mut self.world.lost, "particles, and copies on faces or vertices"); }
+        if o.int("transflag") & 0x210 != 0 || !o.chain("particlesystem").is_empty() { lose(&mut self.world.lost, "particles, and copies on faces or vertices"); }
         // A slot belongs to the object, or to its mesh.
         let mut stuffs = Vec::new();
         if let (Kind::Shape(_), Some(d)) = (kind, data) {
@@ -700,7 +709,7 @@ impl<'a> Reader<'a> {
                 Kind::Camera { length, .. } => {
                     let raw = d.float("lens");
                     let k = if raw != 0.0 { length / raw } else { 1.0 };
-                    match p { "lens" => out.push(c.is.of(18, k, 0.0)), "dof.aperture_fstop" if stops => out.push(c.is.of(19, 1.0, 0.0)), "dof.focus_distance" => out.push(c.is.of(20, 1.0, 0.0)), _ => lose(&mut self.world.lost, "movement of some settings of lights and cameras") }
+                    match p { "lens" => out.push(c.is.of(18, k, 0.0)), "dof.aperture_fstop" if stops => out.push(c.is.of(19, 1.0, 0.0)), "dof.focus_distance" => out.push(c.is.of(20, 1.0, 0.0)), "ortho_scale" | "shift_x" | "shift_y" | "clip_start" => lose(&mut self.world.lost, "movement of a camera's Orthographic Scale, Shift or Clip Start"), _ => lose(&mut self.world.lost, "movement of some settings of lights and cameras") }
                 }
                 _ => {}
             }
@@ -982,6 +991,14 @@ fn opened(data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     if !(match &open { Some(o) => o.as_slice(), None => data }).starts_with(b"BLENDER") { return Err("it isn't a Blender file"); }
     Ok(open)
 }
+/// Whether it is a Blender file that is too old to be read: a newer Blender has to save it again.
+pub fn is_old_blend(data: &[u8]) -> bool {
+    if data.starts_with(&[0x1f, 0x8b]) { return true; }
+    // Newer ones have more before their version.
+    let old = |d: &[u8]| match d.get(..12) { Some([b'B', b'L', b'E', b'N', b'D', b'E', b'R', b'-' | b'_', b'v' | b'V', a, b, c]) => [*a, *b, *c].iter().all(|c| c.is_ascii_digit()) && [*a, *b, *c] < [b'4', b'0', b'1'], _ => false };
+    if !data.starts_with(&MARK) { return old(data); }
+    old(&unzstd_first(data))
+}
 /// The other files that one has things from. `path`: where it is itself, as the first file sees it, which is "".
 pub fn blend_needs(data: &[u8], path: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1071,6 +1088,9 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                     inner.push(Todo { from: c, group: o.name(), folder: t.folder, by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
                 } continue; }
             }
+            // What only scatters others isn't in pictures itself, if Blender is told so.
+            let scatters = o.int("type") == 1 && (o.int("transflag") & 0x210 != 0 || !o.chain("particlesystem").is_empty());
+            let shown = shown && !(scatters && o.has("duplicator_visibility_flag") && o.int("duplicator_visibility_flag") & 2 == 0);
             if let Some(me) = r.bring(&o, &t.group, t.folder, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
         }
         r.world.lost.now = String::new();

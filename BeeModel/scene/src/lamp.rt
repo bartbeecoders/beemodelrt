@@ -43,10 +43,20 @@ pub struct Lens {
     pub stop: f32,
     /// How far away it is sharp, in metres.
     pub focus: f32,
+    /// Without perspective: how many metres the longer side of the picture shows. 0: with perspective.
+    pub wide: f32,
+    /// How far the picture lies to the right of where the camera looks, and above it, in longer sides.
+    pub shift: [f32; 2],
+    /// What is nearer than this many metres isn't seen: so it can stand behind a wall.
+    pub near: f32,
 }
 impl Lens {
-    pub fn new() -> Lens { Lens { length: 50.0, stop: 0.0, focus: 10.0 } }
-    pub fn is_sound(&self) -> bool { self.length >= 1.0 && self.length <= 5000.0 && (self.stop == 0.0 || self.stop >= 0.1 && self.stop <= 128.0) && self.focus >= 0.001 && self.focus <= 1.0e6 }
+    pub fn new() -> Lens { Lens { length: 50.0, stop: 0.0, focus: 10.0, wide: 0.0, shift: [0.0, 0.0], near: 0.0 } }
+    /// Half of what a picture of this shape has from its bottom to its top: one metre away, or in metres if it has no perspective.
+    pub fn half(&self, aspect: f32) -> f32 { if self.wide > 0.0 { self.wide * 0.5 / aspect.max(1.0) } else { (self.fov(aspect) * 0.5 * 0.017453292).tan() } }
+    /// How far the picture is moved, in the same measure as `half`.
+    pub fn moved(&self, aspect: f32) -> (f32, f32) { let k = self.half(aspect) * 2.0 * aspect.max(1.0); (self.shift[0] * k, self.shift[1] * k) }
+    pub fn is_sound(&self) -> bool { self.length >= 1.0 && self.length <= 5000.0 && (self.stop == 0.0 || self.stop >= 0.1 && self.stop <= 128.0) && self.focus >= 0.001 && self.focus <= 1.0e6 && (self.wide == 0.0 || self.wide >= 0.001 && self.wide <= 1.0e6) && self.shift.iter().all(|s| s.abs() <= 10.0) && self.near >= 0.0 && self.near <= 1.0e6 }
     /// Degrees from the bottom to the top, for a picture this much wider than high.
     pub fn fov(&self, aspect: f32) -> f32 { (18.0 / self.length / aspect.max(1.0)).atan() * 2.0 * 57.29578 }
     /// The other way round.
@@ -117,7 +127,10 @@ impl Scene {
         let o = &*self.flat(self.get(id)?);
         let l = o.lens()?;
         let (right, up, back) = o.ways();
-        let fov = ((l.fov(self.setup().aspect()) * 0.5 * 0.017453292).tan() / room.max(0.01)).atan() * 2.0 * 57.29578;
+        let half = l.half(self.setup().aspect()) / room.max(0.01);
+        // Without perspective it is as good from anywhere; from here it isn't seen too steeply.
+        let near = if l.wide > 0.0 { near.max(half) } else { near };
+        let fov = (if l.wide > 0.0 { half / near.max(0.05) } else { half }).atan() * 2.0 * 57.29578;
         let mut c = Camera::new();
         c.pitch = back.z.max(-1.0).min(1.0).asin() * 57.29578;
         // Straight up or down, its right says where it is turned.
@@ -127,6 +140,9 @@ impl Scene {
         let _ = up;
         c.fov = fov.max(0.01).min(179.0);
         c.distance = near.max(0.05);
+        c.flat = l.wide > 0.0;
+        // Without perspective a view would show what is behind it as well.
+        c.near = if c.flat { l.near.max(1.0e-4) } else { l.near };
         c.target = o.at.minus(back.times(c.distance));
         Some(c)
     }
@@ -179,14 +195,25 @@ pub fn outline(o: &Object, aspect: f32, size: f32) -> Vec<(Vec3, Vec3)> {
         },
         What::Camera(l) => {
             let k = size * 2.0 * o.scale.x.abs().max(0.01);
-            let half = (l.fov(aspect) * 0.5 * 0.017453292).tan();
+            let half = l.half(aspect);
+            let (i, j) = l.moved(aspect);
+            // Without perspective: a box, as wide as what it shows.
+            if l.wide > 0.0 {
+                let (h, w, d) = (half, half * aspect, k);
+                let c = [(-w, -h), (w, -h), (w, h), (-w, h)].map(|(a, b)| (at(a + i, b + j, 0.0), at(a + i, b + j, -d)));
+                for n in 0..4 { let m = (n + 1) % 4; out.push(c[n]); out.push((c[n].0, c[m].0)); out.push((c[n].1, c[m].1)); }
+                let (p, q, t) = (at(i - w * 0.6, j + h * 1.1, -d), at(i + w * 0.6, j + h * 1.1, -d), at(i, j + h * 1.1 + w * 0.6, -d));
+                out.push((p, q)); out.push((q, t)); out.push((t, p));
+                return out;
+            }
             // As large as its picture is wide, however long the lens.
             let d = k / (half * aspect.max(1.0)).max(0.2);
             let (h, w) = (half * d, half * d * aspect);
-            let c = [at(-w, -h, -d), at(w, -h, -d), at(w, h, -d), at(-w, h, -d)];
+            let (i, j) = (i * d, j * d);
+            let c = [at(i - w, j - h, -d), at(i + w, j - h, -d), at(i + w, j + h, -d), at(i - w, j + h, -d)];
             for i in 0..4 { out.push((o.at, c[i])); out.push((c[i], c[(i + 1) % 4])); }
             // Which side is up.
-            let (p, q, t) = (at(-w * 0.6, h * 1.1, -d), at(w * 0.6, h * 1.1, -d), at(0.0, h * 1.1 + w * 0.6, -d));
+            let (p, q, t) = (at(i - w * 0.6, j + h * 1.1, -d), at(i + w * 0.6, j + h * 1.1, -d), at(i, j + h * 1.1 + w * 0.6, -d));
             out.push((p, q)); out.push((q, t)); out.push((t, p));
         }
     }
@@ -236,6 +263,33 @@ mod tests {
             let (x, y) = c.pixel(p, 1920.0, 1080.0).unwrap();
             assert!((x - 1920.0).abs() < 1.0 && (y - 540.0).abs() < 1.0, "{} {}", x, y);
         }
+    }
+    #[test]
+    fn a_view_goes_through_a_camera_without_perspective() {
+        let mut s = Scene::new();
+        let m = s.add_mesh(Mesh::empty());
+        let mut o = Object::new("Camera", m);
+        let mut l = Lens::new(); l.wide = 8.0; l.shift = [0.25, 0.0];
+        o.what = What::Camera(l);
+        o.turn = Vec3::new(63.0, 0.0, 46.0);
+        o.at = Vec3::new(3.0, -4.0, 5.0);
+        let id = s.add(o.clone());
+        s.edit_setup(|t| t.camera = Some(id));
+        for (near, room) in [(7.0f32, 1.0f32), (0.1, 0.5)].iter() {
+            let c = s.through(id, *near, *room).unwrap();
+            assert!(c.flat && c.eye().minus(o.at).length() < 1.0e-3);
+            // 4 m to the right is the edge of the picture, however far away; the view itself isn't moved.
+            for far in [1.0f32, 300.0].iter() {
+                let p = o.at.minus(o.ways().2.times(*far)).plus(o.ways().0.times(4.0));
+                let (x, y) = c.pixel(p, 1920.0, 1080.0).unwrap();
+                assert!((x - 960.0 - 960.0 * room).abs() < 1.0 && (y - 540.0).abs() < 1.0, "{} {}", x, y);
+            }
+        }
+        assert!(l.moved(16.0 / 9.0).0 == 2.0 && l.is_sound());
+        // Its lines go around what it shows.
+        assert!(outline(&o, 16.0 / 9.0, 1.0).iter().any(|(a, _)| (a.minus(o.at).dot(o.ways().0) - 6.0).abs() < 1.0e-3));
+        l.wide = 1.0e-9;
+        assert!(!l.is_sound());
     }
     #[test]
     fn a_light_looks_away_from_what_is_behind_it() {

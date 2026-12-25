@@ -1,13 +1,13 @@
 //! Import and export: other programs' files, read and written on another thread.
 use crate::{blender, BeeModel};
-use bee_ops::{Exported, Form, How, Incoming};
+use bee_ops::{is_old_blend, Exported, Form, How, Incoming};
 use bee_scene::{ObjectId, Vec3};
 use bee_shell::{full, look, short, Asks, Choice, Given, Look, Ready, Rect, Ui};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What that work gave.
-pub enum Traded { Exported(PathBuf, Result<Wrote, String>), Imported(PathBuf, Result<Incoming, String>), /** A picture. */ Drawn(PathBuf, Result<(), String>), /** For all around, or to lie on something. */ Photo(PathBuf, usize, Result<std::sync::Arc<bee_scene::Picture>, String>) }
+pub enum Traded { Exported(PathBuf, Result<Wrote, String>), Imported(PathBuf, Result<(Incoming, /** What else to know. */ Vec<String>), String>), /** A picture. */ Drawn(PathBuf, Result<(), String>), /** For all around, or to lie on something. */ Photo(PathBuf, usize, Result<std::sync::Arc<bee_scene::Picture>, String>) }
 /// How many objects went into the file, how many of them have holes, and how many faces cross themselves.
 impl Wrote { pub fn new(objects: usize, notes: String) -> Wrote { Wrote { notes, objects, open: 0, inside_out: 0, crossed: 0, bare: 0, netted: 0, cutters: 0, moving: 0, unmoved: 0, flat: 0 } } }
 pub struct Wrote { /** What to know about it. */ notes: String, objects: usize, open: usize, inside_out: usize, crossed: usize, bare: usize, netted: usize, cutters: usize, moving: usize, unmoved: usize, flat: usize }
@@ -41,12 +41,14 @@ fn how(form: Form, selected: bool, up: &str, scale: f32) -> Result<How, String> 
     if !(scale > 0.0 && scale <= 1.0e6) { return Err("the scale has to be more than 0, and at most a million".to_string()); }
     Ok(How { selected, y_up: match up { "Y" => true, "Z" => false, _ => form != Form::Stl && form != Form::Step }, scale })
 }
-fn import(path: &Path, form: Form, how: &How) -> Result<Incoming, String> {
+fn import(path: &Path, form: Form, how: &How, stop: &AtomicBool) -> Result<(Incoming, Vec<String>), String> {
+    let failed = std::cell::RefCell::new(Vec::new());
     if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
     let data = match std::fs::read(path.to_path_buf()) { Ok(d) => d, Err(e) => return Err(e.to_string()) };
+    let data = if form == Form::Blend && is_old_blend(&data) { blender::again(path, stop)? } else { data };
     let called = match path.file_stem() { Some(s) => s.to_string_lossy().into_owned(), None => "Object".to_string() };
     // Only from the same folder, or one in it: a file has no business elsewhere.
-    Incoming::read(form, &data, how, &called, |n| {
+    let r = Incoming::read(form, &data, how, &called, |n| {
         let n = n.replace("\\", "/");
         // The pictures of a scene are often in a folder next to it.
         let picture = [".png", ".jpg", ".jpeg", ".hdr"].iter().any(|e| n.to_lowercase().ends_with(e)) && (form == Form::Blend || form == Form::Gltf || form == Form::Glb || form == Form::Obj);
@@ -54,8 +56,14 @@ fn import(path: &Path, form: Form, how: &How) -> Result<Incoming, String> {
         let more = form == Form::Blend && n.to_lowercase().ends_with(".blend");
         if !picture && !more && (n.starts_with("/") || n.split('/').any(|p| p == "..")) { return None; }
         let p = if n.starts_with("/") { PathBuf::from(&n) } else { path.with_file_name(&n) };
-        match std::fs::metadata(&p) { Ok(m) if m.is_file() && m.len() < if more { 2_000_000_000 } else { 600_000_000 } => std::fs::read(p).ok(), _ => None }
-    })
+        match std::fs::metadata(&p) { Ok(m) if m.is_file() && m.len() < if more { 2_000_000_000 } else { 600_000_000 } => {
+            let d = std::fs::read(&p).ok()?;
+            if !more || !is_old_blend(&d) { return Some(d); }
+            if stop.load(Ordering::SeqCst) { return None; }
+            match blender::again(&p, stop) { Ok(d) => Some(d), Err(e) => { failed.borrow_mut().push(format!("what is in {}: {}", name(&p), e)); None } }
+        } _ => None }
+    })?;
+    Ok((r, failed.into_inner()))
 }
 /// Whole or not at all. The colours of an OBJ go first: without them it would be wrong.
 fn export(path: &Path, e: &Exported, stop: &AtomicBool) -> Result<(), String> {
@@ -164,7 +172,7 @@ impl BeeModel {
         let form = match Form::of(&name(&path)) { Some(f) => f, _ => return Err("only Blender, GLB, glTF, OBJ and STL files can be imported".to_string()) };
         let how = how(form, false, up, scale)?;
         let doing = format!("Importing {}", name(&path));
-        self.files.begin_other(doing, false, move |_| { let r = import(&path, form, &how); Traded::Imported(path, r) })
+        self.files.begin_other(doing, false, move |stop| { let r = import(&path, form, &how, stop).and_then(|r| if stop.load(Ordering::SeqCst) { Err("it was stopped".to_string()) } else { Ok(r) }); Traded::Imported(path, r) })
     }
     /// `these`: only those.
     pub fn start_export(&mut self, path: PathBuf, selected: bool, these: Option<Vec<ObjectId>>, up: &str, scale: f32) -> Result<(), String> {
@@ -224,9 +232,9 @@ impl BeeModel {
                 (path, Ok(format!("{}{}{}{}{}{}{}{}{}{}", what, flat, cutters, holes, turned, crossed, bare, netted, moves, w.notes)))
             }
             Traded::Exported(path, Err(e)) => { let n = name(&path); (path, Err(format!("{} wasn't exported: {}", n, e))) }
-            Traded::Imported(path, Ok(c)) => {
+            Traded::Imported(path, Ok((c, failed))) => {
                 let split = self.exchange.split;
-                let r = self.model.bring(c, split, &name(&path));
+                let r = self.model.bring(c, split, &name(&path)).map(|(s, mut lost)| { lost.extend(failed); (s, lost) });
                 if let Ok((_, lost)) = &r {
                     self.exchange.missing = (name(&path), lost.clone());
                     // It may lie far from where was looked.

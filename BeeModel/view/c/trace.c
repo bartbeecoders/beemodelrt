@@ -296,7 +296,7 @@ static void told(unsigned f, uint32_t i, const Scene *x, const Job *j) {
     const float *v = j->camera;
     Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0, address(x->frame[f].nets.b), 0,
         .size = {j->w, j->h, x->bounces, x->lamps_n}, .flags = {x->sky.there, x->sky.light, x->thin}};
-    memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16);
+    memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(&s.flags[3], v + 17, 4); memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16);
     memcpy((uint8_t *)x->frame[f].jobs.p + i * 512, &s, sizeof s);
 }
 static void work(VkCommandBuffer c, unsigned f, uint32_t i, double *paths) {

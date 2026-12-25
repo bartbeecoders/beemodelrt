@@ -87,6 +87,8 @@ pub struct Files<D: Document, O> {
     doing: String,
     saving: bool,
     stop: Arc<AtomicBool>,
+    /// The work looks at that.
+    halts: bool,
     pub browser: Browser,
     /// Another program asked for what is being opened: the user gets no page about it.
     quiet: bool,
@@ -175,7 +177,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
     pub fn new(called: Called) -> Files<D, O> {
         // Or else no file would be known for its own.
         assert!(called.end.len() > 1 && called.end.rfind('.') == Some(0) && called.end.to_lowercase() == called.end, "Called.end should be as in .bee");
-        Files { called, quit: false, lost: (String::new(), false), why: For::Open, path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(), quiet: false, chosen: false, recent: Vec::new(), then: None, ended: None, came: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), ask_crashes: false }
+        Files { called, quit: false, lost: (String::new(), false), why: For::Open, path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, halts: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(), quiet: false, chosen: false, recent: Vec::new(), then: None, ended: None, came: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), ask_crashes: false }
     }
     /// For the preferences, and one of those lines back. Lines of what was used lately begin with `LATEST`.
     pub fn write(&self) -> String { let mut out = String::new(); for r in self.recent.iter() { if !r.contains("\n") { out.push_str(&format!("{}{}\n", LATEST, r)); } } out.push_str(&self.browser.write()); out }
@@ -367,6 +369,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
         self.begin(doing, writes, Job::start(move || Did::Other(work(&stop))));
+        self.halts = true;
         Ok(())
     }
     /// How that work ended.
@@ -383,7 +386,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         if failed && self.chosen { if let Some(Err(e)) = &self.ended { let why = e.clone(); doc.say(String::new(), false); self.browser.again(ui, &why); } }
         self.chosen = false;
     }
-    fn begin(&mut self, doing: String, saving: bool, job: Job<Did<D, O>>) { self.doing = doing; self.saving = saving; self.work = Some(job); }
+    fn begin(&mut self, doing: String, saving: bool, job: Job<Did<D, O>>) { self.doing = doing; self.saving = saving; self.halts = false; self.work = Some(job); }
     // ---- what other threads did
     fn tell(&mut self, doc: &mut D, r: Result<String, String>) { match &r { Ok(s) => doc.say(s.clone(), false), Err(e) => doc.say(e.clone(), true) } self.came = Some(r.clone()); self.ended = Some(r); }
     /// Whenever the window wakes. Gives in how many seconds it wants that again, and what the app's own work gave.
@@ -528,7 +531,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
             }
         } else if self.asks_changed && !ui.again { self.asks_changed = false; self.after = None; }
         if ui.popup("slow") {
-            ui.group(&format!("{} takes long. The disk may not answer.", self.doing));
+            ui.group(&format!("{} takes long. It may be a lot of work, or the disk doesn't answer.", self.doing));
             ui.item("Keep waiting", "Esc");
             let stop = ui.item("Stop waiting", "");
             ui.end_menu();
@@ -648,6 +651,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
     pub fn ending(&mut self, doc: &D) {
         let wait = |age: f64| { std::thread::sleep(std::time::Duration::from_millis(2)); age < 20.0 };
         if self.saving { if let Some(j) = self.work.take() { let from = j.age(); loop { if let Some(d) = j.take() { if let Did::Saved(_, state, Ok(_)) = d { self.saved = state; } break; } if !wait(j.age() - from) { break; } } } }
+        self.halt();
         if let Some(j) = self.copying.take() { let from = j.age(); while j.take().is_none() && wait(j.age() - from) {} }
         if !self.unsaved(doc) { return self.end(); }
         if self.mine.is_none() { self.lock(); }
@@ -655,8 +659,18 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         let (snap, _) = doc.snap();
         if let Some((_, stem)) = &self.mine { match copy(&stem.with_extension(self.ext()), &D::write(&snap, &of)) { Ok(_) => self.drop_held(), Err(e) => eprintln!("{}: what wasn't saved couldn't be copied: {}", self.called.app, e) } }
     }
+    /// Other work ends now. It may have something to clear away, but nobody waits long for that.
+    fn halt(&mut self) {
+        if !self.halts { return; }
+        if let Some(j) = self.work.take() {
+            self.stop.store(true, Ordering::SeqCst);
+            let from = j.age();
+            while j.take().is_none() && j.age() - from < 3.0 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        }
+    }
     /// It ends well: nothing is left behind.
     fn end(&mut self) {
+        self.halt();
         if let Some(j) = self.copying.take() { while j.take().is_none() && j.age() < 60.0 { std::thread::sleep(std::time::Duration::from_millis(2)); } }
         self.drop_copy();
         if let Some((_, stem)) = self.mine.take() { let _ = std::fs::remove_file(stem.with_extension("lock")); }
