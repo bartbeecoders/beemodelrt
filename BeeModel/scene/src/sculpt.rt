@@ -1,0 +1,632 @@
+//! Sculpting: a mesh as clay. A dab of a brush moves the points in a ball around a place on it. The points and the faces are in
+//! small boxes, so that a dab and a look for what is under the pointer take the time of what is near, not of the whole mesh.
+use crate::camera::Ray;
+use crate::math::{Mat4, Vec3};
+use crate::mesh::{Faces, Mesh};
+use std::sync::Arc;
+
+/// What a brush does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act { Draw, Clay, Crease, Inflate, Grab, Hook, Smooth, Flatten, Pinch, Mask }
+pub const ACTS: &[&str] = &["Draw", "Clay", "Crease", "Inflate", "Grab", "Hook", "Smooth", "Flatten", "Pinch", "Mask"];
+const EACH: [Act; 10] = [Act::Draw, Act::Clay, Act::Crease, Act::Inflate, Act::Grab, Act::Hook, Act::Smooth, Act::Flatten, Act::Pinch, Act::Mask];
+impl Act {
+    pub fn of(name: &str) -> Option<Act> { ACTS.iter().position(|n| *n == name).and_then(|i| EACH.get(i).copied()) }
+    pub fn name(self) -> &'static str { ACTS[self as usize] }
+    /// It takes hold of what it begins on, rather than going over it.
+    pub fn holds(self) -> bool { self == Act::Grab }
+}
+/// How it gets less towards its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fall { Smooth, Ball, Root, Sharp, Linear, Even }
+pub const FALLS: &[&str] = &["Smooth", "Ball", "Root", "Sharp", "Linear", "Even"];
+impl Fall {
+    pub fn of(name: &str) -> Option<Fall> { match name { "Smooth" => Some(Fall::Smooth), "Ball" => Some(Fall::Ball), "Root" => Some(Fall::Root), "Sharp" => Some(Fall::Sharp), "Linear" => Some(Fall::Linear), "Even" => Some(Fall::Even), _ => None } }
+    pub fn name(self) -> &'static str { FALLS[self as usize] }
+    /// `d`: how far it is from the middle, squared, where the edge is 1.
+    fn at(self, d: f32) -> f32 {
+        if !(d < 1.0) { return 0.0; }
+        let a = 1.0 - d.sqrt();
+        match self { Fall::Smooth => (1.0 - d) * (1.0 - d), Fall::Ball => (1.0 - d).sqrt(), Fall::Root => a.sqrt(), Fall::Sharp => a * a, Fall::Linear => a, Fall::Even => 1.0 }
+    }
+}
+/// One touch of the brush. Places are the mesh's own; lengths are those of the scene.
+#[derive(Clone, Copy, Debug)]
+pub struct Dab { pub act: Act, pub at: Vec3, pub radius: f32, /** Less than none: the other way around. */ pub strength: f32, pub fall: Fall, /** How far the pointer went, for Hook. */ pub by: Vec3, /** Towards who looks: what looks away has no say in which way is up. */ pub eye: Vec3 }
+
+/// A box, and what is in it.
+struct Leaf { all: Vec<u32>, low: Vec3, high: Vec3 }
+const FULL: usize = 256;
+/// More points than this don't come by cutting.
+const MOST: usize = 4_000_000;
+
+/// What each point is part of.
+struct Around { /** Its faces are from `starts[p]` to `starts[p + 1]` in `faces`. */ starts: Vec<u32>, faces: Vec<u32>, /** And its neighbours. */ firsts: Vec<u32>, near: Vec<u32>, /** It is on an edge that has one face. */ rim: Vec<bool> }
+
+/// A mesh that is worked on.
+pub struct Clay {
+    of: Arc<Faces>, around: Arc<Around>,
+    /// While detail comes and goes.
+    loose: Option<Loose>,
+    points: Vec<Vec3>, /** Of each point, as long as the faces around it are large. */ normals: Vec<Vec3>,
+    leaves: Vec<Leaf>, sides: Vec<Leaf>,
+    /// From 0, which is free, to 1, which nothing moves.
+    pub mask: Vec<f32>,
+    seen: Vec<u32>, round: u32,
+    /// How many points the mesh has.
+    long: usize,
+}
+/// Triangles that can be cut and joined. One that is gone has the same corner three times.
+struct Loose { faces: Vec<[u32; 3]>, /** Of each point. */ around: Vec<Vec<u32>>, /** What each face is made of. */ parts: Option<Vec<u16>>, /** In which box a point and a face are. */ point_in: Vec<u32>, face_in: Vec<u32> }
+/// What a stroke that holds has in its hand: a point, how much it goes along, and with which of the mirrors.
+pub struct Held { points: Vec<(u32, f32, u8)>, was: Vec<(u32, Vec3)> }
+
+fn low(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+fn high(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+/// Whether a box is within `r` of a place, along the mesh's own axes. `k`: how long each of those is in the scene.
+fn reaches(l: &Leaf, p: Vec3, r: f32, k: f32) -> bool {
+    let mut d = 0.0;
+    for i in 0..3 { let g = (l.low.get(i) - p.get(i)).max(p.get(i) - l.high.get(i)).max(0.0) * k; d += g * g; }
+    d <= r * r
+}
+/// Divides these over boxes of neighbours.
+fn divided(mut all: Vec<u32>, place: &dyn Fn(u32) -> Vec3) -> Vec<Leaf> {
+    let mut out = Vec::new();
+    let mut todo = vec![(0usize, all.len())];
+    while let Some((from, to)) = todo.pop() {
+        if from == to { continue; }
+        let (mut a, mut b) = (place(all[from]), place(all[from]));
+        for i in all[from..to].iter() { let p = place(*i); a = low(a, p); b = high(b, p); }
+        if to - from <= FULL { out.push(Leaf { all: all[from..to].to_vec(), low: a, high: b }); continue; }
+        let long = b.minus(a);
+        let axis = if long.x >= long.y && long.x >= long.z { 0 } else if long.y >= long.z { 1 } else { 2 };
+        let half = (to - from) / 2;
+        all[from..to].select_nth_unstable_by(half, |x, y| place(*x).get(axis).total_cmp(&place(*y).get(axis)));
+        todo.push((from + half, to));
+        todo.push((from, from + half));
+    }
+    out
+}
+impl Around {
+    fn of(f: &Faces, n: usize) -> Around {
+        let count = f.starts.len().saturating_sub(1);
+        let mut starts = vec![0u32; n + 1];
+        for c in f.corners.iter() { starts[*c as usize + 1] += 1; }
+        for i in 0..n { starts[i + 1] += starts[i]; }
+        let mut at: Vec<u32> = starts[..n].to_vec();
+        let mut faces = vec![0u32; f.corners.len()];
+        for k in 0..count { for c in f.corners[f.starts[k] as usize..f.starts[k + 1] as usize].iter() { let i = *c as usize; faces[at[i] as usize] = k as u32; at[i] += 1; } }
+        let (mut firsts, mut near, mut rim) = (Vec::with_capacity(n + 1), Vec::with_capacity(f.corners.len()), vec![false; n]);
+        firsts.push(0u32);
+        let mut mine: Vec<(u32, u32)> = Vec::new();
+        for p in 0..n {
+            mine.clear();
+            for k in faces[starts[p] as usize..starts[p + 1] as usize].iter() {
+                let c = &f.corners[f.starts[*k as usize] as usize..f.starts[*k as usize + 1] as usize];
+                for (i, q) in c.iter().enumerate() { if *q as usize == p {
+                    for o in [c[if i == 0 { c.len() - 1 } else { i - 1 }], c[if i + 1 == c.len() { 0 } else { i + 1 }]].iter() {
+                        match mine.iter_mut().find(|m| m.0 == *o) { Some(m) => m.1 += 1, None => mine.push((*o, 1)) }
+                    }
+                } }
+            }
+            rim[p] = mine.iter().any(|m| m.1 == 1);
+            near.extend(mine.iter().map(|m| m.0));
+            firsts.push(near.len() as u32);
+        }
+        Around { starts, faces, firsts, near, rim }
+    }
+    fn near(&self, p: usize) -> &[u32] { &self.near[self.firsts[p] as usize..self.firsts[p + 1] as usize] }
+    fn faces(&self, p: usize) -> &[u32] { &self.faces[self.starts[p] as usize..self.starts[p + 1] as usize] }
+}
+
+impl Clay {
+    pub fn of(m: &Mesh) -> Clay { let a = Arc::new(Around::of(m.faces(), m.points().len())); Clay::with(m, a, vec![0.0; m.points().len()]) }
+    fn with(m: &Mesh, around: Arc<Around>, mask: Vec<f32>) -> Clay {
+        let points = m.points().to_vec();
+        let leaves = divided((0..points.len() as u32).collect(), &|i| points[i as usize]);
+        let f = m.faces();
+        let mut sides = divided((0..m.count() as u32).collect(), &|k| points[f.corners[f.starts[k as usize] as usize] as usize]);
+        for l in sides.iter_mut() { bound(l, &points, &|k| &f.corners[f.starts[k as usize] as usize..f.starts[k as usize + 1] as usize]); }
+        let mut c = Clay { of: m.faces_kept().clone(), around, loose: None, normals: vec![Vec3::zero(); points.len()], seen: vec![0; points.len().max(m.count())], round: 0, long: points.len(), points, leaves, sides, mask };
+        for i in 0..c.points.len() { c.normals[i] = c.normal(i); }
+        c
+    }
+    /// The same for a mesh that may be another now. What doesn't have to be found out again isn't.
+    pub fn again(self, m: &Mesh) -> Clay {
+        if self.loose.is_some() || !Arc::ptr_eq(&self.of, m.faces_kept()) || self.points.len() != m.points().len() { return Clay::of(m); }
+        if self.points.as_slice() == m.points() { return self; }
+        Clay::with(m, self.around, self.mask)
+    }
+    pub fn fits(&self, m: &Mesh) -> bool { Arc::ptr_eq(&self.of, m.faces_kept()) && self.long == m.points().len() }
+    pub fn points(&self) -> &[Vec3] { &self.points }
+    pub fn is_masked(&self) -> bool { self.mask.iter().any(|m| *m > 0.0) }
+    fn face(&self, k: u32) -> &[u32] { if let Some(l) = &self.loose { return &l.faces[k as usize]; } &self.of.corners[self.of.starts[k as usize] as usize..self.of.starts[k as usize + 1] as usize] }
+    fn faces(&self, p: usize) -> &[u32] { match &self.loose { Some(l) => &l.around[p], None => self.around.faces(p) } }
+    /// The neighbours of a point; `true` if it is on a rim.
+    fn near(&self, p: usize, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        let l = match &self.loose { Some(l) => l, None => { out.extend_from_slice(self.around.near(p)); return self.around.rim[p]; } };
+        // Each neighbour once for each face with both: once only is a rim.
+        for k in l.around[p].iter() { for c in l.faces[*k as usize].iter() { if *c as usize != p { out.push(*c); } } }
+        out.sort_unstable();
+        let mut rim = false;
+        let mut i = 0;
+        while i < out.len() { let mut j = i + 1; while j < out.len() && out[j] == out[i] { j += 1; } if j == i + 1 { rim = true; } i = j; }
+        out.dedup();
+        rim
+    }
+    /// As long as twice the faces around it are large.
+    fn normal(&self, p: usize) -> Vec3 {
+        let mut n = Vec3::zero();
+        for k in self.faces(p).iter() {
+            let c = self.face(*k);
+            let a = self.points[c[0] as usize];
+            for i in 1..c.len() - 1 { n = n.plus(self.points[c[i] as usize].minus(a).cross(self.points[c[i + 1] as usize].minus(a))); }
+        }
+        n
+    }
+    /// Where a ray meets it first; both are its own.
+    pub fn meets(&self, from: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+        let mut best: Option<(f32, Vec3)> = None;
+        for l in self.sides.iter() {
+            let (mut near, mut far) = (0.0f32, match best { Some(b) => b.0, None => f32::INFINITY });
+            for i in 0..3 {
+                let (o, d) = (from.get(i), dir.get(i));
+                if d == 0.0 { if o < l.low.get(i) || o > l.high.get(i) { far = -1.0; } continue; }
+                let (a, b) = ((l.low.get(i) - o) / d, (l.high.get(i) - o) / d);
+                near = near.max(a.min(b)); far = far.min(a.max(b));
+            }
+            // A little room, for one that is flat.
+            if near > far + far.abs() * 1.0e-5 { continue; }
+            for k in l.all.iter() {
+                let c = self.face(*k);
+                let a = self.points[c[0] as usize];
+                for i in 1..c.len() - 1 {
+                    let (e, g) = (self.points[c[i] as usize].minus(a), self.points[c[i + 1] as usize].minus(a));
+                    let p = dir.cross(g);
+                    let det = e.dot(p);
+                    if det == 0.0 { continue; }
+                    let s = from.minus(a);
+                    let u = s.dot(p) / det;
+                    if !(u >= -1.0e-6 && u <= 1.000_001) { continue; }
+                    let q = s.cross(e);
+                    let v = dir.dot(q) / det;
+                    if !(v >= -1.0e-6 && u + v <= 1.000_001) { continue; }
+                    let t = g.dot(q) / det;
+                    if t > 0.0 && match best { Some(b) => t < b.0, None => true } { best = Some((t, from.plus(dir.times(t)))); }
+                }
+            }
+        }
+        best
+    }
+    pub fn under(&self, to: &Mat4, ray: Ray) -> Option<Vec3> { let back = to.inverse()?; self.meets(back.point(ray.from), back.direction(ray.dir)).map(|m| m.1) }
+
+    /// All within the ball, with how much of the dab each gets.
+    fn reached(&self, to: &Mat4, at: Vec3, radius: f32, fall: Fall, masked: bool) -> Vec<(u32, f32)> {
+        let middle = to.point(at);
+        let k = shortest(to);
+        let mut out = Vec::new();
+        for l in self.leaves.iter() {
+            if !reaches(l, at, radius, k) { continue; }
+            for i in l.all.iter() {
+                if self.loose.is_some() && self.faces(*i as usize).is_empty() { continue; }
+                let d = to.point(self.points[*i as usize]).minus(middle);
+                let mut w = fall.at(d.dot(d) / (radius * radius));
+                if masked { w *= 1.0 - self.mask[*i as usize]; }
+                if w > 0.0 { out.push((*i, w)); }
+            }
+        }
+        out
+    }
+    /// What the points became, for all that is around them; gives which they are.
+    fn moved(&mut self, new: &[(u32, Vec3)], to: &Mat4) -> Vec<u32> {
+        let (mut a, mut b) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY), Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+        let _ = to;
+        let mut out: Vec<u32> = Vec::with_capacity(new.len());
+        for (i, p) in new.iter() {
+            let was = self.points[*i as usize];
+            if !p.is_finite() || p.x.abs() > 1.0e6 || p.y.abs() > 1.0e6 || p.z.abs() > 1.0e6 { continue; }
+            a = low(low(a, was), *p); b = high(high(b, was), *p);
+            self.points[*i as usize] = *p;
+            out.push(*i);
+        }
+        let meets = |l: &Leaf| (0..3).all(|i| l.low.get(i) <= b.get(i) && l.high.get(i) >= a.get(i));
+        for l in self.leaves.iter_mut() { if meets(l) {
+            let first = self.points[l.all[0] as usize];
+            let (mut x, mut y) = (first, first);
+            for i in l.all.iter() { let p = self.points[*i as usize]; x = low(x, p); y = high(y, p); }
+            l.low = x; l.high = y;
+        } }
+        let (loose, of) = (&self.loose, &self.of);
+        for l in self.sides.iter_mut() { if meets(l) { bound(l, &self.points, &|k| match loose { Some(l) => &l.faces[k as usize], None => &of.corners[of.starts[k as usize] as usize..of.starts[k as usize + 1] as usize] }); } }
+        self.turned(&out);
+        out
+    }
+    /// Which way these look, and those beside them, is found out again.
+    fn turned(&mut self, out: &[u32]) {
+        self.round += 1;
+        let mut near: Vec<u32> = Vec::with_capacity(out.len() * 2);
+        for i in out.iter() { let (faces, seen) = (match &self.loose { Some(l) => l.around[*i as usize].as_slice(), None => self.around.faces(*i as usize) }, &mut self.seen);
+            for k in faces.iter() { let c = match &self.loose { Some(l) => &l.faces[*k as usize][..], None => &self.of.corners[self.of.starts[*k as usize] as usize..self.of.starts[*k as usize + 1] as usize] }; for p in c.iter() { if seen[*p as usize] != self.round { seen[*p as usize] = self.round; near.push(*p); } } } }
+        for p in near.iter() { let n = self.normal(*p as usize); self.normals[*p as usize] = n; }
+    }
+    /// Its mean place and which way it looks, in the scene.
+    fn lie(&self, to: &Mat4, back: &Mat4, all: &[(u32, f32)], eye: Vec3) -> Option<(Vec3, Vec3)> {
+        let (mut sum, mut at, mut n, mut any) = (0.0f32, Vec3::zero(), Vec3::zero(), Vec3::zero());
+        for (i, w) in all.iter() {
+            let look = across(back, self.normals[*i as usize]);
+            any = any.plus(look.times(*w));
+            if look.dot(eye) <= 0.0 { continue; }
+            sum += w; at = at.plus(to.point(self.points[*i as usize]).times(*w)); n = n.plus(look.times(*w));
+        }
+        if !(sum > 1.0e-12) { for (i, w) in all.iter() { sum += w; at = at.plus(to.point(self.points[*i as usize]).times(*w)); } n = any; }
+        if !(sum > 1.0e-12) || !(n.length() > 1.0e-30) { return None; }
+        Some((at.times(1.0 / sum), n.times(1.0 / n.length())))
+    }
+    /// One touch. `to`: where the mesh is in the scene. Gives which points moved.
+    pub fn dab(&mut self, to: &Mat4, d: &Dab) -> Vec<u32> {
+        let back = match to.inverse() { Some(b) => b, None => return Vec::new() };
+        if !(d.radius > 0.0) || !d.at.is_finite() || !d.strength.is_finite() { return Vec::new(); }
+        let all = self.reached(to, d.at, d.radius, d.fall, d.act != Act::Mask);
+        if all.is_empty() { return Vec::new(); }
+        if d.act == Act::Mask { for (i, w) in all.iter() { let m = &mut self.mask[*i as usize]; *m = (*m + w * d.strength).max(0.0).min(1.0); } return Vec::new(); }
+        let (c, n) = match self.lie(to, &back, &all, d.eye) { Some(l) => l, None => return Vec::new() };
+        let (middle, s, step) = (to.point(d.at), d.strength, d.radius * 0.1);
+        let mut new: Vec<(u32, Vec3)> = Vec::with_capacity(all.len());
+        let (mut near, mut beside) = (Vec::new(), Vec::new());
+        // Towards the middle of the dab, along the surface. A little: there are many dabs, and more would fold it.
+        let pinch = |p: Vec3, k: f32| { let v = middle.minus(p); p.plus(v.minus(n.times(v.dot(n))).times(k)) };
+        for (i, w) in all.iter() {
+            let k = *i as usize;
+            let p = to.point(self.points[k]);
+            let q = match d.act {
+                Act::Draw => p.plus(n.times(step * s * w)),
+                Act::Inflate => { let look = across(&back, self.normals[k]); let l = look.length(); if !(l > 1.0e-30) { continue; } p.plus(look.times(step * s * w / l)) }
+                Act::Crease => pinch(p.minus(n.times(step * s * w)), 0.12 * w * w * s.abs().min(1.0)),
+                Act::Pinch => pinch(p, 0.2 * s.max(-1.0).min(1.0) * w),
+                Act::Clay | Act::Flatten => {
+                    // Up to a plane a little above it, or level with it.
+                    let x = p.minus(c).dot(n) - if d.act == Act::Clay { step * s } else { 0.0 };
+                    if d.act == Act::Clay && (x >= 0.0) == (s >= 0.0) { continue; }
+                    let k = if d.act == Act::Clay { s.abs() } else { s };
+                    p.minus(n.times(x * w * k.max(-1.0).min(1.0)))
+                }
+                Act::Smooth => {
+                    let mut sum = Vec3::zero();
+                    let mut many = 0.0f32;
+                    // The rim stays a line of its own.
+                    let rim = self.near(k, &mut near);
+                    for o in near.iter() { if rim && !self.near(*o as usize, &mut beside) { continue; } sum = sum.plus(self.points[*o as usize]); many += 1.0; }
+                    if many < 2.0 { continue; }
+                    let m = to.point(sum.times(1.0 / many));
+                    p.plus(m.minus(p).times((s.abs() * w).min(1.0)))
+                }
+                Act::Hook => p.plus(d.by.times(*w)),
+                Act::Grab | Act::Mask => p,
+            };
+            new.push((*i, back.point(q)));
+        }
+        self.moved(&new, to)
+    }
+    /// Takes hold of what is around these places: one for each mirror.
+    pub fn hold(&self, to: &Mat4, at: &[(Vec3, u8)], radius: f32, fall: Fall) -> Held {
+        let mut h = Held { points: Vec::new(), was: Vec::new() };
+        for (p, k) in at.iter() { for (i, w) in self.reached(to, *p, radius, fall, true).into_iter() { h.points.push((i, w, *k)); } }
+        h.points.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        for (i, _, _) in h.points.iter() { if h.was.last().map(|w| w.0) != Some(*i) { h.was.push((*i, self.points[*i as usize])); } }
+        h
+    }
+    /// They are this far from where they were; `by` is for the first of the mirrors, along the mesh's own axes.
+    pub fn pull(&mut self, to: &Mat4, h: &Held, by: Vec3) -> Vec<u32> {
+        let mut new: Vec<(u32, Vec3)> = h.was.clone();
+        let mut at = 0;
+        for (i, w, k) in h.points.iter() {
+            while new[at].0 != *i { at += 1; }
+            new[at].1 = new[at].1.plus(mirrored(by, *k).times(*w));
+        }
+        self.moved(&new, to)
+    }
+    /// From here on `refine` can cut and join its faces, which are triangles then. `m`: the mesh that it is of.
+    pub fn loosen(&mut self, m: &Mesh) {
+        if self.loose.is_some() { return; }
+        let (mut starts, mut corners, mut from, mut cut) = (vec![0u32], Vec::with_capacity(m.corners() * 2), Vec::new(), Vec::new());
+        for f in 0..m.count() { let c = m.face(f); m.cut(f, &mut cut); for t in cut.iter() { for k in t.iter() { corners.push(c[*k as usize]); } starts.push(corners.len() as u32); from.push(f as u32); } }
+        let whole = match Mesh::from_parts(self.points.clone(), starts, corners) { Some(w) => w, None => return };
+        *self = Clay::with(&whole, Arc::new(Around::of(whole.faces(), whole.points().len())), std::mem::take(&mut self.mask));
+        let f = whole.faces();
+        let faces: Vec<[u32; 3]> = f.corners.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let around = (0..self.points.len()).map(|p| self.around.faces(p).to_vec()).collect();
+        let mut l = Loose { point_in: vec![0; self.points.len()], face_in: vec![0; faces.len()], faces, around, parts: m.parts().map(|_| from.iter().map(|f| m.part(*f as usize)).collect()) };
+        for (k, b) in self.leaves.iter().enumerate() { for i in b.all.iter() { l.point_in[*i as usize] = k as u32; } }
+        for (k, b) in self.sides.iter().enumerate() { for i in b.all.iter() { l.face_in[*i as usize] = k as u32; } }
+        self.loose = Some(l);
+    }
+    pub fn is_loose(&self) -> bool { self.loose.is_some() }
+    /// How long an edge is in the scene.
+    fn long(&self, to: &Mat4, a: u32, b: u32) -> f32 { to.direction(self.points[b as usize].minus(self.points[a as usize])).length() }
+    /// The edges of the faces within the ball that are longer or shorter than this, the worst first.
+    fn edges(&self, to: &Mat4, at: Vec3, radius: f32, long: f32, short: f32) -> (Vec<(f32, u32, u32)>, Vec<(f32, u32, u32)>) {
+        let l = match &self.loose { Some(l) => l, None => return (Vec::new(), Vec::new()) };
+        let (middle, k) = (to.point(at), shortest(to));
+        let near = |p: u32| { let d = to.point(self.points[p as usize]).minus(middle); d.dot(d) < radius * radius };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for s in self.sides.iter() { if !reaches(s, at, radius, k) { continue; } for f in s.all.iter() {
+            let c = l.faces[*f as usize];
+            if c[0] == c[1] || !(near(c[0]) || near(c[1]) || near(c[2])) { continue; }
+            for i in 0..3 {
+                let (p, q) = (c[i].min(c[(i + 1) % 3]), c[i].max(c[(i + 1) % 3]));
+                let d = self.long(to, p, q);
+                if d > long { a.push((d, p, q)); } else if d < short { b.push((d, p, q)); }
+            }
+        } }
+        let same = |x: &(f32, u32, u32), y: &(f32, u32, u32)| (x.1, x.2).cmp(&(y.1, y.2));
+        a.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(same(x, y)));
+        b.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(same(x, y)));
+        a.dedup();
+        b.dedup();
+        (a, b)
+    }
+    /// The faces within the ball get edges of about this long: what is longer is cut, what is much shorter goes. `true` if any was.
+    pub fn refine(&mut self, to: &Mat4, at: Vec3, radius: f32, detail: f32) -> bool {
+        if self.loose.is_none() || !(detail > 0.0) || !(radius > 0.0) || !at.is_finite() { return false; }
+        let mut touched: Vec<u32> = Vec::new();
+        for _ in 0..8 {
+            let (long, _) = self.edges(to, at, radius, detail, 0.0);
+            if long.is_empty() || self.points.len() > MOST { break; }
+            for (_, a, b) in long.into_iter().take(20000) { self.split(a, b, &mut touched); }
+        }
+        // One that was joined with another already isn't there any more.
+        let (_, short) = self.edges(to, at, radius, f32::INFINITY, detail * 0.4);
+        for (_, a, b) in short.into_iter() { if self.long(to, a, b) < detail * 0.4 { self.join(a, b, &mut touched); } }
+        if touched.is_empty() { return false; }
+        touched.sort_unstable();
+        touched.dedup();
+        self.turned(&touched);
+        self.divide();
+        true
+    }
+    /// A point in the middle of an edge, for all of its faces.
+    fn split(&mut self, a: u32, b: u32, touched: &mut Vec<u32>) {
+        let l = match &mut self.loose { Some(l) => l, None => return };
+        let both: Vec<u32> = l.around[a as usize].iter().filter(|f| l.faces[**f as usize].contains(&b)).map(|f| *f).collect();
+        if both.is_empty() { return; }
+        let m = self.points.len() as u32;
+        self.points.push(self.points[a as usize].plus(self.points[b as usize]).times(0.5));
+        self.mask.push((self.mask[a as usize] + self.mask[b as usize]) * 0.5);
+        self.normals.push(Vec3::zero());
+        self.seen.push(0);
+        l.around.push(Vec::with_capacity(6));
+        // It is between them, but maybe not within the box of either.
+        let home = l.point_in[a as usize];
+        l.point_in.push(home);
+        let p = self.points[m as usize];
+        let leaf = &mut self.leaves[home as usize];
+        leaf.all.push(m); leaf.low = low(leaf.low, p); leaf.high = high(leaf.high, p);
+        for f in both.iter() {
+            let c = l.faces[*f as usize];
+            let i = match (0..3).find(|i| { let (x, y) = (c[*i], c[(*i + 1) % 3]); x == a && y == b || x == b && y == a }) { Some(i) => i, None => continue };
+            let (x, y, z) = (c[i], c[(i + 1) % 3], c[(i + 2) % 3]);
+            let g = l.faces.len() as u32;
+            l.faces[*f as usize] = [x, m, z];
+            l.faces.push([m, y, z]);
+            if let Some(p) = &mut l.parts { let k = p[*f as usize]; p.push(k); }
+            let home = l.face_in[*f as usize];
+            l.face_in.push(home);
+            self.sides[home as usize].all.push(g);
+            if self.seen.len() < l.faces.len() { self.seen.push(0); }
+            for k in l.around[y as usize].iter_mut() { if k == f { *k = g; } }
+            l.around[z as usize].push(g);
+            l.around[m as usize].push(*f);
+            l.around[m as usize].push(g);
+            touched.extend_from_slice(&[x, y, z]);
+        }
+        touched.push(m);
+    }
+    /// Both ends of an edge become one, unless the surface would no longer be one, or fold.
+    fn join(&mut self, a: u32, b: u32, touched: &mut Vec<u32>) {
+        let (mut na, mut nb) = (Vec::new(), Vec::new());
+        if self.near(a as usize, &mut na) || self.near(b as usize, &mut nb) { return; }
+        let l = match &mut self.loose { Some(l) => l, None => return };
+        let both: Vec<u32> = l.around[a as usize].iter().filter(|f| l.faces[**f as usize].contains(&b)).map(|f| *f).collect();
+        if both.len() != 2 || na.iter().filter(|p| nb.binary_search(p).is_ok()).count() != 2 { return; }
+        let third = |f: u32| { let c = l.faces[f as usize]; if c[0] != a && c[0] != b { c[0] } else if c[1] != a && c[1] != b { c[1] } else { c[2] } };
+        let ends = [third(both[0]), third(both[1])];
+        if ends[0] == ends[1] || ends.iter().any(|e| l.around[*e as usize].len() < 4) || na.len() + nb.len() > 16 { return; }
+        let p = self.points[a as usize].plus(self.points[b as usize]).times(0.5);
+        for (from, at) in [(a, &l.around[a as usize]), (b, &l.around[b as usize])].iter() { for f in at.iter() {
+            if both.contains(f) { continue; }
+            let c = l.faces[*f as usize];
+            let q = |i: usize, new: bool| if new && c[i] == *from { p } else { self.points[c[i] as usize] };
+            let way = |new: bool| q(1, new).minus(q(0, new)).cross(q(2, new).minus(q(0, new)));
+            let (was, is) = (way(false), way(true));
+            if !(was.dot(is) > 0.2 * was.length() * is.length()) { return; }
+        } }
+        for f in both.iter() { l.faces[*f as usize] = [a, a, a]; }
+        for e in ends.iter() { l.around[*e as usize].retain(|f| !both.contains(f)); }
+        let more = std::mem::take(&mut l.around[b as usize]);
+        l.around[a as usize].retain(|f| !both.contains(f));
+        for f in more.iter() { if both.contains(f) { continue; } for c in l.faces[*f as usize].iter_mut() { if *c == b { *c = a; } } l.around[a as usize].push(*f); }
+        self.points[a as usize] = p;
+        self.mask[a as usize] = self.mask[a as usize].max(self.mask[b as usize]);
+        let leaf = &mut self.leaves[l.point_in[a as usize] as usize];
+        leaf.low = low(leaf.low, p); leaf.high = high(leaf.high, p);
+        for f in l.around[a as usize].iter() { let s = &mut self.sides[l.face_in[*f as usize] as usize]; for c in l.faces[*f as usize].iter() { let q = self.points[*c as usize]; s.low = low(s.low, q); s.high = high(s.high, q); } }
+        touched.push(a);
+        touched.extend_from_slice(&ends);
+    }
+    /// Boxes that got too full become several.
+    fn divide(&mut self) {
+        let l = match &mut self.loose { Some(l) => l, None => return };
+        for i in 0..self.leaves.len() { if self.leaves[i].all.len() > FULL * 3 {
+            let points = &self.points;
+            let all: Vec<u32> = std::mem::take(&mut self.leaves[i].all);
+            for (n, b) in divided(all, &|p| points[p as usize]).into_iter().enumerate() {
+                let at = if n == 0 { i } else { self.leaves.len() };
+                for p in b.all.iter() { l.point_in[*p as usize] = at as u32; }
+                if n == 0 { self.leaves[i] = b; } else { self.leaves.push(b); }
+            }
+        } }
+        for i in 0..self.sides.len() { if self.sides[i].all.len() > FULL * 3 {
+            let (points, faces) = (&self.points, &l.faces);
+            // Those that are gone go here, all but one, so that none is empty.
+            let mut all: Vec<u32> = std::mem::take(&mut self.sides[i].all);
+            let one = all[0];
+            all.retain(|f| faces[*f as usize][0] != faces[*f as usize][1]);
+            if all.is_empty() { all.push(one); }
+            for (n, mut b) in divided(all, &|f| points[faces[f as usize][0] as usize]).into_iter().enumerate() {
+                bound(&mut b, points, &|k| &faces[k as usize]);
+                let at = if n == 0 { i } else { self.sides.len() };
+                for f in b.all.iter() { l.face_in[*f as usize] = at as u32; }
+                if n == 0 { self.sides[i] = b; } else { self.sides.push(b); }
+            }
+        } }
+    }
+    /// As a mesh, without what is gone.
+    pub fn mesh(&mut self) -> Option<Mesh> { let (m, _) = self.told()?; self.of = m.faces_kept().clone(); self.long = m.points().len(); Some(m) }
+    fn told(&self) -> Option<(Mesh, Vec<f32>)> {
+        let l = self.loose.as_ref()?;
+        let mut to = vec![u32::MAX; self.points.len()];
+        let (mut points, mut mask) = (Vec::with_capacity(self.points.len()), Vec::with_capacity(self.points.len()));
+        // In the order of the points, so that what is near stays near.
+        for i in 0..to.len() { if !l.around[i].is_empty() { to[i] = points.len() as u32; points.push(self.points[i]); mask.push(self.mask[i]); } }
+        let mut corners = Vec::with_capacity(l.faces.len() * 3);
+        let mut parts = Vec::new();
+        for (i, f) in l.faces.iter().enumerate() { if f[0] == f[1] { continue; } for c in f.iter() { corners.push(to[*c as usize]); } if let Some(p) = &l.parts { parts.push(p[i]); } }
+        let m = Mesh::from_parts(points, (0..=corners.len() as u32 / 3).map(|i| i * 3).collect(), corners)?;
+        Some((if l.parts.is_some() { m.with_parts(Some(parts)) } else { m }, mask))
+    }
+    /// The stroke is over: as it is of this mesh, which `mesh` gave.
+    pub fn firm(self, m: &Mesh) -> Clay {
+        if self.loose.is_none() { return self; }
+        let mask = match self.told() { Some((_, k)) if k.len() == m.points().len() => k, _ => vec![0.0; m.points().len()] };
+        Clay::with(m, Arc::new(Around::of(m.faces(), m.points().len())), mask)
+    }
+    /// 0: nothing is masked. 1: the other way around. 2: softer at its edge.
+    pub fn mask_all(&mut self, how: u32) {
+        match how {
+            0 => for m in self.mask.iter_mut() { *m = 0.0; },
+            1 => for m in self.mask.iter_mut() { *m = 1.0 - *m; },
+            _ => { let was = self.mask.clone(); let mut n = Vec::new(); for p in 0..was.len() { self.near(p, &mut n); if !n.is_empty() { self.mask[p] = (was[p] + n.iter().map(|i| was[*i as usize]).sum::<f32>()) / (n.len() + 1) as f32; } } }
+        }
+    }
+    /// The faces that are more masked than not.
+    pub fn masked(&self) -> Vec<bool> { (0..self.of.starts.len().saturating_sub(1) as u32).map(|k| { let c = self.face(k); c.iter().map(|i| self.mask[*i as usize]).sum::<f32>() > 0.5 * c.len() as f32 }).collect() }
+}
+fn bound<'a>(l: &mut Leaf, points: &[Vec3], face: &dyn Fn(u32) -> &'a [u32]) {
+    let first = points[face(l.all[0])[0] as usize];
+    let (mut a, mut b) = (first, first);
+    for k in l.all.iter() { for c in face(*k).iter() { a = low(a, points[*c as usize]); b = high(b, points[*c as usize]); } }
+    l.low = a;
+    l.high = b;
+}
+/// How long the shortest step along one of its axes is in the scene; less for one that is slanted.
+fn shortest(to: &Mat4) -> f32 {
+    let (a, b, c) = (to.direction(Vec3::axis(0)), to.direction(Vec3::axis(1)), to.direction(Vec3::axis(2)));
+    let (la, lb, lc) = (a.length(), b.length(), c.length());
+    let slant = (a.dot(b).abs() / (la * lb).max(1.0e-30)).max(b.dot(c).abs() / (lb * lc).max(1.0e-30)).max(a.dot(c).abs() / (la * lc).max(1.0e-30));
+    la.min(lb).min(lc) * (1.0 - 2.0 * slant).max(0.0).sqrt()
+}
+/// Which way something looks in the scene, by the way back from there.
+fn across(back: &Mat4, n: Vec3) -> Vec3 { Vec3::new(back.direction(Vec3::axis(0)).dot(n), back.direction(Vec3::axis(1)).dot(n), back.direction(Vec3::axis(2)).dot(n)) }
+/// `k`: 1 the other side of X, 2 of Y and 4 of Z, or of several.
+pub fn mirrored(v: Vec3, k: u8) -> Vec3 { Vec3::new(if k & 1 != 0 { -v.x } else { v.x }, if k & 2 != 0 { -v.y } else { v.y }, if k & 4 != 0 { -v.z } else { v.z }) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ball() -> Mesh { Mesh::uv_sphere(1.0, 64, 32) }
+    fn dab(act: Act, strength: f32) -> Dab { Dab { act, at: Vec3::new(1.0, 0.0, 0.0), radius: 0.4, strength, fall: Fall::Smooth, by: Vec3::zero(), eye: Vec3::axis(0) } }
+    fn at(c: &Clay) -> f32 { c.meets(Vec3::new(5.0, 0.001, 0.001), Vec3::new(-1.0, 0.0, 0.0)).unwrap().1.x }
+    #[test]
+    fn a_ray_finds_it_as_the_whole_mesh_would() {
+        let m = Mesh::torus(1.0, 0.3, 96, 48);
+        let c = Clay::of(&m);
+        for i in 0..200 {
+            let a = i as f32 * 0.7;
+            let from = Vec3::new(a.cos() * 4.0, a.sin() * 4.0, (a * 0.3).sin() * 3.0);
+            let dir = Vec3::new((a * 1.7).cos(), (a * 2.3).sin(), 0.1).minus(from);
+            let slow = (0..m.count()).filter_map(|f| { let one = Mesh::from_parts(m.face(f).iter().map(|i| m.points()[*i as usize]).collect(), vec![0, 4], vec![0, 1, 2, 3])?; Clay::of(&one).meets(from, dir) }).map(|h| h.0).fold(f32::INFINITY, |a, b| a.min(b));
+            match c.meets(from, dir) { Some(h) => assert!((h.0 - slow).abs() < 1.0e-4), None => assert!(slow == f32::INFINITY) }
+        }
+    }
+    #[test]
+    fn each_brush_does_what_it_says() {
+        let one = Mat4::identity();
+        for (act, strength, out) in [(Act::Draw, 1.0, 1), (Act::Draw, -1.0, -1), (Act::Inflate, 1.0, 1), (Act::Crease, 1.0, -1), (Act::Flatten, 1.0, -1), (Act::Smooth, 1.0, -1), (Act::Clay, 1.0, 0)].iter() {
+            let mut c = Clay::of(&ball());
+            let was = at(&c);
+            let moved = c.dab(&one, &dab(*act, *strength));
+            assert!(!moved.is_empty() && moved.len() < 400, "{:?} {}", act, moved.len());
+            let d = at(&c) - was;
+            assert!(match out { 1 => d > 0.005, -1 => d < -0.0001, _ => d.abs() < 0.05 }, "{:?} {}", act, d);
+            // The far side stays as it is, and the boxes hold what they should.
+            assert!(c.meets(Vec3::new(-5.0, 0.0, 0.0), Vec3::axis(0)).unwrap().1.x < -0.99);
+            let fresh = Clay::of(&{ let mut m = ball(); *m.points_mut() = c.points().to_vec(); m });
+            assert!((at(&fresh) - at(&c)).abs() < 1.0e-6);
+            for (a, b) in fresh.normals.iter().zip(c.normals.iter()) { assert!(a.minus(*b).length() < 1.0e-6); }
+        }
+    }
+    #[test]
+    fn a_mask_keeps_and_a_hold_pulls() {
+        let one = Mat4::identity();
+        let mut c = Clay::of(&ball());
+        for _ in 0..8 { c.dab(&one, &Dab { radius: 0.8, fall: Fall::Even, ..dab(Act::Mask, 1.0) }); }
+        assert!(c.is_masked() && c.masked().iter().any(|m| *m) && c.dab(&one, &dab(Act::Draw, 1.0)).is_empty());
+        c.mask_all(1);
+        assert!(!c.dab(&one, &dab(Act::Draw, 1.0)).is_empty());
+        let mut c = Clay::of(&ball());
+        let h = c.hold(&one, &[(Vec3::axis(0), 0), (mirrored(Vec3::axis(0), 1), 1)], 0.5, Fall::Smooth);
+        let was = c.points().to_vec();
+        c.pull(&one, &h, Vec3::new(0.5, 0.0, 0.2));
+        let far = c.points().iter().fold((0.0f32, 0.0f32), |m, p| (m.0.max(p.x), m.1.min(p.x)));
+        assert!((far.0 - 1.5).abs() < 0.01 && (far.1 + 1.5).abs() < 0.01, "{:?}", far);
+        c.pull(&one, &h, Vec3::zero());
+        assert_eq!(c.points(), was.as_slice());
+    }
+    #[test]
+    fn detail_comes_and_goes_and_it_stays_closed() {
+        let to = Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(2.0, 1.0, 1.0));
+        let m = Mesh::cube(2.0);
+        let m = m.clone().with_parts(Some(vec![0, 1, 2, 3, 4, 5]));
+        let mut c = Clay::of(&m);
+        c.loosen(&m);
+        let far = |m: &Mesh| (0..m.count()).map(|f| (0..3).map(|i| to.direction(m.points()[m.face(f)[i] as usize].minus(m.points()[m.face(f)[(i + 1) % 3] as usize])).length()).fold(0.0f32, |a, b| a.max(b))).fold(0.0f32, |a, b| a.max(b));
+        assert!(c.refine(&to, Vec3::axis(0), 20.0, 0.2));
+        let n = c.mesh().unwrap();
+        assert!(n.count() > 2000 && far(&n) <= 0.2 && n.parts().unwrap().used().len() == 6);
+        for round in 0..60 {
+            let a = round as f32 * 0.37;
+            let from = Vec3::new(a.cos() * 5.0, a.sin() * 5.0, (a * 1.3).sin() * 3.0);
+            let at = c.meets(from, from.times(-1.0)).unwrap().1;
+            let act = [Act::Draw, Act::Inflate, Act::Crease, Act::Smooth, Act::Clay, Act::Hook][round % 6];
+            c.dab(&to, &Dab { act, at, radius: 0.6, strength: if round % 4 == 3 { -1.0 } else { 1.0 }, fall: Fall::Smooth, by: from.times(0.05), eye: from });
+            c.refine(&to, at, 0.6, [0.05, 0.3, 0.1][round % 3]);
+            let n = c.mesh().unwrap();
+            let t = crate::topo::Topo::of(&n);
+            // Closed, in one piece, and without holes: each edge has two faces, and V - E + F is 2.
+            assert!((0..t.edges.len() as u32).all(|e| t.uses(e).len() == 2), "round {}", round);
+            assert_eq!(n.points().len() as i64 - t.edges.len() as i64 + n.count() as i64, 2);
+            // The boxes hold all that is there.
+            let fresh = Clay::of(&n);
+            match (c.meets(from, from.times(-1.0)), fresh.meets(from, from.times(-1.0))) { (Some(a), Some(b)) => assert!((a.0 - b.0).abs() < 1.0e-5), (a, b) => assert!(a.is_none() && b.is_none()) }
+            assert_eq!(c.reached(&to, at, 0.7, Fall::Even, false).len(), fresh.reached(&to, at, 0.7, Fall::Even, false).len());
+        }
+        let n = c.mesh().unwrap();
+        assert!(c.fits(&n));
+        let c = c.firm(&n);
+        assert!(c.fits(&n) && !c.is_loose() && c.mask.len() == n.points().len());
+    }
+    #[test]
+    fn the_brush_is_round_in_the_scene() {
+        // Three times as wide: the ball reaches a third as far along its own X.
+        let to = Mat4::placed(Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 30.0), Vec3::new(3.0, 1.0, 1.0));
+        let mut c = Clay::of(&Mesh::plane(2.0));
+        assert!(c.dab(&to, &Dab { at: Vec3::zero(), ..dab(Act::Draw, 1.0) }).is_empty());
+        let m = Mesh::from_parts((0..1681).map(|i| Vec3::new((i % 41) as f32 / 20.0 - 1.0, (i / 41) as f32 / 20.0 - 1.0, 0.0)).collect(), (0..1601).map(|i| i * 4).collect(), (0..1600u32).flat_map(|i| { let a = i / 40 * 41 + i % 40; [a, a + 1, a + 42, a + 41] }).collect()).unwrap();
+        let mut c = Clay::of(&m);
+        let moved = c.dab(&to, &Dab { at: Vec3::zero(), radius: 0.6, eye: Vec3::axis(2), ..dab(Act::Draw, 1.0) });
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        for i in moved.iter() { let p = c.points()[*i as usize]; x = x.max(p.x); y = y.max(p.y); assert!(p.z > 0.0); }
+        assert!((x - 0.15).abs() < 0.051 && (y - 0.55).abs() < 0.01, "{} {}", x, y);
+    }
+}

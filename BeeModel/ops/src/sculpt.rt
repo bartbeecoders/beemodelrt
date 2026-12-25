@@ -1,0 +1,317 @@
+//! Sculpting in the view. A stroke is one step to undo. The mask belongs to the work: it isn't in the file, and other faces end it.
+use crate::command::Run;
+use crate::model::{Doc, Eye, Model};
+use crate::table::named;
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{mirrored, Act, Camera, Clay, Dab, Fall, Held, Mat4, Mesh, MeshId, Modifier, ObjectId, Scene, Vec3, ACTS, FALLS};
+
+pub const WIDEST: (f32, f32) = (2.0, 500.0);
+pub const FINEST: (f32, f32) = (2.0, 100.0);
+pub const MIRRORS: &[&str] = &["None", "X", "Y", "Z", "XY", "XZ", "YZ", "XYZ"];
+const MASKS: &[&str] = &["Clear", "Invert", "Soften"];
+/// More points than this aren't made by a command here.
+const MOST: usize = 4_000_000;
+
+/// The brush as it is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chisel { pub act: Act, /** In points of the screen. */ pub radius: f32, pub strength: f32, pub fall: Fall, /** 1 X, 2 Y, 4 Z. */ pub mirror: u8, /** Faces come and go under the brush, */ pub adds: bool, /** with edges this long, in points of the screen. */ pub detail: f32 }
+impl Chisel { pub fn new() -> Chisel { Chisel { act: Act::Draw, radius: 50.0, strength: 0.5, fall: Fall::Smooth, mirror: 1, adds: false, detail: 8.0 } } }
+pub fn mirror_name(k: u8) -> &'static str { match k & 7 { 0 => "None", 1 => "X", 2 => "Y", 3 => "XY", 4 => "Z", 5 => "XZ", 6 => "YZ", _ => "XYZ" } }
+
+/// A stroke that is being made.
+pub struct Sculpting {
+    id: ObjectId, mesh: MeshId, to: Mat4, act: Act, strength: f32, last: (f32, f32), todo: Vec<(f32, f32)>,
+    /// For those that pull: where it was taken hold of, in the scene, and how wide that is.
+    from: Vec3, wide: f32, held: Option<Held>,
+    any: bool, /** Dabs since detail was looked at. */ since: u32,
+}
+
+const fn arg(name: &'static str, kind: Kind, needed: bool, about: &'static str) -> Arg { Arg { name, kind, needed, about } }
+pub const SET_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(ACTS), false, "Draw raises, Clay fills up, Crease cuts a line, Inflate swells, Grab moves a part, Hook pulls out a horn, Smooth evens out, Flatten, Pinch, and Mask, which keeps a part as it is"), arg("radius", Kind::Number, false, "in points of the screen, from 2 to 500"), arg("strength", Kind::Number, false, "from 0 to 1"), arg("falloff", Kind::OneOf(FALLS), false, "how it gets less towards its edge"), arg("mirror", Kind::OneOf(MIRRORS), false, "along which axes of the object the other side does the same"), arg("adds", Kind::Flag, false, "whether faces come and go under the brush, as fine as detail says; they become triangles, and a map (UV) goes"), arg("detail", Kind::Number, false, "how long their edges are, in points of the screen, from 2 to 100")];
+pub const STROKE_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(ACTS), true, "what the brush does"), arg("at", Kind::Vector, true, "where it begins, in the scene, on the surface or near it"), arg("to", Kind::Vector, false, "where it ends; for Grab and Hook how far it is pulled"), arg("radius", Kind::Number, true, "in metres"), arg("strength", Kind::Number, false, "from 0 to 1, usually 0.5; less than 0: the other way around"), arg("falloff", Kind::OneOf(FALLS), false, "how it gets less towards its edge"), arg("mirror", Kind::OneOf(MIRRORS), false, "along which axes of the object the other side does the same; usually none"), arg("detail", Kind::Number, false, "faces come and go under the brush, with edges this long, in metres; without it the faces stay as they are"), arg("name", Kind::Text, false, "of which object; without it, the active one")];
+pub const MASK_ARGS: &[Arg] = &[arg("how", Kind::OneOf(MASKS), true, "Clear takes it away, Invert turns it around, Soften makes its edge softer")];
+pub const REMESH_ARGS: &[Arg] = &[arg("size", Kind::Number, false, "of its squares, in metres; without it, what gives about 40000 of them"), arg("name", Kind::Text, false, "of which object; without it, the active one")];
+pub const REFINE_ARGS: &[Arg] = &[arg("name", Kind::Text, false, "of which object; without it, the active one")];
+
+fn target(s: &Scene, g: Option<&Given>) -> Result<ObjectId, String> {
+    let id = match g.and_then(|g| g.text("name")) { Some(n) => named(s, n)?, None => s.active().ok_or_else(|| "select a shape to sculpt first".to_string())? };
+    match s.get(id) { Some(o) if o.is_mesh() => { if o.locked { return Err("it is locked: unlock it in the Outliner first".to_string()); } if s.mesh(o).count() == 0 { return Err("it has no faces to sculpt".to_string()); } Ok(id) } _ => Err("only a shape can be sculpted".to_string()) }
+}
+fn number(g: &Given, name: &str, low: f32, high: f32) -> Result<Option<f32>, String> { match g.number(name) { Some(n) if !(n >= low && n <= high) => Err(format!("the {} is from {} to {}", name, low, high)), n => Ok(n) } }
+fn mirror(g: &Given) -> Option<u8> { g.text("mirror").map(|t| (if t.contains('X') { 1 } else { 0 }) | (if t.contains('Y') { 2 } else { 0 }) | (if t.contains('Z') { 4 } else { 0 })) }
+fn set(m: &mut Model, g: &Given) -> Result<String, String> {
+    let mut c = m.chisel;
+    if let Some(a) = g.text("kind").and_then(Act::of) { c.act = a; }
+    if let Some(r) = number(g, "radius", WIDEST.0, WIDEST.1)? { c.radius = r; }
+    if let Some(s) = number(g, "strength", 0.0, 1.0)? { c.strength = s; }
+    if let Some(f) = g.text("falloff").and_then(Fall::of) { c.fall = f; }
+    if let Some(k) = mirror(g) { c.mirror = k; }
+    if let Some(a) = g.flag("adds") { c.adds = a; }
+    if let Some(d) = number(g, "detail", FINEST.0, FINEST.1)? { c.detail = d; }
+    m.chisel = c;
+    Ok(format!("{}, radius {:.0}, strength {:.2}, {} falloff, mirror {}", c.act.name(), c.radius, c.strength, c.fall.name().to_lowercase(), mirror_name(c.mirror)))
+}
+pub const SET: Run = Run::Flow(set);
+
+/// The mirrors that are on: 0 is the thing itself.
+fn sides(mirror: u8) -> Vec<u8> { (0u8..8).filter(|k| k & !mirror == 0).collect() }
+/// One dab with its mirrors. All of the places are in the scene.
+/// `detail`: how long edges are to be there, or 0. Gives whether faces came or went.
+fn dab(c: &mut Clay, to: &Mat4, back: &Mat4, d: &Dab, mirror: u8, detail: f32, out: &mut Vec<u32>) -> bool {
+    let mut cut = false;
+    if detail > 0.0 { for k in sides(mirror).iter() { cut |= c.refine(to, mirrored(d.at, *k), d.radius, detail); } }
+    for k in sides(mirror).iter() {
+        let turn = |v: Vec3| to.direction(mirrored(back.direction(v), *k));
+        out.extend(c.dab(to, &Dab { at: mirrored(d.at, *k), by: turn(d.by), eye: turn(d.eye), ..*d }));
+    }
+    cut
+}
+/// What the clay has become, for the scene.
+fn apply(s: &mut Scene, mesh: MeshId, c: &mut Clay, moved: &[u32]) { if c.is_loose() { if let Some(new) = c.mesh() { s.edit_mesh(mesh, |m| *m = new); } } else if !moved.is_empty() { s.edit_mesh(mesh, |m| { let p = m.points_mut(); for i in moved.iter() { if let Some(q) = p.get_mut(*i as usize) { *q = c.points()[*i as usize]; } } }); } }
+
+fn stroke(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, Some(g))?;
+    let v = |n: &str| g.vector(n).map(|v| Vec3::new(v[0], v[1], v[2]));
+    let at = v("at").unwrap_or(Vec3::zero());
+    let end = v("to").unwrap_or(at);
+    if !at.is_finite() || !end.is_finite() { return Err("that isn't a place".to_string()); }
+    let act = g.text("kind").and_then(Act::of).unwrap_or(Act::Draw);
+    if act == Act::Mask { return Err("a mask is only for sculpting by hand".to_string()); }
+    let radius = number(g, "radius", 1.0e-4, 1.0e4)?.unwrap_or(1.0);
+    let strength = number(g, "strength", -1.0, 1.0)?.unwrap_or(0.5);
+    let fall = g.text("falloff").and_then(Fall::of).unwrap_or(Fall::Smooth);
+    let mirror = mirror(g).unwrap_or(0);
+    let o = match d.scene.get(id) { Some(o) => o, None => return Err("it is gone".to_string()) };
+    let (mesh, to) = (o.mesh(), d.scene.place(o));
+    let back = to.inverse().ok_or_else(|| "it is flat: give it a size first".to_string())?;
+    let mut c = Clay::of(d.scene.mesh(o));
+    let mut out = Vec::new();
+    let long = end.minus(at);
+    let detail = number(g, "detail", 1.0e-5, 1.0e4)?.unwrap_or(0.0);
+    if detail > 0.0 && act != Act::Grab { if (radius / detail) > 200.0 { return Err("that is too fine for a brush this wide: at most 200 edges in its radius".to_string()); } c.loosen(d.scene.mesh(o)); }
+    let mut cut = false;
+    if act == Act::Grab {
+        let held = c.hold(&to, &sides(mirror).iter().map(|k| (mirrored(back.point(at), *k), *k)).collect::<Vec<(Vec3, u8)>>(), radius, fall);
+        out = c.pull(&to, &held, back.direction(long));
+    } else {
+        let n = ((long.length() / (radius * 0.1)).ceil() as usize).max(1).min(1000);
+        for i in 0..n {
+            let part = i as f32 / n as f32;
+            cut |= dab(&mut c, &to, &back, &Dab { act, at: back.point(at.plus(long.times(part))), radius, strength, fall, by: long.times(1.0 / n as f32), eye: Vec3::zero() }, mirror, if i % 3 == 0 { detail } else { 0.0 }, &mut out);
+        }
+    }
+    out.sort();
+    out.dedup();
+    if out.is_empty() && !cut { return Err("there is nothing of it within the brush: \"at\" is a place in the scene".to_string()); }
+    let loose = c.is_loose();
+    apply(&mut d.scene, mesh, &mut c, &out);
+    Ok(if loose { format!("{}: it has {} faces now", act.name(), d.scene.shared(mesh).map(|m| m.count()).unwrap_or(0)) } else { format!("{}: {} vertices moved", act.name(), out.len()) })
+}
+pub const STROKE: Run = Run::Edit(stroke);
+
+/// Another mesh in the place of this one, for all that share it.
+fn swap(d: &mut Doc, id: ObjectId, new: Mesh) -> Result<(), String> {
+    if new.points().len() > MOST { return Err("that would be too many vertices".to_string()); }
+    let mesh = match d.scene.get(id) { Some(o) => o.mesh(), None => return Err("it is gone".to_string()) };
+    d.scene.edit_mesh(mesh, |m| *m = new);
+    Ok(())
+}
+fn made(d: &Doc, id: ObjectId, kind: &str, values: &[(&str, f32)]) -> Result<Mesh, String> {
+    let mut m = Modifier::new(kind).ok_or_else(|| "it isn't there".to_string())?;
+    for (n, v) in values.iter() { if let Some(at) = m.place(n) { m.values[at] = *v; } }
+    m.bound();
+    let o = d.scene.get(id).ok_or_else(|| "it is gone".to_string())?;
+    let old = d.scene.mesh(o);
+    if m.grows(old.corners()) > MOST * 4 { return Err("that would be too many faces".to_string()); }
+    m.run(old, None)
+}
+fn remesh(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, Some(g))?;
+    let o = match d.scene.get(id) { Some(o) => o, None => return Err("it is gone".to_string()) };
+    let old = d.scene.mesh(o);
+    let to = d.scene.place(o);
+    // The modifier counts in the object's own lengths.
+    let k = ((0..3).map(|i| to.direction(Vec3::axis(i)).length()).fold(1.0f32, |a, b| a * b)).cbrt().max(1.0e-9);
+    let usual = || { let mut a = 0.0f32; for f in 0..old.count() { a += old.area(f); } (a / 40000.0).sqrt() };
+    let size = match number(g, "size", 1.0e-5, 1.0e4)? { Some(s) => s / k, None => usual() };
+    let new = made(d, id, "Remesh", &[("size", size), ("sharp", 0.0)])?;
+    let n = new.count();
+    if n == 0 { return Err("nothing would be left of it with squares this large".to_string()); }
+    swap(d, id, new)?;
+    if let Some(o) = d.scene.edit(id) { o.smooth = true; }
+    Ok(format!("It has {} faces now, of {:.4} m", n, size * k))
+}
+pub const REMESH: Run = Run::Edit(remesh);
+fn refine(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let id = target(&d.scene, Some(g))?;
+    let new = made(d, id, "Subdivision", &[("levels", 1.0), ("simple", 0.0)])?;
+    let n = new.count();
+    swap(d, id, new)?;
+    if let Some(o) = d.scene.edit(id) { o.smooth = true; }
+    Ok(format!("It has {} faces now", n))
+}
+pub const REFINE: Run = Run::Edit(refine);
+fn mask(m: &mut Model, g: &Given) -> Result<String, String> {
+    m.sculpt_end();
+    let id = target(m.scene(), None)?;
+    m.sculpt_ready(id);
+    let c = match &mut m.clay { Some((_, c)) => c, None => return Err("it is gone".to_string()) };
+    let how = MASKS.iter().position(|h| Some(*h) == g.text("how")).unwrap_or(0);
+    c.mask_all(how as u32);
+    m.masked += 1;
+    Ok(match how { 0 => "All of it is free again", 1 => "The mask is the other way around", _ => "The mask has a softer edge" }.to_string())
+}
+pub const MASK: Run = Run::Flow(mask);
+
+impl Model {
+    pub fn sculpts(&self) -> bool { self.sculpting.is_some() }
+    /// What is or was worked on, for as long as it is the active object.
+    pub fn sculpted(&self) -> Option<ObjectId> { match &self.clay { Some((id, _)) if self.scene().active() == Some(*id) => Some(*id), _ => None } }
+    /// The faces that the mask keeps, and a number that is another whenever they may be others.
+    pub fn sculpt_mask(&self) -> Option<(ObjectId, Vec<bool>)> {
+        let id = self.sculpted()?;
+        let (_, c) = self.clay.as_ref()?;
+        let o = self.scene().get(id)?;
+        if o.is_mesh() && o.visible && c.fits(self.scene().mesh(o)) && c.is_masked() { Some((id, c.masked())) } else { None }
+    }
+    /// The clay is as the mesh is now.
+    fn sculpt_ready(&mut self, id: ObjectId) {
+        let m = match self.doc.scene.get(id) { Some(o) => self.doc.scene.mesh(o), None => { self.clay = None; return; } };
+        let c = match self.clay.take() { Some((i, c)) if i == id => c.again(m), _ => Clay::of(m) };
+        if !c.is_masked() { self.masked += 1; }
+        self.clay = Some((id, c));
+    }
+    fn ray(&self, at: (f32, f32)) -> bee_scene::Ray { self.eye.camera.ray(at.0, at.1, self.size.0, self.size.1) }
+    /// The button went down in the view. `less`: the other way around; `soft`: smooths, whatever the brush does.
+    pub fn sculpt_start(&mut self, less: bool, soft: bool) -> Result<(), String> {
+        if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
+        self.sculpt_end();
+        self.end_tweak();
+        if self.editing() { return Err("leave edit mode first, with Tab".to_string()); }
+        self.settle();
+        self.eye.spin = false;
+        // What is worked on stays that, also where something else is before it; else it is what one presses on.
+        let ray = self.ray(self.pointer);
+        let on = |m: &Model, id: ObjectId| match m.clay.as_ref() { Some((i, c)) if *i == id => m.scene().get(id).and_then(|o| c.under(&m.scene().place(o), ray)), _ => None };
+        let mut hit = None;
+        if let Some(id) = self.scene().active() { if self.scene().get(id).map(|o| o.is_mesh() && o.visible) == Some(true) && target(self.scene(), None).is_ok() { self.sculpt_ready(id); hit = on(self, id).map(|p| (id, p)); } }
+        if hit.is_none() {
+            let (id, _) = match bee_scene::pick(self.scene(), ray) { Some(h) => h, None => return Err("press on a shape to sculpt it".to_string()) };
+            if self.scene().active() == Some(id) { target(self.scene(), None)?; return Err("a modifier made what is there: press on the shape itself, or apply the modifier".to_string()); }
+            self.choose_all(id, &[id], false);
+            target(self.scene(), None)?;
+            self.sculpt_ready(id);
+            hit = on(self, id).map(|p| (id, p));
+        }
+        let (id, p) = match hit { Some(h) => h, None => return Err("press on the shape itself".to_string()) };
+        let (mesh, to) = match self.scene().get(id) { Some(o) => (o.mesh(), self.scene().place(o)), None => return Err("it is gone".to_string()) };
+        let back = to.inverse().ok_or_else(|| "it is flat: give it a size first".to_string())?;
+        let c = self.chisel;
+        let act = if soft { Act::Smooth } else { c.act };
+        let from = to.point(p);
+        let wide = c.radius * self.eye.camera.pixel_size(from, self.size.1);
+        let held = match &self.clay { Some((_, k)) if act == Act::Grab => { let _ = &back; Some(k.hold(&to, &sides(c.mirror).iter().map(|k| (mirrored(p, *k), *k)).collect::<Vec<(Vec3, u8)>>(), wide, c.fall)) } _ => None };
+        let pulls = act == Act::Grab || act == Act::Hook;
+        if c.adds && act != Act::Grab && act != Act::Mask { if let (Some((_, k)), Some(m)) = (&mut self.clay, self.doc.scene.shared(mesh)) { k.loosen(m); } }
+        self.sculpting = Some(Sculpting { id, mesh, to, act, strength: if less { -c.strength } else { c.strength }, last: self.pointer, todo: Vec::new(), from, wide, held, any: false, since: 0 });
+        // The first dab, where it was pressed.
+        if !pulls { let at = self.pointer; self.sculpt_dabs(&[at]); }
+        Ok(())
+    }
+    /// The pointer moved. What that does is done with the next frame.
+    pub fn sculpt_to(&mut self, at: (f32, f32)) { if let Some(s) = &mut self.sculpting { s.todo.push(at); } }
+    /// Dabs at these places of the view.
+    fn sculpt_dabs(&mut self, at: &[(f32, f32)]) {
+        let c = self.chisel;
+        let cam: Camera = self.eye.camera;
+        let rays: Vec<bee_scene::Ray> = at.iter().map(|a| self.ray(*a)).collect();
+        let (s, k) = match (&mut self.sculpting, &mut self.clay) { (Some(s), Some((_, k))) => (s, k), _ => return };
+        let back = match s.to.inverse() { Some(b) => b, None => return };
+        let (mut moved, mut cut) = (Vec::new(), false);
+        let fine = k.is_loose();
+        for r in rays.iter() {
+            let p = match k.under(&s.to, *r) { Some(p) => p, None => continue };
+            let one = cam.pixel_size(s.to.point(p), self.size.1);
+            let radius = c.radius * one;
+            s.since += 1;
+            cut |= dab(k, &s.to, &back, &Dab { act: s.act, at: p, radius, strength: s.strength, fall: c.fall, by: Vec3::zero(), eye: r.dir.times(-1.0) }, c.mirror, if fine && s.since % 3 == 1 { c.detail.max(c.radius / 100.0) * one } else { 0.0 }, &mut moved);
+        }
+        let mesh = s.mesh;
+        if s.act == Act::Mask { self.masked += 1; return; }
+        self.sculpt_done(mesh, moved, cut);
+    }
+    fn sculpt_done(&mut self, mesh: MeshId, mut moved: Vec<u32>, cut: bool) {
+        moved.sort();
+        moved.dedup();
+        if moved.is_empty() && !cut { return; }
+        if let Some((_, k)) = &mut self.clay { apply(&mut self.doc.scene, mesh, k, &moved); }
+        let name = match &mut self.sculpting { Some(s) => { s.any = true; s.act.name() } None => return };
+        self.tweaks_as(name);
+    }
+    /// Does what the pointer has asked for since. `true` if that was anything.
+    pub fn sculpt_now(&mut self) -> bool {
+        let c = self.chisel;
+        let (id, act, last, list) = match &mut self.sculpting { Some(s) => (s.id, s.act, s.last, std::mem::take(&mut s.todo)), None => return false };
+        if list.is_empty() { return false; }
+        // It was deleted meanwhile, or the like.
+        let fits = match (self.scene().get(id), &self.clay) { (Some(o), Some((i, k))) => *i == id && o.is_mesh() && k.fits(self.scene().mesh(o)), _ => false };
+        if !fits { self.sculpting = None; return true; }
+        let end = list[list.len() - 1];
+        if act == Act::Grab || act == Act::Hook {
+            // It moves in the plane that looks at the eye.
+            let back = self.eye.camera.axes().2;
+            let place = |m: &Model, at: (f32, f32), on: Vec3| { let r = m.ray(at); let d = r.dir.dot(back); if d.abs() < 1.0e-9 { on } else { r.at(on.minus(r.from).dot(back) / d) } };
+            if act == Act::Grab {
+                let from = match &self.sculpting { Some(s) => s.from, None => return true };
+                let by = place(self, end, from).minus(from);
+                let (s, k) = match (&mut self.sculpting, &mut self.clay) { (Some(s), Some((_, k))) => (s, k), _ => return true };
+                s.last = end;
+                let (mesh, moved) = (s.mesh, match (&s.held, s.to.inverse()) { (Some(h), Some(b)) => k.pull(&s.to, h, b.direction(by)), _ => Vec::new() });
+                self.sculpt_done(mesh, moved, false);
+                return true;
+            }
+            let (cam, high) = (self.eye.camera, self.size.1);
+            for at in line(last, &list, (c.radius * 0.1).max(1.0)).iter() {
+                let from = match &self.sculpting { Some(s) => s.from, None => return true };
+                let now = place(self, *at, from);
+                let (s, k) = match (&mut self.sculpting, &mut self.clay) { (Some(s), Some((_, k))) => (s, k), _ => return true };
+                let b = match s.to.inverse() { Some(b) => b, None => return true };
+                let mut moved = Vec::new();
+                s.since += 1;
+                let one = cam.pixel_size(from, high);
+                let cut = dab(k, &s.to, &b, &Dab { act, at: b.point(from), radius: s.wide, strength: s.strength, fall: c.fall, by: now.minus(from), eye: back }, c.mirror, if k.is_loose() && s.since % 3 == 1 { c.detail.max(c.radius / 100.0) * one } else { 0.0 }, &mut moved);
+                s.from = now;
+                s.last = *at;
+                let mesh = s.mesh;
+                self.sculpt_done(mesh, moved, cut);
+            }
+            return true;
+        }
+        let all = line(last, &list, (c.radius * 0.1).max(1.0));
+        if let (Some(p), Some(s)) = (all.last(), &mut self.sculpting) { s.last = *p; }
+        self.sculpt_dabs(&all);
+        true
+    }
+    pub fn sculpt_end(&mut self) { if self.sculpting.is_some() { self.sculpt_now(); self.sculpting = None; self.end_tweak(); self.sculpt_firm(); } }
+    /// Faces that came and went are settled: the mask goes along with them.
+    fn sculpt_firm(&mut self) {
+        let (id, c) = match self.clay.take() { Some(c) => c, None => return };
+        let c = match self.doc.scene.get(id) { Some(o) if c.is_loose() => { let m = self.doc.scene.mesh(o); if !c.fits(m) { return; } self.masked += 1; c.firm(m) } _ => c };
+        self.clay = Some((id, c));
+    }
+    /// As if the stroke hadn't been.
+    pub fn sculpt_drop(&mut self) { if let Some(s) = self.sculpting.take() { if s.any { self.drop_tweak(); } } }
+}
+/// Places this far from each other along where the pointer went. What is left over is for the next time.
+fn line(from: (f32, f32), to: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let (mut at, mut out) = (from, Vec::new());
+    for p in to.iter() { loop {
+        let (x, y) = (p.0 - at.0, p.1 - at.1);
+        let d = (x * x + y * y).sqrt();
+        // A long way in one frame, as after a pause: no more than so many.
+        if !(d >= step) || out.len() >= 2000 { break; }
+        at = (at.0 + x / d * step, at.1 + y / d * step);
+        out.push(at);
+    } }
+    out
+}
