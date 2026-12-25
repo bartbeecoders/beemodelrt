@@ -1,0 +1,221 @@
+//! A film: a picture of each frame, one after another, and what becomes of them: numbered files, or a video that ffmpeg makes.
+use crate::render::FILM;
+use crate::BeeModel;
+use bee_render::Kept;
+use bee_scene::{Camera, Film, Scene};
+use bee_shell::{full, look, png, short, wake, write_whole, Asks, Choice, Given, Helper, Look, Ui};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { /** Numbered pictures in a folder. */ Pictures, Mp4, Mkv, Webm, Gif }
+impl Kind {
+    fn of(p: &Path) -> Option<Kind> { match p.extension()?.to_string_lossy().to_lowercase().as_str() { "png" => Some(Kind::Pictures), "mp4" | "mov" => Some(Kind::Mp4), "mkv" => Some(Kind::Mkv), "webm" => Some(Kind::Webm), "gif" => Some(Kind::Gif), _ => None } }
+    /// What ffmpeg is told to do with the pictures. Colours as those of a screen; most players want an even size.
+    fn how(self) -> &'static [&'static str] {
+        const VIDEO: &str = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
+        match self {
+            Kind::Pictures => &[],
+            Kind::Mp4 => &["-vf", VIDEO, "-c:v", "libx264", "-crf", "17", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart", "-f", "mp4"],
+            Kind::Mkv => &["-vf", VIDEO, "-c:v", "libx264", "-crf", "17", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-f", "matroska"],
+            Kind::Webm => &["-vf", VIDEO, "-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-f", "webm"],
+            Kind::Gif => &["-vf", "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse", "-loop", "0", "-f", "gif"],
+        }
+    }
+}
+pub struct Asked { pub first: Option<i32>, pub last: Option<i32>, pub gpu: Option<bool>, /** Pictures that are there already too. */ pub again: bool, pub waits: bool, /** The user knows that the file is there. */ pub sure: bool }
+
+/// What the thread that writes has to tell.
+struct News { /** Pictures that it hasn't written yet. */ todo: usize, wrong: Option<String>, over: bool }
+/// Who writes: pictures go to it, and nothing at the end; or `false`, if the film isn't to be kept.
+enum Next { Frame(i32, Kept), End }
+
+pub struct Reel {
+    path: PathBuf, kind: Kind, now: i32, first: i32, last: i32,
+    scene: Scene, eye: Camera, gpu: bool,
+    to: Option<SyncSender<Next>>, news: Arc<Mutex<News>>,
+    began: Instant, made: usize, /** Pictures that were there already. */ kept: usize,
+    stopped: bool, /** A picture is being made. */ draws: bool, pub waits: bool,
+}
+impl Reel {
+    fn many(&self) -> usize { (self.last - self.first + 1).max(0) as usize }
+    pub fn stop(&mut self) { self.stopped = true; }
+    /// How far it is, if the picture is so far.
+    pub fn part(&self, picture: f32) -> f32 { ((self.now - self.first) as f32 + if self.draws { picture } else { 0.0 }) / self.many().max(1) as f32 }
+    pub fn says(&self) -> String { format!("Film {} %", (self.part(0.0) * 100.0) as u32) }
+    pub fn told(&self) -> String {
+        let done = (self.now - self.first) as usize;
+        if self.to.is_none() { return "Finishing the film".to_string(); }
+        let left = if self.made > 0 { let s = self.began.elapsed().as_secs_f32() / self.made as f32 * (self.many() - done.min(self.many())) as f32; if s < 90.0 { format!(", about {} s left", s.ceil() as u32) } else { format!(", about {} min left", (s / 60.0).ceil() as u32) } } else { String::new() };
+        format!("Frame {}: {} of {}{}", self.now.min(self.last), (done + 1).min(self.many()), self.many(), left)
+    }
+}
+
+/// The folder for the pictures of `shot.png`, and what they are called.
+fn folder_of(p: &Path) -> (PathBuf, String) { let n = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("film".to_string()); (p.with_file_name(&n), n) }
+fn picture_of(p: &Path, f: i32) -> PathBuf { let (d, n) = folder_of(p); d.join(format!("{}_{:04}.png", n, f)) }
+
+fn ffmpeg() -> Option<String> {
+    if let Ok(p) = std::env::var("BEE_FFMPEG") { if !p.is_empty() { return Some(p); } }
+    std::env::var("PATH").unwrap_or_default().split(':').filter(|d| d.starts_with("/")).map(|d| Path::new(d).join("ffmpeg")).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+/// The video while it is made: beside where it will be, and gone if it doesn't come so far.
+struct Video { helper: Helper, part: PathBuf, path: PathBuf, sure: bool, whole: bool }
+impl Video {
+    fn new(program: &str, path: &Path, kind: Kind, sure: bool, w: usize, h: usize, rate: f32) -> Result<Video, String> {
+        let part = path.with_file_name(format!(".{}.{}.part", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::process::id()));
+        let (size, rate, to) = (format!("{}x{}", w, h), format!("{}", rate), format!("file:{}", part.to_string_lossy()));
+        let mut words = vec![program, "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size.as_str(), "-framerate", rate.as_str(), "-i", "pipe:0", "-an"];
+        words.extend_from_slice(kind.how());
+        words.push(to.as_str());
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        let helper = Helper::start(&words, dir).map_err(|e| format!("ffmpeg can't start: {}", e))?;
+        Ok(Video { helper, part, path: path.to_path_buf(), sure, whole: false })
+    }
+    fn hears(&mut self) { while let Some(l) = self.helper.hear() { if l.starts_with(b"progress=end") { self.whole = true; } } }
+    fn wrong(&self) -> String { let w = self.helper.wrong(); format!("ffmpeg couldn't make it: {}", w.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it ended without a word").trim().chars().take(300).collect::<String>()) }
+    fn add(&mut self, rgb: Vec<u8>) -> Result<(), String> {
+        self.helper.pour(rgb);
+        // It gets the next one when it has taken this one.
+        while self.helper.behind() > 1 { self.hears(); if self.helper.ended() { return Err(self.wrong()); } std::thread::sleep(Duration::from_millis(3)); }
+        Ok(())
+    }
+    fn end(&mut self) -> Result<(), String> {
+        self.helper.hush();
+        while !self.helper.ended() { self.hears(); std::thread::sleep(Duration::from_millis(5)); }
+        self.hears();
+        if !self.whole { return Err(self.wrong()); }
+        if !self.sure && look(&self.path) != Look::Nothing { return Err("another file with that name has come meanwhile".to_string()); }
+        std::fs::rename(&self.part, &self.path).map_err(|e| e.to_string())
+    }
+}
+impl Drop for Video { fn drop(&mut self) { let _ = std::fs::remove_file(&self.part); } }
+
+impl BeeModel {
+    pub fn render_film(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        if self.render.reel.is_some() { return Err("a film is being made already: stop it first".to_string()); }
+        if let Some(p) = g.text("path") {
+            let again = g.flag("replace") == Some(true);
+            let whole = |n: &str| g.whole(n).map(|v| v as i32);
+            return self.film_begin(full(p), Asked { first: whole("start"), last: whole("end"), gpu: g.text("device").map(|d| d == "GPU"), again, waits: g.flag("background") != Some(true), sure: again });
+        }
+        self.files.free(ui)?;
+        let n = match (&self.files.path, self.files.was()) { (Some(p), _) | (None, Some(p)) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), _ => String::new() };
+        let there = ffmpeg().is_some();
+        let mut forms = vec![("MP4", ".mp4"), ("WebM", ".webm"), ("GIF", ".gif"), ("Pictures", ".png")];
+        if !there { forms.drain(..3); }
+        let ends = forms[0].1;
+        let asks = Asks { verb: "Make film", saving: true, forms, form: 0, backups: false, choices: vec![bee_shell::Choice { label: "Pictures that are there", values: &["Keep", "Make again"], at: 0, about: "Keep: goes on where it was stopped. The pictures come in a folder with this name", forms: if there { &[3] } else { &[0] } }] };
+        let d = self.render_folder();
+        self.files.ask(ui, FILM, asks, &d, &format!("{}{}", if n.is_empty() { "film" } else { n.as_str() }, ends));
+        if !there { self.model.said = ("ffmpeg isn't on this computer: only a folder of pictures can be made".to_string(), false); }
+        Ok(String::new())
+    }
+    pub fn film_begin(&mut self, path: PathBuf, a: Asked) -> Result<String, String> {
+        if self.render.reel.is_some() { return Err("a film is being made already: stop it first".to_string()); }
+        let kind = match Kind::of(&path) { Some(k) => k, None => return Err("its name has to end with .mp4, .mkv, .webm, .gif, or with .png for a folder of pictures".to_string()) };
+        let scene = self.model.scene().before();
+        let set = scene.setup().clone();
+        let (first, last) = (a.first.unwrap_or(set.start), a.last.unwrap_or(set.end));
+        if last < first { return Err("the last frame comes before the first".to_string()); }
+        if last as i64 - first as i64 >= 1_000_000 || first < -1_000_000 || last > 1_000_000 { return Err("that are too many frames".to_string()); }
+        match path.parent() { Some(d) if look(d) == Look::Folder => {} _ => return Err(format!("there is no folder {}", path.parent().map(|d| short(d)).unwrap_or_default())) }
+        if kind != Kind::Pictures && look(&path) != Look::Nothing && !a.sure { return Err(format!("{} is there already: replace=true writes over it", short(&path))); }
+        self.sight();
+        let gpu = match a.gpu { Some(true) => { self.need_rays()?; true } Some(false) => false, None => self.render_gpu() };
+        let program = if kind == Kind::Pictures {
+            let (d, _) = folder_of(&path);
+            match look(&d) { Look::Folder => {} Look::Nothing => std::fs::create_dir(&d).map_err(|e| format!("{} can't be made: {}", short(&d), e))?, _ => return Err(format!("{} is no folder", short(&d))) }
+            String::new()
+        } else { match ffmpeg() { Some(f) => f, None => return Err("a video needs ffmpeg, which isn't on this computer. Install it, or choose .png for a folder of pictures".to_string()) } };
+        let news = Arc::new(Mutex::new(News { todo: 0, wrong: None, over: false }));
+        let (to, from) = sync_channel::<Next>(2);
+        let (there, file) = (news.clone(), path.clone());
+        let (exposure, film, denoise, rate, sure): (f32, Film, bool, f32, bool) = (set.exposure, set.film, set.denoise, set.rate, a.sure);
+        std::thread::spawn(move || {
+            let mut video: Option<Video> = None;
+            let mut write = |n: Next| -> Result<(), String> {
+                match n {
+                    Next::Frame(f, k) => {
+                        let p = k.develop(exposure, film, denoise);
+                        drop(k);
+                        if kind == Kind::Pictures { let d = png(p.w, p.h, &p.rgb).ok_or("it is too large".to_string())?; return write_whole(&picture_of(&file, f), &d, false).map_err(|e| e.to_string()); }
+                        if video.is_none() { video = Some(Video::new(&program, &file, kind, sure, p.w as usize, p.h as usize, rate)?); }
+                        match &mut video { Some(v) => v.add(p.rgb), None => Ok(()) }
+                    }
+                    Next::End => match &mut video { Some(v) => v.end(), None => Ok(()) },
+                }
+            };
+            // Its end without a word: the app closes, or something went wrong.
+            while let Ok(n) = from.recv() {
+                let end = matches!(n, Next::End);
+                let r = write(n);
+                let bad = r.is_err();
+                if let Ok(mut t) = there.lock() { if let Err(e) = r { t.wrong = Some(e); } t.todo = t.todo.saturating_sub(1); }
+                wake();
+                if end || bad { break; }
+            }
+            drop(write);
+            drop(video);
+            if let Ok(mut t) = there.lock() { t.over = true; }
+            wake();
+        });
+        self.render.film_starts(&set, self.model.opened(), path.parent().map(|d| d.to_path_buf()));
+        self.render.reel = Some(Reel { path, kind, now: first, first, last, scene, eye: self.model.eye.camera, gpu, to: Some(to), news, began: Instant::now(), made: 0, kept: 0, stopped: false, draws: false, waits: a.waits });
+        if let (Some(r), true) = (&mut self.render.reel, a.again) { r.kept = usize::MAX; }
+        self.render.open = !self.shown.iter().any(|a| a.kind == 5);
+        wake();
+        Ok(String::new())
+    }
+    /// The next picture, if this one is done. `true`: there is something else to say about it.
+    pub fn film_tick(&mut self) -> bool {
+        let mut reel = match self.render.reel.take() { Some(r) => r, None => return false };
+        let (todo, wrong, over) = match reel.news.lock() { Ok(n) => (n.todo, n.wrong.clone(), n.over), Err(_) => (0, Some("its thread is gone".to_string()), true) };
+        if wrong.is_some() || over {
+            if let Some(m) = self.render_making() { m.stop(); }
+            self.model.said = match wrong {
+                Some(e) => (format!("The film wasn't finished: {}", e), true),
+                None if reel.made == 0 && reel.stopped => ("Stopped before the first picture was done: nothing was written".to_string(), false),
+                None => {
+                    let n = match reel.kind { Kind::Pictures => format!("{} picture{} in {}", reel.made, if reel.made == 1 { "" } else { "s" }, short(&folder_of(&reel.path).0)), _ => format!("{} with {} frame{}", short(&reel.path), reel.made, if reel.made == 1 { "" } else { "s" }) };
+                    let kept = if reel.kept == 0 || reel.kept == usize::MAX { String::new() } else { format!("; {} were there already", reel.kept) };
+                    (if reel.stopped { format!("Stopped at frame {}: {}{}", reel.now, n, kept) } else { format!("The film is ready: {}{}", n, kept) }, false)
+                }
+            };
+            return true;
+        }
+        let mut new = false;
+        if reel.draws { match self.render_whole() {
+            None => {}
+            Some(None) => { reel.draws = false; reel.stopped = true; }
+            // The one that writes isn't far behind, or pictures would pile up.
+            Some(Some(k)) if todo < 2 || reel.stopped => {
+                if let Ok(mut n) = reel.news.lock() { n.todo += 1; }
+                if let Some(to) = &reel.to { let _ = to.try_send(Next::Frame(reel.now, k)); }
+                reel.draws = false;
+                reel.made += 1;
+                reel.now += 1;
+                new = true;
+            }
+            _ => {}
+        } }
+        if !reel.draws && reel.to.is_some() {
+            // Those that are there are done.
+            if reel.kind == Kind::Pictures && reel.kept != usize::MAX { while reel.now <= reel.last && look(&picture_of(&reel.path, reel.now)) != Look::Nothing { reel.now += 1; reel.kept += 1; } }
+            if reel.now > reel.last || reel.stopped {
+                // A full line of pictures: then later.
+                if let Some(to) = &reel.to { if to.try_send(Next::End).is_ok() { reel.to = None; } }
+            } else {
+                let mut s = reel.scene.before();
+                s.set_frame(reel.now as f32);
+                self.render_these(s, reel.eye, reel.gpu);
+                reel.draws = true;
+            }
+            new = true;
+        }
+        self.render.reel = Some(reel);
+        new
+    }
+}
