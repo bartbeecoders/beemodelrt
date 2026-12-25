@@ -3,8 +3,8 @@ use crate::exchange::shown;
 use crate::model::Model;
 use bee_exchange::miss as lose;
 use bee_exchange::{By, Kind, Lie, Shape, Thing, World};
-use bee_exchange::{Stuff as Stuffed, Web};
-use bee_scene::{Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
+use bee_exchange::{Moves, Stuff as Stuffed, Web};
+use bee_scene::{Between, Beyond, Hand, Key, Track, Values, Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -277,7 +277,7 @@ fn exact(w: &bee_exchange::World) -> Vec<bool> {
             if let Some(k) = known[at] { break k; }
             let t = &w.things[at];
             // Lights and cameras have no scale of their own here.
-            if !matches!(t.kind, Kind::Shape(_) | Kind::Empty(_)) { break false; }
+            if !matches!(t.kind, Kind::Shape(_) | Kind::Empty(_)) { let m = match (&t.own, t.parent) { (Some(o), _) => &o.1, _ => &t.matrix }; if !(0..3).all(|i| { let k = i * 4; (dot([m[k], m[k + 1], m[k + 2]], [m[k], m[k + 1], m[k + 2]]) - 1.0).abs() < 1.0e-4 }) || (t.moves.is_empty() && t.places.is_empty()) { break false; } }
             match (t.parent, &t.own) {
                 (None, _) => break parts(&t.matrix, 1.0).3.is_none(),
                 (Some(p), Some(o)) if p < w.things.len() && line.len() < bee_scene::DEEP && parts(&o.1, 1.0).3.is_none() => { line.push(p); at = p; }
@@ -288,6 +288,69 @@ fn exact(w: &bee_exchange::World) -> Vec<bool> {
         while let Some(j) = line.pop() { if let Some(k) = known[j] { is = k; } else { known[j] = Some(is); } }
     }
     known.into_iter().map(|k| k == Some(true)).collect()
+}
+
+/// A curve of another program as keys here. `f`: what a value is here.
+fn track<F: Fn(f32) -> f32>(m: &Moves, f: F) -> Track {
+    let v = Values::with(m.prop);
+    let bound = |x: f32| match v { Some(v) => x.max(v.low).min(v.high), None => x };
+    let mut t = Track { prop: m.prop, keys: Vec::with_capacity(m.keys.len()), before: Beyond::at(m.before as u32), after: Beyond::at(m.after as u32) };
+    for k in m.keys.iter() {
+        let to = |h: [f32; 2]| { let d = f(k.value + h[1]) - f(k.value); [h[0], if d.is_finite() { d } else { 0.0 }] };
+        let (left, right) = (to(k.left), to(k.right));
+        let line = left[0] < -1.0e-6 && right[0] > 1.0e-6 && (left[1] / left[0] - right[1] / right[0]).abs() <= 1.0e-3 * (right[1] / right[0]).abs().max(1.0e-3);
+        t.keys.push(Key { at: k.at, value: bound(f(k.value)), between: match k.between { 0 => Between::Constant, 1 => Between::Linear, _ => Between::Bezier }, hand: if line { Hand::Aligned } else { Hand::Free }, left, right, on: false });
+    }
+    // Where the handles are as they would be made here, they are: then they follow what is changed.
+    for hand in [Hand::Auto, Hand::Vector].iter() {
+        let mut made = t.clone();
+        for k in made.keys.iter_mut() { k.hand = *hand; }
+        made.fit();
+        let n = t.keys.len();
+        for (i, (k, m)) in t.keys.iter_mut().zip(made.keys.iter()).enumerate() {
+            if k.hand != Hand::Aligned && k.hand != Hand::Free { continue; }
+            let far = k.value.abs().max(m.right[1].abs()).max(m.left[1].abs()).max(1.0e-3) * 1.0e-3;
+            let same = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() <= 0.02 && (a[1] - b[1]).abs() <= far;
+            // One before the first key or after the last does nothing.
+            if (same(k.left, m.left) || i == 0 && m_holds(t.before)) && (same(k.right, m.right) || i + 1 == n && m_holds(t.after)) || k.between != Between::Bezier && i == 0 { k.hand = *hand; }
+        }
+    }
+    t.fit();
+    t
+}
+fn m_holds(b: Beyond) -> bool { b != Beyond::Straight }
+/// Where something is at each frame, as keys. `solid`: it has a size.
+fn walked(all: &[(f32, [f64; 16])], scale: f64, solid: bool) -> Vec<Track> {
+    let mut to: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(all.len()); 9];
+    let mut was = Vec3::zero();
+    for (n, (f, m)) in all.iter().enumerate() {
+        let (at, turn, size) = if solid { let p = parts(m, scale); (p.0, p.1, p.2) } else { (Vec3::new((m[12] * scale) as f32, (m[13] * scale) as f32, (m[14] * scale) as f32), looks(m), Vec3::new(1.0, 1.0, 1.0)) };
+        // The same turn in the way that is nearest to the one before it, so that nothing spins between two frames.
+        let near = |t: Vec3| { let one = |v: f32, w: f32| v + ((w - v) / 360.0).round() * 360.0; Vec3::new(one(t.x, was.x), one(t.y, was.y), one(t.z, was.z)) };
+        let far = |t: Vec3| (t.x - was.x).abs() + (t.y - was.y).abs() + (t.z - was.z).abs();
+        let turn = if n == 0 { turn } else { let (a, b) = (near(turn), near(Vec3::new(turn.x + 180.0, 180.0 - turn.y, turn.z + 180.0))); if far(b) < far(a) { b } else { a } };
+        was = turn;
+        for (l, v) in to.iter_mut().zip([at.x, at.y, at.z, turn.x, turn.y, turn.z, size.x, size.y, size.z].iter()) { l.push((*f, *v)); }
+    }
+    let mut out = Vec::new();
+    for group in 0..if solid { 3usize } else { 2 } {
+        // All three of them, if one moves.
+        let stands = |l: &Vec<(f32, f32)>| { let a = l.first().map(|k| k.1).unwrap_or(0.0); l.iter().all(|k| (k.1 - a).abs() <= 1.0e-5 * a.abs().max(1.0)) };
+        if to[group * 3..group * 3 + 3].iter().all(|l| stands(l)) { continue; }
+        for i in group * 3..group * 3 + 3 {
+            let mut t = Track::new(i as u8);
+            let l = &to[i];
+            let mut from = 0;
+            for n in 0..l.len() {
+                // Not what is on the line between its neighbours: of each run at most 32 are looked at again.
+                let needed = n == 0 || n + 1 == l.len() || n - from >= 32 || (from + 1..=n).any(|k| { let (a, b, c) = (l[from], l[k], l[n + 1]); (a.1 + (c.1 - a.1) * (b.0 - a.0) / (c.0 - a.0) - b.1).abs() > 2.0e-5 * b.1.abs().max(1.0) });
+                if needed { from = n; t.keys.push(Key { between: Between::Linear, ..Key::new(l[n].0, l[n].1) }); }
+            }
+            t.fit();
+            out.push(t);
+        }
+    }
+    out
 }
 
 impl Model {
@@ -461,7 +524,7 @@ impl Model {
                         of.push(Some(d.scene.add(o)));
                     }
                     Kind::Light { lamp, color, power, size: wide, height, cone, soft } => {
-                        let turn = looks(&t.matrix);
+                        let turn = match (&t.own, exact.get(nth_thing)) { (Some((_, own)), Some(true)) => looks(own), _ => looks(&t.matrix) };
                         let lamp = [Lamp::Point, Lamp::Sun, Lamp::Spot, Lamp::Area][(*lamp).min(3)];
                         let k = color[0].max(color[1]).max(color[2]);
                         let k = if k > 1.0 { k } else { 1.0 };
@@ -485,7 +548,7 @@ impl Model {
                         of.push(Some(d.scene.add(o)));
                     }
                     Kind::Camera { length, stop, focus } => {
-                        let turn = looks(&t.matrix);
+                        let turn = match (&t.own, exact.get(nth_thing)) { (Some((_, own)), Some(true)) => looks(own), _ => looks(&t.matrix) };
                         let mut l = Lens { length: length.max(1.0).min(5000.0), stop: *stop, focus: (focus * scale).max(0.001).min(1.0e6) };
                         if !l.is_sound() { l = Lens::new(); }
                         let mut o = Object::new(&names.take(&t.name), d.scene.add_mesh(Mesh::empty()));
@@ -508,6 +571,53 @@ impl Model {
                 if done.is_err() { lost.now = t.name.clone(); lose(&mut lost, "what they hang on"); }
                 for (_, id) in also[also.partition_point(|a| a.0 < *i)..].iter().take_while(|a| a.0 == *i) { let _ = match (&t.own, exact[*i]) { (Some((fix, _)), true) => d.scene.hang_by(*id, to, Mat4 { m: fix.map(|v| v as f32) }), _ => d.scene.hang(*id, to) }; }
             }
+            // Now that all is where it was when the file was saved: what moves.
+            if let (true, Some((from, to, now, rate))) = (first, world.film) {
+                d.scene.edit_setup(|s| { let mut n = s.clone(); n.start = from; n.end = to; n.rate = (rate as f64 * 1000.0).round() as f32 / 1000.0; if n.is_sound() { *s = n; } });
+                d.scene.set_out(now);
+            }
+            let mut moving = 0;
+            for (i, t) in world.things.iter().enumerate() {
+                let id = match of[i] { Some(id) => id, None => continue };
+                let mut all: Vec<Track> = Vec::new();
+                let still = t.parent.is_some() && !(t.own.is_some() && exact[i]);
+                let turns = t.moves.iter().any(|m| m.prop < 9) || !t.places.is_empty();
+                lost.now = t.name.clone();
+                if still && turns { lose(&mut lost, "movement of what hangs on something slanted"); }
+                // What hangs on another is as large as that makes it.
+                let k = if t.parent.is_some() { 1.0 } else { scale };
+                let solid = matches!(t.kind, Kind::Shape(_) | Kind::Empty(_));
+                for m in t.moves.iter() { match m.prop {
+                    0..=8 if still => {}
+                    6..=8 if !solid => {}
+                    0..=2 | 6..=8 => all.push(track(m, |v| v * k)),
+                    9..=11 => all.push(track(m, |v| shown(v.max(0.0).min(1.0)))),
+                    16 => { let k = if matches!(t.kind, Kind::Light { lamp: 1, .. }) { 1.0 } else { scale * scale }; all.push(track(m, |v| v * k)); }
+                    17 => { let k = if matches!(t.kind, Kind::Light { lamp: 1, .. }) { 1.0 } else { scale }; all.push(track(m, |v| v * k)); }
+                    20 => all.push(track(m, |v| v * scale)),
+                    _ => all.push(track(m, |v| v)),
+                } }
+                if !still && !t.places.is_empty() { all.extend(walked(&t.places, k as f64, solid)); }
+                let pieces = also[also.partition_point(|a| a.0 < i)..].iter().take_while(|a| a.0 == i).map(|a| a.1);
+                for id in std::iter::once(id).chain(pieces) {
+                    let mut all = all.clone();
+                    // Of its material, if that is the first one it has.
+                    let name = d.scene.get(id).map(|o| o.material.clone()).unwrap_or_default();
+                    if let Some(k) = t.stuffs.iter().flatten().find(|k| stuffs.get(**k).map(|o| o.material == name) == Some(true)).filter(|_| !name.is_empty()) {
+                        let s = &world.stuffs[*k];
+                        let times = if s.strength > 0.0 { d.scene.get(id).map(|o| o.paint.strength / s.strength).unwrap_or(1.0) } else { 1.0 };
+                        for m in s.moves.iter() { all.push(match m.prop { 9..=11 => track(m, |v| shown(v.max(0.0).min(1.0))), 14 => track(m, |v| v * times), _ => track(m, |v| v) }); }
+                    }
+                    if all.is_empty() { continue; }
+                    all.sort_by_key(|t| t.prop);
+                    all.dedup_by_key(|t| t.prop);
+                    let f = d.scene.frame();
+                    if let Some(o) = d.scene.edit(id) { for t in all.iter() { o.set_value(t.prop, t.at(f)); } }
+                    if d.scene.give_motion(id, all) { moving += 1; } else { lose(&mut lost, "movement that is out of bounds"); }
+                }
+            }
+            lost.now = String::new();
+            if moving > 0 && !first && world.film.map(|f| (f.3 - d.scene.setup().rate).abs() > 0.01) == Some(true) { lose(&mut lost, "how fast its film goes (the scene has its own number of frames in a second)"); }
             for (me, (t, id)) in world.things.iter().zip(of.iter()).enumerate() {
                 let id = match id { Some(i) if !t.changes.is_empty() => *i, _ => continue };
                 // Lengths in a modifier are of the mesh, which has its own scale.

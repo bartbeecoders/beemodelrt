@@ -1,0 +1,189 @@
+//! Movement from the files of others: what each value is at some frames, and how it goes on from there.
+use crate::dna::At;
+use crate::world::{miss as lose, Losses};
+
+/// `between`: 0 it stays until the next, 1 evenly, 2 by its handles, which are seen from the key itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment { pub at: f32, pub value: f32, pub between: u8, pub left: [f32; 2], pub right: [f32; 2] }
+/// `prop`: which number of a thing it is, as BeeModel's own files count them. `before` and `after` its keys: 0 it stays, 1 straight
+/// on, 2 the same again, 3 again from there, 4 to and fro.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moves { pub prop: u8, pub keys: Vec<Moment>, pub before: u8, pub after: u8 }
+/// What a curve is of: as Blender writes it, and which of several numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Curve { pub path: String, pub index: usize, pub is: Moves }
+
+/// More than anybody makes by hand, or a program for a long film.
+const MOST: usize = 1_000_000;
+
+impl Moment { pub fn plain(at: f32, value: f32) -> Moment { Moment { at, value, between: 1, left: [0.0; 2], right: [0.0; 2] } } }
+impl Moves {
+    /// The same for another number: each value so many times, and that much more.
+    pub fn of(&self, prop: u8, k: f32, more: f32) -> Moves {
+        Moves { prop, keys: self.keys.iter().map(|o| { let ([a, b], [c, d]) = (o.left, o.right); Moment { at: o.at, value: o.value * k + more, between: o.between, left: [a, b * k], right: [c, d * k] } }).collect(), before: self.before, after: self.after }
+    }
+    pub fn at(&self, f: f32) -> f32 {
+        let (a, b) = match (self.keys.first(), self.keys.last()) { (Some(a), Some(b)) => (*a, *b), _ => return 0.0 };
+        let long = b.at - a.at;
+        if f >= a.at && f <= b.at { return self.inside(f); }
+        let (how, end) = if f < a.at { (self.before, a) } else { (self.after, b) };
+        if !(long > 0.0) { return end.value; }
+        let times = ((f - a.at) / long).floor();
+        let on = (f - a.at - times * long).max(0.0).min(long);
+        match how {
+            1 => {
+                let near = if f < a.at { self.keys.get(1) } else { self.keys.get(self.keys.len().saturating_sub(2)) };
+                let near = match near { Some(n) => *n, None => return end.value };
+                let [x, y] = if f < a.at { end.left } else { end.right };
+                let slope = match end.between { 0 => 0.0, 1 => (end.value - near.value) / (end.at - near.at), _ => if x.abs() > 1.0e-6 { y / x } else { 0.0 } };
+                end.value + slope * (f - end.at)
+            }
+            2 => self.inside(a.at + on),
+            3 => self.inside(a.at + on) + times * (b.value - a.value),
+            4 => self.inside(if times.rem_euclid(2.0) < 0.5 { a.at + on } else { b.at - on }),
+            _ => end.value,
+        }
+    }
+    fn inside(&self, f: f32) -> f32 {
+        let n = self.keys.partition_point(|k| k.at <= f);
+        let a = match n.checked_sub(1).and_then(|i| self.keys.get(i)) { Some(a) => *a, None => return self.keys.first().map(|k| k.value).unwrap_or(0.0) };
+        let b = match self.keys.get(n) { Some(b) => *b, None => return a.value };
+        let long = b.at - a.at;
+        if a.between == 0 || !(long > 0.0) { return a.value; }
+        let t = (f - a.at) / long;
+        if a.between == 1 { return a.value + (b.value - a.value) * t; }
+        let ([rx, ry], [lx, ly]) = (a.right, b.left);
+        let (rx, lx) = (rx.max(0.0), lx.min(0.0));
+        // One that goes beyond the other key is shorter.
+        let (k, m) = (if rx > long { long / rx } else { 1.0 }, if -lx > long { long / -lx } else { 1.0 });
+        let (x1, x2) = (rx * k / long, 1.0 + lx * m / long);
+        let on = |a: f32, b: f32, c: f32, d: f32, t: f32| { let u = 1.0 - t; a * u * u * u + 3.0 * b * u * u * t + 3.0 * c * u * t * t + d * t * t * t };
+        let (mut low, mut high) = (0.0f32, 1.0f32);
+        for _ in 0..30 { let mid = (low + high) * 0.5; if on(0.0, x1, x2, 1.0, mid) < t { low = mid; } else { high = mid; } }
+        on(a.value, a.value + ry * k, b.value + ly * m, b.value, (low + high) * 0.5)
+    }
+    /// The first frame and the last.
+    pub fn span(&self) -> (f32, f32) { match (self.keys.first(), self.keys.last()) { (Some(a), Some(b)) => (a.at, b.at), _ => (0.0, 0.0) } }
+}
+
+/// How far it is, of what goes from 0 to 1 in the ways that Blender calls easing. `t`: from 0 to 1; `of`: its number there.
+fn ease_in(of: i64, t: f32, back: f32) -> f32 {
+    let half = 1.570_796_4f32;
+    match of {
+        12 => 1.0 - (t * half).cos(),
+        9 => t * t, 6 => t * t * t, 10 => t * t * t * t, 11 => t * t * t * t * t,
+        8 => if t <= 0.0 { 0.0 } else { 2.0f32.powf(10.0 * (t - 1.0)) },
+        5 => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
+        3 => t * t * ((back + 1.0) * t - back),
+        4 => { let u = 1.0 - t; let k = 7.5625f32; 1.0 - if u < 1.0 / 2.75 { k * u * u } else if u < 2.0 / 2.75 { let v = u - 1.5 / 2.75; k * v * v + 0.75 } else if u < 2.5 / 2.75 { let v = u - 2.25 / 2.75; k * v * v + 0.9375 } else { let v = u - 2.625 / 2.75; k * v * v + 0.984_375 } }
+        _ => t,
+    }
+}
+/// How much more it is than the first of two keys, of which the second is `up` more. `long`: how many frames there are between them.
+fn ease(k: &At, of: i64, t: f32, up: f32, long: f32) -> f32 {
+    let back = k.float("back");
+    // Which way it goes by itself differs.
+    let way = match k.int("easing") { 0 => if matches!(of, 3 | 4 | 7) { 2 } else { 1 }, w => w };
+    if of == 7 {
+        // As a spring, whose swings die out. How far, which can be less than the way there itself; how long each takes, in frames.
+        let (mut wide, mut every) = (k.float("amplitude"), k.float("period"));
+        if t <= 0.0 || t >= 1.0 { return up * t.max(0.0).min(1.0); }
+        let mut x = match way { 1 => t - 1.0, 2 => -t, _ => t * 2.0 - 1.0 };
+        let half = x >= 0.0 && way != 1 && way != 2;
+        if half { x = -x; }
+        if every == 0.0 { every = long * if way == 1 || way == 2 { 0.3 } else { 0.45 }; }
+        let (mut less, turn) = (1.0f32, 6.283_185_5f32);
+        let from = if wide == 0.0 || wide < up.abs() {
+            let s = every / 4.0;
+            less = wide / up.abs();
+            let near = (x * long).abs();
+            if near < s { let l = near / s; less = less * l + 1.0 - l; }
+            wide = up;
+            s
+        } else { every / turn * (up / wide).asin() };
+        let v = less * wide * 2.0f32.powf(10.0 * x) * ((x * long - from) * turn / every).sin();
+        return match way { 1 => -v, 2 => v + up, _ => if half { up + v * 0.5 } else { -v * 0.5 } };
+    }
+    up * match way { 1 => ease_in(of, t, back), 2 => 1.0 - ease_in(of, 1.0 - t, back), _ => { let back = if of == 3 { back * 1.525 } else { back }; if t < 0.5 { ease_in(of, t * 2.0, back) * 0.5 } else { 1.0 - ease_in(of, 2.0 - t * 2.0, back) * 0.5 } } }
+}
+
+fn one(c: &At, lost: &mut Losses) -> Option<Curve> {
+    // Off.
+    if c.int("flag") & 16 != 0 { return None; }
+    let n = c.int("totvert").max(0) as usize;
+    let mut keys: Vec<Moment> = Vec::new();
+    let all = c.row("bezt", n.min(MOST));
+    for (i, k) in all.iter().enumerate() {
+        let [lx, ly, _, x, y, _, rx, ry, ..] = k.matrix("vec");
+        let (x, y) = (x as f32, y as f32);
+        let of = k.int("ipo");
+        let m = Moment { at: x, value: y, between: match of { 0 => 0, 2 => 2, _ => 1 }, left: [lx as f32 - x, ly as f32 - y], right: [rx as f32 - x, ry as f32 - y] };
+        if keys.last().map(|l| x - l.at < 1.0e-3) == Some(true) { continue; }
+        keys.push(m);
+        // What has a name of its own there has a key at every frame here.
+        if of > 2 { if let Some(b) = all.get(i.saturating_add(1)) {
+            let [_, _, _, x2, y2, ..] = b.matrix("vec");
+            let (x2, y2) = (x2 as f32, y2 as f32);
+            let long = x2 - x;
+            let mut f = x.floor() + 1.0;
+            while f < x2 - 1.0e-3 && keys.len() < MOST { keys.push(Moment::plain(f, y + ease(k, of, (f - x) / long, y2 - y, long))); f += 1.0; }
+        } }
+    }
+    if keys.is_empty() { for p in c.row("fpt", n.min(MOST)).iter() { let [x, y, ..] = p.matrix("vec"); let x = x as f32; if keys.last().map(|l| x - l.at < 1.0e-3) != Some(true) { keys.push(Moment::plain(x, y as f32)); } } }
+    if keys.is_empty() || keys.iter().any(|k| !(k.at.is_finite() && k.value.is_finite())) { return None; }
+    let on = if c.int("extend") == 1 { 1 } else { 0 };
+    let mut is = Moves { prop: 0, keys, before: on, after: on };
+    for m in c.chain("modifiers").iter() {
+        // Off, or not possible.
+        if m.int("flag") & 0x11 != 0 { continue; }
+        let d = m.go("data");
+        match (m.int("type"), d) {
+            (4, Some(d)) => {
+                let how = |v: i64, usual: u8| match v { 1 => 2, 2 => 3, 3 => 4, _ => usual };
+                is.before = how(d.int("before_mode"), is.before);
+                is.after = how(d.int("after_mode"), is.after);
+                if d.int("before_cycles") != 0 || d.int("after_cycles") != 0 { lose(lost, "how many times a movement repeats (it does so for ever here)"); }
+            }
+            _ => lose(lost, "what modifiers do to movement, such as noise"),
+        }
+    }
+    Some(Curve { path: c.letters("rna_path"), index: c.int("array_index").max(0) as usize, is })
+}
+/// All curves that move something of this.
+pub fn curves(o: &At, lost: &mut Losses) -> Vec<Curve> {
+    let a = match o.go("adt") { Some(a) => a, None => return Vec::new() };
+    if !a.chain("drivers").is_empty() { lose(lost, "what drivers work out"); }
+    let mut out: Vec<Curve> = Vec::new();
+    if !a.chain("nla_tracks").is_empty() { lose(lost, "strips of movement (NLA)"); }
+    let act = match a.go("action") { Some(a) => a, None => return out };
+    if act.is_elsewhere() { lose(lost, "things from other files"); return out; }
+    // Since 4.4 in layers, each with a part for everything that it moves. The old list is there too then, with just the first part.
+    if act.int("layer_array_num") <= 0 { for c in act.chain("curves").iter() { if let Some(c) = one(c, lost) { out.push(c); } } return out; }
+    let me = a.int("slot_handle");
+    let datas = act.pointers("strip_keyframe_data_array", act.int("strip_keyframe_data_array_num").max(0) as usize);
+    let layers = act.pointers("layer_array", act.int("layer_array_num").max(0) as usize);
+    if layers.len() > 1 { lose(lost, "layers of movement but the first"); }
+    let layer = match layers.first().and_then(|l| act.follow(*l)) { Some(l) => l, None => return out };
+    for s in layer.pointers("strip_array", layer.int("strip_array_num").max(0) as usize).iter() {
+        let s = match act.follow(*s) { Some(s) => s, None => continue };
+        if s.int("strip_type") != 0 { continue; }
+        let d = match datas.get(s.int("data_index").max(0) as usize).and_then(|d| act.follow(*d)) { Some(d) => d, None => continue };
+        for b in d.pointers("channelbag_array", d.int("channelbag_array_num").max(0) as usize).iter() {
+            let b = match act.follow(*b) { Some(b) => b, None => continue };
+            if b.int("slot_handle") != me { continue; }
+            for c in b.pointers("fcurve_array", b.int("fcurve_array_num").max(0) as usize).iter() { if let Some(c) = act.follow(*c) { if let Some(c) = one(&c, lost) { out.push(c); } } }
+        }
+    }
+    out
+}
+/// In `nodes["Name"].inputs[3].default_value`: the name and the 3.
+pub fn socket(path: &str) -> Option<(String, usize)> {
+    let rest = path.strip_prefix("nodes[\"")?;
+    let (mut name, mut back) = (String::new(), false);
+    let mut left = rest.char_indices();
+    let end = loop { let (i, c) = left.next()?; if back { name.push(c); back = false; } else if c == '\\' { back = true; } else if c == '"' { break i; } else { name.push(c); } };
+    let rest = rest.get(end..)?.strip_prefix("\"].inputs[")?;
+    let (n, rest) = rest.split_once(']')?;
+    if rest != ".default_value" { return None; }
+    Some((name, n.parse::<usize>().ok()?))
+}
