@@ -282,6 +282,71 @@ fn copies(d: &Data, a: &Json) -> Option<Vec<[f64; 16]>> {
     }
     Some(out)
 }
+/// How a node moves. `what`: 0 its place, 1 its turn, 2 its scale; `how`: 0 it jumps, 1 evenly, 2 with slopes: then `values` has
+/// that before, the value and that after for each time.
+struct Way { node: usize, what: usize, how: u8, times: Vec<f32>, values: Vec<f32> }
+impl Way {
+    fn value(&self, i: usize, part: usize) -> [f64; 4] {
+        let n = if self.what == 1 { 4usize } else { 3 };
+        let k = if self.how == 2 { i.saturating_mul(3).saturating_add(part) } else { i }.saturating_mul(n);
+        match self.values.get(k..k.saturating_add(n)) { Some([x, y, z]) => [*x as f64, *y as f64, *z as f64, 0.0], Some([x, y, z, w]) => [*x as f64, *y as f64, *z as f64, *w as f64], _ => [0.0; 4] }
+    }
+    fn at(&self, t: f32) -> [f64; 4] {
+        let n = self.times.partition_point(|k| *k <= t);
+        let i = n.saturating_sub(1);
+        let a = self.value(i, 1);
+        let (from, to) = match (self.times.get(i), self.times.get(n)) { (Some(a), Some(b)) if n > 0 && b > a => (*a, *b), _ => return a };
+        let (k, long) = (((t - from) / (to - from)) as f64, (to - from) as f64);
+        let b = self.value(n, 1);
+        let ([x, y, z, w], [p, q, r, s]) = (a, b);
+        if self.how == 0 { return a; }
+        if self.how == 2 {
+            let ([c, d, e, f], [g, h, i, j]) = (self.value(i, 2), self.value(n, 0));
+            let (k2, k3) = (k * k, k * k * k);
+            let on = |a: f64, u: f64, b: f64, v: f64| (2.0 * k3 - 3.0 * k2 + 1.0) * a + long * (k3 - 2.0 * k2 + k) * u + (3.0 * k2 - 2.0 * k3) * b + long * (k3 - k2) * v;
+            return [on(x, c, p, g), on(y, d, q, h), on(z, e, r, i), on(w, f, s, j)];
+        }
+        let (mut u, mut v) = (1.0 - k, k);
+        if self.what == 1 {
+            // The shortest way around, as fast all along.
+            let mut c = x * p + y * q + z * r + w * s;
+            let side = if c < 0.0 { c = -c; -1.0 } else { 1.0 };
+            if c < 0.9995 { let a = c.min(1.0).acos(); let d = a.sin(); u = ((1.0 - k) * a).sin() / d; v = (k * a).sin() / d; }
+            v *= side;
+        }
+        [x * u + p * v, y * u + q * v, z * u + r * v, w * u + s * v]
+    }
+}
+/// How many frames there are in a second for what only knows seconds.
+const RATE: f32 = 24.0;
+fn ways(d: &Data, lost: &mut Losses) -> Vec<Way> {
+    let mut out: Vec<Way> = Vec::new();
+    for a in list(d.j, "animations").iter() {
+        let mine = out.len();
+        for c in list(a, "channels").iter() {
+            let (node, path) = match (whole(c, &["target", "node"]), go(c, &["target", "path"]).and_then(|p| p.as_text())) { (Some(n), Some(p)) => (n, p), _ => { lose(lost, "movement of what isn't an object"); continue; } };
+            let what = match path { "translation" => 0usize, "rotation" => 1, "scale" => 2, _ => { lose(lost, "shape keys"); continue; } };
+            // Each thing moves in one way: that of the first that has it.
+            if out.get(..mine).map(|l| l.iter().any(|w| w.node == node)) == Some(true) { lose(lost, "other movements of the same things"); continue; }
+            let s = match whole(c, &["sampler"]).and_then(|s| list(a, "samplers").get(s)) { Some(s) => s, None => continue };
+            let how = match s.get("interpolation").and_then(|h| h.as_text()) { Some("STEP") => 0u8, Some("CUBICSPLINE") => 2, _ => 1 };
+            let (times, values) = match (whole(s, &["input"]).and_then(|i| d.numbers(i)), whole(s, &["output"]).and_then(|i| d.numbers(i))) { (Some((t, 1)), Some((v, _))) => (t, v), _ => { lose(lost, "movement whose data can't be read"); continue; } };
+            let sorted = times.iter().zip(times.iter().skip(1)).all(|(a, b)| a <= b);
+            if times.is_empty() || !sorted || !times.iter().chain(values.iter()).all(|v| v.is_finite()) { lose(lost, "movement whose data can't be read"); continue; }
+            if out.len() < MOST { out.push(Way { node, what, how, times, values }); }
+        }
+    }
+    out.sort_by_key(|w| w.node);
+    out
+}
+/// Those of one node.
+fn of_node(all: &[Way], i: usize) -> &[Way] { all.get(all.partition_point(|w| w.node < i)..all.partition_point(|w| w.node <= i)).unwrap_or(&[]) }
+fn standing(n: &Json, all: &[Way], t: f32) -> [f64; 16] {
+    let q = match numbers(n.get("rotation")).as_slice() { [x, y, z, w] => [*w, *x, *y, *z], _ => [1.0, 0.0, 0.0, 0.0] };
+    let (mut at, mut turn, mut size) = (three(n.get("translation"), 0.0), q, three(n.get("scale"), 1.0));
+    for w in all.iter() { let [x, y, z, r] = w.at(t); match w.what { 0 => at = [x, y, z], 1 => turn = [r, x, y, z], _ => size = [x, y, z] } }
+    times(&moved(at), &times(&spun(turn), &scaled(size)))
+}
 /// `files`: what `gltf_needs` asked for, as far as it is there. `called`: for things without a name.
 pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<World, &'static str> {
     let (j, bin) = open(d)?;
@@ -295,7 +360,10 @@ pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<
     let data = Data { j: &j, buffers };
     let mut w = World::new();
     if unknown { lose(&mut w.lost, "something that it says it can't be shown rightly without"); }
-    if !list(&j, "animations").is_empty() { lose(&mut w.lost, "movement"); }
+    let ways = ways(&data, &mut w.lost);
+    // Each node as often as it is there, with the one that it is under; and which of the things are of which, and how they lie there.
+    let mut steps: Vec<(usize, usize, [f64; 16])> = Vec::new();
+    let mut theirs: Vec<(usize, usize, [f64; 16], bool)> = Vec::new();
     if !list(&j, "skins").is_empty() { lose(&mut w.lost, "bones"); }
     if list(&j, "scenes").len() > 1 { lose(&mut w.lost, "other scenes"); }
     for (i, m) in list(&j, "materials").iter().enumerate() { let n = text(m, "name"); w.lost.now = n.clone(); let s = stuff(m, if n.is_empty() { format!("Material {}", i.saturating_add(1)) } else { n }, &j, &mut w.lost); w.stuffs.push(s); }
@@ -318,9 +386,9 @@ pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<
     } };
     // Of each mesh: `None` as long as nobody asked for it.
     let mut known: Vec<Option<(Option<usize>, Vec<Option<usize>>)>> = vec![None; list(&j, "meshes").len()];
-    let mut todo: Vec<(usize, [f64; 16], String, usize)> = roots.iter().rev().map(|r| (*r, ONE, String::new(), 0usize)).collect();
+    let mut todo: Vec<(usize, [f64; 16], String, usize, usize)> = roots.iter().rev().map(|r| (*r, ONE, String::new(), 0usize, usize::MAX)).collect();
     let mut visited = 0usize;
-    while let Some((i, by, group, deep)) = todo.pop() {
+    while let Some((i, by, group, deep, under)) = todo.pop() {
         visited = visited.saturating_add(1);
         if deep > nodes.len() { return Err("some of its objects are inside themselves"); }
         if visited > MOST || w.things.len() > MOST { return Err("it has more than 100000 objects"); }
@@ -331,12 +399,14 @@ pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<
         };
         // What bones carry is where they are, not where its own node is.
         let m = if n.get("skin").is_some() { ONE } else { times(&by, &own) };
+        let step = steps.len();
+        steps.push((i, under, own));
         let name = text(n, "name");
         w.lost.now = name.clone();
         let mesh = whole(n, &["mesh"]);
         let children = list(n, "children");
         let inside = if mesh.is_none() && !name.is_empty() { name.clone() } else { group.clone() };
-        for c in children.iter().rev() { if let Some(v) = c.as_number() { if v >= 0.0 && todo.len() < MOST { todo.push((v as usize, m, inside.clone(), deep.saturating_add(1))); } } }
+        for c in children.iter().rev() { if let Some(v) = c.as_number() { if v >= 0.0 && todo.len() < MOST { todo.push((v as usize, m, inside.clone(), deep.saturating_add(1), step)); } } }
         if n.get("skin").is_some() { lose(&mut w.lost, "bones"); }
         if let Some(k) = mesh {
             let js = match list(&j, "meshes").get(k) { Some(m) => m, None => continue };
@@ -352,7 +422,8 @@ pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<
                 let many = match go(n, &["extensions", "EXT_mesh_gpu_instancing", "attributes"]) { Some(a) => match copies(&data, a) { Some(c) => c, None => { lose(&mut w.lost, "copies whose places can't be read"); vec![ONE] } }, None => vec![ONE] };
                 for own in many.iter() {
                     if w.things.len() > MOST { break; }
-                    w.things.push(Thing { name: if !name.is_empty() { name.clone() } else if !other.is_empty() { other.clone() } else { called.to_string() }, group: group.clone(), folder: None, locked: false, kind: Kind::Shape(s), matrix: times(&times(&UP, &times(&m, own)), &BACK), stuffs: stuffs.iter().map(|s| match s { Some(i) if *i < there => Some(*i), _ => None }).collect(), shown: true, unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None });
+                    if n.get("skin").is_none() { theirs.push((w.things.len(), step, *own, true)); }
+                    w.things.push(Thing { name: if !name.is_empty() { name.clone() } else if !other.is_empty() { other.clone() } else { called.to_string() }, group: group.clone(), folder: None, locked: false, kind: Kind::Shape(s), matrix: times(&times(&UP, &times(&m, own)), &BACK), stuffs: stuffs.iter().map(|s| match s { Some(i) if *i < there => Some(*i), _ => None }).collect(), shown: true, unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new() });
                 }
             }
         }
@@ -373,7 +444,31 @@ pub fn read_gltf(d: &[u8], called: &str, files: &[(String, Vec<u8>)]) -> Result<
             // Candela and lux, by 683 lumens to a watt; a sun's are taken as they are, as Blender does.
             other = Some((Kind::Light { lamp, color: [r as f32, g as f32, b as f32], power: if lamp == 1 { k / 683.0 } else { k * 12.566371 / 683.0 }, size: if lamp == 1 { 0.5 } else { 0.1 }, height: 0.1, cone: (outer * 2.0).to_degrees(), soft: if outer > 0.0 { (1.0 - inner / outer).max(0.0) } else { 0.0 } }, "Light"));
         } } }
-        if let Some((kind, usual)) = other { w.things.push(Thing { name: if name.is_empty() { usual.to_string() } else { name }, group, folder: None, locked: false, kind, matrix: times(&UP, &m), stuffs: Vec::new(), shown: true, unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None }); }
+        if let Some((kind, usual)) = other { theirs.push((w.things.len(), step, ONE, false)); w.things.push(Thing { name: if name.is_empty() { usual.to_string() } else { name }, group, folder: None, locked: false, kind, matrix: times(&UP, &m), stuffs: Vec::new(), shown: true, unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new() }); }
+    }
+    w.lost.now = String::new();
+    if !ways.is_empty() {
+        let (mut from, mut to) = (f32::INFINITY, 0.0f32);
+        for a in ways.iter() { if let (Some(a), Some(b)) = (a.times.first(), a.times.last()) { from = from.min(*a); to = to.max(*b); } }
+        let (from, to) = ((from.max(0.0).min(40_000.0) * RATE).floor(), (to.min(40_000.0) * RATE - 0.01).ceil());
+        w.film = Some((from as i32, to.max(from) as i32, from, RATE));
+        // What is under something that moves.
+        let mut stirs: Vec<bool> = Vec::with_capacity(steps.len());
+        for (i, under, _) in steps.iter() { let is = !of_node(&ways, *i).is_empty() || stirs.get(*under) == Some(&true); stirs.push(is); }
+        theirs.retain(|t| stirs.get(t.1) == Some(&true));
+        if (to - from + 1.0) * steps.len().max(theirs.len()) as f32 > 4.0e6 { lose(&mut w.lost, "movement: there is too much of it"); theirs.clear(); }
+        let mut f = from;
+        while f <= to && !theirs.is_empty() {
+            let mut now: Vec<[f64; 16]> = Vec::with_capacity(steps.len());
+            for (i, under, own) in steps.iter() {
+                let theirs = of_node(&ways, *i);
+                let mine = match nodes.get(*i) { Some(n) if !theirs.is_empty() => standing(n, theirs, f / RATE), _ => *own };
+                let m = match now.get(*under) { Some(u) => times(u, &mine), None => mine };
+                now.push(m);
+            }
+            for (thing, step, own, back) in theirs.iter() { if let (Some(t), Some(m)) = (w.things.get_mut(*thing), now.get(*step)) { let m = times(&UP, &times(m, own)); t.places.push((f, if *back { times(&m, &BACK) } else { m })); } }
+            f += 1.0;
+        }
     }
     if w.things.is_empty() { return Err("there is nothing in it that BeeModel can show"); }
     Ok(w)

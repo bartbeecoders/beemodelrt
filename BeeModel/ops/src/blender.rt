@@ -2,7 +2,7 @@
 //! here: only Blender knows for sure how each of its versions wants it.
 use crate::document::Snapshot;
 use crate::exchange::{light, lying, quoted};
-use bee_scene::{Kind as Sort, Net, Lamp, Mesh, ObjectId, What, Wrap};
+use bee_scene::{Motion, Kind as Sort, Net, Lamp, Mesh, ObjectId, What, Wrap};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -10,6 +10,19 @@ use std::sync::Arc;
 pub struct ForBlender { pub table: String, pub numbers: Vec<u8>, pub pictures: Vec<(String, Arc<bee_scene::Picture>)>, pub objects: usize, /** What is a bit different there. */ pub notes: Vec<&'static str> }
 
 fn row(v: &[f32]) -> String { format!("[{}]", v.iter().map(|x| format!("{}", x)).collect::<Vec<String>>().join(",")) }
+/// What moves of something, but for what its material has. Its numbers are as those of the object, but for what `as_there` makes of them.
+fn moves(m: &Motion, which: &dyn Fn(u8) -> bool, as_there: &dyn Fn(u8, f32) -> f32) -> String {
+    let all: Vec<String> = m.tracks.iter().filter(|t| which(t.prop)).map(|t| {
+        let keys: Vec<String> = t.keys.iter().map(|k| {
+            let v = as_there(t.prop, k.value);
+            let to = |h: [f32; 2]| [k.at + h[0], as_there(t.prop, k.value + h[1])];
+            let ([a, b], [c, d]) = (to(k.left), to(k.right));
+            format!("[{},{},{}]", row(&[k.at, v, a, b, c, d]), k.between as u32, k.hand as u32)
+        }).collect();
+        format!("[{},{},{},[{}]]", t.prop, t.before as u32, t.after as u32, keys.join(","))
+    }).collect();
+    format!("[{}]", all.join(","))
+}
 fn linear(c: [f32; 3]) -> [f32; 3] { let [r, g, b] = c; [light(r), light(g), light(b)] }
 
 /// The nodes of a material: of each its kind and way, where it is drawn, and what goes into it.
@@ -48,7 +61,7 @@ impl Snapshot {
     pub fn for_blender(&self, selected: bool) -> Result<ForBlender, String> {
         let done = self.finished();
         let s = &done.scene;
-        let mut want: HashSet<u64> = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => o.visible && (!selected || s.is_selected(**i)), None => false }).map(|i| i.number()).collect();
+        let mut want: HashSet<u64> = s.ids().iter().filter(|i| match s.get(**i) { Some(o) => (o.visible || o.motion().and_then(|m| m.track(bee_scene::VISIBLE)).is_some()) && (!selected || s.is_selected(**i)), None => false }).map(|i| i.number()).collect();
         let shown = want.clone();
         // A cutter may itself be cut; and what something hangs on may hang too.
         loop {
@@ -78,6 +91,12 @@ impl Snapshot {
             let mut line = format!("{{\"name\":{},\"group\":{},\"folder\":{},\"locked\":{},\"at\":{},\"turn\":{},\"scale\":{},\"unseen\":{},\"shadowless\":{},\"hidden\":{},\"cutter\":{},\"selected\":{}", quoted(&o.name), quoted(&o.group), o.folder, o.locked, v3(o.at), v3(o.turn), v3(o.scale), o.unseen, o.shadowless, !shown.contains(&id.number()) || o.absent, cutters.contains(&id.number()), s.is_selected(*id));
             if let (Some(p), Some(f)) = (o.parent().and_then(|p| place.get(&p.number())), o.fix()) { let m = &f.m; line.push_str(&format!(",\"parent\":{},\"fix\":[{},{},{},[0,0,0,1]]", p, row(&[m[0], m[4], m[8], m[12]]), row(&[m[1], m[5], m[9], m[13]]), row(&[m[2], m[6], m[10], m[14]]))); }
             let f = s.flat(o);
+            let of_stuff = o.is_mesh();
+            if let Some(m) = o.motion() {
+                let grown = match &o.what { What::Light(l) if matches!(l.lamp, Lamp::Point | Lamp::Spot) => f.scale.x.abs().max(f.scale.y.abs()).max(f.scale.z.abs()), _ => 1.0 };
+                let own = moves(m, &|p| !(of_stuff && (9..=15).contains(&p)), &|p, v| match p { 3..=5 => v.to_radians(), 9..=11 => light(v.max(0.0).min(1.0)), 17 => v * grown, _ => v });
+                if own != "[]" { line.push_str(&format!(",\"moves\":{}", own)); }
+            }
             // Only the size of an area grows with it there.
             let big = |l: &bee_scene::Light| if l.lamp == Lamp::Point || l.lamp == Lamp::Spot { l.size * f.scale.x.abs().max(f.scale.y.abs()).max(f.scale.z.abs()) } else { l.size };
             let long = s.place(o).lengths();
@@ -113,10 +132,11 @@ impl Snapshot {
                     let most = mesh.parts().and_then(|p| p.used().last().map(|k| *k as usize + 1)).unwrap_or(1).max(o.slots());
                     let mut mine: Vec<String> = Vec::new();
                     for k in 0..most {
+                        let hues = if k == 0 { o.motion().map(|m| moves(m, &|p| (9..=15).contains(&p), &|p, v| if p <= 11 { light(v.max(0.0).min(1.0)) } else { v })).unwrap_or("[]".to_string()) } else { "[]".to_string() };
                         let o = o.look(k);
                         let p = o.paint;
                         let net = match o.net { Some(n) if o.tape().is_some() => { if set_by_line(n) { note("the offset and squash of bricks and the depth of magic can't come from other nodes there"); } nodes(n, &mut picture) } _ => "null".to_string() };
-                        let look = format!("\"nodes\":{},\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{}", net, row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match o.cover { Some(c) => c.picture.has_holes(), None => false });
+                        let look = format!("\"nodes\":{},\"color\":{},\"metallic\":{},\"roughness\":{},\"glow\":{},\"values\":{},\"picture\":{},\"holes\":{},\"moves\":{}", net, row(&linear(o.color)), o.metallic, o.roughness, row(&linear(p.glow)), row(&p.values()), match o.cover { Some(c) => picture(&c.picture).to_string(), None => "null".to_string() }, match o.cover { Some(c) => c.picture.has_holes(), None => false }, hues);
                         let next = stuffs.len();
                         let stuff = *colors.entry(format!("{}{}{}", look, if o.material.is_empty() { k.to_string() + " " } else { String::new() }, o.material)).or_insert_with(|| { stuffs.push(format!("{{\"name\":{},{}}}", if o.material.is_empty() { format!("\"Color {}\"", next + 1) } else { quoted(o.material) }, look)); next });
                         mine.push(stuff.to_string());
@@ -140,7 +160,7 @@ impl Snapshot {
         let u = s.setup();
         let camera = match s.camera().and_then(|c| place.get(&c.number()).map(|i| *i)) { Some(i) => i.to_string(), None => "null".to_string() };
         let sky = match &u.around { Some(p) => picture(p).to_string(), None => "null".to_string() };
-        let setup = format!("{{\"camera\":{},\"sky\":{},\"strength\":{},\"around\":{},\"turn\":{},\"width\":{},\"height\":{},\"samples\":{},\"bounces\":{},\"noise\":{},\"denoise\":{},\"exposure\":{},\"film\":\"{}\"}}", camera, row(&linear(u.sky)), u.strength, sky, u.turn, u.width, u.height, u.samples, u.bounces, u.noise, u.denoise, u.exposure, u.film.name());
+        let setup = format!("{{\"camera\":{},\"sky\":{},\"strength\":{},\"around\":{},\"turn\":{},\"width\":{},\"height\":{},\"samples\":{},\"bounces\":{},\"noise\":{},\"denoise\":{},\"exposure\":{},\"start\":{},\"end\":{},\"rate\":{},\"now\":{},\"film\":\"{}\"}}", camera, row(&linear(u.sky)), u.strength, sky, u.turn, u.width, u.height, u.samples, u.bounces, u.noise, u.denoise, u.exposure, u.start, u.end, u.rate, s.frame(), u.film.name());
         let named: Vec<String> = pictures.iter().map(|p| format!("[{},{}]", quoted(&p.0), quoted(&p.1.name))).collect();
         let table = format!("{{\"folders\":[{}],\"setup\":{},\"pictures\":[{}],\"stuffs\":[{}],\"meshes\":[{}],\"objects\":[{}]}}", s.folders().iter().map(|f| format!("{{\"id\":{},\"inside\":{},\"color\":{},\"name\":{}}}", f.id, f.inside, f.color, quoted(&f.name))).collect::<Vec<String>>().join(","), setup, named.join(","), stuffs.join(","), shapes.all.join(","), objects.join(","));
         Ok(ForBlender { table, numbers: shapes.bin, pictures, objects: objects.len(), notes })

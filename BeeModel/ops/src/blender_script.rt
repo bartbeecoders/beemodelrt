@@ -438,7 +438,66 @@ def world(u):
     t.links.new(m.outputs["Vector"], e.inputs["Vector"])
     t.links.new(e.outputs["Color"], b.inputs["Color"])
 
+HANDLES = ("AUTO_CLAMPED", "ALIGNED", "VECTOR", "FREE")
+def moved(what, path, i, m, k=1.0):
+    # One curve, as it is here: its handles stay where they are until somebody moves a key there.
+    a = what.animation_data_create()
+    act = a.action
+    if act is None:
+        act = a.action = bpy.data.actions.new(what.name + "Action")
+    if hasattr(act, "fcurve_ensure_for_datablock"): c = act.fcurve_ensure_for_datablock(what, path, index=i)
+    elif len(getattr(act, "slots", ())) or not hasattr(act, "fcurves"):
+        from bpy_extras import anim_utils
+        if a.action_slot is None: a.action_slot = act.slots.new(what.id_type, what.name)
+        c = anim_utils.action_ensure_channelbag_for_slot(act, a.action_slot).fcurves.new(path, index=i)
+    else: c = act.fcurves.new(path, index=i)
+    keys = m[3]
+    v = np.array([q[0] for q in keys], dtype=np.float32)
+    v[:, 1::2] *= k
+    c.keyframe_points.add(len(keys))
+    for p, q in zip(c.keyframe_points, keys):
+        p.interpolation = ("CONSTANT", "LINEAR", "BEZIER")[q[1]]
+        p.handle_left_type = p.handle_right_type = "ALIGNED" if q[2] < 2 else "FREE"
+    c.keyframe_points.foreach_set("co", v[:, 0:2].ravel())
+    c.keyframe_points.foreach_set("handle_left", v[:, 2:4].ravel())
+    c.keyframe_points.foreach_set("handle_right", v[:, 4:6].ravel())
+    before, after = m[1], m[2]
+    if 1 in (before, after): c.extrapolation = "LINEAR"
+    if before > 1 or after > 1:
+        y = c.modifiers.new("CYCLES")
+        names = ("NONE", "NONE", "REPEAT", "REPEAT_OFFSET", "MIRROR")
+        y.mode_before, y.mode_after = names[before], names[after]
+    c.update()
+
+def stir(o, d):
+    l = o.data
+    for m in d.get("moves", []):
+        p = m[0]
+        if p < 9: moved(o, ("location", "rotation_euler", "scale")[p // 3], p % 3, m)
+        elif p < 12: moved(l, "color", p - 9, m)
+        elif p == 16: moved(l, "energy", 0, m)
+        elif p == 17 and l is not None: moved(l, {"SUN": "angle", "AREA": "size"}.get(l.type, "shadow_soft_size"), 0, m, math.radians(1) if l.type == "SUN" else 1.0)
+        elif p == 18: moved(l, "lens", 0, m)
+        elif p == 19: moved(l, "dof.aperture_fstop", 0, m)
+        elif p == 20: moved(l, "dof.focus_distance", 0, m)
+        elif p == 21:
+            q = [m[0], m[1], m[2], [[[k[0][0], 1 - k[0][1], k[0][2], 1 - k[0][3], k[0][4], 1 - k[0][5]], 0, k[2]] for k in m[3]]]
+            moved(o, "hide_render", 0, q)
+            moved(o, "hide_viewport", 0, q)
+
+def tint(m, d):
+    # What moves of a material: the slots of its surface that no line goes to.
+    t = m.node_tree
+    b = next((n for n in t.nodes if n.type == "BSDF_PRINCIPLED"), None) if t else None
+    names = {12: "Metallic", 13: "Roughness", 14: "Emission Strength", 15: "Alpha"}
+    for q in d["moves"]:
+        s = b.inputs.get(names.get(q[0], "Base Color")) if b else None
+        if s is None or s.is_linked: missed.add("movement of some materials"); continue
+        i = list(b.inputs).index(s)
+        moved(t, 'nodes["%s"].inputs[%d].default_value' % (bpy.utils.escape_identifier(b.name), i), q[0] - 9 if q[0] < 12 else 0, q)
+
 stuffs = [stuff(d) for d in T["stuffs"]]
+for m, d in zip(stuffs, T["stuffs"]): tint(m, d)
 meshes = [mesh(d) for d in T["meshes"]]
 groups, folders, all = {}, {}, []
 tags = ["NONE", "COLOR_01", "COLOR_02", "COLOR_03", "COLOR_04", "COLOR_05", "COLOR_05", "COLOR_06", "COLOR_07"]
@@ -480,7 +539,13 @@ for o, d in zip(all, T["objects"]):
     if "parent" in d:
         o.parent = all[d["parent"]]
         o.matrix_parent_inverse = mathutils.Matrix(d["fix"])
+    stir(o, d)
 u = T["setup"]
+S.frame_start, S.frame_end = u["start"], u["end"]
+rate = u["rate"]
+S.render.fps = max(1, round(rate)) if abs(rate - round(rate)) < 1e-3 else math.ceil(rate)
+S.render.fps_base = S.render.fps / rate
+S.frame_set(math.floor(u["now"]), subframe=u["now"] - math.floor(u["now"]))
 if u["camera"] is not None: S.camera = all[u["camera"]]
 world(u)
 r = S.render

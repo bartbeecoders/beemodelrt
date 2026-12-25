@@ -34,6 +34,8 @@ pub struct Exported {
     pub bare: usize,
     /// Things whose nodes aren't in it: they have one colour there.
     pub netted: usize,
+    /// Those that move in it; and those that move in another way than it can hold.
+    pub moving: usize, pub unmoved: usize,
     /// What others are cut with isn't a thing of its own. Unless it was asked for.
     pub cutters: usize,
 }
@@ -66,8 +68,9 @@ impl Snapshot {
             for id in ids.iter() { if s.get(*id).is_some() { crossed += *seen.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); (0..m.count()).filter(|f| m.face(*f).len() > 4 && !m.cut(*f, &mut cut)).count() }); } }
         }
         let mut pictures = Vec::new();
+        let mut moving = 0;
         let (data, colors) = match form {
-            Form::Glb => (self.glb(&ids)?, None),
+            Form::Glb => (self.glb(&ids, &mut moving)?, None),
             Form::Obj => { let (d, c) = self.obj(&ids, how, name, &mut pictures); (d, Some(c)) }
             Form::Stl => {
                 let mut known: HashMap<u64, (bool, bool)> = HashMap::new();
@@ -76,7 +79,8 @@ impl Snapshot {
             }
             Form::Gltf | Form::Blend => return Err("this kind of file can only be read".to_string()),
         };
-        Ok(Exported { data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, netted: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && s.parts(**i).iter().any(|p| o.look(p.1).tape().is_some()), None => false }).count(), bare: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && s.parts(**i).iter().any(|p| o.look(p.1).cover.map(|c| kind(c.picture.file()).is_none()) == Some(true)), None => false }).count() })
+        let unmoved = ids.iter().filter(|i| match s.get(**i).and_then(|o| o.motion()) { Some(m) => form != Form::Glb || m.tracks.iter().any(|t| t.prop > 8), None => false }).count();
+        Ok(Exported { moving, unmoved, data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, netted: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && s.parts(**i).iter().any(|p| o.look(p.1).tape().is_some()), None => false }).count(), bare: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && s.parts(**i).iter().any(|p| o.look(p.1).cover.map(|c| kind(c.picture.file()).is_none()) == Some(true)), None => false }).count() })
     }
     /// Where its points are in the file, and whether its faces run the other way there.
     fn placed(&self, id: ObjectId, o: &Object, how: &How) -> (Vec<Vec3>, bool) {
@@ -162,7 +166,36 @@ impl Snapshot {
         }
         (out.into_bytes(), paints.into_bytes())
     }
-    fn glb(&self, ids: &[ObjectId]) -> Result<Vec<u8>, String> {
+    /// Where each of them is at each frame of the film, for those that move: seconds, and places, turns and scales.
+    fn film(&self, ids: &[ObjectId]) -> (Vec<f32>, Vec<Option<Vec<(Vec3, [f64; 4], Vec3)>>>) {
+        let s = &self.scene;
+        // What moves, or hangs on what does.
+        let stirs = |id: &ObjectId| { let mut o = s.get(*id); let mut deep = 0; while let Some(x) = o { if x.motion().map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true) { return true; } deep += 1; if deep > 1000 { return false; } o = x.parent().and_then(|p| s.get(p)); } false };
+        let mut all: Vec<Option<Vec<(Vec3, [f64; 4], Vec3)>>> = ids.iter().map(|i| if stirs(i) { Some(Vec::new()) } else { None }).collect();
+        let mut times = Vec::new();
+        if all.iter().all(|a| a.is_none()) { return (times, all); }
+        let mut scene = s.clone();
+        let u = s.setup();
+        for f in u.start..=u.end {
+            if !scene.set_frame(f as f32) { break; }
+            times.push((f - u.start) as f32 / u.rate);
+            for (id, to) in ids.iter().zip(all.iter_mut()) {
+                let (o, l) = match (scene.get(*id), to.as_mut()) { (Some(o), Some(l)) => (o, l), _ => continue };
+                let (at, turn, size, slant) = if o.parent().is_some() { crate::world::parts(&scene.place(o).m.map(|v| v as f64), 1.0) } else { (o.at, o.turn, o.scale, None) };
+                // It can't be said there how it lies.
+                if slant.is_some() { *to = None; continue; }
+                let mut q = quaternion(turn);
+                // The same turn, on the side of the one before it.
+                if let Some((_, p, _)) = l.last() { if (0..4).map(|i| p[i] * q[i]).sum::<f64>() < 0.0 { q = q.map(|v| -v); } }
+                l.push((at, q, size));
+            }
+        }
+        (times, all)
+    }
+    fn glb(&self, ids: &[ObjectId], moving: &mut usize) -> Result<Vec<u8>, String> {
+        let (times, film) = self.film(ids);
+        let (mut channels, mut samplers): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut clock: Option<usize> = None;
         let mut g = Glb { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
         let (mut meshes, mut nodes, mut paints) = (Vec::new(), Vec::new(), Vec::new());
         // Objects that share a mesh share it in the file, also if their colours differ.
@@ -174,7 +207,7 @@ impl Snapshot {
         let mut covered: HashMap<(u64, u64, bool, Option<u16>, Vec<u32>), (usize, usize, usize, usize)> = HashMap::new();
         let mut pictures: Vec<(u64, usize, &'static str, String)> = Vec::new();
         let mut made: HashMap<Vec<(usize, usize)>, usize> = HashMap::new();
-        for id in ids.iter() {
+        for (nth, id) in ids.iter().enumerate() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
             let m = self.scene.place(o);
             let long = m.lengths();
@@ -227,6 +260,23 @@ impl Snapshot {
                 next
             });
             let (at, q) = (to_y(at), quaternion(turn));
+            if let Some(l) = film[nth].as_ref().filter(|l| l.len() == times.len() && l.len() > 1) {
+                let mut any = false;
+                let rows: [(&str, usize, Vec<f32>); 3] = [
+                    ("translation", 3, l.iter().flat_map(|k| { let v = to_y(k.0); [v.x, v.y, v.z] }).collect()),
+                    ("rotation", 4, l.iter().flat_map(|k| [k.1[0] as f32, k.1[2] as f32, -k.1[1] as f32, k.1[3] as f32]).collect()),
+                    ("scale", 3, l.iter().flat_map(|k| [k.2.x, k.2.z, k.2.y]).collect()),
+                ];
+                for (path, n, v) in rows.iter() {
+                    if v.chunks(*n).all(|c| c == &v[..*n]) { continue; }
+                    any = true;
+                    let input = *clock.get_or_insert_with(|| g.numbers(&times, 1));
+                    let output = g.numbers(v, *n);
+                    channels.push(format!("{{\"sampler\":{},\"target\":{{\"node\":{},\"path\":\"{}\"}}}}", samplers.len(), nodes.len(), path));
+                    samplers.push(format!("{{\"input\":{},\"output\":{},\"interpolation\":\"LINEAR\"}}", input, output));
+                }
+                if any { *moving += 1; }
+            }
             nodes.push(format!("{{\"name\":{},\"mesh\":{},\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]}}", quoted(&o.name), mesh, at.x, at.y, at.z, q[0], q[2], -q[1], q[3], scale.x, scale.z, scale.y));
         }
         // A group is a node with its parts under it.
@@ -235,8 +285,8 @@ impl Snapshot {
         let images = if pictures.is_empty() { String::new() } else {
             format!("\"images\":[{}],\"textures\":[{}],", pictures.iter().map(|(_, v, kind, name)| format!("{{\"name\":{},\"bufferView\":{},\"mimeType\":\"image/{}\"}}", quoted(name), v, kind)).collect::<Vec<String>>().join(","), (0..pictures.len()).map(|i| format!("{{\"source\":{}}}", i)).collect::<Vec<String>>().join(","))
         };
-        let mut json = format!("{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"BeeModel\"}},{}{}\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]}}",
-            if used.is_empty() { String::new() } else { format!("\"extensionsUsed\":[{}],", used.iter().map(|u| format!("\"{}\"", u)).collect::<Vec<String>>().join(",")) }, images, all.join(","), nodes.join(","), meshes.join(","), paints.join(","), g.accessors.join(","), g.views.join(","), g.bin.len()).into_bytes();
+        let mut json = format!("{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"BeeModel\"}},{}{}{}\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]}}",
+            if used.is_empty() { String::new() } else { format!("\"extensionsUsed\":[{}],", used.iter().map(|u| format!("\"{}\"", u)).collect::<Vec<String>>().join(",")) }, images, if channels.is_empty() { String::new() } else { format!("\"animations\":[{{\"name\":\"Film\",\"channels\":[{}],\"samplers\":[{}]}}],", channels.join(","), samplers.join(",")) }, all.join(","), nodes.join(","), meshes.join(","), paints.join(","), g.accessors.join(","), g.views.join(","), g.bin.len()).into_bytes();
         while json.len() % 4 != 0 { json.push(b' '); }
         let size = 12 + 8 + json.len() as u64 + 8 + g.bin.len() as u64;
         if size > u32::MAX as u64 { return Err("a GLB file can't be larger than 4 GB: export a part of the scene".to_string()); }
@@ -312,6 +362,15 @@ impl Glb {
         let v = self.view(from, 34962);
         let more = if bounds { let e = |v: f32| v as f64; format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", e(low.x), e(low.y), e(low.z), e(high.x), e(high.y), e(high.z)) } else { String::new() };
         self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"{}}}", v, all.len(), more));
+        self.accessors.len() - 1
+    }
+    /// Rows of `n` numbers, for what moves.
+    fn numbers(&mut self, all: &[f32], n: usize) -> usize {
+        let from = self.bin.len();
+        for v in all.iter() { self.bin.extend_from_slice(&v.to_le_bytes()); }
+        self.views.push(format!("{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", from, self.bin.len() - from));
+        let ends = if n == 1 { format!(",\"min\":[{}],\"max\":[{}]", all.first().copied().unwrap_or(0.0) as f64, all.last().copied().unwrap_or(0.0) as f64) } else { String::new() };
+        self.accessors.push(format!("{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"{}\"{}}}", self.views.len() - 1, all.len() / n, match n { 1 => "SCALAR", 4 => "VEC4", _ => "VEC3" }, ends));
         self.accessors.len() - 1
     }
     /// Another file, as it is.
