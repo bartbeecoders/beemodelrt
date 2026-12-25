@@ -1,0 +1,126 @@
+//! The commands for bones: making them, binding a mesh to them, and back to where they rest.
+use crate::model::{Doc, Eye, Model};
+use crate::stack::held;
+use crate::table::{good_name, many, named, some};
+use crate::transform::Way;
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{along, Bone, Mesh, Modifier, Names, Object, ObjectId, Scene, Vec3, What, BONES, STACK};
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+const TO: Arg = arg("to", Kind::Vector, "where it ends");
+const NAME: Arg = arg("name", Kind::Text, "a number is added if it is taken");
+pub(crate) const ADD_ARGS: &[Arg] = &[arg("from", Kind::Vector, "where it starts; without it, at the end of the one that it goes on"), TO, NAME, arg("on", Kind::Text, "the bone that it hangs on")];
+pub(crate) const GROW_ARGS: &[Arg] = &[TO, NAME, arg("on", Kind::Text, "from which bone; without it, the active one")];
+pub(crate) const SET_ARGS: &[Arg] = &[Arg { name: "length", kind: Kind::Number, needed: true, about: "in metres, before its own scale" }, arg("name", Kind::Text, "of which bone; without it, of each that is selected")];
+pub(crate) const BIND_ARGS: &[Arg] = &[arg("to", Kind::Text, "a bone of the skeleton; without it, the one that is selected"), arg("name", Kind::Text, "which object; without it, those that are selected"), arg("soft", Kind::Flag, "joints keep their width (usual)"),
+    arg("anew", Kind::Flag, "the bones rest where they are now. Usual, but not for a new shape if others are bound to them already")];
+pub(crate) const REST_ARGS: &[Arg] = &[arg("name", Kind::Text, "a bone of the skeleton; without it, of what is selected")];
+
+fn vector(g: &Given, name: &str) -> Option<Vec3> { g.vector(name).map(|v| Vec3::new(v[0], v[1], v[2])) }
+fn is_bone(s: &Scene, id: ObjectId) -> bool { s.get(id).map(|o| o.bone().is_some()) == Some(true) }
+fn a_bone(s: &Scene, name: &str) -> Result<ObjectId, String> { let i = named(s, name)?; if is_bone(s, i) { Ok(i) } else { Err(format!("{} is no bone", name)) } }
+/// Where a bone starts and ends, in the scene.
+fn ends(s: &Scene, id: ObjectId) -> Option<(Vec3, Vec3)> { let o = s.get(id)?; let m = s.place(o); Some((m.point(Vec3::zero()), m.point(Vec3::new(0.0, o.bone()?.long, 0.0)))) }
+fn put(d: &mut Doc, from: Vec3, to: Vec3, name: &str, on: Option<ObjectId>) -> Result<String, String> {
+    good_name(name)?;
+    let long = to.minus(from).length();
+    let b = Bone::new(long);
+    if !b.is_sound() { return Err("a bone is from a tenth of a millimetre to 10 kilometres long".to_string()); }
+    if let Some(t) = on.and_then(|o| d.scene.top_bone(o)) { if d.scene.bones(t).len() >= BONES { return Err(format!("a skeleton can have {} bones at most", BONES)); } }
+    let mesh = d.scene.add_mesh(Mesh::empty());
+    let mut o = Object::new(&Names::of(&d.scene).take(name), mesh);
+    d.names = None;
+    if let Some(p) = on.and_then(|i| d.scene.get(i)) { o.folder = p.folder; o.group = p.group.clone(); }
+    o.what = What::Bone(b);
+    o.at = from;
+    o.turn = along(to.minus(from));
+    let name = o.name.clone();
+    let id = d.scene.add(o);
+    if let Some(p) = on { d.scene.hang(id, p)?; if d.scene.is_too_deep(&[id]) { return Err(format!("at most {} objects can hang below each other", bee_scene::DEEP)); } }
+    d.scene.select_only(&[id]);
+    Ok(name)
+}
+pub(crate) fn add(d: &mut Doc, e: &Eye, g: &Given) -> Result<String, String> {
+    let on = match g.text("on") { Some(n) => Some(a_bone(&d.scene, n)?), None => None };
+    let from = match vector(g, "from") { Some(v) => v, None => on.and_then(|o| ends(&d.scene, o)).map(|e| e.1).unwrap_or(e.camera.target) };
+    let to = vector(g, "to").unwrap_or(from.plus(Vec3::axis(2)));
+    put(d, from, to, g.text("name").unwrap_or("Bone"), on)
+}
+/// A new one at the end of another, on in the same way unless it is said where it ends.
+pub(crate) fn grow(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { grown(d, g.text("on"), g.text("name"), vector(g, "to")) }
+fn grown(d: &mut Doc, on: Option<&str>, name: Option<&str>, to: Option<Vec3>) -> Result<String, String> {
+    let on = match on { Some(n) => a_bone(&d.scene, n)?, None => match d.scene.active() { Some(a) if is_bone(&d.scene, a) => a, _ => return Err("select the bone that it grows from".to_string()) } };
+    let (a, b) = ends(&d.scene, on).ok_or("it is gone".to_string())?;
+    let name = match name { Some(n) => n.to_string(), None => { let n = d.scene.get(on).map(|o| o.name.clone()).unwrap_or(String::new()); let s = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ' || c == '.').to_string(); if s.is_empty() { "Bone".to_string() } else { s } } };
+    put(d, b, to.unwrap_or(b.plus(b.minus(a))), &name, Some(on))
+}
+/// The same, and then it turns with the pointer.
+pub(crate) fn grow_turn(m: &mut Model) -> Result<String, String> {
+    m.edit("Grow a bone", |d, _| grown(d, None, None, None))?;
+    m.start(Way::Rotate)?;
+    // One step to undo, as with a copy.
+    if let Some(t) = &mut m.transform { t.joins = true; t.does = None; }
+    Ok(String::new())
+}
+pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = match g.text("name") { Some(n) => vec![a_bone(&d.scene, n)?], None => some(&d.scene)?.into_iter().filter(|i| is_bone(&d.scene, *i)).collect() };
+    if ids.is_empty() { return Err("select a bone first".to_string()); }
+    let long = g.number("length").unwrap_or(1.0);
+    if !Bone::new(long).is_sound() { return Err("a bone is from a tenth of a millimetre to 10 kilometres long".to_string()); }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { if let What::Bone(b) = &mut o.what { b.long = long; } } }
+    Ok(String::new())
+}
+/// The one skeleton that these bones are of.
+fn skeleton(s: &Scene, ids: &[ObjectId]) -> Result<ObjectId, String> {
+    let mut tops: Vec<ObjectId> = Vec::new();
+    for t in ids.iter().filter_map(|i| s.top_bone(*i)) { if !tops.contains(&t) { tops.push(t); } }
+    match tops[..] { [t] => Ok(t), [] => Err("select the shapes, and then a bone".to_string()), _ => Err("those bones are of several skeletons: hang them on one another first, or select bones of one".to_string()) }
+}
+pub(crate) fn bind(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    if d.scene.editing().is_some() { return Err("leave edit mode first: Tab".to_string()); }
+    let top = match g.text("to") { Some(n) => { let b = a_bone(&d.scene, n)?; d.scene.top_bone(b).unwrap_or(b) } None => skeleton(&d.scene, &d.scene.selected())? };
+    let ids: Vec<ObjectId> = match g.text("name") { Some(n) => vec![named(&d.scene, n)?], None => some(&d.scene)? }.into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
+    if ids.is_empty() { return Err("select the shapes, and then a bone".to_string()); }
+    let bones = d.scene.bones(top);
+    if bones.len() > BONES { return Err(format!("a skeleton can have {} bones at most", BONES)); }
+    let new = match Modifier::new("Skeleton") { Some(m) => m, None => return Err("there is no such modifier".to_string()) };
+    // Who binds the same shapes again has put the bones right. For a new one, what is bound already must not change.
+    let bound = d.scene.bent_by(top);
+    let anew = g.flag("anew").unwrap_or(bound.is_empty() || ids.iter().all(|i| bound.contains(i)));
+    d.scene.settle_bones(top, anew);
+    let away = if anew { 0 } else { d.scene.bones_away(top) };
+    let mut twice = false;
+    for id in ids.iter() {
+        let mut m = new;
+        m.object = Some(top);
+        m.held = Some(held(d, *id, m.object).ok_or("it is flat: a scale is 0".to_string())?);
+        let (had, n, last) = match d.scene.get(*id) {
+            Some(o) => (o.modifiers.iter().position(|m| m.is_skeleton() && match m.object { Some(i) => bones.contains(&i) || d.scene.get(i).is_none(), None => true }), o.modifiers.len(), o.modifiers.iter().rposition(|m| m.name() != "Subdivision").map(|i| i + 1).unwrap_or(0)),
+            None => continue,
+        };
+        if had.is_none() && n >= STACK { return Err(format!("{} modifiers at most", STACK)); }
+        if let (Some(k), Some(o)) = (had, d.scene.get(*id)) { m = o.modifiers[k]; m.object = Some(top); m.on = true; }
+        if had.is_some() { m.held = held(d, *id, m.object); }
+        if let (Some(v), Some(i)) = (g.flag("soft"), m.place("soft")) { m.values[i] = if v { 1.0 } else { 0.0 }; }
+        twice |= d.scene.get(*id).map(|o| o.modifiers.iter().enumerate().any(|(k, m)| m.is_skeleton() && Some(k) != had)) == Some(true);
+        // Before it is rounded: that is less work, and rounds the bends too.
+        if let Some(o) = d.scene.edit(*id) { match had { Some(k) => o.modify()[k] = m, None => o.modify().insert(last, m) } }
+        // It goes along with all of it, and with no other bone: that would bend it twice. Unless that hangs on this one.
+        if d.scene.above(*id).iter().find(|i| bones.contains(i)) != Some(&top) && !d.scene.above(top).contains(id) { d.scene.hang(*id, top)?; if d.scene.is_too_deep(&[*id]) { return Err(format!("at most {} objects can hang below each other", bee_scene::DEEP)); } }
+    }
+    let more = if away > 0 { ". The bones rest where they did, because of what was bound to them before: anew=true takes where they are now" } else if twice { ". Another skeleton bends it too: see its modifiers" } else { ": turn a bone to bend it" };
+    Ok(format!("Bound {} to {} bone{}{}", many(ids.len()), bones.len(), if bones.len() == 1 { "" } else { "s" }, more))
+}
+pub(crate) fn rest(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = match g.text("name") { Some(n) => vec![named(&d.scene, n)?], None => some(&d.scene)? };
+    let mut tops: Vec<ObjectId> = Vec::new();
+    // Of a shape: what bends it.
+    for id in ids.iter() {
+        let own = d.scene.get(*id).map(|o| o.modifiers.iter().filter(|m| m.is_skeleton()).filter_map(|m| m.object).collect::<Vec<ObjectId>>()).unwrap_or(Vec::new());
+        for b in own.iter().chain([*id].iter()) { if let Some(t) = d.scene.top_bone(*b) { if !tops.contains(&t) { tops.push(t); } } }
+    }
+    if tops.is_empty() { return Err("select a bone, or a shape that is bound to some".to_string()); }
+    let n: usize = tops.iter().map(|t| d.scene.rest_bones(*t)).sum();
+    if n == 0 { return Err("they are where they rest already".to_string()); }
+    Ok(format!("{} bone{} back to where {} rest{}", n, if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "they" }, if n == 1 { "s" } else { "" }))
+}

@@ -17,6 +17,7 @@
 #   ./run.sh animation       the same with a mill, a ball that bounces and a lamp that goes on, which move (BeeModel/app/animation.txt)
 #   ./run.sh cad             three parts made of sketches with sizes, to change and to draw on (BeeModel/app/cad.txt)
 #   ./run.sh sculpt          a ball of clay that has become a face, and one that is still a ball, to sculpt (BeeModel/app/sculpt.txt)
+#   ./run.sh bones           a figure that walks and waves, and a worm, with bones in them (BeeModel/app/bones.txt)
 #   ./run.sh large           the same with 16,384 objects, for how fast it draws (BeeModel/app/large.txt)
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
 #   ./run.sh notes           a small app on BeeUi alone: search, keys, files and recovery
@@ -41,7 +42,7 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
         "$bin" --size 1560x923 --do "${script//PICTURES/$PWD/BeeModel/app/pictures} run file.save_as path=\"$tmp/$what.bee\"" "$@"
@@ -50,7 +51,7 @@ case "$what" in
         [[ $what != nodes && $what != blender ]] || first=(--first "app.page name=Shading")
         [[ $what != cad ]] || first=(--first "app.page name=CAD")
         [[ $what != sculpt ]] || first=(--first "app.page name=Sculpting")
-        [[ $what != animation ]] || first=(--first "app.page name=Animation")
+        [[ $what != animation && $what != bones ]] || first=(--first "app.page name=Animation")
         "$bin" "${first[@]}" "$tmp/$what.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;

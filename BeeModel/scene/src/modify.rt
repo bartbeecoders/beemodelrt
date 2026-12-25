@@ -5,6 +5,7 @@ use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::reduce::{decimate, remesh};
 use crate::scene::{ObjectId, LIMIT};
+use crate::skin::{skinned, Rig, Skin};
 use crate::tools::{bevel, Made};
 use crate::topo::{flip, Sets, Topo};
 use std::collections::HashMap;
@@ -45,7 +46,15 @@ pub static MODIFIERS: &[Sorted] = &[
         number("ratio", "Ratio", 0.0, 1.0, 0.5, 0.005, "how much of the triangles is left")] },
     Sorted { name: "Remesh", object: false, about: "Makes a new surface of even squares around it, closed and in one piece.", params: &[
         number("size", "Size", 0.0001, 1000.0, 0.1, 0.002, "of the squares, in metres, before the object's own scale"), flag("sharp", "Sharp", true, "keeps edges and corners")] },
+    Sorted { name: "Skeleton", object: true, about: "Bends it with bones: select it, then a bone, and choose Bind to bones.", params: &[
+        flag("soft", "Keep joints full", true, "between two bones it turns half as far, so an elbow keeps its width")] },
 ];
+fn held(v: &[f32]) -> Option<Mat4> {
+    if v.len() < 12 || !v[..12].iter().all(|v| v.abs() <= 1.0e9) { return None; }
+    let mut m = Mat4::identity();
+    for r in 0..3 { for c in 0..4 { m.m[c * 4 + r] = v[r * 4 + c]; } }
+    m.inverse().map(|_| m)
+}
 /// Places for values.
 pub const ROOM: usize = 8;
 /// A stack isn't longer than this.
@@ -54,11 +63,11 @@ pub const STACK: usize = 32;
 const MOST: usize = 24_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Modifier { /** Its place in `MODIFIERS`. */ pub kind: usize, pub on: bool, pub values: [f32; ROOM], pub object: Option<ObjectId> }
+pub struct Modifier { /** Its place in `MODIFIERS`. */ pub kind: usize, pub on: bool, pub values: [f32; ROOM], pub object: Option<ObjectId>, /** Of a Skeleton: from the space of its top bone to that of the mesh, as it was when they were bound. Where the mesh is since then makes no difference. */ pub held: Option<Mat4> }
 impl Modifier {
     pub fn new(name: &str) -> Option<Modifier> {
         let kind = MODIFIERS.iter().position(|k| k.name == name)?;
-        let mut m = Modifier { kind, on: true, values: [0.0; ROOM], object: None };
+        let mut m = Modifier { kind, on: true, values: [0.0; ROOM], object: None, held: None };
         let mut at = 0;
         for p in MODIFIERS[kind].params.iter() { for i in 0..p.long() { m.values[at + i] = p.usual[i]; } at += p.long(); }
         Some(m)
@@ -71,8 +80,18 @@ impl Modifier {
         m.object = object;
         for (i, v) in given.iter().enumerate() { if i < ROOM && v.is_finite() { m.values[i] = *v; } }
         m.bound();
+        if m.is_skeleton() { m.held = held(given.get(m.params().len()..).unwrap_or(&[])); }
         Some(m)
     }
+    /// All that a file has to have of it: its values, and behind them how it is held.
+    pub fn kept(&self) -> Vec<f32> {
+        let mut v = self.values[..self.params().iter().map(|p| p.long()).sum::<usize>()].to_vec();
+        if let Some(h) = &self.held { for r in 0..3 { for c in 0..4 { v.push(h.m[c * 4 + r]); } } }
+        v
+    }
+    pub fn is_skeleton(&self) -> bool { self.name() == "Skeleton" }
+    /// The mesh was moved within its object.
+    pub fn moved(&mut self, by: &Mat4) { if let Some(h) = &mut self.held { *h = by.times(h); } }
     /// Its values as they can be.
     pub fn bound(&mut self) {
         let mut at = 0;
@@ -89,7 +108,7 @@ impl Modifier {
     /// Where its value of this name is.
     pub fn place(&self, name: &str) -> Option<usize> { let mut at = 0; for p in self.params().iter() { if p.name == name { return Some(at); } at += p.long(); } None }
     fn get(&self, name: &str) -> f32 { match self.place(name) { Some(i) => self.values[i], None => 0.0 } }
-    fn is(&self, name: &str) -> bool { self.get(name) >= 0.5 }
+    pub(crate) fn is(&self, name: &str) -> bool { self.get(name) >= 0.5 }
     fn three(&self, name: &str) -> Vec3 { match self.place(name) { Some(i) => Vec3::new(self.values[i], self.values[i + 1], self.values[i + 2]), None => Vec3::zero() } }
 
     /// About how many corners the faces have after it, of `n` before.
@@ -459,12 +478,12 @@ fn sharp(m: &Mesh, width: f32, segments: usize, angle: f32) -> Result<Mesh, Stri
 
 /// The result of a stack, and what it was made from: it is the object's as long as that is the same.
 #[derive(Clone, Debug)]
-pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3, f32), /** Of each modifier: why it did nothing. */ pub said: Vec<Option<String>> }
+pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3, f32), /** Of each modifier: why it did nothing. */ pub said: Vec<Option<String>>, /** And of each Skeleton: which bone moves what. */ pub(crate) skins: Vec<Option<Arc<Skin>>> }
 /// The stamps of its own mesh and of what others showed, with where those were.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, /** With them: on which slot of this one each of theirs goes. */ pub others: Vec<Option<(u64, Mat4, Vec<u16>)>> }
+pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, /** With them: on which slot of this one each of theirs goes. */ pub others: Vec<Option<(u64, Mat4, Vec<u16>)>>, /** Of each Skeleton: its bones. */ pub bones: Vec<Option<Result<Rig, &'static str>>> }
 /// What has to be done for a result. It can be done on any thread.
-pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4, Vec3)>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
+pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4, Vec3)>>, /** What was worked out of its bones before. */ pub(crate) skins: Vec<Option<Arc<Skin>>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
 impl Work {
     /// About how many corners of faces it handles.
     pub fn cost(&self) -> usize {
@@ -481,6 +500,8 @@ impl Work {
                 // Far more than to go through them; and two rough cuts may cross everywhere.
                 "Boolean" => n.saturating_mul(4),
                 "Remesh" => { let s = m.get("size").max(1.0e-6); let d: Vec<f32> = (0..3).map(|i| ((high[i] - low[i]) / s).max(1.0)).collect(); n = ((d[0] * d[1] + d[1] * d[2] + d[2] * d[0]) * 8.0) as usize; n.saturating_add((d[0] * d[1] * d[2] * 0.05) as usize) }
+                // Each vertex looks for its bone, and passes on its share a few dozen times: but only once.
+                "Skeleton" => if matches!(self.skins.get(i), Some(Some(_))) { n } else { n.saturating_mul(20) },
                 _ => n,
             });
         }
@@ -491,17 +512,22 @@ impl Work {
     pub fn run(self) -> (Vec<ObjectId>, Shown) {
         let mut mesh = self.mesh.bare();
         let mut said = Vec::new();
+        let mut skins: Vec<Option<Arc<Skin>>> = vec![None; self.from.mods.len()];
         let mut sum = 0usize;
         for (i, m) in self.from.mods.iter().enumerate() {
             if !m.on { said.push(None); continue; }
             sum = sum.saturating_add(m.grows(mesh.faces().corners.len()));
             if sum > MOST * 3 { said.push(Some("with this one it would take too long".to_string())); continue; }
+            if let Some(Some(b)) = self.from.bones.get(i) {
+                match b { Ok(j) => { if mesh.count() > 0 { let s = skinned(&mesh, j, self.skins.get(i).and_then(|s| s.as_ref())); mesh = s.bend(&mesh, j, m.is("soft")).bare(); skins[i] = Some(s); } said.push(None); } Err(w) => said.push(Some(w.to_string())) }
+                continue;
+            }
             let other = match self.others.get(i) { Some(Some(o)) => Some(o), _ => None };
             match m.run(&mesh, other) { Ok(r) => { mesh = r; said.push(None); } Err(w) => said.push(Some(w)) }
         }
         let ball = mesh.bounds();
         // It isn't the mesh that it began as, also if nothing was done.
-        (self.ids, Shown { from: self.from, mesh, ball, said })
+        (self.ids, Shown { from: self.from, mesh, ball, said, skins })
     }
 }
 

@@ -1,0 +1,528 @@
+//! Bones, and how they bend a mesh. A bone is an object that has a length along its Y, as in Blender, and hangs on the one
+//! before it. Once a mesh is bound to it, it knows where it was then, seen from the top one: `Bone::rest`.
+//!
+//! Which bone moves which vertex, and how much, is worked out after Bob's `rig.rt` (see NOTICE): each vertex starts with the
+//! bone that it is nearest to, and gets heat from it. That spreads along the surface (Baran and Popovic, "Automatic Rigging
+//! and Animation of 3D Characters", 2007), so blends are about as wide as a limb is thick, and don't cross the air between
+//! two limbs. What a bone and its parent share goes to a half bone, which turns half as far: so an elbow keeps its width.
+use crate::lamp::What;
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::modify::Modifier;
+use crate::scene::{Object, ObjectId, Scene};
+use crate::topo::Topo;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bone { pub long: f32, /** From its own space to that of the top one, as it was when a mesh was bound to it. */ pub rest: Option<Mat4> }
+impl Bone {
+    pub fn new(long: f32) -> Bone { Bone { long, rest: None } }
+    pub fn is_sound(&self) -> bool { self.long >= 1.0e-4 && self.long <= 1.0e4 && match &self.rest { Some(r) => r.m.iter().all(|v| v.abs() <= 1.0e9) && r.inverse().is_some(), None => true } }
+}
+/// More bones than this don't bend one mesh.
+pub const BONES: usize = 1000;
+
+/// A bone as a mesh sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Joint { /** The one before it, among these. */ up: Option<usize>, long: f32, /** Where it was. */ rest: Mat4, /** From there to where it is. */ now: Mat4 }
+/// All of them, in the space of the top one: the mesh can be squashed in its own, and nothing would turn well there.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Rig { /** From there to the space of the mesh. */ to: Mat4, back: Mat4, joints: Vec<Joint> }
+/// What moves each point: up to four, with their shares. From the number of bones on, they are the half bones between each and
+/// the one before it.
+#[derive(Debug)]
+pub(crate) struct Skin { of: Vec<[(u32, f32); 4]>, /** The same with the half bones. */ soft: Vec<[(u32, f32); 4]>, mesh: Mesh, rests: Rig }
+
+impl Scene {
+    /// The top one of the skeleton that a bone is of.
+    pub fn top_bone(&self, id: ObjectId) -> Option<ObjectId> {
+        let is = |i: ObjectId| self.get(i).map(|o| o.bone().is_some()) == Some(true);
+        if !is(id) { return None; }
+        let mut top = id;
+        for i in self.above(id).iter() { if !is(*i) { break; } top = *i; }
+        Some(top)
+    }
+    /// All bones from this one on, each after the one that it hangs on.
+    pub fn bones(&self, top: ObjectId) -> Vec<ObjectId> {
+        let whole = match self.top_bone(top) { Some(t) => t, None => return Vec::new() };
+        let l: Vec<ObjectId> = self.with_children(&[top]).into_iter().filter(|i| self.top_bone(*i) == Some(whole)).collect();
+        self.from_the_top(&l)
+    }
+    /// From the space of a bone to that of `top`, given that of the one that it hangs on. It goes by their own numbers alone,
+    /// so it is the same to the last bit wherever the whole skeleton is.
+    fn step(o: &Object, before: &Mat4) -> Mat4 { match o.fix() { Some(f) => before.times(f).times(&o.own()), None => o.own() } }
+    pub(crate) fn joints(&self, m: &Modifier) -> Result<Rig, &'static str> {
+        let top = match m.object { Some(t) if self.get(t).and_then(|o| o.bone()).is_some() => t, Some(_) => return Err("the skeleton is gone: bind it to another one"), None => return Err("bind it to a skeleton: select it, then a bone, and choose Bind to bones") };
+        const LOOSE: &str = "it isn't bound yet: select it, then a bone, and choose Bind to bones";
+        const FLAT: &str = "a bone is flat: a scale is 0";
+        let to = m.held.ok_or(LOOSE)?;
+        let back = to.inverse().ok_or(FLAT)?;
+        // What the places at rest are seen from, if this isn't the top one of all any more.
+        let first = self.get(top).and_then(|o| o.bone()).and_then(|b| b.rest).ok_or(LOOSE)?;
+        let first = if first == Mat4::identity() { None } else { Some(first.inverse().ok_or(FLAT)?) };
+        let mut out: Vec<Joint> = Vec::new();
+        let mut at: HashMap<u64, (Mat4, Option<usize>, bool)> = HashMap::new();
+        for i in self.bones(top).iter() {
+            let o = match self.get(*i) { Some(o) => o, None => continue };
+            let before = o.parent().and_then(|p| at.get(&p.number())).copied();
+            let is = match (&before, *i == top) { (_, true) | (None, _) => Mat4::identity(), (Some(b), _) => Scene::step(o, &b.0) };
+            // One that was made since goes along with the one before it. So does a skeleton that was hung on this one: its bones
+            // rest as seen from its own top one.
+            let b = match o.bone() { Some(b) => b, None => continue };
+            let other = *i != top && (before.map(|b| b.2) == Some(true) || b.rest == Some(Mat4::identity()));
+            let rest = match b.rest { Some(r) if !other => r, _ => { at.insert(i.number(), (is, before.and_then(|b| b.1), other)); continue; } };
+            let rest = match &first { Some(f) => f.times(&rest), None => rest };
+            if out.len() >= BONES { return Err("a skeleton can have 1000 bones at most"); }
+            at.insert(i.number(), (is, Some(out.len()), false));
+            // Nothing moves if it didn't, to the last bit.
+            let now = if is == rest || *i == top { Mat4::identity() } else { is.times(&rest.inverse().ok_or(FLAT)?) };
+            out.push(Joint { up: before.and_then(|b| b.1), long: b.long, rest, now });
+        }
+        Ok(Rig { to, back, joints: out })
+    }
+    /// The bones of a skeleton rest where they are now; without `anew` only those that rested nowhere, and the others stay as
+    /// they were. Gives how many are new.
+    pub fn settle_bones(&mut self, top: ObjectId, anew: bool) -> usize {
+        let mut had: HashMap<u64, (Option<Mat4>, Mat4)> = HashMap::new();
+        let mut new: Vec<(ObjectId, Mat4)> = Vec::new();
+        for i in self.bones(top).iter() {
+            let (o, old) = match self.get(*i) { Some(o) => (o, o.bone().and_then(|b| b.rest)), None => continue };
+            let before = if *i == top { None } else { o.parent().and_then(|p| had.get(&p.number())).copied() };
+            let rest = match (&before, &old) {
+                (None, _) => Mat4::identity(),
+                (Some((Some(was), now)), Some(r)) if !anew && *r != Mat4::identity() => if was == now { *r } else { match was.to_other(r) { Some(own) => now.times(&own), None => Scene::step(o, now) } },
+                (Some((_, now)), _) => Scene::step(o, now),
+            };
+            had.insert(i.number(), (old, rest));
+            if old != Some(rest) { new.push((*i, rest)); }
+        }
+        for (i, r) in new.iter() { if let Some(o) = self.edit(*i) { if let What::Bone(b) = &mut o.what { b.rest = Some(*r); } } }
+        new.len()
+    }
+    /// They go back to where they rest. The top one stays: all is seen from it. Gives how many went.
+    pub fn rest_bones(&mut self, top: ObjectId) -> usize {
+        let mut had: HashMap<u64, Mat4> = HashMap::new();
+        let mut new = Vec::new();
+        for i in self.bones(top).iter() {
+            let (o, b) = match self.get(*i) { Some(o) => match o.bone() { Some(b) => (o, *b), None => continue }, None => continue };
+            let before = if *i == top { None } else { o.parent().and_then(|p| had.get(&p.number())).copied() };
+            let before = match before { Some(b) => b, None => { had.insert(i.number(), b.rest.unwrap_or(Mat4::identity())); continue; } };
+            let is = Scene::step(o, &before);
+            let to = match b.rest { Some(r) if r != is => r, _ => { had.insert(i.number(), is); continue; } };
+            had.insert(i.number(), to);
+            let base = match o.fix() { Some(f) => before.times(f), None => before };
+            if let Some(own) = base.to_other(&to) {
+                let (at, turn, scale) = own.parted(o.turn);
+                // Only what is really elsewhere: rounding isn't a move.
+                if at.minus(o.at).length() > b.long * 1.0e-5 || turn.minus(o.turn).length() > 1.0e-3 || scale.minus(o.scale).length() > 1.0e-5 { new.push((*i, at, turn, scale)); }
+            }
+        }
+        for (i, at, turn, scale) in new.iter() { if let Some(o) = self.edit(*i) { o.at = *at; o.turn = *turn; o.scale = *scale; } }
+        new.len()
+    }
+    /// The place, turn and scale of its own that a bone has at rest. `None` for the top one, and if nothing was bound to it.
+    pub fn rest_of(&self, id: ObjectId) -> Option<(Vec3, Vec3, Vec3)> {
+        let o = self.get(id)?;
+        let rest = o.bone()?.rest?;
+        let before = self.get(o.parent()?)?.bone()?.rest?;
+        if rest == Mat4::identity() { return None; }
+        Some(before.times(o.fix()?).to_other(&rest)?.parted(o.turn))
+    }
+    /// How many bones aren't where they rest.
+    pub fn bones_away(&self, top: ObjectId) -> usize { self.clone().rest_bones(top) }
+    /// The objects that a skeleton bends.
+    pub fn bent_by(&self, top: ObjectId) -> Vec<ObjectId> {
+        let all: std::collections::HashSet<u64> = self.bones(top).iter().map(|i| i.number()).collect();
+        self.ids().iter().filter(|i| self.get(**i).map(|o| o.modifiers.iter().any(|m| m.is_skeleton() && m.held.is_some() && m.object.map(|b| all.contains(&b.number())) == Some(true))) == Some(true)).copied().collect()
+    }
+    /// A bone of it has keys, so it is bent otherwise at another frame.
+    pub fn is_bent_later(&self, id: ObjectId) -> bool { self.get(id).map(|o| o.modifiers.iter().filter(|m| m.on && m.is_skeleton()).filter_map(|m| m.object).any(|t| self.bones(t).iter().any(|b| *b != t && self.get(*b).map(|b| b.motion().is_some()) == Some(true)))) == Some(true) }
+    /// A mesh as one of its modifiers bends it, now.
+    pub fn bend(&self, mesh: &Mesh, m: &Modifier) -> Result<Mesh, String> { let j = self.joints(m)?; Ok(Skin::new(mesh, &j).bend(mesh, &j, m.is("soft"))) }
+}
+
+/// How something is turned whose Y goes along `way`, with its Z as near to the front as it can.
+pub fn along(way: Vec3) -> Vec3 {
+    let y = way.unit();
+    let x = if y.y.abs() > 0.999 { y.cross(Vec3::axis(2)).unit() } else { y.cross(Vec3::new(0.0, -1.0, 0.0)).unit() };
+    let z = x.cross(y);
+    Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0] }.parted(Vec3::zero()).1
+}
+
+/// What a point can be near to: a bone, where it starts, and the way to its end.
+struct Part { of: u32, from: Vec3, way: Vec3 }
+/// The nearest point of it, and how far past its ends `p` is.
+fn nearest(p: Vec3, from: Vec3, way: Vec3) -> (Vec3, f32) {
+    let t = p.minus(from).dot(way) / way.dot(way).max(1.0e-30);
+    let u = t.max(0.0).min(1.0);
+    (from.plus(way.times(u)), (t - u).abs() * way.length())
+}
+fn parts(joints: &[Joint]) -> Vec<Part> {
+    let ends = |j: &Joint| { let a = j.rest.point(Vec3::zero()); (a, j.rest.point(Vec3::new(0.0, j.long, 0.0)).minus(a)) };
+    let mut out = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        let (from, way) = ends(j);
+        out.push(Part { of: i as u32, from, way });
+        // What joins a bone to one that starts away from it, as a hip or a shoulder, is of the first.
+        if let Some(u) = j.up { let (a, d) = ends(&joints[u]); let q = nearest(from, a, d).0; let gap = from.minus(q); if gap.length() > j.long * 0.01 { out.push(Part { of: u as u32, from: q, way: gap }); } }
+    }
+    out
+}
+
+const NONE: [(u32, f32); 4] = [(0, 0.0); 4];
+/// The four largest, the largest first.
+fn take(s: &mut [(u32, f32); 4], b: u32, w: f32) {
+    let mut new = (b, w);
+    for z in 0..4 { if new.1 > s[z].1 { std::mem::swap(&mut s[z], &mut new); } }
+}
+/// They add up to 1, without what is less than `cut`.
+fn even(s: &mut [(u32, f32); 4], cut: f32) {
+    let mut sum = 0.0;
+    for w in s.iter_mut() { w.1 = (w.1 - cut).max(0.0); sum += w.1; }
+    if sum > 0.0 { for w in s.iter_mut() { w.1 /= sum; } }
+}
+impl Skin {
+    pub fn new(m: &Mesh, rig: &Rig) -> Skin {
+        let joints = &rig.joints[..];
+        let points: Vec<Vec3> = m.points().iter().map(|p| rig.back.point(*p)).collect();
+        let n = points.len();
+        let topo = Topo::of(m);
+        // The neighbours of each point.
+        let mut starts = vec![0u32; n + 1];
+        for e in topo.edges.iter() { for p in e.iter() { starts[*p as usize + 1] += 1; } }
+        for i in 0..n { starts[i + 1] += starts[i]; }
+        let mut next = starts.clone();
+        let mut links = vec![(0u32, 0.0f32); topo.edges.len() * 2];
+        for [a, b] in topo.edges.iter() {
+            let d = points[*a as usize].minus(points[*b as usize]);
+            for (p, q) in [(*a, *b), (*b, *a)].iter() { let at = &mut next[*p as usize]; links[*at as usize] = (*q, d.dot(d)); *at += 1; }
+        }
+        // Where the surface looks; outward, also if it is inside out.
+        let mut up = vec![Vec3::zero(); n];
+        for f in 0..m.count() { let u = slope(&points, m.face(f)); for p in m.face(f).iter() { up[*p as usize] = up[*p as usize].plus(u); } }
+        let sign = if m.is_closed() && m.volume() * rig.back.volume() < 0.0 { -1.0 } else { 1.0 };
+        let all = parts(joints);
+        let mut own: Vec<(u32, f32)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let (p, u) = (points[i], up[i].unit().times(sign));
+            let (mut best, mut least) = ((0u32, 1.0f32), f32::INFINITY);
+            for part in all.iter() {
+                let (q, past) = nearest(p, part.from, part.way);
+                let e = q.minus(p);
+                // One in front of the surface is far. Where two bones meet, the one that points more toward it has it.
+                let cost = e.length() + (u.dot(e) * 4.0).max(0.0) + past * 0.01;
+                if cost < least { least = cost; best = (part.of, e.dot(e)); }
+            }
+            own.push(best);
+        }
+        let mut s: Vec<[(u32, f32); 4]> = own.iter().map(|o| { let mut s = NONE; s[0] = (o.0, 1.0); s }).collect();
+        let span = |i: usize| starts[i] as usize..starts[i + 1] as usize;
+        // In a fold, as between two legs, one far off may have a patch that is cut off from the rest that it has: there the
+        // skin around it counts instead.
+        // That goes for each loose piece by itself: another one may be far nearer to the bone, but no share comes from there.
+        let mut piece = vec![u32::MAX; n];
+        for i in 0..n {
+            if piece[i] != u32::MAX { continue; }
+            piece[i] = i as u32;
+            let mut list = vec![i as u32];
+            while let Some(k) = list.pop() { for (j, _) in links[span(k as usize)].iter() { if piece[*j as usize] == u32::MAX { piece[*j as usize] = i as u32; list.push(*j); } } }
+        }
+        let mut best: HashMap<(u32, u32), f32> = HashMap::new();
+        for (o, p) in own.iter().zip(piece.iter()) { let b = best.entry((*p, o.0)).or_insert(f32::INFINITY); *b = b.min(o.1); }
+        let mut heat: Vec<f32> = vec![0.0; n];
+        let mut seen = vec![false; n];
+        for i in 0..n {
+            if seen[i] { continue; }
+            seen[i] = true;
+            let mut patch = vec![i as u32];
+            let (mut k, mut d) = (0, own[i].1);
+            while k < patch.len() {
+                for (j, _) in links[span(patch[k] as usize)].iter() { let j = *j as usize; if !seen[j] && own[j].0 == own[i].0 { seen[j] = true; d = d.min(own[j].1); patch.push(j as u32); } }
+                k += 1;
+            }
+            let far = d > best.get(&(piece[i], own[i].0)).copied().unwrap_or(d) * 2.0 + 1.0e-12;
+            for j in patch.iter() { let j = *j as usize; heat[j] = if far { 0.0005 } else { 0.5 } * span(j).len() as f32 / (own[j].1 + 1.0e-12); if far { s[j] = NONE; } }
+        }
+        for l in links.iter_mut() { l.1 = 1.0 / (l.1 + 1.0e-12); }
+        // Over all points, forth and back, until nothing moves much.
+        let mut hot = vec![true; n];
+        let mut sum = vec![0.0f32; joints.len()];
+        for round in 0..400 {
+            let mut calm = true;
+            for k in 0..n {
+                let i = if round % 2 == 0 { n - 1 - k } else { k };
+                if !hot[i] { continue; }
+                hot[i] = false;
+                calm = false;
+                let mut some: Vec<u32> = vec![own[i].0];
+                sum[own[i].0 as usize] = heat[i];
+                for (j, a) in links[span(i)].iter() { for (b, w) in s[*j as usize].iter() { if *w > 0.0 { if sum[*b as usize] == 0.0 { some.push(*b); } sum[*b as usize] += w * a; } } }
+                let mut new = NONE;
+                for b in some.iter() { if sum[*b as usize] > 0.0 { take(&mut new, *b, sum[*b as usize]); sum[*b as usize] = 0.0; } }
+                even(&mut new, 0.0);
+                let moved = new[0].0 != s[i][0].0 || (new[0].1 - s[i][0].1).abs() > 1.0e-4;
+                s[i] = new;
+                if moved { for (j, _) in links[span(i)].iter() { hot[*j as usize] = true; } }
+            }
+            if calm { break; }
+        }
+        // The last hundredth of a share goes: that keeps far bones out without a step.
+        for w in s.iter_mut() { even(w, 0.01); }
+        // What a bone and the one before it share goes to the half bone between them, those near the top first.
+        let count = joints.len() as u32;
+        let soft = s.iter().map(|s| {
+            let mut s = *s;
+            let mut has: Vec<u32> = s.iter().filter(|w| w.1 > 0.0).map(|w| w.0).collect();
+            has.sort();
+            for i in has.iter() {
+                let u = match joints[*i as usize].up { Some(u) => u as u32, None => continue };
+                let place = |b: u32| (0..4).find(|z| s[*z].0 == b && s[*z].1 > 0.0);
+                if let (Some(a), Some(b)) = (place(*i), place(u)) { let (low, high) = if s[a].1 <= s[b].1 { (a, b) } else { (b, a) }; let w = s[low].1; s[high].1 -= w; s[low] = (count + *i, w * 2.0); }
+            }
+            s
+        }).collect();
+        Skin { of: s, soft, mesh: m.clone(), rests: rig.clone() }
+    }
+    /// It is for that mesh, and for bones that rest there.
+    pub fn fits(&self, m: &Mesh, rig: &Rig) -> bool {
+        self.rests.to == rig.to && self.rests.joints.len() == rig.joints.len() && self.rests.joints.iter().zip(rig.joints.iter()).all(|(a, b)| a.up == b.up && a.long == b.long && a.rest == b.rest)
+            && self.mesh.points() == m.points() && self.mesh.faces() == m.faces()
+    }
+    /// The mesh as the bones bend it. `soft`: with the half bones.
+    pub fn bend(&self, m: &Mesh, rig: &Rig, soft: bool) -> Mesh {
+        let joints = &rig.joints[..];
+        if joints.iter().all(|j| j.now == Mat4::identity()) { return m.clone(); }
+        let n = joints.len();
+        let mut ways: Vec<Mat4> = joints.iter().map(|j| j.now.clone()).collect();
+        if soft { for j in joints.iter() { ways.push(match j.up { Some(u) => half(&joints[u].now, &j.now, j.rest.point(Vec3::zero())), None => j.now.clone() }); } }
+        let mut out = m.clone();
+        for (p, s) in out.points_mut().iter_mut().zip(if soft { &self.soft } else { &self.of }.iter()) {
+            // The sum of the ways, not of the places: so nothing moves at rest.
+            let q = rig.back.point(*p);
+            let mut by = Vec3::zero();
+            for (b, w) in s.iter() { if *w > 0.0 { by = by.plus(ways[*b as usize].point(q).minus(q).times(*w)); } }
+            *p = p.plus(rig.to.direction(by));
+        }
+        out
+    }
+}
+/// Which way a face looks, whatever its corners.
+fn slope(points: &[Vec3], f: &[u32]) -> Vec3 {
+    let at = points[f[0] as usize];
+    let mut n = Vec3::zero();
+    for i in 1..f.len() - 1 { n = n.plus(points[f[i] as usize].minus(at).cross(points[f[i + 1] as usize].minus(at))); }
+    n.unit()
+}
+/// Half of the way from `a` to `b`, turned about `at`, which both had there at rest.
+fn half(a: &Mat4, b: &Mat4, at: Vec3) -> Mat4 {
+    let l = match a.to_other(b) { Some(l) => l, None => return a.clone() };
+    let c = |i: usize| l.direction(Vec3::axis(i)).unit();
+    let (x, y, z) = (c(0), c(1), c(2));
+    // As a quaternion: the largest part first, so that nothing is divided by a small number.
+    let t = x.x + y.y + z.z;
+    let (w, v) = if t > 0.0 { (1.0 + t, Vec3::new(y.z - z.y, z.x - x.z, x.y - y.x)) }
+        else if x.x >= y.y && x.x >= z.z { (y.z - z.y, Vec3::new(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z)) }
+        else if y.y >= z.z { (z.x - x.z, Vec3::new(x.y + y.x, 1.0 - x.x + y.y - z.z, y.z + z.y)) }
+        else { (x.y - y.x, Vec3::new(z.x + x.z, y.z + z.y, 1.0 - x.x - y.y + z.z)) };
+    let long = (w * w + v.dot(v)).sqrt();
+    if !(long > 0.0) { return a.clone(); }
+    let sign = if w < 0.0 { -1.0 } else { 1.0 };
+    let (w, v) = (w * sign / long + 1.0, v.times(sign / long));
+    let long = (w * w + v.dot(v)).sqrt();
+    let (w, v) = (w / long, v.times(1.0 / long));
+    let turn = |p: Vec3| { let k = v.cross(p).times(2.0); p.plus(k.times(w)).plus(v.cross(k)) };
+    let (x, y, z) = (turn(Vec3::axis(0)), turn(Vec3::axis(1)), turn(Vec3::axis(2)));
+    let to = at.plus(l.point(at)).times(0.5).minus(turn(at));
+    a.times(&Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, to.x, to.y, to.z, 1.0] })
+}
+/// What bends a mesh: the shares that were worked out before, if they still fit.
+pub(crate) fn skinned(m: &Mesh, rig: &Rig, old: Option<&Arc<Skin>>) -> Arc<Skin> { match old { Some(s) if s.fits(m, rig) => s.clone(), _ => Arc::new(Skin::new(m, rig)) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A round bar along Z from 0 to 4, bound to two bones that meet in its middle.
+    fn arm() -> (Scene, ObjectId, ObjectId, ObjectId) {
+        let mut s = Scene::new();
+        let (around, up) = (16u32, 40u32);
+        let mut points = Vec::new();
+        for z in 0..up + 1 { for i in 0..around { let a = i as f32 / around as f32 * 6.2831853; points.push(Vec3::new(a.cos() * 0.4, a.sin() * 0.4, z as f32 * 4.0 / up as f32)); } }
+        let (mut starts, mut corners) = (vec![0u32], Vec::new());
+        for z in 0..up { for i in 0..around { let j = (i + 1) % around; for c in [z * around + i, z * around + j, (z + 1) * around + j, (z + 1) * around + i].iter() { corners.push(*c); } starts.push(corners.len() as u32); } }
+        for i in (0..around).rev() { corners.push(i); }
+        starts.push(corners.len() as u32);
+        for i in 0..around { corners.push(up * around + i); }
+        starts.push(corners.len() as u32);
+        let m = s.add_mesh(Mesh::from_parts(points, starts, corners).unwrap());
+        let e = s.add_mesh(Mesh::empty());
+        let bar = s.add(Object::new("Bar", m));
+        let mut bone = |name: &str, z: f32| { let mut o = Object::new(name, e); o.at = Vec3::new(0.0, 0.0, z); o.turn = Vec3::new(90.0, 0.0, 0.0); o.what = What::Bone(Bone::new(2.0)); s.add(o) };
+        let (a, b) = (bone("Upper", 0.0), bone("Lower", 2.0));
+        s.hang(b, a).unwrap();
+        assert_eq!(s.settle_bones(a, true), 2);
+        let mut k = Modifier::new("Skeleton").unwrap();
+        k.object = Some(a);
+        k.held = Some(s.place(s.get(bar).unwrap()).to_other(&s.place(s.get(a).unwrap())).unwrap());
+        s.edit(bar).unwrap().modify().push(k);
+        s.hang(bar, a).unwrap();
+        s.commit("");
+        s.finish();
+        (s, bar, a, b)
+    }
+    fn far(a: &Mesh, b: &Mesh) -> f32 { a.points().iter().zip(b.points().iter()).map(|(a, b)| a.minus(*b).length()).fold(0.0, |a, b| a.max(b)) }
+    #[test]
+    fn at_rest_nothing_moves() {
+        let (mut s, bar, a, b) = arm();
+        let own = s.mesh(s.get(bar).unwrap()).clone();
+        assert!(own.is_closed() && far(s.shown(bar), &own) < 1.0e-5);
+        // All of it moved and turned goes as one: in its own space nothing changes.
+        s.moving(a, |o| { o.at = Vec3::new(5.0, -3.0, 2.0); o.turn = Vec3::new(10.0, 50.0, 70.0); });
+        s.finish();
+        assert!(far(s.shown(bar), &own) < 1.0e-4, "{}", far(s.shown(bar), &own));
+        // Bent, and back.
+        s.moving(b, |o| o.turn.x += 80.0);
+        s.finish();
+        assert!(far(s.shown(bar), &own) > 1.0);
+        assert_eq!(s.rest_bones(a), 1);
+        s.finish();
+        assert!(far(s.shown(bar), &own) < 1.0e-3);
+    }
+    #[test]
+    fn an_elbow_bends_and_keeps_its_width() {
+        let (mut s, bar, _, b) = arm();
+        let own = s.mesh(s.get(bar).unwrap()).clone();
+        s.edit(b).unwrap().turn.x += 90.0;
+        s.finish();
+        let m = s.shown(bar).clone();
+        assert!(s.said(bar).iter().all(|w| w.is_none()) && m.is_closed());
+        for (p, q) in own.points().iter().zip(m.points().iter()) {
+            // The far ends go with one bone only: the first stays, and the last lies level.
+            if p.z < 0.5 { assert!(p.minus(*q).length() < 0.02, "{:?} {:?}", p, q); }
+            if p.z > 3.5 { let a = q.minus(Vec3::new(0.0, 0.0, 2.0)); assert!(a.y.abs() > 1.4 && a.z.abs() < 0.45, "{:?}", q); }
+        }
+        // How much is in it stays about the same, and more so than without the half bones.
+        let soft = m.volume() / own.volume();
+        let i = s.get(bar).unwrap().modifiers[0].place("soft").unwrap();
+        s.edit(bar).unwrap().modify()[0].values[i] = 0.0;
+        s.finish();
+        let hard = s.shown(bar).volume() / own.volume();
+        assert!(soft > 0.85 && soft < 1.1 && soft > hard, "{} {}", soft, hard);
+    }
+    #[test]
+    fn shares_add_up_and_stay_on_their_limb() {
+        let (s, bar, _, _) = arm();
+        let j = s.joints(&s.get(bar).unwrap().modifiers[0]).unwrap();
+        let k = Skin::new(s.mesh(s.get(bar).unwrap()), &j);
+        for (p, w) in k.mesh.points().iter().zip(k.of.iter()) {
+            assert!((w.iter().map(|w| w.1).sum::<f32>() - 1.0).abs() < 1.0e-4);
+            let lower: f32 = w.iter().filter(|w| w.0 == 1).map(|w| w.1).sum();
+            if p.z < 1.0 { assert!(lower < 0.02, "{} {}", p.z, lower); }
+            if p.z > 3.0 { assert!(lower > 0.98, "{} {}", p.z, lower); }
+            if (p.z - 2.0).abs() < 0.01 { assert!(lower > 0.3 && lower < 0.7, "{}", lower); }
+        }
+        // Two bars that nearly touch: neither goes along with the other's bone.
+        let mut s = Scene::new();
+        let (one, e) = (Mesh::cylinder(12, 1.0), s.add_mesh(Mesh::empty()));
+        let mut points: Vec<Vec3> = one.points().to_vec();
+        points.extend(one.points().iter().map(|p| Vec3::new(p.x + 2.05, p.y, p.z)));
+        let n = one.points().len() as u32;
+        let (mut starts, mut corners) = (one.faces().starts.clone(), one.faces().corners.clone());
+        let c = corners.len() as u32;
+        starts.extend(one.faces().starts.iter().skip(1).map(|s| s + c));
+        corners.extend(one.faces().corners.iter().map(|c| c + n));
+        let m = s.add_mesh(Mesh::from_parts(points, starts, corners).unwrap());
+        let two = s.add(Object::new("Two", m));
+        let mut bone = |x: f32, z: f32| { let mut o = Object::new("Bone", e); o.at = Vec3::new(x, 0.0, z); o.turn.x = 90.0; o.what = What::Bone(Bone::new(1.8)); s.add(o) };
+        let (hip, a, b) = (bone(1.0, -6.0), bone(0.0, -0.9), bone(2.05, -0.9));
+        s.hang(a, hip).unwrap();
+        s.hang(b, hip).unwrap();
+        s.settle_bones(hip, true);
+        let mut l = Modifier::new("Skeleton").unwrap();
+        l.object = Some(hip);
+        l.held = Some(s.place(s.get(hip).unwrap()));
+        let j = s.joints(&l).unwrap();
+        let k = Skin::new(s.mesh(s.get(two).unwrap()), &j);
+        for (i, w) in k.of.iter().enumerate() { let other = if (i as u32) < n { 2 } else { 1 }; assert!(w.iter().all(|w| w.0 != other || w.1 == 0.0), "{} {:?}", i, w); }
+    }
+    #[test]
+    fn a_new_top_and_new_bones_change_nothing() {
+        let (mut s, bar, a, b) = arm();
+        s.edit(b).unwrap().turn.x += 60.0;
+        s.finish();
+        let was = s.shown(bar).clone();
+        // A hip above the top one, and a hand at the end: nothing goes by them yet, and what is bound stays as it was.
+        let e = s.add_mesh(Mesh::empty());
+        let mut bone = |name: &str, at: Vec3| { let mut o = Object::new(name, e); o.at = at; o.what = What::Bone(Bone::new(1.0)); s.add(o) };
+        let (hip, hand) = (bone("Hip", Vec3::new(1.0, 1.0, -2.0)), bone("Hand", Vec3::new(0.0, -1.7320508, 3.0)));
+        s.hang(a, hip).unwrap();
+        s.hang(hand, b).unwrap();
+        s.finish();
+        assert!(far(s.shown(bar), &was) < 1.0e-6);
+        assert!(s.top_bone(hand) == Some(hip) && s.bones(hip).len() == 4 && s.bent_by(hip) == vec![bar]);
+        assert_eq!(s.settle_bones(hip, false), 4);
+        s.finish();
+        // The hand takes a part of it now, but goes along with what was there.
+        let hold = s.shown(bar).clone();
+        for (p, q) in hold.points().iter().zip(was.points().iter()) { assert!(p.minus(*q).length() < 5.0e-3, "{:?} {:?}", p, q); }
+        s.edit(hip).unwrap().turn = Vec3::new(20.0, 30.0, 40.0);
+        s.finish();
+        assert!(far(s.shown(bar), &hold) < 1.0e-4);
+        // Without its top one it says so, and shows its own mesh.
+        s.remove(&[a]);
+        s.finish();
+        assert!(s.said(bar)[0].is_some());
+    }
+    #[test]
+    fn how_a_bone_is_turned() {
+        for v in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(-1.0, 0.2, 0.3), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -3.0, 0.0), Vec3::new(0.0, 0.0, -2.0)].iter() {
+            let y = Mat4::placed(Vec3::zero(), along(*v), Vec3::new(1.0, 1.0, 1.0)).direction(Vec3::axis(1));
+            assert!(y.minus(v.unit()).length() < 1.0e-5, "{:?} {:?}", v, y);
+        }
+        assert!(along(Vec3::axis(2)).minus(Vec3::new(90.0, 0.0, 0.0)).length() < 1.0e-3);
+    }
+    #[test]
+    fn loose_pieces_bend_by_themselves() {
+        // A sleeve around the arm, which is farther from the bones all around, bends as it does alone.
+        let (mut s, bar, _, b) = arm();
+        let own = s.mesh(s.get(bar).unwrap()).clone();
+        let wide = own.moved_by(&Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(2.0, 2.0, 1.0)));
+        let n = own.points().len();
+        let slot = vec![0u16; own.count()];
+        let both = Mesh::joined(&[(own, slot.clone()), (wide.clone(), slot)]).unwrap();
+        let mods = s.get(bar).unwrap().modifiers.clone();
+        let mut put = |m: Mesh| { let m = s.add_mesh(m); let mut o = Object::new("Piece", m); o.modifiers = mods.clone(); s.add(o) };
+        let (all, alone) = (put(both), put(wide));
+        s.edit(b).unwrap().turn.x += 90.0;
+        s.finish();
+        let (p, q, r) = (s.shown(all).points(), s.shown(alone).points(), s.shown(bar).points());
+        for i in 0..n { assert!(p[i].minus(r[i]).length() < 1.0e-5 && p[n + i].minus(q[i]).length() < 1.0e-5, "{}", i); }
+    }
+    #[test]
+    fn a_squashed_mesh_bends_the_same() {
+        let (mut s, bar, _, b) = arm();
+        let own = s.mesh(s.get(bar).unwrap()).clone();
+        // The same shape, of a mesh that is squashed, turned and mirrored in its own space.
+        let odd = Mat4::placed(Vec3::new(0.5, 0.0, 1.0), Vec3::new(0.0, 90.0, 20.0), Vec3::new(-0.2, 5.0, 1.5));
+        let m = s.add_mesh(own.moved_by(&odd.inverse().unwrap()));
+        let mut o = Object::new("Odd", m);
+        o.modifiers = s.get(bar).unwrap().modifiers.clone();
+        o.modify()[0].moved(&odd.inverse().unwrap());
+        o.at = Vec3::new(0.5, 0.0, 1.0); o.turn = Vec3::new(0.0, 90.0, 20.0); o.scale = Vec3::new(-0.2, 5.0, 1.5);
+        let two = s.add(o);
+        s.edit(b).unwrap().turn = Vec3::new(20.0, 70.0, 10.0);
+        s.finish();
+        let to = s.place(s.get(two).unwrap());
+        for (p, q) in s.shown(bar).points().iter().zip(s.shown(two).points().iter()) { assert!(p.minus(to.point(*q)).length() < 2.0e-3, "{:?} {:?}", p, to.point(*q)); }
+    }
+    #[test]
+    fn half_a_turn_is_half() {
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        for d in [10.0f32, 90.0, 170.0, -120.0].iter() {
+            let about = |d: f32| Mat4::placed(at, Vec3::zero(), Vec3::new(1.0, 1.0, 1.0)).times(&Mat4::turned(Vec3::new(1.0, 2.0, -1.0).unit(), d)).times(&Mat4::placed(at.times(-1.0), Vec3::zero(), Vec3::new(1.0, 1.0, 1.0)));
+            let a = Mat4::placed(Vec3::new(0.3, 0.1, 0.0), Vec3::new(20.0, 30.0, 40.0), Vec3::new(1.0, 1.0, 1.0));
+            let (h, want) = (half(&a, &a.times(&about(*d)), at), a.times(&about(d * 0.5)));
+            for i in 0..16 { assert!((h.m[i] - want.m[i]).abs() < 1.0e-4, "{} {} {}", d, h.m[i], want.m[i]); }
+        }
+    }
+}

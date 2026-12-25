@@ -6,7 +6,7 @@ use bee_scene::{Modifier, ObjectId, Scene, Sort, Work, MODIFIERS, STACK};
 
 const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
 const fn need(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: true, about } }
-pub(crate) const KINDS: &[&str] = &["Mirror", "Array", "Solidify", "Subdivision", "Bevel", "Boolean", "Decimate", "Remesh"];
+pub(crate) const KINDS: &[&str] = &["Mirror", "Array", "Solidify", "Subdivision", "Bevel", "Boolean", "Decimate", "Remesh", "Skeleton"];
 pub(crate) const HOWS: &[&str] = &["Difference", "Union", "Intersect"];
 const NAME: Arg = arg("name", Kind::Text, "of which object; without it, of each that is selected");
 const INDEX: Arg = arg("index", Kind::Whole, "which modifier, from 1; without it, the last");
@@ -26,13 +26,14 @@ const WIDTH: Arg = arg("width", Kind::Number, "Bevel: in metres");
 const SEGMENTS: Arg = arg("segments", Kind::Whole, "Bevel: more is rounder");
 const ANGLE: Arg = arg("angle", Kind::Number, "Bevel: only edges sharper than this, in degrees");
 const HOW: Arg = arg("how", Kind::OneOf(HOWS), "Boolean: what is done with the other object");
-const OBJECT: Arg = arg("object", Kind::Text, "Boolean: the name of the other object");
+const OBJECT: Arg = arg("object", Kind::Text, "Boolean: the name of the other object; Skeleton: of a bone (bone.bind does all that it needs)");
 const RATIO: Arg = arg("ratio", Kind::Number, "Decimate: how much of the triangles is left, from 0 to 1");
 const SIZE: Arg = arg("size", Kind::Number, "Remesh: of the squares, in metres");
 const SHARP: Arg = arg("sharp", Kind::Flag, "Remesh: keeps edges and corners (usual)");
+const SOFT: Arg = arg("soft", Kind::Flag, "Skeleton: joints keep their width (usual)");
 const ON: Arg = arg("on", Kind::Flag, "whether it does anything");
-pub(crate) const ADD_ARGS: &[Arg] = &[need("kind", Kind::OneOf(KINDS), "which"), NAME, X, Y, Z, MERGE, COUNT, RELATIVE, OFFSET, THICKNESS, SIDE, EVEN, LEVELS, SIMPLE, WIDTH, SEGMENTS, ANGLE, HOW, OBJECT, RATIO, SIZE, SHARP, ON];
-pub(crate) const SET_ARGS: &[Arg] = &[INDEX, NAME, X, Y, Z, MERGE, COUNT, RELATIVE, OFFSET, THICKNESS, SIDE, EVEN, LEVELS, SIMPLE, WIDTH, SEGMENTS, ANGLE, HOW, OBJECT, RATIO, SIZE, SHARP, ON];
+pub(crate) const ADD_ARGS: &[Arg] = &[need("kind", Kind::OneOf(KINDS), "which"), NAME, X, Y, Z, MERGE, COUNT, RELATIVE, OFFSET, THICKNESS, SIDE, EVEN, LEVELS, SIMPLE, WIDTH, SEGMENTS, ANGLE, HOW, OBJECT, RATIO, SIZE, SHARP, SOFT, ON];
+pub(crate) const SET_ARGS: &[Arg] = &[INDEX, NAME, X, Y, Z, MERGE, COUNT, RELATIVE, OFFSET, THICKNESS, SIDE, EVEN, LEVELS, SIMPLE, WIDTH, SEGMENTS, ANGLE, HOW, OBJECT, RATIO, SIZE, SHARP, SOFT, ON];
 pub(crate) const BOOLEAN_ARGS: &[Arg] = &[need("how", Kind::OneOf(HOWS), "what is done with the others")];
 pub(crate) const WHICH_ARGS: &[Arg] = &[INDEX, NAME];
 pub(crate) const APPLY_ARGS: &[Arg] = &[arg("index", Kind::Whole, "which modifier, from 1; without it, all of them"), NAME];
@@ -72,11 +73,14 @@ fn other(d: &Doc, g: &Given, m: &mut Modifier, id: ObjectId) -> Result<(), Strin
     let name = match g.text("object") { Some(n) => n, None => return Ok(()) };
     if !MODIFIERS[m.kind].object { return Err(format!("a {} modifier needs no other object", m.name())); }
     let o = named(&d.scene, name)?;
+    if m.is_skeleton() { m.object = Some(d.scene.top_bone(o).ok_or(format!("{} is no bone", name))?); m.held = held(d, id, m.object); return Ok(()); }
     if !shape(d, o) { return Err(format!("{} has no shape", name)); }
     if d.scene.needs(o, id) { return Err(format!("{} can't be it: it is the object itself, or needs it", name)); }
     m.object = Some(o);
     Ok(())
 }
+/// From the space of a top bone to that of a mesh, as they are now.
+pub(crate) fn held(d: &Doc, id: ObjectId, top: Option<ObjectId>) -> Option<bee_scene::Mat4> { let (to, _) = d.scene.beside(id, top?)?; to.inverse().map(|_| to) }
 /// Its place in a stack of `n`, from 0.
 fn which(g: &Given, n: usize) -> Result<usize, String> {
     match g.whole("index") { _ if n == 0 => Err("it has no modifiers".to_string()), None => Ok(n - 1), Some(i) if i >= 1 && i as usize <= n => Ok(i as usize - 1), Some(_) => Err(format!("it has {} modifier{}", n, if n == 1 { "" } else { "s" })) }
@@ -144,7 +148,9 @@ pub(crate) fn copy(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
     if ids.is_empty() { return Err("select the objects that get them too".to_string()); }
     for id in ids.iter() {
         if mods.iter().any(|m| match m.object { Some(i) => d.scene.needs(i, *id), None => false }) { return Err("one of them is needed by these modifiers itself".to_string()); }
-        if let Some(o) = d.scene.edit(*id) { o.modifiers = mods.clone(); }
+        // Bones bend it as they bend the one that it takes after, where that one is.
+        let own: Vec<Modifier> = mods.iter().map(|m| { let mut m = *m; if m.held.is_some() { if let Some((to, _)) = d.scene.beside(*id, from) { m.moved(&to); } } m }).collect();
+        if let Some(o) = d.scene.edit(*id) { *o.modify() = own; }
     }
     Ok(format!("Copied to {} object{}", ids.len(), if ids.len() == 1 { "" } else { "s" }))
 }
@@ -161,8 +167,9 @@ pub(crate) fn apply(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
                 let k = which(g, has(d, *id))?;
                 if d.scene.get(*id).map(|o| o.modifiers[k].on) == Some(false) { return Err("it is switched off: switch it on, or remove it".to_string()); }
                 let (m, base) = match d.scene.get(*id) { Some(o) => (o.modifiers[k], d.scene.mesh(o)), None => continue };
+                if m.is_skeleton() { (d.scene.bend(base, &m)?.bare(), Some(k)) } else {
                 let other = m.object.and_then(|i| d.scene.beside(*id, i).map(|(to, off)| (d.scene.shown(i).clone(), to, off)));
-                (m.run(base, other.as_ref())?.bare(), Some(k))
+                (m.run(base, other.as_ref())?.bare(), Some(k)) }
             }
             None => {
                 for (i, w) in d.scene.said(*id).iter().enumerate() { if let Some(w) = w { return Err(format!("modifier {}: {}", i + 1, w)); } }
