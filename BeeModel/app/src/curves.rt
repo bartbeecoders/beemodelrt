@@ -1,0 +1,439 @@
+//! The curves: how each value goes from key to key, with the handles that bend it. It shares the names, the ruler and the
+//! keys with the Timeline. What is dragged here moves in the view at once.
+use crate::BeeModel;
+use crate::timeline::{diamond, parts, stride, Does, Sight, HALF, ROW, RULER};
+use crate::view_3d::SLACK;
+use bee_scene::{Between, Hand, Key, Motion, ObjectId, Track, Values, VISIBLE};
+use bee_shell::{chord, Area, Color, Event, Icon, Rect, Ui, CTRL, SHIFT};
+use std::collections::{HashMap, HashSet};
+
+pub const CURVES: u32 = 11;
+/// More of them at once is slow, and nobody can tell them apart.
+const MOST: usize = 200;
+
+/// The value in the middle, and how many points one is high.
+#[derive(Clone, Copy)]
+pub struct High { mid: f32, tall: f32 }
+/// Which key of which curve.
+#[derive(Clone, Copy, PartialEq)]
+struct Spot { id: ObjectId, prop: u8, key: usize }
+#[derive(Clone, Copy, PartialEq)]
+enum Part { Key, Left, Right }
+#[derive(Clone, Copy, PartialEq)]
+enum Pull { None, Pan, Scrub, Press(f32, f32, i32, Option<(Spot, Part)>), Box(f32, f32, i32),
+    /// A handle, from where.
+    Handle(Spot, bool),
+    /// From where; whether the button is down, or a click ends it; what it does; and along which way only: 0 any, 1 time, 2 value.
+    Carry(f32, f32, bool, Does, u8),
+}
+/// A curve that is shown: whose, which number, and how its values are put in the picture: `(value - off) * by`.
+struct Line { id: ObjectId, prop: u8, off: f32, by: f32 }
+
+pub struct Curves {
+    pub sights: HashMap<u32, High>,
+    pull: Pull,
+    on: u32,
+    /// Only these are shown; all if it is empty.
+    only: HashSet<(u64, u8)>,
+    /// Each is as high as the others, whatever its values are.
+    even: bool,
+    /// The keys as they were when a drag began, and how each curve was put in the picture.
+    was: HashMap<ObjectId, Motion>,
+    held: HashMap<(u64, u8), (f32, f32)>,
+}
+impl Curves {
+    pub fn new() -> Curves { Curves { sights: HashMap::new(), pull: Pull::None, on: 0, only: HashSet::new(), even: false, was: HashMap::new(), held: HashMap::new() } }
+    pub fn pulls(&self) -> bool { self.pull != Pull::None }
+    pub fn pans(&self) -> bool { self.pull == Pull::Pan }
+}
+/// Which handles of a key do something.
+fn bends(t: &Track, i: usize) -> (bool, bool) { (i > 0 && t.keys[i - 1].between == Between::Bezier || i == 0 && t.keys[i].between == Between::Bezier, t.keys[i].between == Between::Bezier) }
+/// Lines at values that are easy to read, at least so many points apart.
+fn grid(tall: f32) -> f32 {
+    let least = 34.0 / tall.max(1.0e-12);
+    let ten = 10.0f32.powf(least.log10().floor());
+    for k in [1.0f32, 2.0, 5.0].iter() { if k * ten >= least { return k * ten; } }
+    ten * 10.0
+}
+fn color_of(ui: &Ui, prop: u8, n: usize) -> Color {
+    let t = &ui.theme;
+    match Values::with(prop) {
+        Some(v) if v.parts.len() == 3 => t.axes[(prop - v.first) as usize].mix(t.text, if v.first == 0 { 0.1 } else { 0.35 }),
+        _ => Color::hex([0xd9a441, 0x5fb8c9, 0xb07fd8, 0x8fc46a, 0xe08a5b, 0xd06a92][n % 6]),
+    }
+}
+
+impl BeeModel {
+    /// The curves that are shown, by the lines that aren't folded; whole objects are for all of their numbers.
+    fn curve_lines(&self) -> Vec<Line> {
+        let mut out: Vec<Line> = Vec::new();
+        let s = self.model.scene();
+        let all = self.model.keyed();
+        let some = all.iter().any(|i| s.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| self.curve.only.contains(&(i.number(), t.prop)))) == Some(true));
+        for id in all.iter() {
+            let m = match s.get(*id).and_then(|o| o.motion()) { Some(m) => m, None => continue };
+            for t in m.tracks.iter() {
+                if some && !self.curve.only.contains(&(id.number(), t.prop)) { continue; }
+                if out.len() >= MOST { return out; }
+                let (off, by) = match self.curve.held.get(&(id.number(), t.prop)) {
+                    Some(h) if self.curve.even => *h,
+                    _ => if self.curve.even { let (low, high) = span(t); let far = (high - low) * 0.5; ((low + high) * 0.5, if far > 1.0e-9 { 1.0 / far } else { 1.0 }) } else { (0.0, 1.0) },
+                };
+                out.push(Line { id: *id, prop: t.prop, off, by });
+            }
+        }
+        out
+    }
+    fn curve_track(&self, id: ObjectId, prop: u8) -> Option<&Track> { self.model.scene().get(id)?.motion()?.track(prop) }
+    /// High enough for all that is shown.
+    fn curve_whole(&self, lines: &[Line], tall: f32) -> High {
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        for l in lines.iter() { if let Some(t) = self.curve_track(l.id, l.prop) { let (a, b) = span(t); low = low.min((a - l.off) * l.by); high = high.max((b - l.off) * l.by); } }
+        if !(low <= high) { low = -1.0; high = 1.0; }
+        let far = (high - low).max(high.abs().max(low.abs()) * 1.0e-4).max(1.0e-4);
+        let far = if high - low < 1.0e-6 { 2.0 } else { far };
+        High { mid: (low + high) * 0.5, tall: (tall - 44.0).max(20.0) / far }
+    }
+    fn curve_sight(&mut self, area: u32, r: Rect, lines: &[Line]) -> High {
+        match self.curve.sights.get(&area) { Some(h) => *h, None => { let h = self.curve_whole(lines, r.h - RULER); if !lines.is_empty() { self.curve.sights.insert(area, h); } h } }
+    }
+    pub fn curve_head(&mut self, ui: &mut Ui) {
+        if ui.switch("Each as high", Icon::Scale, self.curve.even) { self.curve.even = !self.curve.even; self.curve.sights.clear(); }
+        ui.tip("Each curve is drawn as high as the others, so a small movement can be seen beside a large turn");
+        // The numbers of the one key that is selected.
+        let mut found: Option<(Spot, Key)> = None;
+        let mut n = 0;
+        for l in self.curve_lines().iter() { if let Some(t) = self.curve_track(l.id, l.prop) { for (i, k) in t.keys.iter().enumerate() { if k.on { n += 1; if n > 1 { return; } found = Some((Spot { id: l.id, prop: l.prop, key: i }, *k)); } } } }
+        let (at, k) = match found { Some(f) => f, None => return };
+        let v = match Values::with(at.prop) { Some(v) => v, None => return };
+        let edge = color_of(ui, at.prop, 0);
+        let mut new = k;
+        let r = ui.slot(58.0);
+        if ui.number_in(r, "Key frame", &mut new.at, "", 0.2, -1.0e6, 1.0e6, edge) { new.at = new.at.round(); }
+        ui.tip("At which frame the selected key is");
+        let r = ui.slot(76.0);
+        ui.number_in(r, "Key value", &mut new.value, "", if v.high <= 1.0 { 0.005 } else if v.first == 3 { 0.5 } else { 0.02 }, v.low, v.high, edge);
+        ui.tip("What the value is at the selected key");
+        if new.at != k.at || new.value != k.value {
+            let mut m = match self.model.scene().get(at.id).and_then(|o| o.motion()) { Some(m) => m.clone(), None => return };
+            m.raise(new.at - k.at, new.value - k.value);
+            let mut all = HashMap::new();
+            all.insert(at.id, m);
+            self.model.tweak_keys(&all, "Set key");
+        }
+    }
+
+    pub fn curve_area(&mut self, ui: &mut Ui, a: &Area) {
+        let r = BeeModel::inner(a);
+        let t = ui.theme;
+        let light = t.panel.g > 0.5;
+        let rows = self.time_rows();
+        let mut s = self.time_sight(a.id, r);
+        s.down = s.down.min(rows.len() as f32 * ROW - (r.h - RULER)).max(0.0);
+        self.time.sights.insert(a.id, s);
+        let lines = self.curve_lines();
+        let h = self.curve_sight(a.id, r, &lines);
+        let right = parts(r).1;
+        let body = Rect::new(right.x, r.y + RULER, right.w, (r.h - RULER).max(0.0));
+        let mid = body.y + body.h * 0.5;
+        let (start, end) = { let p = self.model.scene().setup(); (p.start as f32, p.end as f32) };
+        let x_of = |f: f32| right.x + (f - s.from) * s.wide;
+        let y_of = |l: &Line, v: f32| (mid - ((v - l.off) * l.by - h.mid) * h.tall).max(-20000.0).min(20000.0);
+        ui.draw.push_clip(r);
+        ui.draw.rect(r, 0.0, Color::hex(if light { 0xb4b4b4 } else { 0x1f1f1f }));
+        let (p, q) = (x_of(start).max(right.x), x_of(end + 1.0).min(right.x + right.w));
+        if q > p { ui.draw.rect(Rect::new(p, r.y, q - p, r.h), 0.0, Color::hex(if light { 0xcfcfcf } else { 0x2c2c2c })); }
+        ui.draw.push_clip(body);
+        let rule = Color::hex(if light { 0xa0a0a0 } else { 0x1a1a1a }).fade(0.8);
+        let step = stride(s.wide);
+        let first = (s.from / step).floor() as i64;
+        for i in 0..((right.w / s.wide / step) as i64 + 2).min(400) { let x = x_of((first + i) as f32 * step); ui.draw.rect(Rect::new(x - 0.5, body.y, 1.0, body.h), 0.0, rule); }
+        // Lines at values, with what they are.
+        let step = grid(h.tall);
+        let bottom = ((h.mid - body.h * 0.5 / h.tall) / step).floor();
+        for i in 0..80 {
+            let v = (bottom + i as f32) * step;
+            let y = mid - (v - h.mid) * h.tall;
+            if y < body.y { break; }
+            ui.draw.rect(Rect::new(body.x, y - 0.5, body.w, 1.0), 0.0, if v.abs() < step * 0.5 { Color::hex(if light { 0x707070 } else { 0x4a4a4a }) } else { rule });
+            if !self.curve.even { let says = if step >= 1.0 { format!("{:.0}", v) } else { format!("{:.*}", (-step.log10()).ceil().max(1.0).min(6.0) as usize, v) }; ui.text_fit(Rect::new(body.x + 4.0, y - 15.0, 70.0, 14.0), &says, t.dim); }
+        }
+        let gap = if lines.len() > 40 { 5.0f32 } else { 2.0 };
+        for (n, l) in lines.iter().enumerate() {
+            let k = match self.curve_track(l.id, l.prop) { Some(k) => k, None => continue };
+            let c = color_of(ui, l.prop, n);
+            let (from, to) = (k.keys.first().map(|k| k.at).unwrap_or(0.0), k.keys.last().map(|k| k.at).unwrap_or(0.0));
+            let mut was: Option<(f32, f32)> = None;
+            for i in 0..=(body.w / gap) as usize {
+                let x = body.x + i as f32 * gap;
+                let f = s.from + (x - right.x) / s.wide;
+                let to_here = (x, y_of(l, k.at(f)));
+                // Fainter where there are no keys any more.
+                if let Some(w) = was { if (w.1 > body.y - 5.0 || to_here.1 > body.y - 5.0) && (w.1 < body.y + body.h + 5.0 || to_here.1 < body.y + body.h + 5.0) { ui.draw.line(w, to_here, 1.6, if f < from || f > to { c.fade(0.4) } else { c }); } }
+                was = Some(to_here);
+            }
+        }
+        for (n, l) in lines.iter().enumerate() {
+            let k = match self.curve_track(l.id, l.prop) { Some(k) => k, None => continue };
+            let c = color_of(ui, l.prop, n);
+            let (mut last, mut last_on) = (f32::NEG_INFINITY, false);
+            for i in k.keys.partition_point(|k| x_of(k.at) < right.x - 200.0)..k.keys.len() {
+                let key = k.keys[i];
+                let (x, y) = (x_of(key.at), y_of(l, key.value));
+                if x > right.x + right.w + 200.0 { break; }
+                if x - last < 3.0 && (!key.on || last_on) { continue; }
+                last = x; last_on = key.on;
+                if key.on {
+                    let (le, ri) = bends(k, i);
+                    let line = Color::hex(if key.hand == Hand::Free || key.hand == Hand::Vector { 0xc46a4a } else { 0xa8a860 });
+                    for (is, h) in [(le, key.left), (ri, key.right)].iter() { if *is { let e = (x_of(key.at + h[0]), y_of(l, key.value + h[1])); ui.draw.line((x, y), e, 1.2, line); ui.draw.rect(Rect::new(e.0 - 3.0, e.1 - 3.0, 6.0, 6.0), 3.0, line); } }
+                }
+                diamond(ui, x, y, HALF + 1.2, Color::hex(0x101010).fade(0.7));
+                diamond(ui, x, y, HALF, if key.on { t.gold } else { c });
+            }
+        }
+        if let (Pull::Box(u, v, _), true) = (self.curve.pull, self.curve.on == a.id) {
+            let b = Rect::new(u.min(self.x), v.min(self.y), (self.x - u).abs(), (self.y - v).abs());
+            ui.draw.rect(b, 0.0, t.accent.fade(0.12));
+            ui.draw.border(b, 0.0, 1.0, t.accent);
+        }
+        ui.draw.pop_clip();
+        if rows.is_empty() { ui.text_middle(Rect::new(body.x + 8.0, body.y, body.w - 16.0, body.h), "No keys here: select something that moves, or make a key with I in the view", t.dim); }
+        let clicked = self.time_names(ui, a, r, s.down, &rows, |m, id, p| match p { Some(p) => m.curve.only.contains(&(id.number(), p)), None => m.model.scene().active() == Some(id) });
+        if let Some((id, p, more)) = clicked { self.curve_only(id, p, more); }
+        self.time_ruler(ui, r, s);
+        ui.mark("Ruler", Rect::new(right.x, r.y, right.w, RULER));
+        ui.mark("Curves", body);
+        ui.draw.pop_clip();
+    }
+    /// Only this one is shown, or one more; again, and all are.
+    fn curve_only(&mut self, id: ObjectId, prop: Option<u8>, more: bool) {
+        let these: HashSet<(u64, u8)> = match prop { Some(p) => std::iter::once((id.number(), p)).collect(), None => self.model.scene().get(id).and_then(|o| o.motion()).map(|m| m.tracks.iter().map(|t| (id.number(), t.prop)).collect()).unwrap_or(HashSet::new()) };
+        if more { let there = these.iter().all(|t| self.curve.only.contains(t)); for t in these.iter() { if there { self.curve.only.remove(t); } else { self.curve.only.insert(*t); } } }
+        else { self.curve.only = if self.curve.only == these { HashSet::new() } else { these }; }
+        self.curve.sights.clear();
+    }
+
+    // ---- the pointer
+    /// What is under a place: a handle of a selected key, or a key.
+    fn curve_hit(&self, r: Rect, s: Sight, h: High, lines: &[Line], x: f32, y: f32) -> Option<(Spot, Part)> {
+        let right = parts(r).1;
+        if x < right.x || y < r.y + RULER { return None; }
+        let mid = r.y + RULER + (r.h - RULER) * 0.5;
+        let mut best: Option<(f32, Spot, Part)> = None;
+        for l in lines.iter() {
+            let t = match self.curve_track(l.id, l.prop) { Some(t) => t, None => continue };
+            for (i, k) in t.keys.iter().enumerate() {
+                let far = |f: f32, v: f32| { let (a, b) = (right.x + (f - s.from) * s.wide - x, mid - ((v - l.off) * l.by - h.mid) * h.tall - y); (a * a + b * b).sqrt() };
+                let at = Spot { id: l.id, prop: l.prop, key: i };
+                let mut tell = |d: f32, p: Part| if d <= 8.0 && best.map(|b| d < b.0) != Some(false) { best = Some((d, at, p)); };
+                // A key that lies on its own handle goes first, and a selected one before another.
+                tell(far(k.at, k.value) - if k.on { 1.5 } else { 1.0 }, Part::Key);
+                if k.on { let (le, ri) = bends(t, i); if le { tell(far(k.at + k.left[0], k.value + k.left[1]), Part::Left); } if ri { tell(far(k.at + k.right[0], k.value + k.right[1]), Part::Right); } }
+            }
+        }
+        best.map(|(_, s, p)| (s, p))
+    }
+    fn curve_begin(&mut self) {
+        self.curve.was = self.model.keyed().into_iter().filter_map(|i| self.model.scene().get(i).and_then(|o| o.motion()).map(|m| (i, m.clone()))).filter(|(_, m)| m.tracks.iter().any(|t| t.keys.iter().any(|k| k.on))).collect();
+        let l = self.curve_lines();
+        self.curve.held = l.iter().map(|l| ((l.id.number(), l.prop), (l.off, l.by))).collect();
+    }
+    pub fn curve_carry(&mut self, a: &Area, does: Does) -> Result<String, String> {
+        self.curve.on = a.id;
+        self.curve_begin();
+        self.curve.pull = Pull::Carry(self.x, self.y, false, does, if does == Does::Scale { 1 } else { 0 });
+        Ok(String::new())
+    }
+    /// How far it is carried: frames, what is drawn as a value, and how many times larger.
+    fn curve_offset(&self) -> (f32, f32, f32) {
+        let (x, y, does, way) = match self.curve.pull { Pull::Carry(x, y, _, d, w) => (x, y, d, w), _ => return (0.0, 0.0, 1.0) };
+        let (s, h) = match (self.time.sights.get(&self.curve.on), self.curve.sights.get(&self.curve.on)) { (Some(s), Some(h)) => (*s, *h), _ => return (0.0, 0.0, 1.0) };
+        if does == Does::Scale {
+            let times = if way == 2 { 1.0 + (y - self.y) / 100.0 } else { let r = match self.shown.iter().find(|a| a.id == self.curve.on) { Some(a) => parts(BeeModel::inner(a)).1, None => return (0.0, 0.0, 1.0) }; let mid = r.x + (self.model.scene().frame() - s.from) * s.wide; ((self.x - mid).abs() / (x - mid).abs().max(4.0)).max(0.01) };
+            return (0.0, 0.0, (times * 100.0).round() / 100.0);
+        }
+        (if way == 2 { 0.0 } else { ((self.x - x) / s.wide).round() }, if way == 1 { 0.0 } else { (y - self.y) / h.tall }, 1.0)
+    }
+    /// Shows it as it would be if it were let go here.
+    fn curve_show(&mut self) {
+        let (by, up, times) = self.curve_offset();
+        let (does, way) = match self.curve.pull { Pull::Carry(_, _, _, d, w) => (d, w), _ => return };
+        let f = self.model.scene().frame();
+        let held = &self.curve.held;
+        // The middle of the values, for a scale of those.
+        let (mut sum, mut n) = (0.0f64, 0.0f64);
+        for m in self.curve.was.values() { for t in m.tracks.iter() { for k in t.keys.iter() { if k.on { sum += k.value as f64; n += 1.0; } } } }
+        let middle = if n > 0.0 { (sum / n) as f32 } else { 0.0 };
+        let new: HashMap<ObjectId, Motion> = self.curve.was.iter().map(|(id, m)| {
+            let mut m = m.clone();
+            let real = |p: u8| up / held.get(&(id.number(), p)).map(|h| h.1).unwrap_or(1.0);
+            match does {
+                Does::Scale if way == 2 => m.values(|_, v| middle + (v - middle) * times),
+                Does::Scale => m.change(|k| { k.at = (f + (k.at - f) * times).round(); k.left[0] *= times; k.right[0] *= times; }),
+                Does::Copy if by != 0.0 => { m.copy(by); m.values(|p, v| v + real(p)); }
+                Does::Copy => {}
+                Does::Move => { m.change(|k| k.at += by); m.values(|p, v| v + real(p)); }
+            }
+            (*id, m)
+        }).collect();
+        self.model.tweak_keys(&new, match does { Does::Scale => "Scale keys", Does::Copy => "Copy keys", Does::Move => "Move keys" });
+    }
+    fn curve_put(&mut self) {
+        let same = match self.curve.pull { Pull::Carry(..) => self.curve_offset() == (0.0, 0.0, 1.0), _ => false };
+        if same { self.model.drop_tweak(); } else { self.model.end_tweak(); }
+        self.curve_over();
+    }
+    fn curve_over(&mut self) { self.curve.pull = Pull::None; self.curve.was.clear(); self.curve.held.clear(); }
+    /// `true` if it was for the curves.
+    pub fn curve_event(&mut self, event: &Event, ui: &mut Ui) -> bool {
+        if self.model.transform.is_some() || self.drag != crate::view_3d::Drag::None || self.uv.pulls() || self.nodes.pulls() || self.time.pulls() { return false; }
+        let busy = self.curve.pulls();
+        let found = if busy { self.shown.iter().find(|a| a.id == self.curve.on) } else { self.shown.iter().find(|a| a.kind == CURVES && BeeModel::inner(a).has(self.x, self.y)) };
+        let a = match found { Some(a) if a.kind == CURVES => *a, _ => { if busy { self.model.drop_tweak(); self.curve_over(); } return busy; } };
+        let r = BeeModel::inner(&a);
+        let s = self.time_sight(a.id, r);
+        let lines = self.curve_lines();
+        let h = self.curve_sight(a.id, r, &lines);
+        let right = parts(r).1;
+        let mid = r.y + RULER + (r.h - RULER) * 0.5;
+        match event {
+            Event::Move(x, y) => {
+                if !busy { return false; }
+                let (dx, dy) = (*x - self.x, *y - self.y);
+                self.x = *x;
+                self.y = *y;
+                match self.curve.pull {
+                    Pull::Pan => { if let Some(s) = self.time.sights.get_mut(&a.id) { s.from -= dx / s.wide; } if let Some(h) = self.curve.sights.get_mut(&a.id) { h.mid += dy / h.tall; } }
+                    Pull::Scrub => self.time_scrub(r, s),
+                    Pull::Press(u, v, mods, hit) => if (*x - u).abs() > SLACK || (*y - v).abs() > SLACK {
+                        match hit {
+                            Some((k, Part::Key)) => {
+                                let key = match self.curve_track(k.id, k.prop).and_then(|t| t.keys.get(k.key)) { Some(k) => *k, None => { self.curve_over(); return true; } };
+                                if !key.on { self.time_choose(&[(k.id, Some(k.prop))], |q| q.at == key.at, mods & SHIFT != 0, false); }
+                                self.curve_begin();
+                                self.curve.pull = Pull::Carry(u, v, true, Does::Move, 0);
+                                self.curve_show();
+                            }
+                            Some((k, p)) => { self.curve_begin(); self.curve.pull = Pull::Handle(k, p == Part::Right); self.curve_bend(k, p == Part::Right, r); }
+                            None => self.curve.pull = Pull::Box(u, v, mods),
+                        }
+                    },
+                    Pull::Handle(k, right) => self.curve_bend(k, right, r),
+                    Pull::Carry(..) => self.curve_show(),
+                    _ => {}
+                }
+                true
+            }
+            Event::Button(0, true, mods) => {
+                match self.curve.pull { Pull::Carry(_, _, false, _, _) => { self.curve_put(); return true; } Pull::None => {} _ => return true }
+                self.model.end_tweak();
+                self.curve.on = a.id;
+                if self.y < r.y + RULER { self.curve.pull = Pull::Scrub; self.time_scrub(r, s); return true; }
+                self.curve.pull = Pull::Press(self.x, self.y, *mods, self.curve_hit(r, s, h, &lines, self.x, self.y));
+                true
+            }
+            Event::Button(2, true, _) => { if !busy { self.curve.on = a.id; self.curve.pull = Pull::Pan; } true }
+            Event::Button(1, true, _) => {
+                match self.curve.pull {
+                    Pull::None => {
+                        if let Some((k, _)) = self.curve_hit(r, s, h, &lines, self.x, self.y) { if let Some(key) = self.curve_track(k.id, k.prop).and_then(|t| t.keys.get(k.key)).copied() { if !key.on { self.time_choose(&[(k.id, Some(k.prop))], |q| q.at == key.at, false, false); } } }
+                        self.at = Some(a.id);
+                        ui.open_popup("time");
+                    }
+                    Pull::Pan => {}
+                    _ => { self.model.drop_tweak(); self.curve_over(); }
+                }
+                true
+            }
+            Event::Button(b, false, _) if *b != (if self.curve.pull == Pull::Pan { 2 } else { 0 }) => busy,
+            Event::Button(_, false, _) => {
+                let more = |m: i32| m & (SHIFT | CTRL) != 0;
+                match self.curve.pull {
+                    Pull::None => return false,
+                    Pull::Carry(_, _, false, _, _) => return true,
+                    Pull::Carry(..) | Pull::Handle(..) => self.curve_put(),
+                    Pull::Press(_, _, mods, hit) => match hit {
+                        Some((k, Part::Key)) => if let Some(key) = self.curve_track(k.id, k.prop).and_then(|t| t.keys.get(k.key)).copied() { self.time_choose(&[(k.id, Some(k.prop))], |q| q.at == key.at, more(mods), more(mods) && key.on); },
+                        Some(_) => {}
+                        None => if !more(mods) { let any = self.time_rows().first().map(|r| r.keys.iter().any(|k| k.some)) == Some(true); if any { self.time_choose(&[], |_| false, false, false); } },
+                    },
+                    Pull::Box(u, v, mods) => {
+                        let at = |x: f32| s.from + (x - right.x) / s.wide;
+                        let (from, to) = (at(u.min(self.x)), at(u.max(self.x)));
+                        let value = |y: f32| h.mid - (y - mid) / h.tall;
+                        let (low, high) = (value(v.max(self.y)), value(v.min(self.y)));
+                        // Each curve by how it is drawn: which of their keys are in it, first.
+                        let mut hit: HashSet<(u64, u8, u32)> = HashSet::new();
+                        for l in lines.iter() { if let Some(t) = self.curve_track(l.id, l.prop) { for k in t.keys.iter() { let w = (k.value - l.off) * l.by; if k.at >= from && k.at <= to && w >= low && w <= high { hit.insert((l.id.number(), l.prop, k.at.to_bits())); } } } }
+                        self.curve_pick(&hit, more(mods), mods & CTRL != 0);
+                    }
+                    Pull::Pan | Pull::Scrub => {}
+                }
+                self.curve_over();
+                true
+            }
+            Event::Scroll(dy, dx, mods) => {
+                if self.x < right.x { if let Some(s) = self.time.sights.get_mut(&a.id) { s.down = (s.down + dy * 2.0).max(0.0); } return true; }
+                // Shift: only the values, Ctrl: only the frames; or else both.
+                if mods & SHIFT == 0 { if *dx != 0.0 { if let Some(s) = self.time.sights.get_mut(&a.id) { s.from += dx * 2.0 / s.wide; } } self.time_zoom(a.id, r, *dy); }
+                if mods & CTRL == 0 { if let Some(h) = self.curve.sights.get_mut(&a.id) { let v = h.mid - (self.y - mid) / h.tall; let tall = (h.tall * 1.15f32.powf(-dy / 15.0)).max(1.0e-6).min(1.0e8); if tall == tall { h.tall = tall; h.mid = v + (self.y - mid) / tall; } } }
+                true
+            }
+            Event::Leave => { match self.curve.pull { Pull::Carry(_, _, false, _, _) | Pull::None => {} Pull::Carry(..) | Pull::Handle(..) => self.curve_put(), _ => self.curve_over() } false }
+            Event::Key(sym, true, mods) if busy => {
+                let c = chord(*sym, *mods);
+                if c == "Escape" { self.model.drop_tweak(); self.curve_over(); }
+                if c == "Enter" { if let Pull::Carry(..) = self.curve.pull { self.curve_put(); } }
+                if c == "X" || c == "Y" { if let Pull::Carry(x, y, held, does, way) = self.curve.pull { let new = if c == "X" { 1 } else { 2 }; self.curve.pull = Pull::Carry(x, y, held, does, if way == new && does != Does::Scale { 0 } else { new }); self.curve_show(); } }
+                true
+            }
+            Event::Key(..) | Event::Repeat(..) => busy,
+            _ => false,
+        }
+    }
+    fn curve_pick(&mut self, hit: &HashSet<(u64, u8, u32)>, more: bool, less: bool) {
+        let all = self.model.keyed();
+        self.model.keys("Select keys", |d| {
+            d.scene.edit_all_keys(&all, |id, m| m.choose(|p, k| { let h = hit.contains(&(id.number(), p, k.at.to_bits())); if less { k.on && !h } else { h || more && k.on } }));
+            Ok(String::new())
+        });
+    }
+    /// The end of a handle is where the pointer is.
+    fn curve_bend(&mut self, k: Spot, right: bool, r: Rect) {
+        let (s, h) = match (self.time.sights.get(&self.curve.on), self.curve.sights.get(&self.curve.on)) { (Some(s), Some(h)) => (*s, *h), _ => return };
+        let (off, by) = self.curve.held.get(&(k.id.number(), k.prop)).copied().unwrap_or((0.0, 1.0));
+        let mid = r.y + RULER + (r.h - RULER) * 0.5;
+        let (f, v) = (s.from + (self.x - parts(r).1.x) / s.wide, (h.mid - (self.y - mid) / h.tall) / by + off);
+        let mut m = match self.curve.was.get(&k.id) { Some(m) => m.clone(), None => return };
+        if k.prop == VISIBLE || m.track(k.prop).is_none() { return; }
+        let t = m.track_of(k.prop);
+        let key = match t.keys.get(k.key) { Some(k) => *k, None => return };
+        t.handle(k.key, right, [f - key.at, v - key.value]);
+        let mut all = HashMap::new();
+        all.insert(k.id, m);
+        self.model.tweak_keys(&all, "Move handle");
+    }
+    pub fn curve_hint(&self) -> String {
+        let k = |o: &str| self.commands.keys.of(o);
+        match self.curve.pull {
+            Pull::Carry(_, _, held, does, _) => {
+                let (by, up, times) = self.curve_offset();
+                let how = if held { "Let go: put it here    X: only in time    Y: only its value    Esc: leave it" } else { "Click: put it here    X: only in time    Y: only its value    Esc: leave it" };
+                if does == Does::Scale { format!("× {}      {}", times, how) } else if self.curve.even { format!("{} frames      {}", by, how) } else { format!("{} frames, {:.3}      {}", by, up, how) }
+            }
+            Pull::Handle(..) => "Let go: put it here    Esc: leave it".to_string(),
+            _ => format!("Drag a key or its handles: the view follows    Click a name: only that one, again: all    {}: handles    {}: how it goes on    {}: before and after    Wheel: zoom, Shift: only values, Ctrl: only time    {}: all of it", k("app.handles_menu"), k("app.between_menu"), k("app.beyond_menu"), k("app.time_fit")),
+        }
+    }
+}
+/// The lowest and highest that it is, with what its handles make of it.
+fn span(t: &Track) -> (f32, f32) {
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut take = |v: f32| { low = low.min(v); high = high.max(v); };
+    for (i, k) in t.keys.iter().enumerate() {
+        take(k.value);
+        if k.between == Between::Bezier && k.hand != Hand::Auto { if let Some(n) = t.keys.get(i + 1) { for j in 1..8 { take(t.at(k.at + (n.at - k.at) * j as f32 / 8.0)); } } }
+    }
+    (low, high)
+}
