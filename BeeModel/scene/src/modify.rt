@@ -105,8 +105,8 @@ impl Modifier {
         };
         n.saturating_mul(times)
     }
-    /// `other`: the object it needs, and from that one's space to this one's.
-    pub fn run(&self, m: &Mesh, other: Option<&(Mesh, Mat4)>) -> Result<Mesh, String> {
+    /// `other`: the object it needs, from that one's space to this one's, and how far off that may be along each axis.
+    pub fn run(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>) -> Result<Mesh, String> {
         if m.count() == 0 { return Ok(m.clone()); }
         if self.grows(m.faces().corners.len()) > MOST { return Err("the result would be too large".to_string()); }
         let r = match self.name() {
@@ -116,7 +116,7 @@ impl Modifier {
             "Subdivision" => subdivide(m, self.get("levels") as usize, self.is("simple")),
             "Bevel" => sharp(m, self.get("width"), self.get("segments") as usize, self.get("angle"))?,
             "Boolean" => {
-                let (o, t) = match other { Some(o) => o, None => return Err(if self.object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" }.to_string()) };
+                let (o, t, off) = match other { Some(o) => o, None => return Err(if self.object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" }.to_string()) };
                 let mut o = o.clone().bare();
                 for p in o.points_mut().iter_mut() { *p = t.point(*p); }
                 // Seen from a mirrored one, everything is inside out.
@@ -127,7 +127,7 @@ impl Modifier {
                 let mut loose = [0.0f64; 3];
                 let origin = t.point(Vec3::zero());
                 for k in 0..3 { let row = Vec3::new(x(0).get(k), x(1).get(k), x(2).get(k)); loose[k] = (row.length() * far + origin.get(k).abs()) as f64; }
-                let (r, from) = boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose)?;
+                let (r, from) = boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose, [off.x as f64, off.y as f64, off.z as f64])?;
                 // What the other one leaves is of the slot with the same number, as in Blender.
                 if m.parts().is_none() && o.parts().is_none() { r } else { let n = m.count(); r.with_parts(Some(from.iter().map(|f| if (*f as usize) < n { m.part(*f as usize) } else { o.part(*f as usize - n) }).collect())) }
             }
@@ -270,12 +270,63 @@ fn outward(m: &Mesh, even: bool) -> Vec<Vec3> {
     }).collect()
 }
 
+/// Which faces are of a closed piece that has no room inside for an inner wall `by` away: that one would come out at the
+/// other side. The room inside shrinks as the wall gets thicker. Once it doesn't, or is less than nothing, that is where
+/// the wall is.
+fn no_room(m: &Mesh, t: &Topo, out: &[Vec3], by: f64) -> Vec<bool> {
+    let mut filled = vec![false; m.count()];
+    if by >= 0.0 { return filled; }
+    // Pieces: each point leads to one that stands for all it is connected with.
+    let mut to: Vec<u32> = (0..m.points().len() as u32).collect();
+    fn end(to: &mut Vec<u32>, mut i: u32) -> u32 { while to[i as usize] != i { let up = to[to[i as usize] as usize]; to[i as usize] = up; i = up; } i }
+    for e in t.edges.iter() { let (a, b) = (end(&mut to, e[0]), end(&mut to, e[1])); if a != b { to[a as usize] = b; } }
+    let mut open = vec![false; to.len()];
+    for e in 0..t.edges.len() { if t.uses(e as u32).len() != 2 { let i = end(&mut to, t.edges[e][0]); open[i as usize] = true; } }
+    // As it is, with the wall, and with one a little thinner.
+    let mut rooms = vec![[0.0f64; 3]; to.len()];
+    let sides = [0.0, by, by * 0.98];
+    for f in 0..m.count() {
+        let c = m.face(f);
+        let i = end(&mut to, c[0]) as usize;
+        if open[i] { continue; }
+        let o = m.points()[i];
+        for k in 0..3 {
+            let at = |v: u32| { let (p, u) = (m.points()[v as usize], out[v as usize]); [p.x as f64 - o.x as f64 + u.x as f64 * sides[k], p.y as f64 - o.y as f64 + u.y as f64 * sides[k], p.z as f64 - o.z as f64 + u.z as f64 * sides[k]] };
+            let a = at(c[0]);
+            for j in 2..c.len() { let (p, q) = (at(c[j - 1]), at(c[j])); rooms[i][k] += a[0] * (p[1] * q[2] - p[2] * q[1]) + a[1] * (p[2] * q[0] - p[0] * q[2]) + a[2] * (p[0] * q[1] - p[1] * q[0]); }
+        }
+    }
+    // A wide thin part can outweigh one that has room: so that is looked at in some places too.
+    let low: Vec<u32> = (0..m.count() as u32).filter(|f| { let i = end(&mut to, m.face(*f as usize)[0]) as usize; let r = rooms[i]; !open[i] && r[0] > 0.0 && (r[1] <= 0.0 || r[1] >= r[2]) }).collect();
+    let mut tried: HashMap<u32, Vec<u32>> = HashMap::new();
+    for f in low.iter() { let i = end(&mut to, m.face(*f as usize)[0]); tried.entry(i).or_insert_with(Vec::new).push(*f); }
+    for (i, l) in tried.iter() { if has_room(m, l, -by as f32) { open[*i as usize] = true; } }
+    for f in 0..m.count() { let i = end(&mut to, m.face(f)[0]) as usize; let r = rooms[i]; filled[f] = !open[i] && r[0] > 0.0 && (r[1] <= 0.0 || r[1] >= r[2]); }
+    filled
+}
+/// Whether a wall `by` inward from the middle of one of these faces has all others at least as far away. They are a closed
+/// piece. Up to 64 of them are tried.
+fn has_room(m: &Mesh, faces: &[u32], by: f32) -> bool {
+    let mut triangles: Vec<[Vec3; 3]> = Vec::new();
+    let mut parts = Vec::new();
+    for f in faces.iter() { let c = m.face(*f as usize); m.cut(*f as usize, &mut parts); for t in parts.iter() { let at = |i: usize| m.points()[c[t[i] as usize] as usize]; triangles.push([at(0), at(1), at(2)]); } }
+    let step = (faces.len() + 63) / 64;
+    faces.iter().step_by(step.max(1)).any(|f| {
+        let c = m.face(*f as usize);
+        let mut sum = Vec3::zero();
+        for p in c.iter() { sum = sum.plus(m.points()[*p as usize]); }
+        let p = sum.times(1.0 / c.len() as f32).minus(m.normal(*f as usize).times(by));
+        crate::near::holds(p, by * 0.98, &triangles)
+    })
+}
 fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, String> {
     if thickness == 0.0 { return Err("the thickness is 0".to_string()); }
     let n = m.points().len();
     let out = outward(m, even);
     let (mut high, mut low) = (thickness * (side + 1.0) * 0.5, thickness * (side - 1.0) * 0.5);
     if low > high { std::mem::swap(&mut low, &mut high); }
+    let t = Topo::of(m);
+    let filled = no_room(m, &t, &out, low as f64);
     let mut made = Made::of(m);
     for i in 0..n { made.points[i] = m.points()[i].plus(out[i].times(high)); }
     for i in 0..n { made.point(m.points()[i].plus(out[i].times(low))); }
@@ -283,12 +334,12 @@ fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, Str
     for f in 0..m.count() {
         made.like(m, f);
         made.face(m.face(f));
+        if filled[f] { continue; }
         c.clear();
         for p in m.face(f).iter().rev() { c.push(*p + n as u32); }
         made.face(&c);
     }
     // A wall where the surface ends.
-    let t = Topo::of(m);
     for e in 0..t.edges.len() as u32 {
         if t.uses(e).len() != 1 { continue; }
         let (a, b) = t.ends(t.uses(e)[0]);
@@ -413,7 +464,7 @@ pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, /** With them: on which slot of this one each of theirs goes. */ pub others: Vec<Option<(u64, Mat4, Vec<u16>)>> }
 /// What has to be done for a result. It can be done on any thread.
-pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4)>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
+pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4, Vec3)>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
 impl Work {
     /// About how many corners of faces it handles.
     pub fn cost(&self) -> usize {
@@ -511,6 +562,26 @@ mod tests {
         let m = does("Solidify", &[("thickness", 0.5)], &Mesh::plane(2.0));
         assert!(m.is_closed() && m.count() == 6);
         close(m.volume(), 2.0);
+        // Thicker than there is room for: solid, and not an inner wall that comes out at the other side.
+        for (name, m) in [("cube", Mesh::cube(2.0)), ("cut", cut_in_four(&cut_in_four(&Mesh::cube(2.0), true), true)), ("ball", Mesh::uv_sphere(1.0, 32, 16)), ("ring", Mesh::torus(1.0, 0.3, 24, 12)), ("can", Mesh::cylinder(12, 1.0))].iter() {
+            let s = does("Solidify", &[("thickness", 1.2)], m);
+            assert!(s.is_closed() && s.count() == m.count(), "{}", name);
+            close(s.volume(), m.volume());
+        }
+        let mut bar = Mesh::cube(2.0);
+        for p in bar.points_mut().iter_mut() { p.x *= 5.0; }
+        assert_eq!(does("Solidify", &[("thickness", 1.2)], &bar).count(), 6);
+        assert_eq!(does("Solidify", &[("thickness", 0.9)], &bar).count(), 12);
+        // A box under a wide thin plate, in one piece: the box keeps its inside.
+        let p = |s: f32, z: f32| [Vec3::new(-s, -s, z), Vec3::new(s, -s, z), Vec3::new(s, s, z), Vec3::new(-s, s, z)];
+        let points: Vec<Vec3> = [p(1.0, -2.0), p(1.0, 0.0), p(10.0, 0.0), p(10.0, 0.21)].iter().flat_map(|r| r.iter().map(|p| *p)).collect();
+        let mut corners: Vec<u32> = vec![3, 2, 1, 0];
+        for a in 0..3u32 { for i in 0..4 { let j = (i + 1) % 4; for c in [a * 4 + i, a * 4 + j, a * 4 + 4 + j, a * 4 + 4 + i].iter() { corners.push(*c); } } }
+        for c in 12..16 { corners.push(c); }
+        let plate = Mesh::from_parts(points, (0..15u32).map(|i| i * 4).collect(), corners).unwrap();
+        assert!(plate.is_closed() && plate.volume() > 0.0);
+        assert_eq!(does("Solidify", &[("thickness", 0.2)], &plate).count(), 28);
+        assert_eq!(does("Solidify", &[("thickness", 1.5)], &plate).count(), 14);
         for (name, m) in [("ball", Mesh::uv_sphere(1.0, 32, 16)), ("ring", Mesh::torus(1.0, 0.3, 24, 12)), ("can", Mesh::cylinder(12, 1.0))].iter() { let s = does("Solidify", &[("even", 0.0)], m); assert!(s.is_closed() && s.volume() > 0.0, "{}", name); }
     }
     #[test]

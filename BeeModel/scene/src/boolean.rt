@@ -4,7 +4,8 @@
 //!     quarter turn goes away, and what lies on each other does so exactly. On which side of a plane a point is, is
 //!     then exact in 128 bits. The second mesh is thought to be a little larger (or smaller, for the intersection),
 //!     by an amount that never appears in a number: so nothing ever lies exactly on anything, a cut that is flush
-//!     goes through, solids that touch become one, and A - A is nothing.
+//!     goes through, solids that touch become one, and A - A is nothing. Faces that were turned and moved, and so
+//!     lie on each other but for a hair, are first put where they do.
 //!  2. Pairs of triangles that cross come from a grid. Each gives a segment between two points. A point is an edge of
 //!     one mesh with a face of the other, so that neighbours share it. Points at the same place become one.
 //!  3. Every triangle that is cut is divided anew, with the segments as edges.
@@ -42,6 +43,14 @@ fn near(x: f64) -> i64 {
 fn sub(a: Real, b: Real) -> Real { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn dot(a: Real, b: Real) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 fn cross(a: Real, b: Real) -> Real { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+/// Which way a triangle looks, and how wide it is at its narrowest.
+fn facing(t: &[Real; 3]) -> (Real, f64) {
+    let (a, b, c) = (sub(t[1], t[0]), sub(t[2], t[1]), sub(t[0], t[2]));
+    let n = cross(a, b);
+    let l = dot(n, n).sqrt();
+    if l == 0.0 { return ([0.0; 3], 0.0); }
+    ([n[0] / l, n[1] / l, n[2] / l], l / dot(a, a).max(dot(b, b)).max(dot(c, c)).sqrt())
+}
 fn directed(a: u32, b: u32) -> u64 { (a as u64) << 32 | b as u64 }
 fn edge(a: u32, b: u32) -> u64 { if a <= b { directed(a, b) } else { directed(b, a) } }
 
@@ -211,6 +220,10 @@ struct Try<'a> {
     vd: Vec<Real>, vi: Vec<Whole>, vw: Vec<Whole>, vn: Vec<Whole>,
     tri: Vec<[u32; 3]>, face: Vec<u32>,
     middle: Real, scale: f64, cell: f64,
+    /// Where the second one's corners are in the result.
+    own: Vec<Vec3>,
+    /// Every corner before it went to the grid, in its cells; and how many of those rounding may have moved the second one.
+    raw: Vec<Real>, off: Real,
     /// How much larger each axis is made while it works, a power of two: for what is thin.
     more: Real,
     edges: usize, te: Vec<[u32; 3]>, ev: Vec<[u32; 2]>,
@@ -237,12 +250,12 @@ struct Try<'a> {
 }
 
 impl<'a> Try<'a> {
-    fn new(x: &'a Mesh, y: &'a Mesh, tx: &'a Cut, ty: &'a Cut, op: Boolean, solid: bool, sheet: bool, turned: u32, more: Real) -> Try<'a> {
+    fn new(x: &'a Mesh, y: &'a Mesh, tx: &'a Cut, ty: &'a Cut, op: Boolean, solid: bool, sheet: bool, turned: u32, more: Real, off: Real) -> Try<'a> {
         let (points_x, tris_x) = (x.points().len(), tx.tri.len());
         let (points, tris) = (points_x + y.points().len(), tris_x + ty.tri.len());
         Try {
             x, y, tx, ty, op, more, turned, solid, sheet, failed: false, points_x, tris_x, points, tris, vd: Vec::new(), vi: Vec::new(), vw: Vec::new(), vn: Vec::new(), tri: Vec::new(), face: Vec::new(),
-            middle: [0.0; 3], scale: 1.0, cell: 1.0, edges: 0, te: Vec::new(), ev: Vec::new(), known: Table::new(0), places: Vec::new(), through: Vec::new(), on: Vec::new(), segments: Vec::new(), same: Vec::new(),
+            middle: [0.0; 3], scale: 1.0, cell: 1.0, own: y.points().to_vec(), raw: Vec::new(), off, edges: 0, te: Vec::new(), ev: Vec::new(), known: Table::new(0), places: Vec::new(), through: Vec::new(), on: Vec::new(), segments: Vec::new(), same: Vec::new(),
             ts: Vec::new(), ts_of: Vec::new(), ep: Vec::new(), ep_of: Vec::new(), fixed: Table::new(0),
             flat: Flat { id: Vec::new(), at: Vec::new(), tri: Vec::new(), axes: [0, 1], back: false, area: 0.0, deep: 0, order: Vec::new() },
             pieces: Vec::new(), part: Vec::new(), inside: Vec::new(), cells: [None, None], stamps: Vec::new(), stamp: 0, ray: Moved { p: [0; 3], n: [0; 3], w: [0; 3] }, ray_to: [0; 3], winds: 0, many: Vec::new(),
@@ -288,9 +301,13 @@ impl<'a> Try<'a> {
         let cell = f64::from_bits((e - 17) << 52);
         let scale = 1.0 / cell;
         for k in 0..3 { middle[k] = near(middle[k] * scale) as f64 * cell; }
+        // Numbers of 32 bits are this coarse, where these are.
+        for k in 0..3 { self.off[k] = ((self.off[k] * self.more[k] + low[k].abs().max(high[k].abs()) * 3.0e-7) * scale).min(256.0); }
         self.vi = Vec::with_capacity(self.points);
+        self.raw = Vec::with_capacity(self.points);
         for p in self.vd.iter_mut() {
             let mut q = [0i64; 3];
+            self.raw.push([(p[0] - middle[0]) * scale, (p[1] - middle[1]) * scale, (p[2] - middle[2]) * scale]);
             for k in 0..3 { q[k] = near((p[k] - middle[k]) * scale); p[k] = q[k] as f64 * cell + middle[k]; }
             self.vi.push(q);
         }
@@ -300,7 +317,119 @@ impl<'a> Try<'a> {
         let more = self.points_x as u32;
         self.tri = self.tx.tri.iter().map(|t| *t).chain(self.ty.tri.iter().map(|t| [t[0] + more, t[1] + more, t[2] + more])).collect();
         self.face = self.tx.face.iter().chain(self.ty.face.iter()).map(|f| *f).collect();
+        self.cut_again();
+        self.lay_flush();
     }
+    /// Rounding can turn a narrow triangle over, or leave nothing of it, and such ones spoil what is cut next. So a face
+    /// that has one is cut in others, for how its corners lie on the grid.
+    fn cut_again(&mut self) {
+        let mut parts = Vec::new();
+        for second in 0..2 {
+            let (m, c, points, tris) = if second == 0 { (self.x, self.tx, 0, 0) } else { (self.y, self.ty, self.points_x, self.tris_x) };
+            for f in 0..m.count() {
+                let l = m.face(f);
+                let (from, to) = (c.first[f] as usize + tris, c.first[f + 1] as usize + tris);
+                if l.len() < 4 || to - from != l.len() - 2 { continue; }
+                let mut n = [0.0; 3];
+                let o = self.vi[l[0] as usize + points];
+                let at = |v: u32| { let p = less(&self.vi[v as usize + points], &o); [p[0] as f64, p[1] as f64, p[2] as f64] };
+                for i in 2..l.len() { let a = cross(at(l[i - 1]), at(l[i])); for k in 0..3 { n[k] += a[k]; } }
+                let k = main_axis(&n);
+                let [u, v] = if n[k] > 0.0 { AXES[k] } else { [AXES[k][1], AXES[k][0]] };
+                // How many are over or flat, exactly.
+                let bad = |t: &[Real; 3]| (t[1][u] - t[0][u]) * (t[2][v] - t[0][v]) - (t[1][v] - t[0][v]) * (t[2][u] - t[0][u]) <= 0.0;
+                let first = self.points_x as u32 * second as u32;
+                let was = self.tri[from..to].iter().filter(|t| bad(&[at(t[0] - first), at(t[1] - first), at(t[2] - first)])).count();
+                if was == 0 { continue; }
+                let flat: Vec<(f64, f64)> = l.iter().map(|i| { let p = at(*i); (p[u], p[v]) }).collect();
+                parts.clear();
+                if !crate::mesh::ears(&flat, &mut parts) || parts.len() != to - from { continue; }
+                let new: Vec<[u32; 3]> = parts.iter().map(|t| [l[t[0] as usize], l[t[1] as usize], l[t[2] as usize]]).collect();
+                if new.iter().filter(|t| bad(&[at(t[0]), at(t[1]), at(t[2])])).count() >= was { continue; }
+                for (i, t) in new.iter().enumerate() { self.tri[from + i] = [t[0] + first, t[1] + first, t[2] + first]; }
+            }
+        }
+    }
+    /// Faces of the second one that lie on one of the first but for a hair, no more than rounding can have moved them: those
+    /// were meant to be flush. A thin wall that is more than that stays, also if it is hardly a cell of the grid. In a plane that the grid has exactly they are put in it. In one that is askew no corner is
+    /// quite where it should be: there they go beyond it, so that no skin is left, but only for what decides: corners that
+    /// are in the result have their own places.
+    fn lay_flush(&mut self) {
+        // In cells. A triangle that is narrower than `narrow` doesn't say well how its plane lies.
+        const BEYOND: f64 = 2.0;
+        let off = self.off;
+        let most = off[0].max(off[1]).max(off[2]) + 1.0;
+        let narrow = most * 8.0;
+        let n = (((self.tris - self.tris_x) as f64).sqrt().sqrt() * 2.0) as usize;
+        let c = self.sorted(self.tris_x, self.tris, n.max(1).min(96));
+        let wide = 0.01 + most * self.cell * c.by;
+        let high = { let s = c.n as f64 / c.by; [c.low[0] + s, c.low[1] + s, c.low[2] + s] };
+        let hair = most * self.cell;
+        let mut seen = vec![0u32; self.tris - self.tris_x];
+        // Point, axis and where on it; and point, which way and how far.
+        let mut on: Vec<(u32, usize, i64, f32)> = Vec::new();
+        let mut beyond: Vec<(u32, Real, f64)> = Vec::new();
+        for t in 0..self.tris_x as u32 {
+            let v = self.tri[t as usize];
+            let far = (0..3).any(|k| { let (p, q, r) = (self.vd[v[0] as usize][k], self.vd[v[1] as usize][k], self.vd[v[2] as usize][k]); p.max(q).max(r) < c.low[k] - hair || p.min(q).min(r) > high[k] + hair });
+            if far { continue; }
+            let (a, p) = (self.on_grid(&v), self.unrounded(&v));
+            let (na, wa) = facing(&p);
+            if wa == 0.0 { continue; }
+            let (from, to) = self.cells_of(&c, t, wide);
+            for z in from[2]..to[2] + 1 { for y in from[1]..to[1] + 1 { for x in from[0]..to[0] + 1 {
+                let i = (z * c.n + y) * c.n + x;
+                for o in c.tri[c.starts[i] as usize..c.starts[i + 1] as usize].iter() {
+                    let s = &mut seen[*o as usize - self.tris_x];
+                    if *s == t + 1 { continue; }
+                    *s = t + 1;
+                    let w = self.tri[*o as usize];
+                    let (b, q) = (self.on_grid(&w), self.unrounded(&w));
+                    if (0..3).any(|k| a[0][k].max(a[1][k]).max(a[2][k]) + most < b[0][k].min(b[1][k]).min(b[2][k]) || b[0][k].max(b[1][k]).max(b[2][k]) + most < a[0][k].min(a[1][k]).min(a[2][k])) { continue; }
+                    let (nb, wb) = facing(&q);
+                    if let Some(k) = (0..3).find(|k| a[0][*k] == a[1][*k] && a[0][*k] == a[2][*k]) {
+                        // One that stands on it, and is no higher than a hair, isn't one that lies on it.
+                        if (wb < narrow || nb[k].abs() > 0.5) && (0..3).all(|i| (q[i][k] - p[0][k]).abs() <= off[k]) { for i in 0..3 { if b[i][k] != a[0][k] { on.push((w[i], k, a[0][k] as i64, self.x.points()[v[0] as usize].get(k))); } } }
+                        continue;
+                    }
+                    let along = dot(na, nb);
+                    if wb < 2.0 || along.abs() < 0.5 { continue; }
+                    // Outward, but into one that it stands on if they are joined, and away from that for what they share.
+                    let way = match self.op { Boolean::Difference if along > 0.0 => 1.0, Boolean::Union if along < 0.0 => -1.0, Boolean::Intersection if along < 0.0 => 1.0, _ => continue };
+                    let heights = |n: &Real, p: &[Real; 3], q: &[Real; 3]| [dot(*n, sub(q[0], p[0])), dot(*n, sub(q[1], p[0])), dot(*n, sub(q[2], p[0]))];
+                    let close = |n: &Real, h: &Real| { let most = n[0].abs() * off[0] + n[1].abs() * off[1] + n[2].abs() * off[2]; h.iter().all(|h| h.abs() <= most) };
+                    let least = |h: &Real, by: f64| (h[0] * by).min(h[1] * by).min(h[2] * by);
+                    let ha = heights(&na, &a, &b);
+                    let (n, least) = if wa >= narrow && close(&na, &heights(&na, &p, &q)) { ([na[0] * way, na[1] * way, na[2] * way], least(&ha, way)) } else {
+                        let hb = heights(&nb, &b, &a);
+                        if wb < narrow || !close(&nb, &heights(&nb, &q, &p)) { continue; }
+                        let by = if along > 0.0 { way } else { -way };
+                        ([nb[0] * by, nb[1] * by, nb[2] * by], least(&hb, -by))
+                    };
+                    // In it to the last bit: then the signs know what to do.
+                    if least < BEYOND && !(0..3).all(|i| self.lies_in(&v, w[i])) { for i in w.iter() { beyond.push((*i, n, BEYOND - least)); } }
+                }
+            } } }
+        }
+        beyond.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut i = 0;
+        while i < beyond.len() {
+            let v = beyond[i].0;
+            let mut j = i;
+            while j < beyond.len() && beyond[j].0 == v { j += 1; }
+            // In a corner it goes beyond each of them.
+            let mut by = [0.0f64; 3];
+            for _ in 0..12 { for (_, n, far) in beyond[i..j].iter() { let left = far - dot(*n, by); if left > 1.0e-3 { for k in 0..3 { by[k] += n[k] * left; } } } }
+            if dot(by, by) <= (20.0 + most * 4.0) * (20.0 + most * 4.0) { for k in 0..3 { self.vi[v as usize][k] += near(by[k]); } }
+            i = j;
+        }
+        // The next cut finds that plane flat, then.
+        for (v, k, to, at) in on.iter() { self.vi[*v as usize][*k] = *to; let o = &mut self.own[*v as usize - self.points_x]; *o = o.with(*k, *at); }
+        for v in beyond.iter().map(|b| b.0).chain(on.iter().map(|o| o.0)) { for k in 0..3 { self.vd[v as usize][k] = self.vi[v as usize][k] as f64 * self.cell + self.middle[k]; } }
+    }
+    fn on_grid(&self, t: &[u32; 3]) -> [Real; 3] { let f = |v: u32| { let p = self.vi[v as usize]; [p[0] as f64, p[1] as f64, p[2] as f64] }; [f(t[0]), f(t[1]), f(t[2])] }
+    fn unrounded(&self, t: &[u32; 3]) -> [Real; 3] { [self.raw[t[0] as usize], self.raw[t[1] as usize], self.raw[t[2] as usize]] }
+    fn lies_in(&self, t: &[u32; 3], p: u32) -> bool { let (d, f) = (self.vi[p as usize], |v: u32| self.vi[v as usize]); side_of(&less(&f(t[0]), &d), &less(&f(t[1]), &d), &less(&f(t[2]), &d)) == 0 }
     /// Turns the second by a hair, about an axis along which nothing else lies.
     fn turn(&mut self) {
         let mut o = [0.0; 3];
@@ -1177,7 +1306,7 @@ impl<'a> Try<'a> {
             if new[i] == NONE { continue; }
             new[i] = points.len() as u32;
             // What stays, stays where it was, also if it was turned a hair.
-            points.push(if i < self.points_x { self.x.points()[i] } else if i < self.points { self.y.points()[i - self.points_x] } else { let p = self.places[i - self.points]; Vec3::new((p[0] / self.more[0]) as f32, (p[1] / self.more[1]) as f32, (p[2] / self.more[2]) as f32) });
+            points.push(if i < self.points_x { self.x.points()[i] } else if i < self.points { self.own[i - self.points_x] } else { let p = self.places[i - self.points]; Vec3::new((p[0] / self.more[0]) as f32, (p[1] / self.more[1]) as f32, (p[2] / self.more[2]) as f32) });
         }
         let corners = l.corners.iter().map(|v| new[*v as usize]).collect();
         (Mesh::from_parts(points, l.starts.clone(), corners).unwrap_or(Mesh::empty()), l.of.clone())
@@ -1446,9 +1575,10 @@ fn volume(m: &Mesh) -> f64 {
 /// Two meshes in the same space, as one, and which face of the two each of its faces is a part of: the second one's
 /// come after the first's. If both are closed, so is the result; or it is an error, never an open mesh. If one is open
 /// it is as good as it gets.
-pub fn boolean(x: &Mesh, y: &Mesh, op: Boolean) -> Result<(Mesh, Vec<u32>), String> { with(x, y, op, false, [0.0; 3]) }
-/// `loose`: how far out the second one reached along each axis before it was rounded.
-pub fn boolean_loose(x: &Mesh, y: &Mesh, op: Boolean, loose: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> { with(x, y, op, false, loose) }
+pub fn boolean(x: &Mesh, y: &Mesh, op: Boolean) -> Result<(Mesh, Vec<u32>), String> { with(x, y, op, false, [0.0; 3], [0.0; 3]) }
+/// `loose`: how far out the second one reached along each axis before it was rounded. `off`: how far it may be from where it
+/// was meant to be, by the rounding of where the two are.
+pub fn boolean_loose(x: &Mesh, y: &Mesh, op: Boolean, loose: [f64; 3], off: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> { with(x, y, op, false, loose, off) }
 /// How much larger each axis can be made: as large as the largest, but not so that rounding is taken for shape. And whether
 /// one of the two, as they are `whole`, would then be nothing on the grid.
 fn thin(x: &Mesh, y: &Mesh, loose: [f64; 3], whole: (bool, bool)) -> (Real, bool) {
@@ -1471,7 +1601,7 @@ fn thin(x: &Mesh, y: &Mesh, loose: [f64; 3], whole: (bool, bool)) -> (Real, bool
     let small = |r: &(Real, Real)| (0..3).any(|k| { let d = (r.1[k] - r.0[k]) * more[k]; d > 0.0 && d < cell * 2.0 });
     (more, whole.0 && small(&p) || whole.1 && small(&q))
 }
-fn with(x: &Mesh, y: &Mesh, op: Boolean, solid_only: bool, loose: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> {
+fn with(x: &Mesh, y: &Mesh, op: Boolean, solid_only: bool, loose: [f64; 3], off: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> {
     if x.points().iter().chain(y.points().iter()).any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) { return Err("it is too large".to_string()); }
     let (tx, ty) = (cut(x), cut(y));
     // Without the other there is nothing to work out.
@@ -1488,7 +1618,7 @@ fn with(x: &Mesh, y: &Mesh, op: Boolean, solid_only: bool, loose: [f64; 3]) -> R
     let (more, small) = thin(x, y, loose, whole);
     if small { return Err("one of the two is too thin or too small beside the other".to_string()); }
     // Gives the result if it is as closed as it should be, and else whether it was open.
-    let attempt = |solid: bool, turned: u32| match Try::new(x, y, &tx, &ty, op, solid, sheet, turned, more).run() {
+    let attempt = |solid: bool, turned: u32| match Try::new(x, y, &tx, &ty, op, solid, sheet, turned, more, off).run() {
         Ok(r) => if !both || closed(&r.0.faces().starts, &r.0.faces().corners) { Ok(r) } else { Err(true) },
         Err(_) => Err(false),
     };
@@ -1523,7 +1653,7 @@ mod tests {
     struct Three { u: f64, i: f64, d: f64 }
     /// All three, each closed.
     fn three(a: &Mesh, b: &Mesh, solid: bool) -> Three {
-        let f = |op| { let r = with(a, b, op, solid, [0.0; 3]).unwrap().0; assert!(r.count() == 0 || r.is_closed()); volume(&r) };
+        let f = |op| { let r = with(a, b, op, solid, [0.0; 3], [0.0; 3]).unwrap().0; assert!(r.count() == 0 || r.is_closed()); volume(&r) };
         Three { u: f(Boolean::Union), i: f(Boolean::Intersection), d: f(Boolean::Difference) }
     }
     fn close(a: f64, b: f64, by: f64) { assert!((a - b).abs() <= by, "{} {}", a, b); }
@@ -1605,6 +1735,81 @@ mod tests {
             assert!(m.is_closed());
             close(volume(&m), want, 1.0e-2);
         }
+    }
+    /// How many holes go through a closed mesh in one piece.
+    fn holes(m: &Mesh) -> i64 {
+        let mut e = std::collections::HashSet::new();
+        for f in 0..m.count() { let c = m.face(f); for i in 0..c.len() { e.insert(edge(c[i], c[(i + 1) % c.len()])); } }
+        let used: std::collections::HashSet<u32> = m.faces().corners.iter().map(|c| *c).collect();
+        1 - (used.len() as i64 - e.len() as i64 + m.count() as i64) / 2
+    }
+    #[test]
+    fn a_flush_cut_goes_through_though_rounding_moved_it() {
+        // A plate, a pin through it that is exactly as high, and both turned and moved by numbers that don't add up.
+        let plate = Mesh::cube(1.0);
+        let pin = |k: f32| { let mut m = Mesh::cylinder(16, 1.0); let r = m.points().iter().fold(0.0f32, |a, p| a.max(p.z.abs())); for p in m.points_mut().iter_mut() { *p = Vec3::new(p.x * 0.1, p.y * 0.1, p.z * 0.5 / r + k); } m };
+        let mut seed = 11u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+        for i in 0..40usize {
+            // A hair off, straight and askew: less than the grid tells apart, or just more.
+            let hair = (next() - 0.5) * 1.6e-5;
+            let mut a = pin(hair);
+            for p in a.points_mut().iter_mut() { p.z += p.x * (hair * 2.0); }
+            let (x, y) = if i % 2 == 0 { (plate.clone(), a) } else { let (u, v, w) = (next() * 90.0, next() * 90.0, next() * 90.0); (turned(&plate, u, v, w), turned(&a, u, v, w)) };
+            let boolean = |x: &Mesh, y: &Mesh, op| with(x, y, op, false, [0.0; 3], [2.0e-5; 3]);
+            let r = boolean(&x, &y, Boolean::Difference).unwrap().0;
+            assert!(r.is_closed() && holes(&r) == 1, "{} {} {}", i, hair, holes(&r));
+            // Standing on it they become one, and what they share is nothing.
+            let up = |m: &Mesh| { let mut m = m.clone(); let n = if i % 2 == 0 { Vec3::axis(2) } else { top(&x) }; for p in m.points_mut().iter_mut() { *p = p.plus(n); } m };
+            let r = boolean(&x, &up(&y), Boolean::Union).unwrap().0;
+            assert!(r.is_closed() && holes(&r) == 0, "{} {} {}", i, hair, holes(&r));
+            assert_eq!(boolean(&x, &up(&y), Boolean::Intersection).unwrap().0.count(), 0, "{} {}", i, hair);
+        }
+    }
+    /// The way that the top of a cube of 1 looks, wherever it was turned.
+    fn top(m: &Mesh) -> Vec3 { let f = (0..6).find(|f| Mesh::cube(1.0).normal(*f).z > 0.5).unwrap(); m.normal(f) }
+    #[test]
+    fn many_holes_in_one_face() {
+        // Thirty in a disc, one after the other: where it was made, far away, turned as well, and each a hair higher or lower. The face around them gets
+        // narrow triangles, which rounding turned over, and from then on holes stayed shut.
+        use crate::math::Mat4;
+        let small = |m: Mesh| { let mut m = m; let h = m.points().iter().fold(0.0f32, |a, p| a.max(p.z.abs())); for p in m.points_mut().iter_mut() { *p = Vec3::new(p.x * 0.5, p.y * 0.5, p.z * 0.5 / h); } m };
+        let (disc, pin) = (small(Mesh::cylinder(512, 1.0)), small(Mesh::cylinder(16, 1.0)));
+        let (far, askew) = (Vec3::new(103.7, 51.3, 20.1), Vec3::new(5.62, 8.448, 14.082));
+        for (by, turn, hair) in [(Vec3::zero(), Vec3::zero(), 0.0), (far, Vec3::zero(), 0.0), (far, askew, 0.0), (Vec3::zero(), Vec3::zero(), 4.0e-6f32), (Vec3::zero(), Vec3::zero(), 9.0e-6)].iter() {
+            let spin = Mat4::placed(Vec3::zero(), *turn, Vec3::new(1.0, 1.0, 1.0));
+            let here = Mat4::placed(*by, *turn, Vec3::new(14.0, 14.0, 1.0));
+            let mut m = disc.clone();
+            for i in 0..30i64 {
+                let (a, r) = (i as f32 * 0.20943951, 3.0 + (i % 3) as f32 * 1.2);
+                let t = here.to_other(&Mat4::placed(by.plus(spin.point(Vec3::new(r * a.cos(), r * a.sin(), 0.0))), *turn, Vec3::new(0.2, 0.2, 1.0))).unwrap();
+                let mut o = pin.clone();
+                for p in o.points_mut().iter_mut() { *p = t.point(*p); p.z += *hair * (i as f32 * 2.3).sin(); }
+                m = with(&m, &o, Boolean::Difference, false, [0.0; 3], [1.0e-5; 3]).unwrap().0;
+                assert!(m.is_closed() && holes(&m) == i + 1, "{} {}", i, holes(&m));
+            }
+        }
+    }
+    #[test]
+    fn a_thin_floor_stays() {
+        // A tenth of a millimetre in a metre was meant.
+        let r = boolean(&Mesh::cube(1.0), &at(&Mesh::cube(0.5), 0.0, 0.0, 0.25 + 1.0e-4 - 0.5), Boolean::Difference).unwrap().0;
+        let mut hole = Mesh::cube(0.5);
+        for p in hole.points_mut().iter_mut() { p.z = if p.z > 0.0 { 1.0 } else { -0.4999 }; }
+        let s = boolean(&Mesh::cube(1.0), &hole, Boolean::Difference).unwrap().0;
+        assert!(r.is_closed() && holes(&s) == 0 && (volume(&s) - (1.0 - 0.25 * 0.9999)).abs() < 1.0e-6, "{}", volume(&s));
+    }
+    #[test]
+    fn a_large_one_leaves_what_is_thin() {
+        // Millimetres, by something of a kilometre: that is about one cell.
+        let r = |x: &Mesh, y: &Mesh, op| boolean(x, y, op).unwrap().0;
+        let slab = |x: f32, low: f32, high: f32| { let mut m = Mesh::cube(2.0 * x); for p in m.points_mut().iter_mut() { p.z = if p.z > 0.0 { high } else { low }; } m };
+        let lip = r(&slab(0.15, 0.0, 0.3), &slab(500.0, 0.004, 900.0), Boolean::Difference);
+        assert!(lip.is_closed() && lip.count() == 6);
+        let pit = r(&slab(500.0, -100.0, 0.0), &slab(50.0, -99.995, 5.0), Boolean::Difference);
+        assert!(pit.is_closed() && holes(&pit) == 0);
+        let board = r(&slab(515.0, -110.0, 0.0), &slab(5.0, -0.011, 0.011), Boolean::Union);
+        assert!(board.is_closed() && board.points().iter().any(|p| p.z == 0.011));
     }
     #[test]
     fn open_and_empty_ones_do_no_harm() {
