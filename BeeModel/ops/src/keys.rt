@@ -2,12 +2,12 @@
 use crate::model::{Doc, Eye, Model};
 use crate::table::{many, named, some};
 use bee_commands::{quoted, Arg, Given, Kind};
-use bee_scene::{prop_name, Between, Object, ObjectId, Track, Values, BETWEEN, LIMIT, VALUES};
+use bee_scene::{prop_name, Between, Object, ObjectId, Beyond, Hand, Track, Values, BETWEEN, BEYOND, HANDS, LIMIT, VALUES};
 use std::collections::{HashMap, HashSet};
 
 const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
 /// `Transform` is the first three; `Animated` what has keys already.
-pub const KEYED: &[&str] = &["Transform", "Animated", "Location", "Rotation", "Scale", "Colour", "Metallic", "Roughness", "Glow", "Opacity", "Power", "Size", "Lens", "f-stop", "Focus"];
+pub const KEYED: &[&str] = &["Transform", "Animated", "Location", "Rotation", "Scale", "Colour", "Metallic", "Roughness", "Glow", "Opacity", "Power", "Size", "Lens", "f-stop", "Focus", "Visible"];
 const WHAT: Arg = arg("what", Kind::OneOf(KEYED), "which values: Transform is location, rotation and scale; Animated is all that has keys already");
 const NAME: Arg = arg("name", Kind::Text, "which object; without it what is selected");
 const FRAME: Arg = arg("frame", Kind::Number, "at which frame; without it the one that is shown");
@@ -16,6 +16,9 @@ pub(crate) const TAKE_ARGS: &[Arg] = &[WHAT, NAME, FRAME];
 pub(crate) const CLEAR_ARGS: &[Arg] = &[WHAT, NAME];
 pub(crate) const HOW_ARGS: &[Arg] = &[Arg { name: "how", kind: Kind::OneOf(&["All", "None", "Invert", "Here", "Before", "After"]), needed: true, about: "Here, Before and After are about the frame that is shown" }, arg("extend", Kind::Flag, "keep what is selected")];
 pub(crate) const BY_ARGS: &[Arg] = &[Arg { name: "by", kind: Kind::Number, needed: true, about: "so many frames later, or earlier with a minus" }];
+pub(crate) const MOVE_ARGS: &[Arg] = &[arg("by", Kind::Number, "so many frames later, or earlier with a minus"), arg("up", Kind::Number, "so much higher is the value there, or lower with a minus; turns are in degrees")];
+pub(crate) const HANDS_ARGS: &[Arg] = &[Arg { name: "kind", kind: Kind::OneOf(HANDS), needed: true, about: "Automatic fits its neighbours; Vector goes straight to them; Aligned and Free are put by hand, with both handles in one line or not" }];
+pub(crate) const BEYOND_ARGS: &[Arg] = &[Arg { name: "how", kind: Kind::OneOf(BEYOND), needed: true, about: "it stays as it is there, goes straight on, does the same again, does it again from where it came to, or goes to and fro" }, arg("side", Kind::OneOf(&["Both", "Before", "After"]), "before the first key, after the last, or both; without it both"), WHAT, NAME];
 pub(crate) const SCALE_ARGS: &[Arg] = &[Arg { name: "by", kind: Kind::Number, needed: true, about: "2 is twice as slow, 0.5 twice as fast, seen from the frame that is shown" }];
 pub(crate) const BETWEEN_ARGS: &[Arg] = &[Arg { name: "kind", kind: Kind::OneOf(BETWEEN), needed: true, about: "it jumps to the next key, goes evenly, or starts and stops gently" }];
 pub(crate) const RANGE_ARGS: &[Arg] = &[arg("start", Kind::Whole, "the first frame"), arg("end", Kind::Whole, "the last one"), arg("rate", Kind::Number, "how many frames there are in a second: 24 as in films")];
@@ -94,7 +97,34 @@ fn near(d: &Doc, by: f32) -> Result<(), String> {
     let far = animated(d).iter().filter_map(|i| d.scene.get(*i)).filter_map(|o| o.motion()).flat_map(|m| m.tracks.iter()).flat_map(|t| t.keys.iter()).any(|k| k.on && !((k.at + by).abs() <= LIMIT));
     if far { Err("that is too far away".to_string()) } else { Ok(()) }
 }
-pub(crate) fn shift(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let by = g.number("by").unwrap_or(0.0); near(d, by)?; let n = chosen(d, |m| m.change(|k| k.at += by))?; Ok(format!("Moved {} by {}", keys(n), by)) }
+pub(crate) fn shift(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { 
+    let (by, up) = (g.number("by").unwrap_or(0.0), g.number("up").unwrap_or(0.0));
+    near(d, by)?;
+    if !(up.abs() <= LIMIT) { return Err("that is too far away".to_string()); }
+    let n = chosen(d, |m| m.raise(by, up))?;
+    Ok(if up == 0.0 { format!("Moved {} by {}", keys(n), by) } else { format!("Moved {} by {} and {} higher", keys(n), by, up) })
+}
+pub(crate) fn hands(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let h = g.text("kind").and_then(Hand::of).unwrap_or(Hand::Auto);
+    // Handles are only there where it goes gently.
+    let n = chosen(d, |m| m.change(|k| { k.take(h); k.between = bee_scene::Between::Bezier; }))?;
+    Ok(format!("{}: {} handles", keys(n), h.name().to_lowercase()))
+}
+/// Of the numbers that have a selected key; or if none is, or it says of which, of those.
+pub(crate) fn beyond(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let how = g.text("how").and_then(Beyond::of).unwrap_or(Beyond::Hold);
+    let side = g.text("side").unwrap_or("Both").to_string();
+    let given = g.text("what").is_some() || g.text("name").is_some();
+    let some_on = !given && on(d) > 0;
+    let ids: Vec<ObjectId> = if some_on { animated(d) } else if given { whose(d, g)? } else { animated(d) };
+    let what = g.text("what").unwrap_or("Animated");
+    let of: HashMap<ObjectId, Vec<u8>> = ids.iter().filter_map(|i| d.scene.get(*i).map(|o| (*i, props(what, o)))).collect();
+    let is = |id: &ObjectId, t: &Track| if some_on { t.keys.iter().any(|k| k.on) } else { of.get(id).map(|l| l.contains(&t.prop)) == Some(true) };
+    let n: usize = ids.iter().filter_map(|i| d.scene.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().filter(|t| is(i, t)).count())).sum();
+    if n == 0 { return Err("nothing of it has keys yet".to_string()); }
+    d.scene.edit_all_keys(&ids, |id, m| for t in m.tracks.iter_mut() { if is(&id, t) { if side != "After" { t.before = how; } if side != "Before" { t.after = how; } t.fit(); } });
+    Ok(format!("{} {}: {}", match side.as_str() { "Before" => "Before the first key", "After" => "After the last key", _ => "Beyond the keys" }, if n == 1 { "of 1 value".to_string() } else { format!("of {} values", n) }, match how { Beyond::Hold => "it stays as it is there", Beyond::Straight => "it goes straight on", Beyond::Repeat => "the same again", Beyond::Onward => "the same again, from where it came to", Beyond::Mirror => "to and fro" }))
+}
 pub(crate) fn copy(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { let by = g.number("by").unwrap_or(0.0); near(d, by)?; let n = chosen(d, |m| m.copy(by))?; Ok(format!("Copied {}", keys(n))) }
 pub(crate) fn stretch(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let (by, f) = (g.number("by").unwrap_or(1.0), d.scene.frame());
@@ -125,7 +155,7 @@ pub(crate) fn list(m: &Model, g: &Given) -> Result<String, String> {
 }
 /// A line for each number of it that has keys.
 pub fn told(o: &Object) -> Vec<String> {
-    let line = |t: &Track| { let l: Vec<String> = t.keys.iter().take(200).map(|k| format!("{}:{}{}{}", k.at, k.value, match k.between { Between::Constant => " jumps", Between::Linear => " evenly", Between::Bezier => "" }, if k.on { " selected" } else { "" })).collect(); format!("{} {}{}", prop_name(t.prop), l.join(", "), if t.keys.len() > 200 { format!(" and {} more", t.keys.len() - 200) } else { String::new() }) };
+    let line = |t: &Track| { let l: Vec<String> = t.keys.iter().take(200).map(|k| format!("{}:{}{}{}", k.at, k.value, match k.between { Between::Constant => " jumps", Between::Linear => " evenly", Between::Bezier => "" }, if k.on { " selected" } else { "" })).collect(); format!("{} {}{}", prop_name(t.prop), l.join(", "), format!("{}{}", if t.keys.len() > 200 { format!(" and {} more", t.keys.len() - 200) } else { String::new() }, if t.before != Beyond::Hold || t.after != Beyond::Hold { format!("; before {}, after {}", t.before.name(), t.after.name()) } else { String::new() })) };
     o.motion().map(|m| m.tracks.iter().map(line).collect()).unwrap_or(Vec::new())
 }
 pub(crate) fn range(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
@@ -220,6 +250,15 @@ impl Model {
     }
     /// Changes the keys of an object as one step, as an editor does with the pointer.
     pub fn keys<F: FnOnce(&mut Doc) -> Result<String, String>>(&mut self, name: &str, f: F) { let r = self.edit(name, |d, _| f(d)); self.said = match r { Ok(s) => (s, false), Err(e) => (e, true) }; }
+    /// While keys are carried in an editor: each of these objects has these now, and what moves shows it at once.
+    pub fn tweak_keys(&mut self, new: &HashMap<ObjectId, bee_scene::Motion>, name: &str) {
+        if self.transform.is_some() || new.is_empty() { return; }
+        if !self.keying { self.end_tweak(); }
+        let ids: Vec<ObjectId> = { let mut l: Vec<ObjectId> = new.keys().copied().collect(); l.sort_by_key(|i| i.number()); l };
+        self.doc.scene.edit_all_keys(&ids, |id, m| if let Some(n) = new.get(&id) { *m = n.clone(); });
+        self.keying = true;
+        self.tweaks_as(name);
+    }
     /// Keys are made by themselves.
     pub fn is_auto(&self) -> bool { self.doc.auto }
     pub(crate) fn set_auto(&mut self, on: Option<bool>) -> Result<String, String> { self.doc.auto = on.unwrap_or(!self.doc.auto); Ok(if self.doc.auto { "What you change gets a key at this frame now".to_string() } else { "No keys by themselves any more".to_string() }) }
