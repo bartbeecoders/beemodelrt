@@ -1,0 +1,110 @@
+//! Painting bone weights in the window: the brush's values, the bones, and the colours that show how much each has.
+//! What it does is in bee_ops.
+use crate::tools::Tool;
+use crate::BeeModel;
+use bee_ops::WIDEST;
+use bee_scene::{ObjectId, Picture, Scene, FALLS};
+use bee_shell::{Icon, Ui};
+use std::sync::Arc;
+
+/// While one paints weights, only these keys of the view go on.
+pub fn in_weighing(order: &str) -> bool { order.starts_with("view.") || order.starts_with("app.") || order.starts_with("weight.") || order == "mesh.edit" }
+
+/// From nothing to all of it: blue, green, yellow and red, as in Blender.
+pub fn hue(w: f32) -> [f32; 3] {
+    let k = w.max(0.0).min(1.0) * 4.0;
+    let (i, f) = ((k as usize).min(3), k - (k as usize).min(3) as f32);
+    let all = [[0.05, 0.10, 0.85], [0.0, 0.65, 0.85], [0.10, 0.75, 0.15], [0.95, 0.85, 0.05], [0.90, 0.10, 0.05]];
+    let (a, b): ([f32; 3], [f32; 3]) = (all[i], all[i + 1]);
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+}
+/// The scene as it shows while one paints: of which version, shape and bone it was made; and the colours, and how many there were.
+pub struct Weights { pub made: Option<((u64, ObjectId, ObjectId), Option<Scene>)>, picture: Option<Arc<Picture>>, count: u64 }
+impl Weights { pub fn new() -> Weights { Weights { made: None, picture: None, count: 0 } } }
+
+impl BeeModel {
+    pub fn weighs(&self) -> bool { self.tool == Tool::Weights }
+    /// Begins with it, if there is something to paint.
+    pub fn weigh_begin(&mut self) -> bool {
+        if self.model.editing() { self.model.order("mesh.edit"); }
+        match self.model.weigh_ready() { Ok(_) => true, Err(e) => { self.model.said = (e, true); false } }
+    }
+    /// Makes what shows how much the bone has, once for each time that something changes.
+    pub fn weigh_look(&mut self) {
+        if !self.weighs() || self.model.editing() { self.weights.made = None; return; }
+        let (id, bone) = match self.model.weighed() { Ok(w) => w, Err(_) => { self.weights.made = None; return; } };
+        let key = (self.model.scene().version(), id, bone);
+        if self.weights.made.as_ref().map(|m| m.0 == key) == Some(true) { return; }
+        if self.weights.picture.is_none() {
+            let dots: Vec<[u8; 4]> = (0..256).map(|i| { let c = hue(i as f32 / 255.0); [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255] }).collect();
+            self.weights.picture = Picture::new("weights", (256, 1), false, dots, b"bone weights".to_vec()).map(|p| Arc::new(p));
+        }
+        self.weights.count += 1;
+        let s = match &self.weights.picture { Some(p) => self.model.scene().as_weights(id, bone, p, self.weights.count), None => None };
+        self.weights.made = Some((key, s));
+    }
+    pub fn weigh_scene(&self) -> Option<&Scene> { self.weights.made.as_ref().and_then(|m| m.1.as_ref()) }
+    /// All of the brush, in the Tools editor.
+    pub fn weigh_panel(&mut self, ui: &mut Ui) {
+        let mut order: Option<String> = None;
+        let mut w = self.model.weigh;
+        ui.heading("Brush");
+        for (name, icon, soft, tip) in [("Paint", Icon::Weight, false, "Gives the bone as much as Weight says; Ctrl takes it away. The other bones share the rest"), ("Soften", Icon::Overlays, true, "Evens out what is there, for a softer bend. Shift does that with every brush")].iter() {
+            let o = format!("weight.brush kind={}", name);
+            if ui.tool(&format!("{}##weigh", name), *icon, &self.commands.keys.of(&o), w.soft == *soft) { order = Some(o); }
+            ui.tip(tip);
+        }
+        ui.slider("Weight", &mut w.weight, 0.0, 1.0);
+        ui.tip("How much of what is under the brush the bone gets: 1 is all of it, red");
+        ui.slider("Radius", &mut w.radius, WIDEST.0, 250.0);
+        ui.tip(&format!("In points of the screen, so that it is finer when you look closer. {}: by moving the pointer", self.commands.keys.of("app.paint_radius")));
+        ui.slider("Strength", &mut w.strength, 0.0, 1.0);
+        ui.tip(&format!("How far one stroke goes towards that weight. {}: by moving the pointer", self.commands.keys.of("app.paint_strength")));
+        if ui.named_chooser("Falloff", w.fall.name()) {
+            for n in FALLS.iter() { if ui.item_if(n, "", true, w.fall.name() == *n) { order = Some(format!("weight.brush falloff={}", n)); } }
+            ui.end_menu();
+        }
+        ui.tip("How the brush gets less towards its edge");
+        ui.checkbox("Both sides", &mut w.mirror);
+        ui.tip("The other side of the shape's own X gets the same, for the bone that is there: Arm.R for Arm.L, or the one that lies there");
+        self.model.weigh = w;
+        if ui.tool("Work out again##weigh", Icon::Again, "", false) { order = Some("weight.auto".to_string()); }
+        ui.tip("Forgets what was painted on this shape: which bone moves what comes by itself again");
+        ui.heading("Bone");
+        if let Ok((id, now)) = self.model.weighed() {
+            let s = self.model.scene();
+            let all: Vec<(ObjectId, String)> = s.benders(id).unwrap_or(Vec::new()).into_iter().filter_map(|b| s.get(b).map(|o| (b, o.name.clone()))).collect();
+            for (b, name) in all.iter() { if ui.tool(&format!("{}##bone{}", name, b.number()), Icon::Armature, "", *b == now) { self.model.weigh_take(*b); } }
+        } else if let Err(e) = self.model.weighed() { ui.explain(&e); }
+        if let Some(o) = order { self.order(ui, &o); }
+    }
+    pub fn weigh_items(&mut self, ui: &mut Ui) {
+        ui.group("Bone weights");
+        for (label, order) in [("Paint", "weight.brush kind=Paint"), ("Soften", "weight.brush kind=Soften"), ("", ""), ("Bone under the pointer", "weight.pick"), ("", ""), ("Radius", "app.paint_radius"), ("Strength", "app.paint_strength"), ("", ""), ("Work out again", "weight.auto"), ("Stop painting", "app.weights")].iter() {
+            if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+        }
+    }
+    /// For a header: the bone, and whether both sides get it.
+    pub fn weigh_switches(&mut self, ui: &mut Ui) {
+        let (id, now) = match self.model.weighed() { Ok(w) => w, Err(_) => return };
+        let s = self.model.scene();
+        let name = |b: ObjectId| s.get(b).map(|o| o.name.clone()).unwrap_or(String::new());
+        let all: Vec<(ObjectId, String)> = s.benders(id).unwrap_or(Vec::new()).into_iter().map(|b| (b, name(b))).collect();
+        let label = name(now);
+        let mut to = None;
+        if ui.chooser("Bone", &label) {
+            for (b, n) in all.iter().take(40) { if ui.item_if(&format!("{}##w{}", n, b.number()), "", true, *b == now) { to = Some(*b); } }
+            if all.len() > 40 { ui.group("The others are in Tools; Alt+click in the view takes the one there"); }
+            ui.end_menu();
+        }
+        ui.tip("The bone that is painted. Alt+click in the view takes the one that is there");
+        if let Some(b) = to { self.model.weigh_take(b); }
+        let mut w = self.model.weigh;
+        if ui.switch("Both sides", Icon::Flip, w.mirror) { w.mirror = !w.mirror; self.model.weigh = w; }
+        ui.tip("The other side gets the same, for the bone that is there");
+    }
+    pub fn weigh_hint(&self) -> String {
+        let k = |o: &str| self.commands.keys.of(o);
+        format!("Drag: give the bone more    Ctrl: less    Shift: soften    Alt click: the bone that is there    {}: radius    {}: strength    {}: undo    Middle drag, wheel: look    Right click: more", k("app.paint_radius"), k("app.paint_strength"), k("edit.undo"))
+    }
+}

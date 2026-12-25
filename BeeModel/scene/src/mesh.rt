@@ -16,6 +16,8 @@ pub struct Mesh {
     pub(crate) parts: Option<Arc<crate::parts::Parts>>,
     /// Where it is cut open to lay it flat; `None` until that was asked.
     pub(crate) seams: Option<Arc<Vec<[u32; 2]>>>,
+    /// How much each bone pulls on each point, if that was painted; as many as there are points, or it doesn't count.
+    pub(crate) pulls: Option<Arc<Vec<crate::pull::Pull>>>,
     /// The corners whose places in the picture are chosen; `None` if none ever were. It is no part of its shape either.
     pub(crate) picked: Option<Arc<Vec<bool>>>,
     /// The same only for meshes that are the same. 0 until a scene has it.
@@ -31,7 +33,7 @@ pub struct Faces {
 }
 impl PartialEq for Mesh {
     fn eq(&self, o: &Mesh) -> bool {
-        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map && self.parts == o.parts && self.seams() == o.seams()
+        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map && self.parts == o.parts && self.seams() == o.seams() && self.has_pulls_of(o)
     }
 }
 
@@ -43,7 +45,7 @@ impl Build {
         self.corners.extend_from_slice(corners);
         self.starts.push(self.corners.len() as u32);
     }
-    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, parts: None, seams: None, picked: None, stamp: 0, chosen: None } }
+    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, parts: None, seams: None, pulls: None, picked: None, stamp: 0, chosen: None } }
 }
 
 /// A direction in 32 bits: folded onto a square of 65535 steps each way, so that a mirror shows no steps either (octahedral,
@@ -67,7 +69,7 @@ impl Mesh {
         for w in starts.windows(2) { if w[1] < w[0] || w[1] - w[0] < 3 { return None; } }
         let n = points.len() as u32;
         if corners.iter().any(|c| *c >= n) { return None; }
-        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, parts: None, seams: None, picked: None, stamp: 0, chosen: None })
+        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, parts: None, seams: None, pulls: None, picked: None, stamp: 0, chosen: None })
     }
     pub fn stamp(&self) -> u64 { self.stamp }
     pub fn map(&self) -> Option<&[[f32; 2]]> { match &self.map { Some(m) => Some(m.as_slice()), None => None } }
@@ -80,7 +82,7 @@ impl Mesh {
     /// With what `old`, from which it was made, had of a map and of seams, and of what its faces are made.
     pub fn mapped_as(self, old: &Mesh) -> Mesh {
         let sewn = if self.seams.is_none() && !old.seams().is_empty() { let s = crate::seam::carried(old, &self); self.with_seams(s) } else { self };
-        sewn.laid_as(old)
+        sewn.laid_as(old).pulled_as(old)
     }
     fn laid_as(self, old: &Mesh) -> Mesh {
         let (lies, made) = (old.map.is_some() && self.map.is_none(), old.parts.is_some() && self.parts.is_none());
@@ -108,7 +110,7 @@ impl Mesh {
     pub fn faces_kept(&self) -> &Arc<Faces> { &self.faces }
     /// To change them. It isn't the mesh that it was, so its stamp goes.
     pub fn points_mut(&mut self) -> &mut Vec<Vec3> { self.stamp = 0; Arc::make_mut(&mut self.points) }
-    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; self.parts = None; self.seams = None; self.picked = None; Arc::make_mut(&mut self.faces) }
+    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; self.parts = None; self.seams = None; self.pulls = None; self.picked = None; Arc::make_mut(&mut self.faces) }
     pub fn count(&self) -> usize { self.faces.starts.len().saturating_sub(1) }
     pub fn face(&self, f: usize) -> &[u32] { &self.faces.corners[self.faces.starts[f] as usize..self.faces.starts[f + 1] as usize] }
 
@@ -383,7 +385,8 @@ impl Mesh {
         let k = match (&self.parts, o) { (Some(a), Some(Mesh { parts: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.of().len() * 2, _ => 0 };
         let s = match (&self.seams, o) { (Some(a), Some(Mesh { seams: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 8, _ => 0 };
         let u = match (&self.picked, o) { (Some(a), Some(Mesh { picked: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len(), _ => 0 };
-        c + m + k + s + u + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
+        let v = match (&self.pulls, o) { (Some(a), Some(Mesh { pulls: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 32, _ => 0 };
+        v + c + m + k + s + u + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
     }
 
     /// Every edge is between two faces that run along it in opposite directions.

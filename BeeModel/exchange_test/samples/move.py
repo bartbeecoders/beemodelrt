@@ -51,19 +51,22 @@ def scene(out):
         S.frame_set(f); D = bpy.context.evaluated_depsgraph_get()
         for o in sorted(S.objects, key=lambda o: o.name): r.append([f, o.name, [round(x, 5) for c in o.evaluated_get(D).matrix_world.transposed() for x in c]])
     json.dump(r, open(out + '.json', 'w'))
+def packed(f):
+    """What is in a file, without what is only about its windows, as lines of base 64."""
+    d = open(f, 'rb').read(); new = d[7:8] != b'-'; at = 17 if new else 12; out = [d[:at]]; keep = True
+    while True:
+        code = d[at:at + 4]
+        n, head = (struct.unpack_from('<Q', d, at + 16)[0], 32) if new else (struct.unpack_from('<I', d, at + 4)[0], 24)
+        if code != b'DATA': keep = code[:2] in (b'SC', b'OB', b'ME', b'MA', b'LA', b'CA', b'GR', b'NT', b'AC', b'AR') or code in (b'GLOB', b'DNA1', b'ENDB')
+        if keep: out.append(d[at:at + head + n])
+        at += head + n
+        if code == b'ENDB': break
+    z = base64.b64encode(subprocess.run(['zstd', '-19', '-c'], input=b''.join(out), stdout=subprocess.PIPE, check=True).stdout).decode()
+    return ''.join('    "%s",\n' % z[i:i + 160] for i in range(0, len(z), 160))
 def pack(to, files):
     text = '//! Made by samples/move.py: things that move, as Blender 4.2 and 5.3 save them, and where Blender has them at some frames.\n'
     for name, f in zip(('OLD', 'NEW'), files):
-        d = open(f, 'rb').read(); new = d[7:8] != b'-'; at = 17 if new else 12; out = [d[:at]]; keep = True
-        while True:
-            code = d[at:at + 4]
-            n, head = (struct.unpack_from('<Q', d, at + 16)[0], 32) if new else (struct.unpack_from('<I', d, at + 4)[0], 24)
-            if code != b'DATA': keep = code[:2] in (b'SC', b'OB', b'ME', b'MA', b'LA', b'CA', b'GR', b'NT', b'AC') or code in (b'GLOB', b'DNA1', b'ENDB')
-            if keep: out.append(d[at:at + head + n])
-            at += head + n
-            if code == b'ENDB': break
-        z = base64.b64encode(subprocess.run(['zstd', '-19', '-c'], input=b''.join(out), stdout=subprocess.PIPE, check=True).stdout).decode()
-        text += 'pub const %s: &[&str] = &[\n%s];\n' % (name, ''.join('    "%s",\n' % z[i:i + 160] for i in range(0, len(z), 160)))
+        text += 'pub const %s: &[&str] = &[\n%s];\n' % (name, packed(f))
     a, b = (json.load(open(f + '.json')) for f in files)
     assert all(p[:2] == q[:2] and max(abs(x - y) for x, y in zip(p[2], q[2])) < 1e-3 for p, q in zip(a, b)), 'the two versions differ'
     text += '/// The frame, the name, and its matrix by columns.\npub const TRUTH: &[(f32, &str, [f64; 16])] = &[\n' + ''.join('    (%d.0, "%s", [%s]),\n' % (f, n, ', '.join('%.5f' % x for x in m)) for f, n, m in b) + '];\n'

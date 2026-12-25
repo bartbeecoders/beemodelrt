@@ -4,7 +4,7 @@ use crate::model::Model;
 use bee_exchange::miss as lose;
 use bee_exchange::{By, Kind, Lie, Shape, Thing, World};
 use bee_exchange::{Moves, Stuff as Stuffed, Web};
-use bee_scene::{Between, Beyond, Hand, Key, Track, Values, Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
+use bee_scene::{Bone, PULLERS, STILL, Between, Beyond, Hand, Key, Track, Values, Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -194,6 +194,29 @@ fn mesh(s: &Shape, slots: Option<&[u16]>, by: Option<&[f64; 16]>, lies: &[&Lie])
     }
     Mesh::from_parts(points, starts, corners).map(|m| if map.is_empty() { m } else { m.with_map(Some(map)) }).map(|m| if seams.is_empty() { m } else { m.with_seams(seams) })
 }
+/// Which groups of its points bones go by.
+fn bends(t: &Thing) -> Vec<bool> { t.pullers.iter().map(|p| p.is_some()).collect() }
+/// With how much each bone has of its points: the four that have most.
+fn pulled(m: Mesh, s: &Shape, t: &Thing, lost: &mut bee_exchange::Losses) -> Mesh {
+    let (starts, all) = &s.shares;
+    if starts.len() != m.points().len() + 1 || !t.pullers.iter().any(|p| p.is_some()) { return m; }
+    let mut less = false;
+    let pulls = starts.windows(2).map(|w| {
+        let mut l: Vec<(u32, f32)> = all.get(w[0] as usize..w[1] as usize).unwrap_or(&[]).iter().filter(|a| (a.0 as usize) < PULLERS && t.pullers.get(a.0 as usize).copied().flatten().is_some()).copied().collect();
+        l.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let sum: f32 = l.iter().map(|a| a.1).sum();
+        l.truncate(4);
+        let kept: f32 = l.iter().map(|a| a.1).sum();
+        if kept < sum * 0.95 { less = true; }
+        let mut p = STILL;
+        // As little as that doesn't count in Blender either.
+        if sum > 1.0e-4 { for (p, a) in p.iter_mut().zip(l.iter()) { *p = (a.0, a.1 / kept); } }
+        p
+    }).collect();
+    if t.pullers.iter().skip(PULLERS).any(|p| p.is_some()) { lose(lost, "groups of vertices beyond the 4000th"); }
+    if less { lose(lost, "more than four bones on a point (those that move it most stay)"); }
+    m.with_pulls(Some(pulls))
+}
 fn size_of(s: &Shape) -> Vec3 {
     let first = match s.points.first() { Some(p) => *p, None => return Vec3::zero() };
     let (mut low, mut high) = (first, first);
@@ -276,8 +299,10 @@ fn exact(w: &bee_exchange::World) -> Vec<bool> {
         let mut is = loop {
             if let Some(k) = known[at] { break k; }
             let t = &w.things[at];
+            // A bone goes by its own numbers, whatever it hangs on: that is how it bends something.
+            if let (Kind::Bone { .. }, Some(_), Some(_)) = (&t.kind, &t.own, t.parent) { break true; }
             // Lights and cameras have no scale of their own here.
-            if !matches!(t.kind, Kind::Shape(_) | Kind::Empty(_)) { let m = match (&t.own, t.parent) { (Some(o), _) => &o.1, _ => &t.matrix }; if !(0..3).all(|i| { let k = i * 4; (dot([m[k], m[k + 1], m[k + 2]], [m[k], m[k + 1], m[k + 2]]) - 1.0).abs() < 1.0e-4 }) || (t.moves.is_empty() && t.places.is_empty()) { break false; } }
+            if !matches!(t.kind, Kind::Shape(_) | Kind::Empty(_) | Kind::Bone { .. }) { let m = match (&t.own, t.parent) { (Some(o), _) => &o.1, _ => &t.matrix }; if !(0..3).all(|i| { let k = i * 4; (dot([m[k], m[k + 1], m[k + 2]], [m[k], m[k + 1], m[k + 2]]) - 1.0).abs() < 1.0e-4 }) || (t.moves.is_empty() && t.places.is_empty()) { break false; } }
             match (t.parent, &t.own) {
                 (None, _) => break parts(&t.matrix, 1.0).3.is_none(),
                 (Some(p), Some(o)) if p < w.things.len() && line.len() < bee_scene::DEEP && parts(&o.1, 1.0).3.is_none() => { line.push(p); at = p; }
@@ -402,7 +427,7 @@ impl Model {
                 o
             }).collect();
             let mut lies: Vec<Lie> = vec![Lie::plain()];
-            let mut known: HashMap<(usize, Option<Vec<u16>>, Vec<usize>), Option<MeshId>> = HashMap::new();
+            let mut known: HashMap<(usize, Option<Vec<u16>>, Vec<usize>, Vec<bool>), Option<MeshId>> = HashMap::new();
             let mut new: Vec<ObjectId> = Vec::new();
             // Of each thing the object that it is here, or the first of them.
             let mut of: Vec<Option<ObjectId>> = Vec::new();
@@ -472,8 +497,8 @@ impl Model {
                             }
                             let nths: Vec<usize> = mine_lie.iter().map(|l| match lies.iter().position(|k| *k == *l) { Some(i) => i, None => { lies.push(l.clone()); lies.len() - 1 } }).collect();
                             let each: Vec<&Lie> = mine_lie.iter().collect();
-                            let make = |by: Option<&[f64; 16]>| mesh(s, None, by, &each).map(|m| if s.slots.is_empty() { m } else { m.with_parts(Some(s.slots.iter().map(|k| (*k).min(SLOTS as u16 - 1)).collect())) });
-                            let key = (*n, None, nths);
+                            let mut make = |by: Option<&[f64; 16]>| mesh(s, None, by, &each).map(|m| pulled(m, s, t, &mut lost)).map(|m| if s.slots.is_empty() { m } else { m.with_parts(Some(s.slots.iter().map(|k| (*k).min(SLOTS as u16 - 1)).collect())) });
+                            let key = (*n, None, nths, bends(t));
                             let had = if bent.is_some() { None } else { known.get(&key).map(|i| *i) };
                             let id = match had { Some(i) => i, None => { let i = make(bent.as_ref()).map(|m| d.scene.add_mesh(m)); if bent.is_none() { known.insert(key, i); } i } };
                             let id = match id { Some(i) => i, None => { lose(&mut lost, "meshes that are damaged or too large"); of.push(None); continue; } };
@@ -502,7 +527,7 @@ impl Model {
                             if lie.edge && laid(s, &lie).iter().flatten().any(|v| *v < -0.001 || *v > 1.001) { lose(&mut lost, "pictures that end at their edge, or turn back there (they begin again here)"); }
                             let all: Option<Vec<u16>> = p.map(|p| same.iter().filter(|s| s.1 == p).map(|s| s.0).collect());
                             let nth = match lies.iter().position(|l| *l == lie) { Some(i) => i, None => { lies.push(lie.clone()); lies.len() - 1 } };
-                            let id = if let Some(m) = &bent { mesh(s, all.as_deref(), Some(m), &[&lie]).map(|m| d.scene.add_mesh(m)) } else { { let key = (*n, all.clone(), vec![nth]); let all = all.as_deref(); match known.get(&key) { Some(i) => *i, None => { let i = mesh(s, all, None, &[&lie]).map(|m| d.scene.add_mesh(m)); known.insert(key, i); i } } } };
+                            let id = if let Some(m) = &bent { mesh(s, all.as_deref(), Some(m), &[&lie]).map(|m| if all.is_none() { pulled(m, s, t, &mut lost) } else { m }).map(|m| d.scene.add_mesh(m)) } else { { let key = (*n, all.clone(), vec![nth], bends(t)); let all = all.as_deref(); match known.get(&key) { Some(i) => *i, None => { let i = mesh(s, all, None, &[&lie]).map(|m| if all.is_none() { pulled(m, s, t, &mut lost) } else { m }).map(|m| d.scene.add_mesh(m)); known.insert(key, i); i } } } };
                             let id = match id { Some(i) => i, None => { lose(&mut lost, "meshes that are damaged or too large"); continue; } };
                             let called = match (p, look) { (Some(_), Some(l)) if !l.material.is_empty() => format!("{} {}", t.name, l.material), _ => t.name.clone() };
                             let mut o = Object::new(&names.take(if called.is_empty() { "Object" } else { &called }), id);
@@ -521,6 +546,16 @@ impl Model {
                         let mut o = Object::new(&names.take(&t.name), d.scene.add_mesh(Mesh::empty()));
                         put(&mut o);
                         o.what = What::Empty(l.max(0.001).min(1.0e4));
+                        of.push(Some(d.scene.add(o)));
+                    }
+                    Kind::Bone { long, rest } => {
+                        let mut o = Object::new(&names.take(if t.name.is_empty() { "Bone" } else { &t.name }), d.scene.add_mesh(Mesh::empty()));
+                        put(&mut o);
+                        let mut b = Bone { long: *long, rest: Some(Mat4 { m: rest.map(|v| v as f32) }) };
+                        // Only the top one rests just there.
+                        if t.parent.is_some() && b.rest == Some(Mat4::identity()) { if let Some(r) = &mut b.rest { r.m[13] = 1.0e-7; } }
+                        if !b.is_sound() { b = Bone::new(long.max(1.0e-3).min(1.0e4)); }
+                        o.what = What::Bone(b);
                         of.push(Some(d.scene.add(o)));
                     }
                     Kind::Light { lamp, color, power, size: wide, height, cone, soft } => {
@@ -567,10 +602,18 @@ impl Model {
             for (_, i) in order.iter() {
                 let t = &world.things[*i];
                 let (id, to) = match (of[*i], t.parent.and_then(|p| of.get(p).copied().flatten())) { (Some(a), Some(b)) => (a, b), (Some(_), None) if t.parent.is_some() => { lost.now = t.name.clone(); lose(&mut lost, "what they hang on"); continue; } _ => continue };
-                let done = match (&t.own, exact[*i]) { (Some((fix, _)), true) => d.scene.hang_by(id, to, Mat4 { m: fix.map(|v| v as f32) }), _ => d.scene.hang(id, to) };
+                // What is slanted of a bone is no part of its own numbers, but of what is between it and the one before.
+                let slant = match (&t.kind, slants[*i], d.scene.get(id).map(|o| Mat4::placed(o.at, o.turn, o.scale))) { (Kind::Bone { .. }, Some(k), Some(own)) => own.inverse().map(|back| own.times(&Mat4 { m: k.map(|v| v as f32) }).times(&back)), _ => None };
+                let done = match (&t.own, exact[*i]) { (Some((fix, _)), true) if slant.is_some() => d.scene.hang_by(id, to, Mat4 { m: fix.map(|v| v as f32) }.times(&slant.unwrap_or(Mat4::identity()))), (Some((fix, _)), true) => d.scene.hang_by(id, to, Mat4 { m: fix.map(|v| v as f32) }), _ => d.scene.hang(id, to) };
                 if done.is_err() { lost.now = t.name.clone(); lose(&mut lost, "what they hang on"); }
                 for (_, id) in also[also.partition_point(|a| a.0 < *i)..].iter().take_while(|a| a.0 == *i) { let _ = match (&t.own, exact[*i]) { (Some((fix, _)), true) => d.scene.hang_by(*id, to, Mat4 { m: fix.map(|v| v as f32) }), _ => d.scene.hang(*id, to) }; }
             }
+            // Where a skeleton is, seen from what it bends: as all is now.
+            let mut held: HashMap<(usize, usize), Mat4> = HashMap::new();
+            for (i, t) in world.things.iter().enumerate() { for k in t.changes.iter().filter(|c| c.name == "Skeleton").filter_map(|c| c.thing) {
+                let to = of.get(k).copied().flatten();
+                if let (Some(a), Some(b)) = (of[i].and_then(|i| d.scene.get(i)), to.and_then(|b| d.scene.get(b))) { if let Some(m) = d.scene.place(a).to_other(&d.scene.place(b)) { if m.inverse().is_some() { held.insert((i, k), m); } } }
+            } }
             // Now that all is where it was when the file was saved: what moves.
             if let (true, Some((from, to, now, rate))) = (first, world.film) {
                 d.scene.edit_setup(|s| { let mut n = s.clone(); n.start = from; n.end = to; n.rate = (rate as f64 * 1000.0).round() as f32 / 1000.0; if n.is_sound() { *s = n; } });
@@ -586,7 +629,7 @@ impl Model {
                 if still && turns { lose(&mut lost, "movement of what hangs on something slanted"); }
                 // What hangs on another is as large as that makes it.
                 let k = if t.parent.is_some() { 1.0 } else { scale };
-                let solid = matches!(t.kind, Kind::Shape(_) | Kind::Empty(_));
+                let solid = matches!(t.kind, Kind::Shape(_) | Kind::Empty(_) | Kind::Bone { .. });
                 for m in t.moves.iter() { match m.prop {
                     0..=8 if still => {}
                     6..=8 if !solid => {}
@@ -635,13 +678,16 @@ impl Model {
                                 let v = [(m.values[r] * dims.x + m.values[o]) as f64, (m.values[r + 1] * dims.y + m.values[o + 1]) as f64, (m.values[r + 2] * dims.z + m.values[o + 2]) as f64];
                                 for i in 0..3 { m.values[r + i] = 0.0; m.values[o + i] = (k[i] * v[0] + k[4 + i] * v[1] + k[8 + i] * v[2]) as f32; }
                             }
-                        } else if c.name != "Boolean" { lose(&mut lost, "how modifiers work on what is slanted"); }
+                        } else if c.name != "Boolean" && c.name != "Skeleton" { lose(&mut lost, "how modifiers work on what is slanted"); }
                     }
                     m.object = c.thing.and_then(|i| of.get(i).copied().flatten());
+                    // Where its bones are, seen from the mesh.
+                    if m.is_skeleton() { m.held = c.thing.and_then(|k| held.get(&(me, k)).copied()); if m.on && m.held.is_none() { lose(&mut lost, "how bones bend what is flat"); } }
                     m.bound();
                     if stack.len() < STACK { stack.push(m); } else { lose(&mut lost, "modifiers beyond the 32nd"); }
                 }
-                if let Some(o) = d.scene.edit(id) { *o.modify() = stack; }
+                let pullers: Vec<Option<ObjectId>> = t.pullers.iter().take(PULLERS).map(|p| p.and_then(|p| of.get(p).copied().flatten())).collect();
+                if let Some(o) = d.scene.edit(id) { *o.modify() = stack; if pullers.iter().any(|p| p.is_some()) { o.pullers = Arc::new(pullers); } }
             }
             lost.now = String::new();
             if new.is_empty() { return Err("nothing in it can be used".to_string()); }

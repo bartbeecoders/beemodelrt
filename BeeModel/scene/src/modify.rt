@@ -28,7 +28,8 @@ const fn vector(name: &'static str, label: &'static str, usual: [f32; 3], about:
 pub static MODIFIERS: &[Sorted] = &[
     Sorted { name: "Mirror", object: false, about: "Adds the other half, on the other side of the object's origin.", params: &[
         flag("x", "Across X", true, "mirrors from left to right"), flag("y", "Across Y", false, "mirrors from front to back"), flag("z", "Across Z", false, "mirrors from top to bottom"),
-        number("merge", "Merge within", 0.0, 10.0, 0.001, 0.001, "vertices this close to the middle become one with their mirror image, in metres; 0: none do")] },
+        number("merge", "Merge within", 0.0, 10.0, 0.001, 0.001, "vertices this close to the middle become one with their mirror image, in metres; 0: none do"),
+        Param { name: "sides", label: "Bones there", sort: Sort::OneOf(&["Name or place", "Name", "The same"]), low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "which bones bend the other half, if a Skeleton comes after this: Arm.R for Arm.L, or else the one that lies there; only by its name; or the same ones" }] },
     Sorted { name: "Array", object: false, about: "Repeats it in a row.", params: &[
         whole("count", "Count", 1.0, 1000.0, 2.0, "how many there are, with the first"), vector("relative", "Relative", [1.0, 0.0, 0.0], "how far the next one is, times its own size"),
         vector("offset", "Offset", [0.0, 0.0, 0.0], "how much farther, in metres"), number("merge", "Merge within", 0.0, 10.0, 0.0, 0.001, "vertices of neighbours this close become one, in metres; 0: none do")] },
@@ -125,11 +126,13 @@ impl Modifier {
         n.saturating_mul(times)
     }
     /// `other`: the object it needs, from that one's space to this one's, and how far off that may be along each axis.
-    pub fn run(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>) -> Result<Mesh, String> {
+    pub fn run(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>) -> Result<Mesh, String> { self.run_before(m, other, true) }
+    /// `bent`: a Skeleton comes after it.
+    pub fn run_before(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>, bent: bool) -> Result<Mesh, String> {
         if m.count() == 0 { return Ok(m.clone()); }
         if self.grows(m.faces().corners.len()) > MOST { return Err("the result would be too large".to_string()); }
         let r = match self.name() {
-            "Mirror" => { let mut r = m.clone(); for i in 0..3 { if self.values[i] >= 0.5 { r = mirror(&r, i, self.get("merge")); } } r }
+            "Mirror" => { let mut r = m.clone(); for i in 0..3 { if self.values[i] >= 0.5 { r = mirror(&r, i, self.get("merge"), bent && self.get("sides") < 1.5); } } r }
             "Array" => array(m, self.get("count") as usize, self.three("relative"), self.three("offset"), self.get("merge")),
             "Solidify" => solidify(m, self.get("thickness"), self.get("side"), self.is("even"))?,
             "Subdivision" => subdivide(m, self.get("levels") as usize, self.is("simple")),
@@ -155,7 +158,7 @@ impl Modifier {
             _ => return Err("this version can't do that".to_string()),
         };
         if r.points().iter().any(|p| !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) { return Err("the result would be too far away".to_string()); }
-        Ok(match self.name() { "Decimate" | "Remesh" => r, _ => r.mapped_as(m) })
+        Ok(match self.name() { "Decimate" | "Remesh" => r.pulled_as(m), _ => r.mapped_as(m) })
     }
 }
 
@@ -189,11 +192,21 @@ fn sewn((new, to): (Mesh, Vec<u32>), seams: Vec<[u32; 2]>) -> Mesh {
     let left = seams.into_iter().map(|s| [to[s[0] as usize], to[s[1] as usize]]).filter(|s| s[0] != u32::MAX && s[1] != u32::MAX && !t.between(s[0], s[1]).is_none()).collect();
     new.with_seams(left)
 }
-fn mirror(m: &Mesh, axis: usize, merge: f32) -> Mesh {
+/// With what bones pull on as `old` had it. `from`: which point of that each was made of, before they got new numbers.
+fn told((new, to): (Mesh, Vec<u32>), old: &Mesh, from: &[(u32, u32)]) -> (Mesh, Vec<u32>) {
+    if old.pulls().is_none() { return (new, to); }
+    let mut l = vec![(0u32, 0u32); new.points().len()];
+    for (k, f) in to.iter().zip(from.iter()) { if let Some(p) = l.get_mut(*k as usize) { *p = *f; } }
+    (new.pulled_from(old, &l), to)
+}
+/// `bent`: bones come after it, so what it makes goes with those on the other side.
+fn mirror(m: &Mesh, axis: usize, merge: f32, bent: bool) -> Mesh {
+    let side = if bent { crate::pull::over(axis) } else { 0 };
     let mut made = Made::of(m);
+    let mut from: Vec<(u32, u32)> = (0..m.points().len() as u32).map(|i| (i, 0)).collect();
     let mut to: Vec<u32> = Vec::with_capacity(m.points().len());
     for (i, p) in m.points().iter().enumerate() {
-        if merge > 0.0 && p.get(axis).abs() <= merge { made.points[i] = p.with(axis, 0.0); to.push(i as u32); } else { let n = made.point(p.with(axis, -p.get(axis))); to.push(n); }
+        if merge > 0.0 && p.get(axis).abs() <= merge { made.points[i] = p.with(axis, 0.0); to.push(i as u32); } else { let n = made.point(p.with(axis, -p.get(axis))); from.push((i as u32, side)); to.push(n); }
     }
     // What lies in the mirror would be a wall inside.
     let flat: Vec<bool> = (0..m.count()).map(|f| m.face(f).iter().all(|c| to[*c as usize] == *c)).collect();
@@ -209,7 +222,7 @@ fn mirror(m: &Mesh, axis: usize, merge: f32) -> Mesh {
         made.face(&back);
     }
     let seams = m.seams().iter().flat_map(|s| [*s, [to[s[0] as usize], to[s[1] as usize]]].into_iter()).collect();
-    let made = sewn(made.done(), seams);
+    let made = sewn(told(made.done(), m, &from), seams);
     if !flat.iter().any(|f| *f) { let map = crate::lay::repeated(m, &made, true); return made.with_map(map); }
     made
 }
@@ -243,17 +256,18 @@ fn array(m: &Mesh, count: usize, relative: Vec3, offset: Vec3, merge: f32) -> Me
     for f in 0..m.count() { made.like(m, f); made.face(m.face(f)); }
     let mut seams = m.seams().to_vec();
     let mut last: Vec<u32> = (0..n as u32).collect();
+    let mut from: Vec<(u32, u32)> = last.iter().map(|i| (*i, 0)).collect();
     let mut c: Vec<u32> = Vec::new();
     for k in 1..count {
         let far = by.times(k as f32);
-        let next: Vec<u32> = (0..n).map(|i| match on[i] { Some(q) => last[q as usize], None => made.point(m.points()[i].plus(far)) }).collect();
+        let next: Vec<u32> = (0..n).map(|i| match on[i] { Some(q) => last[q as usize], None => { from.push((i as u32, 0)); made.point(m.points()[i].plus(far)) } }).collect();
         for f in 0..m.count() { c.clear(); for i in m.face(f).iter() { c.push(next[*i as usize]); } made.like(m, f); made.face(&c); }
         for s in m.seams().iter() { seams.push([next[s[0] as usize], next[s[1] as usize]]); }
         last = next;
     }
-    if merge > 0.0 { return sewn(unpaired(made), seams); }
+    if merge > 0.0 { return sewn(told(unpaired(made), m, &from), seams); }
     let same = (0..made.points.len() as u32).collect();
-    let made = sewn((made.whole(), same), seams);
+    let made = sewn(told((made.whole(), same), m, &from), seams);
     let map = crate::lay::repeated(m, &made, false);
     made.with_map(map)
 }
@@ -366,7 +380,8 @@ fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, Str
         made.face(&[b, a, a + n as u32, b + n as u32]);
     }
     let seams = m.seams().iter().flat_map(|s| [*s, [s[0] + n as u32, s[1] + n as u32]].into_iter()).collect();
-    Ok(sewn(made.done(), seams))
+    let from: Vec<(u32, u32)> = (0..2 * n as u32).map(|i| (i % n as u32, 0)).collect();
+    Ok(sewn(told(made.done(), m, &from), seams))
 }
 
 /// Catmull and Clark's, and at the end each point goes to where it would be after cutting for ever.
@@ -420,7 +435,7 @@ fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
         c.push(n as u32 + t.of[t.last(k) as usize]);
     }
     let sewn: Vec<[u32; 2]> = m.seams().iter().filter_map(|s| t.between(s[0], s[1]).map(|e| (s, n as u32 + e))).flat_map(|(s, e)| [[s[0], e], [s[1], e]]).collect();
-    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize)).map(|new| if sewn.is_empty() { new } else { new.with_seams(sewn) }) {
+    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize).pulled_between(m, &t.edges)).map(|new| if sewn.is_empty() { new } else { new.with_seams(sewn) }) {
         Some(new) => match m.map() {
             None => new,
             Some(u) => {
@@ -523,7 +538,7 @@ impl Work {
                 continue;
             }
             let other = match self.others.get(i) { Some(Some(o)) => Some(o), _ => None };
-            match m.run(&mesh, other) { Ok(r) => { mesh = r; said.push(None); } Err(w) => said.push(Some(w)) }
+            match m.run_before(&mesh, other, self.from.mods[i + 1..].iter().any(|m| m.is_skeleton())) { Ok(r) => { mesh = r; said.push(None); } Err(w) => said.push(Some(w)) }
         }
         let ball = mesh.bounds();
         // It isn't the mesh that it began as, also if nothing was done.

@@ -10,6 +10,7 @@ use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::modify::Modifier;
 use crate::scene::{Object, ObjectId, Scene};
+use crate::pull::{over_all, over_names, side, OVER};
 use crate::topo::Topo;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,10 +26,16 @@ pub const BONES: usize = 1000;
 
 /// A bone as a mesh sees it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Joint { /** The one before it, among these. */ up: Option<usize>, long: f32, /** Where it was. */ rest: Mat4, /** From there to where it is. */ now: Mat4 }
+pub(crate) struct Joint { /** The one before it, among these. */ pub up: Option<usize>, pub long: f32, /** Where it was. */ pub rest: Mat4, /** From there to where it is. */ now: Mat4 }
 /// All of them, in the space of the top one: the mesh can be squashed in its own, and nothing would turn well there.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Rig { /** From there to the space of the mesh. */ to: Mat4, back: Mat4, joints: Vec<Joint> }
+pub(crate) struct Rig { /** From there to the space of the mesh. */ pub to: Mat4, back: Mat4, pub joints: Vec<Joint>, pub who: Vec<ObjectId>, /** For each number in the mesh the bone that it is here, and those on the other side of X, Y and Z, and of several of these. */ slots: Vec<[Option<u32>; 8]> }
+impl Rig {
+    /// Which bone a number in the mesh is.
+    pub fn of(&self, slot: u32) -> Option<u32> { self.slots.get((slot & !OVER) as usize).and_then(|s| s[side(slot)]) }
+    /// The mesh may tell which of them moves what.
+    pub fn knows(&self) -> bool { self.slots.iter().any(|s| s[0].is_some()) }
+}
 /// What moves each point: up to four, with their shares. From the number of bones on, they are the half bones between each and
 /// the one before it.
 #[derive(Debug)]
@@ -52,7 +59,7 @@ impl Scene {
     /// From the space of a bone to that of `top`, given that of the one that it hangs on. It goes by their own numbers alone,
     /// so it is the same to the last bit wherever the whole skeleton is.
     fn step(o: &Object, before: &Mat4) -> Mat4 { match o.fix() { Some(f) => before.times(f).times(&o.own()), None => o.own() } }
-    pub(crate) fn joints(&self, m: &Modifier) -> Result<Rig, &'static str> {
+    pub(crate) fn joints(&self, of: &Object, m: &Modifier) -> Result<Rig, &'static str> {
         let top = match m.object { Some(t) if self.get(t).and_then(|o| o.bone()).is_some() => t, Some(_) => return Err("the skeleton is gone: bind it to another one"), None => return Err("bind it to a skeleton: select it, then a bone, and choose Bind to bones") };
         const LOOSE: &str = "it isn't bound yet: select it, then a bone, and choose Bind to bones";
         const FLAT: &str = "a bone is flat: a scale is 0";
@@ -61,7 +68,7 @@ impl Scene {
         // What the places at rest are seen from, if this isn't the top one of all any more.
         let first = self.get(top).and_then(|o| o.bone()).and_then(|b| b.rest).ok_or(LOOSE)?;
         let first = if first == Mat4::identity() { None } else { Some(first.inverse().ok_or(FLAT)?) };
-        let mut out: Vec<Joint> = Vec::new();
+        let (mut out, mut who): (Vec<Joint>, Vec<ObjectId>) = (Vec::new(), Vec::new());
         let mut at: HashMap<u64, (Mat4, Option<usize>, bool)> = HashMap::new();
         for i in self.bones(top).iter() {
             let o = match self.get(*i) { Some(o) => o, None => continue };
@@ -78,8 +85,21 @@ impl Scene {
             // Nothing moves if it didn't, to the last bit.
             let now = if is == rest || *i == top { Mat4::identity() } else { is.times(&rest.inverse().ok_or(FLAT)?) };
             out.push(Joint { up: before.and_then(|b| b.1), long: b.long, rest, now });
+            who.push(*i);
         }
-        Ok(Rig { to, back, joints: out })
+        let mut slots = Vec::new();
+        if !of.pullers.is_empty() {
+            let nth: HashMap<u64, u32> = who.iter().enumerate().map(|(i, w)| (w.number(), i as u32)).collect();
+            let names: Vec<&str> = who.iter().map(|w| self.get(*w).map(|o| o.name.as_str()).unwrap_or("")).collect();
+            let over = match of.modifiers.iter().find(|m| m.name() == "Mirror") {
+                None => Vec::new(),
+                // As in Blender: across each axis by the name alone, if the mesh has something of that one.
+                Some(m) if m.place("sides").map(|i| m.values[i]) == Some(1.0) => over_names(&names, &who.iter().map(|w| of.pullers.contains(&Some(*w))).collect::<Vec<bool>>()),
+                Some(_) => over_all(&names, &out, &to),
+            };
+            slots = of.pullers.iter().map(|p| { let own = p.and_then(|p| nth.get(&p.number()).copied()); match own.and_then(|i| over.get(i as usize)) { Some(l) => l.map(|i| Some(i)), None => [own; 8] } }).collect();
+        }
+        Ok(Rig { to, back, joints: out, who, slots })
     }
     /// The bones of a skeleton rest where they are now; without `anew` only those that rested nowhere, and the others stay as
     /// they were. Gives how many are new.
@@ -139,7 +159,7 @@ impl Scene {
     /// A bone of it has keys, so it is bent otherwise at another frame.
     pub fn is_bent_later(&self, id: ObjectId) -> bool { self.get(id).map(|o| o.modifiers.iter().filter(|m| m.on && m.is_skeleton()).filter_map(|m| m.object).any(|t| self.bones(t).iter().any(|b| *b != t && self.get(*b).map(|b| b.motion().is_some()) == Some(true)))) == Some(true) }
     /// A mesh as one of its modifiers bends it, now.
-    pub fn bend(&self, mesh: &Mesh, m: &Modifier) -> Result<Mesh, String> { let j = self.joints(m)?; Ok(Skin::new(mesh, &j).bend(mesh, &j, m.is("soft"))) }
+    pub fn bend(&self, id: ObjectId, mesh: &Mesh, m: &Modifier) -> Result<Mesh, String> { let j = self.joints(self.get(id).ok_or("it is gone")?, m)?; Ok(Skin::new(mesh, &j).bend(mesh, &j, m.is("soft"))) }
 }
 
 /// How something is turned whose Y goes along `way`, with its Z as near to the front as it can.
@@ -172,7 +192,7 @@ fn parts(joints: &[Joint]) -> Vec<Part> {
 
 const NONE: [(u32, f32); 4] = [(0, 0.0); 4];
 /// The four largest, the largest first.
-fn take(s: &mut [(u32, f32); 4], b: u32, w: f32) {
+pub(crate) fn take(s: &mut [(u32, f32); 4], b: u32, w: f32) {
     let mut new = (b, w);
     for z in 0..4 { if new.1 > s[z].1 { std::mem::swap(&mut s[z], &mut new); } }
 }
@@ -182,8 +202,18 @@ fn even(s: &mut [(u32, f32); 4], cut: f32) {
     for w in s.iter_mut() { w.1 = (w.1 - cut).max(0.0); sum += w.1; }
     if sum > 0.0 { for w in s.iter_mut() { w.1 /= sum; } }
 }
-impl Skin {
-    pub fn new(m: &Mesh, rig: &Rig) -> Skin {
+/// What was painted of it, or came from a file. A point that no bone has stays where it is.
+fn painted(m: &Mesh, rig: &Rig) -> Option<Vec<[(u32, f32); 4]>> {
+    if !rig.knows() { return None; }
+    Some(m.pulls()?.iter().map(|p| {
+        let mut s = NONE;
+        for (b, w) in p.iter() { if *w > 0.0 { if let Some(j) = rig.of(*b) { let had = s.iter().position(|l| l.0 == j && l.1 > 0.0); match had { Some(k) => s[k].1 += w, None => take(&mut s, j, *w) } } } }
+        even(&mut s, 0.0);
+        s
+    }).collect())
+}
+/// Which bones move each point, and how much, by how the heat of each spreads.
+pub(crate) fn heat(m: &Mesh, rig: &Rig) -> Vec<[(u32, f32); 4]> {
         let joints = &rig.joints[..];
         let points: Vec<Vec3> = m.points().iter().map(|p| rig.back.point(*p)).collect();
         let n = points.len();
@@ -269,6 +299,12 @@ impl Skin {
         }
         // The last hundredth of a share goes: that keeps far bones out without a step.
         for w in s.iter_mut() { even(w, 0.01); }
+        s
+}
+impl Skin {
+    pub fn new(m: &Mesh, rig: &Rig) -> Skin {
+        let joints = &rig.joints[..];
+        let s = match painted(m, rig) { Some(s) => s, None => heat(m, rig) };
         // What a bone and the one before it share goes to the half bone between them, those near the top first.
         let count = joints.len() as u32;
         let soft = s.iter().map(|s| {
@@ -286,7 +322,7 @@ impl Skin {
     }
     /// It is for that mesh, and for bones that rest there.
     pub fn fits(&self, m: &Mesh, rig: &Rig) -> bool {
-        self.rests.to == rig.to && self.rests.joints.len() == rig.joints.len() && self.rests.joints.iter().zip(rig.joints.iter()).all(|(a, b)| a.up == b.up && a.long == b.long && a.rest == b.rest)
+        self.rests.to == rig.to && self.rests.slots == rig.slots && self.mesh.has_pulls_of(m) && self.rests.joints.len() == rig.joints.len() && self.rests.joints.iter().zip(rig.joints.iter()).all(|(a, b)| a.up == b.up && a.long == b.long && a.rest == b.rest)
             && self.mesh.points() == m.points() && self.mesh.faces() == m.faces()
     }
     /// The mesh as the bones bend it. `soft`: with the half bones.
@@ -412,7 +448,7 @@ mod tests {
     #[test]
     fn shares_add_up_and_stay_on_their_limb() {
         let (s, bar, _, _) = arm();
-        let j = s.joints(&s.get(bar).unwrap().modifiers[0]).unwrap();
+        let j = s.joints(s.get(bar).unwrap(), &s.get(bar).unwrap().modifiers[0]).unwrap();
         let k = Skin::new(s.mesh(s.get(bar).unwrap()), &j);
         for (p, w) in k.mesh.points().iter().zip(k.of.iter()) {
             assert!((w.iter().map(|w| w.1).sum::<f32>() - 1.0).abs() < 1.0e-4);
@@ -441,7 +477,7 @@ mod tests {
         let mut l = Modifier::new("Skeleton").unwrap();
         l.object = Some(hip);
         l.held = Some(s.place(s.get(hip).unwrap()));
-        let j = s.joints(&l).unwrap();
+        let j = s.joints(s.get(two).unwrap(), &l).unwrap();
         let k = Skin::new(s.mesh(s.get(two).unwrap()), &j);
         for (i, w) in k.of.iter().enumerate() { let other = if (i as u32) < n { 2 } else { 1 }; assert!(w.iter().all(|w| w.0 != other || w.1 == 0.0), "{} {:?}", i, w); }
     }

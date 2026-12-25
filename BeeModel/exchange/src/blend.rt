@@ -1,9 +1,12 @@
 //! Blender's own files: what is in them, for BeeModel. Known: 4.1 to 5.3.
+use crate::bones::{alike, boned, by_name, groups, shares, skeleton, undone};
 use crate::dna::{At, Blend};
 use crate::nodes::{first, hot, input, Nodes, Tex};
 use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::moves::{curves, socket, Curve, Moves};
 use crate::zstd::{unzstd, MARK};
+use crate::bones::Bony;
+use std::sync::Arc;
 
 /// More than any file has that BeeModel could show.
 const MOST: usize = 100_000;
@@ -93,9 +96,10 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
         let all = on.single && on.data.first().map(|b| *b != 0) == Some(true);
         for (i, e) in ends.chunks_exact(2).enumerate() { if all || !on.single && on.data.get(i).map(|b| *b != 0) == Some(true) { if let [a, b] = e { if (*a as usize) < points.len() && (*b as usize) < points.len() { seams.push([*a, *b]); } } } }
     }
-    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flat.saturating_mul(2) < count };
+    let shares = shares(m, points.len());
+    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flat.saturating_mul(2) < count, shares };
     if flat > 0 && flat < count { lose(lost, "mix of smooth and flat faces in one object"); }
-    if s.points.iter().any(|p| { let [x, y, z] = p; !(x.is_finite() && y.is_finite() && z.is_finite()) }) { s.points.clear(); }
+    if s.points.iter().any(|p| { let [x, y, z] = p; !(x.is_finite() && y.is_finite() && z.is_finite()) }) { s.points.clear(); s.shares = (Vec::new(), Vec::new()); }
     if sort_out(&mut s) { lose(lost, "damaged faces"); }
     if !s.corners.is_empty() {
         let mut all: Vec<u64> = Vec::with_capacity(s.corners.len());
@@ -123,11 +127,14 @@ fn local(o: &At, known: &mut Places) -> [f64; 16] {
 }
 /// What a number is at frame `f`: as its curve has it, or `v` if it has none.
 fn curved(all: &[Curve], f: f32, path: &str, i: usize, v: f64) -> f64 { for c in all.iter() { if c.index == i && c.path.as_str() == path { return c.is.at(f) as f64; } } v }
-fn still(o: &At, all: &[Curve], f: f32) -> [f64; 16] {
+fn still(o: &At, all: &[Curve], f: f32) -> [f64; 16] { stood(o, all, f, 0.0) }
+/// `least`: no size is less.
+fn stood(o: &At, all: &[Curve], f: f32, least: f64) -> [f64; 16] {
     let now = |path: &str, i: usize, v: f64| curved(all, f, path, i, v);
     let three = |name: &str, path: &str| { let [x, y, z] = o.three(name); [now(path, 0, x), now(path, 1, y), now(path, 2, z)] };
     let four = |name: &str, path: &str| { let [w, x, y, z] = o.four(name); [now(path, 0, w), now(path, 1, x), now(path, 2, y), now(path, 3, z)] };
     let add = |a: [f64; 3], b: [f64; 3]| { let ([x, y, z], [i, j, k]) = (a, b); [x + i, y + j, z + k] };
+    let big = |v: f64| if v.abs() >= least { v } else if v < 0.0 { -least } else { least };
     let mode = o.int("rotmode");
     let round = |v: [f64; 4], a: f64| { let [_, x, y, z] = v; let n = (x * x + y * y + z * z).sqrt(); if n > 0.0 { let s = (a * 0.5).sin() / n; spun([(a * 0.5).cos(), x * s, y * s, z * s]) } else { ONE } };
     let turn = if mode == 0 { times(&spun(four("dquat", "delta_rotation_quaternion")), &spun(four("quat", "rotation_quaternion"))) } else if mode < 0 {
@@ -138,26 +145,163 @@ fn still(o: &At, all: &[Curve], f: f32) -> [f64; 16] {
         // The one that is first turned about, to the last.
         let order: [usize; 3] = match mode { 2 => [0, 2, 1], 3 => [1, 0, 2], 4 => [1, 2, 0], 5 => [2, 0, 1], 6 => [2, 1, 0], _ => [0, 1, 2] };
         let of = |v: [f64; 3]| { let mut m = ONE; for a in order.iter() { let [x, y, z] = v; m = times(&turned(*a, match *a { 0 => x, 1 => y, _ => z }), &m); } m };
-        times(&of(three("drot", "delta_rotation_euler")), &of(three("rot", "rotation_euler")))
+        times(&of(three("drot", "delta_rotation_euler")), &of(three(if o.has("eul") { "eul" } else { "rot" }, "rotation_euler")))
     };
     let ([x, y, z], [i, j, k]) = (three("size", "scale"), if o.has("dscale") { three("dscale", "delta_scale") } else { [1.0; 3] });
-    times(&moved(add(three("loc", "location"), three("dloc", "delta_location"))), &times(&turn, &scaled([x * i, y * j, z * k])))
+    times(&moved(add(three("loc", "location"), three("dloc", "delta_location"))), &times(&turn, &scaled([big(x * i), big(y * j), big(z * k)])))
+}
+/// A skeleton may have so many bones here, with itself.
+const LIMBS: usize = 1000;
+/// Its turn is none, so it is the same in every way to write one.
+fn plain_turn(c: &At) -> bool { alike(&still(c, &[], 0.0), &times(&moved(c.three("loc")), &scaled(c.three("size"))), 1.0) }
+/// Where a bone was in its skeleton when the file was saved, and what is between that and what hangs on it.
+fn limb(o: &At, name: &str) -> Option<([f64; 16], [f64; 16])> {
+    let c = o.go("pose")?.chain("chanbase").into_iter().find(|b| b.text("name").as_str() == name)?;
+    let b = skeleton(&o.go("data")?).into_iter().find(|b| b.name.as_str() == name)?;
+    let pose = if o.go("data")?.int("flag") & 1 != 0 { b.rest } else { c.matrix("pose_mat") };
+    Some((pose, if b.loose { undone(&b.rest)? } else { moved([0.0, b.long as f64, 0.0]) }))
+}
+/// The value of a Skeleton that says that nearness to bones counts too. It goes no further than here.
+const ROUND: &str = "round";
+/// From which whole frame to which one these have something to say.
+fn reach<'b>(all: impl Iterator<Item = &'b Curve>, film: (f32, f32)) -> (f32, f32) {
+    let (mut from, mut to) = (f32::INFINITY, f32::NEG_INFINITY);
+    for m in all { let (a, b) = m.is.span(); from = from.min(a); to = to.max(b); if m.is.before > 0 { from = from.min(film.0); } if m.is.after > 0 { to = to.max(film.1); } }
+    (from.floor(), to.ceil())
+}
+/// What a bone's own numbers make. One that is joined isn't moved, whatever they say; and a size of 0 would leave nothing to turn.
+fn stance(b: &Bony, c: &At, all: &[Curve], f: f32) -> [f64; 16] {
+    let m = stood(c, all, f, 1.0e-5);
+    if !b.joined { return m; }
+    let (x, y, z, _) = columns(&m);
+    matrix(x, y, z, [0.0; 3])
+}
+/// How one bone comes to its pose.
+struct How<'a> { chan: Option<At<'a>>, moves: Vec<Curve>, /** Constraints have, or may have, a hand in it. */ tied: bool, /** And they may move it while nothing else in the skeleton moves. */ led: bool, /** What it was on top of its rest, where its own numbers don't say it. */ stuck: Option<[f64; 16]> }
+/// A skeleton that can be posed at any frame.
+struct Posing<'a> { all: Vec<Bony>, hows: Vec<How<'a>>, names: Vec<(String, usize)>, /** As the file has it. */ saved: Vec<[f64; 16]>, rests: bool }
+impl<'a> Posing<'a> {
+    fn of(o: &At<'a>) -> Option<Posing<'a>> {
+        let data = o.go("data")?;
+        let all = skeleton(&data);
+        let rests = data.int("flag") & 1 != 0;
+        let mut chans: Vec<(String, At<'a>)> = match o.go("pose") { Some(p) => p.chain("chanbase").into_iter().map(|c| (c.text("name"), c)).collect(), None => Vec::new() };
+        chans.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut quiet = Losses::new();
+        let mut moves: Vec<(String, Curve)> = curves(o, &mut quiet).into_iter().filter_map(|c| { let (n, p) = boned(&c.path)?; let c = Curve { path: p.to_string(), index: c.index, is: c.is.clone() }; Some((n, c)) }).collect();
+        moves.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut p = Posing { names: all.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect(), all: Vec::new(), hows: Vec::with_capacity(all.len()), saved: Vec::with_capacity(all.len()), rests };
+        p.names.sort();
+        for b in all.iter() {
+            let chan = match chans.binary_search_by(|c| c.0.cmp(&b.name)) { Ok(k) => match chans.get(k) { Some(c) => Some(c.1), None => None }, Err(_) => None };
+            let mine: Vec<&Curve> = match moves.get(moves.partition_point(|m| m.0 < b.name)..) { Some(l) => l.iter().take_while(|m| m.0 == b.name).map(|m| &m.1).collect(), None => Vec::new() };
+            let swayed = mine.iter().any(|m| m.path.starts_with("constraints["));
+            let tied = match &chan { Some(c) => c.chain("constraints").iter().any(|c| c.int("flag") & 0x204 == 0 && (swayed || c.float("enforce") > 0.0)), None => false };
+            let mut how = How { chan, moves: mine.into_iter().filter(|m| TURNS.contains(&m.path.as_str())).cloned().collect(), tied, led: tied && (swayed || match &chan { Some(c) => c.chain("constraints").iter().any(|c| match c.go("data").and_then(|d| d.go("tar")) { Some(t) => t.me() != o.me(), None => false }), None => false }), stuck: None };
+            let up = match b.up { Some(u) => match (all.get(u), p.saved.get(u)) { (Some(b), Some(m)) => Some((b.rest, *m)), _ => None }, None => None };
+            let mut is = if rests { b.rest } else { borne(b, up, &match &how.chan { Some(c) => stance(b, c, &[], 0.0), None => ONE }) };
+            // What constraints did: as it was in the file.
+            if let (Some(c), false) = (&how.chan, rests) {
+                let saved = c.matrix("pose_mat");
+                if !alike(&is, &saved, b.long as f64) { if let (Some(u), Some(_)) = (undone(&hung(b, up)), undone(&saved)) { how.stuck = Some(times(&u, &saved)); is = saved; } }
+            }
+            p.hows.push(how);
+            p.saved.push(is);
+        }
+        p.all = all;
+        Some(p)
+    }
+    /// Where each bone is in the skeleton then.
+    fn at(&self, f: Option<f32>) -> Vec<[f64; 16]> {
+        let f = match f { Some(f) if !self.rests => f, _ => return self.saved.clone() };
+        let mut out: Vec<[f64; 16]> = Vec::with_capacity(self.all.len());
+        for (b, h) in self.all.iter().zip(self.hows.iter()) {
+            let up = match b.up { Some(u) => match (self.all.get(u), out.get(u)) { (Some(b), Some(m)) => Some((b.rest, *m)), _ => None }, None => None };
+            out.push(match (&h.stuck, &h.chan) { (Some(m), _) => times(&hung(b, up), m), (None, Some(c)) => borne(b, up, &stance(b, c, &h.moves, f)), _ => hung(b, up) });
+        }
+        out
+    }
+}
+/// Where a bone is that has no pose of its own. `up`: how the one before it rests, and where it is.
+fn hung(b: &Bony, up: Option<([f64; 16], [f64; 16])>) -> [f64; 16] { match up { Some((rest, is)) => match undone(&rest) { Some(u) => times(&is, &times(&u, &b.rest)), None => is }, None => b.rest } }
+/// The same with its pose, by what it takes from the one before it: as Blender works it out.
+fn borne(b: &Bony, up: Option<([f64; 16], [f64; 16])>, own: &[f64; 16]) -> [f64; 16] {
+    let full = hung(b, up);
+    if b.plain() { return times(&full, own); }
+    let long = |v: V| dot(v, v).sqrt();
+    let each = |v: (V, V, V), k: V| { let ((x, y, z), [i, j, l]) = (v, k); (by(x, i), by(y, j), by(z, l)) };
+    let (ox, oy, oz, oat) = columns(own);
+    let (turning, standing, after) = match up {
+        None => { let (_, _, _, at) = columns(&full); (full, if b.across { moved(at) } else { full }, [1.0; 3]) }
+        Some((rest, is)) => {
+            let fix = match undone(&rest) { Some(u) => times(&u, &b.rest), None => ONE };
+            let (x, y, z, at) = columns(&is);
+            let room = dot(x, cross(y, z)).abs();
+            let size = [long(x), long(y), long(z)];
+            // Without what a slant adds to it.
+            let true_size = { let [i, j, k] = size; let v = i * j * k; let k2 = if v > 0.0 { (room / v).cbrt() } else { 1.0 }; [i * k2, j * k2, k * k2] };
+            let mut after = [1.0; 3];
+            let (rx, ry, rz, rat) = columns(&rest);
+            let ((x2, y2, z2), at2) = if !b.free { (match b.sizes {
+                0 | 1 => (x, y, z),
+                5 => { let (x, y, z) = squared(x, y, z, false); after = [long(x), long(y), long(z)]; (unit(x), unit(y), unit(z)) }
+                2 | 3 => squared(x, y, z, true),
+                _ => (unit(x), unit(y), unit(z)),
+            }, at) } else { (match b.sizes { 0 => each((rx, ry, rz), size), 1 => each((rx, ry, rz), true_size), 5 => { after = true_size; (rx, ry, rz) } _ => (rx, ry, rz) }, rat) };
+            let k = if b.sizes == 2 { room.cbrt() } else { 1.0 };
+            let mut turning = times(&matrix(by(x2, k), by(y2, k), by(z2, k), at2), &fix);
+            if b.sizes == 1 { let (x, y, z, at) = columns(&turning); let (x, y, z) = squared(x, y, z, false); turning = matrix(x, y, z, at); }
+            let (_, _, _, head) = columns(&full);
+            (turning, if b.across { matrix(x, y, z, head) } else { full }, after)
+        }
+    };
+    let (x, y, z, _) = columns(&times(&turning, &matrix(ox, oy, oz, [0.0; 3])));
+    let (_, _, _, at) = columns(&times(&standing, &moved(oat)));
+    let (x, y, z) = each((x, y, z), after);
+    matrix(x, y, z, at)
+}
+/// Its axes aren't at right angles, by more than a tenth of a degree.
+fn is_slanted(m: &[f64; 16]) -> bool { let (x, y, z, _) = columns(m); let (x, y, z) = (unit(x), unit(y), unit(z)); [dot(x, y), dot(y, z), dot(x, z)].iter().any(|v| v.abs() > 2.0e-3) }
+/// Three axes at right angles, without another room between them: Y stays, and the others give way as much as each other.
+fn squared(x: V, y: V, z: V, one: bool) -> (V, V, V) {
+    let long = |v: V| dot(v, v).sqrt();
+    let yy = dot(y, y);
+    let (mut x, mut z) = (x, z);
+    if yy > 0.0 { x = plus(x, by(y, -dot(x, y) / yy)); z = plus(z, by(y, -dot(z, y) / yy)); }
+    let (lx, lz) = (long(x), long(z));
+    let (mut nx, mut nz) = (unit(x), unit(z));
+    let c = dot(nx, nz);
+    let mut k = 1.0;
+    if c.abs() > 1.0e-4 && c.abs() < 1.0 - 1.0e-7 {
+        let a = c.acos();
+        let to = (a + std::f64::consts::FRAC_PI_2) * 0.5;
+        nx = plus(by(unit(plus(nx, by(nz, -c))), to.sin()), by(nz, to.cos()));
+        nz = unit(cross(cross(nx, nz), nx));
+        k = a.sin().sqrt();
+    }
+    if one { (nx, unit(y), nz) } else { (by(nx, lx * k), y, by(nz, lz * k)) }
 }
 const BENT: &str = "what bones and some constraints do to places";
 /// Where an object is, with its parents and what its constraints do. `left`: how many more may be looked at.
-fn place(o: &At, known: &mut Places, lost: &mut Losses) -> [f64; 16] { let mut left = 20_000usize; world(o, DEEP, &mut left, known, lost) }
+fn place<'a>(o: &At<'a>, known: &mut Places<'a>, lost: &mut Losses) -> [f64; 16] { let mut left = 20_000usize; world(o, DEEP, &mut left, known, lost) }
 /// Those that were worked out before.
-struct Places { which: Vec<(Which, usize)>, all: Vec<[f64; 16]>, /** The curves of those that were asked for. */ moves: Vec<(Which, Vec<Curve>)>, /** At this frame, rather than as it is in the file. */ at: Option<f32> }
-impl Places {
+struct Places<'a> { which: Vec<(Which, usize)>, all: Vec<[f64; 16]>, /** The curves of those that were asked for. */ moves: Vec<(Which, Vec<Curve>)>, /** At this frame, rather than as it is in the file. */ at: Option<f32>, /** Skeletons that were asked for, and how they are posed at that frame. */ rigs: Vec<(Which, Arc<Posing<'a>>)>, poses: Vec<(Which, Vec<[f64; 16]>)> }
+impl<'a> Places<'a> {
+    fn rig(&mut self, o: &At<'a>) -> Option<Arc<Posing<'a>>> {
+        if let Some(r) = self.rigs.iter().find(|r| r.0 == o.me()) { return Some(r.1.clone()); }
+        let r = Arc::new(Posing::of(o)?);
+        self.rigs.push((o.me(), r.clone()));
+        Some(r)
+    }
     /// Where the curves of that are.
     fn curves(&mut self, o: &At) -> usize {
         match self.moves.binary_search_by(|m| m.0.cmp(&o.me())) { Ok(i) => i, Err(i) => { let mut quiet = Losses::new(); let c = curves(o, &mut quiet); if i <= self.moves.len() { self.moves.insert(i, (o.me(), c)); } i } }
     }
-    fn go(&mut self, f: Option<f32>) { self.at = f; self.which.clear(); self.all.clear(); }
+    fn go(&mut self, f: Option<f32>) { self.at = f; self.which.clear(); self.all.clear(); self.poses.clear(); }
 }
-fn world(o: &At, deep: usize, left: &mut usize, known: &mut Places, lost: &mut Losses) -> [f64; 16] {
+fn world<'a>(o: &At<'a>, deep: usize, left: &mut usize, known: &mut Places<'a>, lost: &mut Losses) -> [f64; 16] {
     // Itself, then its parents, up to one that is known.
-    let mut line: Vec<At> = Vec::new();
+    let mut line: Vec<At<'a>> = Vec::new();
     let mut now = Some(*o);
     let mut whole = true;
     let mut to: Option<[f64; 16]> = None;
@@ -175,7 +319,7 @@ fn world(o: &At, deep: usize, left: &mut usize, known: &mut Places, lost: &mut L
             let how = o.int("partype") & 15;
             let mut to = t;
             // Of a bone it is the far end.
-            if how == 7 { match bone(&p, &o.text("parsubstr"), 1.0, true) { Some(b) => to = times(&to, &b), None => lose(lost, BENT) } } else if how != 0 { lose(lost, BENT); }
+            if how == 7 { match bone(&p, &o.text("parsubstr"), 1.0, true, known) { Some(b) => to = times(&to, &b), None => lose(lost, BENT) } } else if how != 0 && how != 4 { lose(lost, BENT); }
             m = times(&times(&to, &o.matrix("parentinv")), &m);
         }
         m = held(&o, m, deep, left, known, lost, &mut whole);
@@ -186,7 +330,7 @@ fn world(o: &At, deep: usize, left: &mut usize, known: &mut Places, lost: &mut L
     match to { Some(t) => t, None => m }
 }
 /// What its constraints make of that place.
-fn held(o: &At, m: [f64; 16], deep: usize, left: &mut usize, known: &mut Places, lost: &mut Losses, whole: &mut bool) -> [f64; 16] {
+fn held<'a>(o: &At<'a>, m: [f64; 16], deep: usize, left: &mut usize, known: &mut Places<'a>, lost: &mut Losses, whole: &mut bool) -> [f64; 16] {
     let mut m = m;
     let parent = o.pointer("parent") != 0;
     for c in o.chain("constraints").iter() {
@@ -198,15 +342,24 @@ fn held(o: &At, m: [f64; 16], deep: usize, left: &mut usize, known: &mut Places,
         if deep == 0 || *left == 0 { *whole = false; lose(lost, BENT); break; }
         let part = d.text("subtarget");
         let to = match d.go("tar") {
-            Some(t) if !t.is_elsewhere() => { let w = world(&t, deep.saturating_sub(1), left, known, lost); if part.is_empty() { Some(w) } else { match bone(&t, &part, c.float("headtail") as f64, false) { Some(b) => Some(times(&w, &b)), None => None } } }
+            Some(t) if !t.is_elsewhere() => { let w = world(&t, deep.saturating_sub(1), left, known, lost); if part.is_empty() { Some(w) } else { match bone(&t, &part, c.float("headtail") as f64, false, known) { Some(b) => Some(times(&w, &b)), None => None } } }
             _ => None,
         };
         match bend(c, &d, &m, to.as_ref()) { Some(n) => m = n, None => lose(lost, BENT) }
     }
     m
 }
-/// Where a bone was when the file was saved, in its armature. `along`: how far from its head to its tail; `held`: for what has it as its parent.
-fn bone(o: &At, name: &str, along: f64, held: bool) -> Option<[f64; 16]> {
+/// Where a bone is in its armature, at the frame that is asked for or as the file was saved. `along`: how far from its head to its tail; `held`: for what has it as its parent.
+fn bone<'a>(o: &At<'a>, name: &str, along: f64, held: bool, known: &mut Places<'a>) -> Option<[f64; 16]> {
+    if known.at.is_some() {
+        let r = known.rig(o)?;
+        let i = by_name(&r.names, name)?;
+        let b = r.all.get(i)?;
+        if !known.poses.iter().any(|p| p.0 == o.me()) { let l = r.at(known.at); known.poses.push((o.me(), l)); }
+        let is = *known.poses.iter().find(|p| p.0 == o.me())?.1.get(i)?;
+        if held && b.loose { return Some(times(&is, &undone(&b.rest)?)); }
+        return Some(times(&is, &moved([0.0, b.long as f64 * along, 0.0])));
+    }
     for b in o.go("pose")?.chain("chanbase").iter() {
         if b.text("name").as_str() != name { continue; }
         // As far as it was moved from where it rests.
@@ -304,7 +457,7 @@ type Which = (usize, u64);
 type InCopy = (usize, Which);
 /// Something that another is cut with: whose change that is, and where that copy is.
 struct Waits<'a> { thing: usize, change: usize, other: At<'a>, copy: usize, by: [f64; 16] }
-struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
+struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places<'a>, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
 /// By where they were, sorted, their numbers here.
 fn place_of(list: &[(Which, usize)], old: Which) -> Option<usize> { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(i) => match list.get(i) { Some(o) => Some(o.1), None => None }, Err(_) => None } }
 /// `false` if it is there already.
@@ -425,6 +578,12 @@ impl<'a> Reader<'a> {
                 }
                 Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus }
             }
+            (25, Some(a)) if a.is_elsewhere() => { lose(&mut self.world.lost, "things from other files"); return None; }
+            // The skeleton itself is a bone that all others hang on.
+            (25, Some(a)) => {
+                let far = skeleton(&a).iter().fold(0.0f32, |m, b| { let [.., x, y, z, _] = b.rest; m.max(b.long + (x.abs().max(y.abs()).max(z.abs())) as f32) });
+                Kind::Bone { long: (far * 0.1).max(0.001).min(1.0e4), rest: ONE }
+            }
             (0, _) => Kind::Empty(o.float("empty_drawsize").max(0.001).min(1.0e4)),
             _ => { lose(&mut self.world.lost, OTHER); return None; }
         };
@@ -446,10 +605,12 @@ impl<'a> Reader<'a> {
         let mut changes = Vec::new();
         if let (Kind::Shape(_), Some(d)) = (kind, data) {
             let creased = creased(&d);
+            // Bent by what it hangs on, as older files have it.
+            if o.int("partype") & 15 == 4 { if let Some(p) = o.go("parent") { if p.int("type") == 25 { self.waits.push(Waits { thing: me, change: 0, other: p, copy, by: *by }); changes.push(Change { name: "Skeleton", on: true, values: vec![("soft", [0.0; 3])], thing: None }); } } }
             for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m, creased) { if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
-        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, parent: None, own: None, moves: turns, places: Vec::new() });
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new() });
         self.olds.push((copy, *o));
         Some(me)
     }
@@ -515,6 +676,7 @@ impl<'a> Reader<'a> {
             let p = c.path.as_str();
             if TURNS.contains(&p) { continue; }
             if p == "hide_render" { out.push(c.is.of(21, -1.0, 1.0)); }
+            else if matches!(kind, Kind::Bone { .. }) && boned(p).is_some() {}
             else if p.starts_with("pose.") { lose(&mut self.world.lost, "movement of bones"); }
             else if p != "hide_viewport" { lose(&mut self.world.lost, "movement of modifiers and other settings"); }
         }
@@ -576,9 +738,12 @@ impl<'a> Reader<'a> {
                 up = p.go("parent");
             }
             let own = match (to.and_then(|k| self.world.things.get(k)), self.world.things.get(i)) {
-                (Some(p), Some(t)) if direct && o.int("partype") & 15 == 0 => {
-                    let (fix, own) = (o.matrix("parentinv"), local(o, &mut self.places));
-                    let is = times(&times(&p.matrix, &fix), &own);
+                (Some(p), Some(t)) if direct && (matches!(o.int("partype") & 15, 0 | 4) || o.int("partype") & 15 == 7 && matches!(p.kind, Kind::Bone { .. })) => {
+                    let (mut fix, own) = (o.matrix("parentinv"), local(o, &mut self.places));
+                    let mut on = ONE;
+                    // Of a bone it is the far end; or it goes by how far that was moved from where it rests.
+                    if o.int("partype") & 15 == 7 { if let Some((pose, before)) = o.go("parent").and_then(|a| limb(&a, &o.text("parsubstr"))) { on = pose; fix = times(&before, &fix); } else { on = [0.0; 16]; } }
+                    let is = times(&times(&times(&p.matrix, &on), &fix), &own);
                     // Not if constraints, or something else, had a hand in it.
                     let most = t.matrix.iter().fold(1.0f64, |m, v| m.max(v.abs()));
                     if is.iter().zip(t.matrix.iter()).all(|(a, b)| (a - b).abs() <= most * 1.0e-6) { Some((fix, own)) } else { None }
@@ -589,6 +754,7 @@ impl<'a> Reader<'a> {
         }
         for (t, (to, own)) in self.world.things.iter_mut().zip(found.into_iter()) { t.parent = to; t.own = own; }
         self.stir();
+        self.limbs();
         let all = &mut self.world.things;
         let mut used: Vec<bool> = all.iter().map(|t| !matches!(t.kind, Kind::Empty(_))).collect();
         for i in 0..all.len() {
@@ -604,9 +770,117 @@ impl<'a> Reader<'a> {
             if !*u { continue; }
             t.parent = of(t.parent);
             for c in t.changes.iter_mut() { c.thing = of(c.thing); }
+            for p in t.pullers.iter_mut() { *p = of(*p); }
             all.push(t);
         }
         self.world.camera = of(self.world.camera);
+    }
+    /// The bones of each skeleton, as things that hang on it; and what goes with them.
+    fn limbs(&mut self) {
+        let olds = std::mem::take(&mut self.olds);
+        let film = match self.world.film { Some((a, b, _, _)) => (a as f32, b as f32), None => (0.0, 0.0) };
+        let stirs = match olds.first() { Some((_, o)) => !o.each(b"AC\0\0").is_empty(), None => false };
+        // Of each skeleton its place among the things, and the names of its bones with theirs; and of those only the ones that bend.
+        let mut rigs: Vec<(usize, Vec<(String, usize)>, Vec<(String, usize)>)> = Vec::new();
+        for (i, (copy, o)) in olds.iter().enumerate() {
+            let (folder, group, shown, base) = match self.world.things.get(i) { Some(t) if matches!(t.kind, Kind::Bone { .. }) => (t.folder, t.group.clone(), t.shown, t.matrix), _ => continue };
+            let data = match o.go("data") { Some(d) => d, None => continue };
+            self.world.lost.now = o.name();
+            let all = skeleton(&data);
+            // Of a large one only what moves something, and what that hangs on.
+            let mut keep: Vec<bool> = vec![all.len() < LIMBS; all.len()];
+            if all.len() >= LIMBS {
+                let ties: Vec<String> = olds.iter().filter(|(c, k)| c == copy && k.int("partype") & 15 == 7 && k.go("parent").map(|p| p.me()) == Some(o.me())).map(|(_, k)| k.text("parsubstr")).collect();
+                for (n, b) in all.iter().enumerate() {
+                    if !b.bends && !ties.contains(&b.name) { continue; }
+                    let mut up = Some(n);
+                    while let Some(k) = up { match keep.get_mut(k) { Some(v) if !*v => *v = true, _ => break } up = match all.get(k) { Some(b) => b.up, None => None }; }
+                }
+                lose(&mut self.world.lost, "bones that move nothing themselves, of a skeleton with 1000 or more");
+            }
+            if all.iter().any(|b| b.bends && b.curved) { lose(&mut self.world.lost, "bones that are curved themselves (Bendy Bones)"); }
+            let rig = match self.places.rig(o) { Some(r) => r, None => continue };
+            let rests = rig.rests;
+            let moving = rig.hows.iter().any(|h| !h.moves.is_empty());
+            // Where each is in the skeleton, and which thing it became.
+            let mut placed: Vec<([f64; 16], Option<usize>)> = Vec::with_capacity(all.len());
+            let (mut names, mut bend): (Vec<(String, usize)>, Vec<(String, usize)>) = (Vec::new(), Vec::new());
+            let mut taken = 0usize;
+            let mut bent: Vec<(usize, usize, [f64; 16])> = Vec::new();
+            for (n, b) in all.iter().enumerate() {
+                let how = match rig.hows.get(n) { Some(h) => h, None => break };
+                let (on, before, parent) = match b.up.and_then(|u| Some((placed.get(u)?, all.get(u)?))) { Some((p, u)) => (p.0, u.rest, p.1), None => (ONE, ONE, Some(i)) };
+                let fix = match undone(&before) { Some(u) => times(&u, &b.rest), None => ONE };
+                let is = match rig.saved.get(n) { Some(m) => *m, None => b.rest };
+                // Its own numbers, or what comes to the same if those mean something else there.
+                let plain = !rests && how.stuck.is_none() && b.plain();
+                let own = match (&how.stuck, &how.chan) { _ if rests => ONE, (Some(m), _) => *m, (None, Some(c)) if plain => stance(b, c, &[], 0.0), _ => match undone(&times(&on, &fix)) { Some(u) => times(&u, &is), None => ONE } };
+                let kept = match keep.get(n) { Some(k) => *k, None => false } && taken.saturating_add(1) < LIMBS && self.world.things.len() < MOST;
+                if !kept || parent.is_none() { placed.push((is, None)); if keep.get(n) == Some(&true) { lose(&mut self.world.lost, "bones beyond the 1000th"); } continue; }
+                taken = taken.saturating_add(1);
+                let (chan, mine) = (&how.chan, &how.moves);
+                let (mut turns, mut places) = (Vec::new(), Vec::new());
+                if stirs && !rests && (how.led || moving && (how.tied || how.stuck.is_some())) { lose(&mut self.world.lost, "movement that constraints give to bones (in Blender, Bake Action makes keys of it)"); }
+                if !b.plain() && !rests && how.stuck.is_none() && moving { bent.push((n, self.world.things.len(), fix)); }
+                if let (Some(c), true, true) = (chan, plain, !mine.is_empty()) {
+                    if c.int("rotmode") == 1 || !mine.iter().any(|m| m.path.starts_with("rot")) && plain_turn(c) {
+                        for m in mine.iter() { let n = match m.index { 0 => 0u8, 1 => 1, 2 => 2, _ => continue }; match m.path.as_str() { "location" if b.joined => {} "location" => turns.push(m.is.of(n, 1.0, 0.0)), "rotation_euler" if c.int("rotmode") == 1 => turns.push(m.is.of(n.saturating_add(3), DEGREES, 0.0)), "scale" => turns.push(m.is.of(n.saturating_add(6), 1.0, 0.0)), _ => {} } }
+                    } else {
+                        let (from, to) = reach(mine.iter(), film);
+                        let mut f = from;
+                        while f <= to && places.len() < 100_000 { places.push((f, stance(b, c, mine, f))); f += 1.0; }
+                    }
+                }
+                let me = self.world.things.len();
+                placed.push((is, Some(me)));
+                names.push((b.name.clone(), me));
+                if b.bends { bend.push((b.name.clone(), me)); }
+                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places });
+            }
+            // Those that don't take all from the one before them: what comes to the same, at each frame.
+            let (from, to) = reach(rig.hows.iter().flat_map(|h| h.moves.iter()), film);
+            if !bent.is_empty() && (to - from).max(0.0) * bent.len() as f32 > 2.0e6 { lose(&mut self.world.lost, "movement of bones that don't inherit all: there is too much of it"); bent.clear(); }
+            let (mut f, mut slant) = (from, false);
+            while !bent.is_empty() && f <= to {
+                let l = rig.at(Some(f));
+                for (n, me, fix) in bent.iter() {
+                    let on = match all.get(*n).and_then(|b| b.up) { Some(u) => match l.get(u) { Some(m) => *m, None => ONE }, None => ONE };
+                    if let (Some(u), Some(m), Some(t)) = (undone(&times(&on, fix)), l.get(*n), self.world.things.get_mut(*me)) { let own = times(&u, m); slant |= is_slanted(&own); t.places.push((f, own)); }
+                }
+                f += 1.0;
+            }
+            if slant { lose(&mut self.world.lost, "bones that don't inherit all, on one that is scaled unevenly"); }
+            names.sort();
+            bend.sort();
+            rigs.push((i, names, bend));
+        }
+        self.world.lost.now = String::new();
+        for (i, (_, o)) in olds.iter().enumerate() {
+            let t = match self.world.things.get_mut(i) { Some(t) => t, None => continue };
+            // It hangs on the bone, and no more on the skeleton.
+            if let (Some(p), true, true) = (t.parent, t.own.is_some(), o.int("partype") & 15 == 7) { if let Some(r) = rigs.iter().find(|r| r.0 == p) { match by_name(&r.1, &o.text("parsubstr")) { Some(b) => t.parent = Some(b), None => t.own = None } } }
+            // The weights are for the first one that is on.
+            let mut which: Vec<usize> = t.changes.iter().filter(|c| c.name == "Skeleton" && c.on).filter_map(|c| c.thing).collect();
+            if which.is_empty() { which = t.changes.iter().filter(|c| c.name == "Skeleton").filter_map(|c| c.thing).collect(); }
+            which.dedup();
+            self.world.lost.now = t.name.clone();
+            if which.len() > 1 { lose(&mut self.world.lost, "several skeletons on one mesh (its weights are for the first)"); }
+            if let (Some(r), Some(d)) = (which.first().and_then(|w| rigs.iter().find(|r| r.0 == *w)), o.go("data")) { t.pullers = groups(&d, o).iter().map(|g| by_name(&r.2, g)).collect(); }
+            // Without weights nothing moves it there, and here it would be worked out by itself.
+            let any = match t.kind { Kind::Shape(s) => match self.world.shapes.get(s) { Some(s) => s.shares.1.iter().any(|w| w.1 > 1.0e-4 && matches!(t.pullers.get(w.0 as usize), Some(Some(_)))), None => false }, _ => false };
+            if !any { t.changes.retain(|c| c.name != "Skeleton" || c.values.iter().any(|v| v.0 == ROUND)); }
+            for c in t.changes.iter_mut() { c.values.retain(|v| v.0 != ROUND); }
+        }
+        // What bends a shape goes by where the two are as the file was saved.
+        let all = &self.world.things;
+        let up = |i: usize| { let mut l = vec![i]; let mut at = i; while let Some(p) = all.get(at).and_then(|t| t.parent) { if l.len() > 1000 { break; } l.push(p); at = p; } l };
+        let stirred = |i: &usize| match all.get(*i) { Some(t) => !t.places.is_empty() || t.moves.iter().any(|m| m.prop < 9), None => false };
+        for (i, t) in all.iter().enumerate() { for b in t.changes.iter().filter(|c| c.name == "Skeleton" && c.on).filter_map(|c| c.thing) {
+            let (a, b) = (up(i), up(b));
+            if a.iter().take_while(|i| !b.contains(i)).any(stirred) || b.iter().take_while(|i| !a.contains(i)).any(stirred) { self.world.lost.now = t.name.clone(); lose(&mut self.world.lost, "bones that move as a whole without the shape that they bend, or it without them (hang it on the skeleton)"); }
+        } }
+        self.world.lost.now = String::new();
+        self.olds = olds;
     }
     fn change(&mut self, m: &At<'a>, creased: bool) -> Option<(Change, Option<At<'a>>)> {
         let base = m.sub("modifier")?;
@@ -625,6 +899,7 @@ impl<'a> Reader<'a> {
                 values.push(("y", flag(f & 16 != 0)));
                 values.push(("z", flag(f & 32 != 0)));
                 values.push(("merge", if f & 128 != 0 { [0.0; 3] } else { v("tolerance") }));
+                values.push(("sides", [if f & 64 != 0 { 1.0 } else { 2.0 }, 0.0, 0.0]));
                 "Mirror"
             }
             "ArrayModifierData" => {
@@ -665,6 +940,19 @@ impl<'a> Reader<'a> {
                 if m.has("material_mode") && m.int("material_mode") == 1 { lose(lost, "booleans that bring materials along (they go by the same material here, or the number of its slot)"); }
                 values.push(("how", [match m.int("operation") { 0 => 2.0, 1 => 1.0, _ => 0.0 }, 0.0, 0.0]));
                 "Boolean"
+            }
+            "ArmatureModifierData" => {
+                other = m.go("object");
+                let f = m.int("deformflag");
+                if other.is_none() { lose(lost, "bones of nothing"); return None; }
+                // By no groups and not by nearness: it does nothing.
+                if f & 3 == 0 { return None; }
+                if f & 2 != 0 { values.push((ROUND, [1.0, 0.0, 0.0])); }
+                if f & 2 != 0 { lose(lost, "what bones move by their envelopes"); }
+                if f & 4 != 0 { lose(lost, "Preserve Volume of bones (joints keep their width in another way here)"); }
+                if m.int("multi") != 0 { lose(lost, "several skeletons on one mesh (Multi Modifier)"); }
+                values.push(("soft", flag(f & 4 != 0)));
+                "Skeleton"
             }
             "DecimateModifierData" => { if m.int("mode") != 0 { lose(lost, "modifiers that aren't here"); return None; } values.push(("ratio", v("percent"))); "Decimate" }
             "RemeshModifierData" => { if m.int("mode") != 3 { lose(lost, "modifiers that aren't here"); return None; } values.push(("size", v("voxel_size"))); values.push(("sharp", flag(false))); "Remesh" }
@@ -717,7 +1005,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
     let now = match At::all(&all, 0, b"GLOB").first() { Some(g) => g.pointer("curscene"), None => 0 };
     let mut scene = match scenes.first() { Some(s) => *s, None => return Err("there is no scene in it") };
     for s in scenes.iter() { if s.old == now { scene = *s; } }
-    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new(), moves: Vec::new(), at: None }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
+    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new(), moves: Vec::new(), at: None, rigs: Vec::new(), poses: Vec::new() }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
     r.world.lost = lost;
     if scenes.len() > 1 { lose(&mut r.world.lost, "other scenes"); }
     if f.version > 503 { lose(&mut r.world.lost, "things that only newer versions of Blender know"); }
@@ -738,6 +1026,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         let rate = s.int("frs_sec").max(1) as f32 / if base > 0.0 { base } else { 1.0 };
         let (from, to) = (s.int("sfra").max(0).min(1_000_000) as i32, s.int("efra").max(0).min(1_000_000) as i32);
         r.world.film = Some((from, to.max(from), s.int("cfra") as f32 + s.float("subframe"), rate));
+        if s.has("framelen") && s.float("framelen") > 0.0 && (s.float("framelen") - 1.0).abs() > 1.0e-4 { lose(&mut r.world.lost, "Time Remapping (all moves at the pace of its keys)"); }
         if (s.float("xasp") - s.float("yasp")).abs() > 0.001 { lose(&mut r.world.lost, "pixels that aren't square"); }
     }
     let camera = match scene.go("camera") { Some(c) => c.me(), None => NOBODY };
@@ -794,6 +1083,14 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         let (thing, change, other, copy, by) = match r.waits.get(next) { Some(w) => (w.thing, w.change, w.other, w.copy, w.by), None => break };
         next = next.saturating_add(1);
         let there = among(&r.things, (copy, other.me()));
+        if other.int("type") == 25 {
+            let to = match there { Some(i) => Some(i), None => if r.world.things.len() >= MOST || other.is_elsewhere() { None } else { r.world.lost.now = other.name(); r.bring(&other, "", None, &by, false, copy) } };
+            let mut name = String::new();
+            if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; } } }
+            if to.is_none() { r.world.lost.now = name; lose(&mut r.world.lost, "skeletons that can't be brought in"); }
+            r.world.lost.now = String::new();
+            continue;
+        }
         // In the folder of what it cuts.
         let within = match r.world.things.get(thing) { Some(t) => t.folder, None => None };
         let seen = match there { Some(i) => match r.world.things.get(i) { Some(t) => t.shown, None => false }, None => false };
