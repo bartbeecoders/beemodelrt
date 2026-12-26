@@ -21,6 +21,7 @@
 #   ./run.sh weights         a figure with a backpack, whose bone weights were painted (BeeModel/app/weights.txt)
 #   ./run.sh rig             skeletons that Blender made, with what they move (BeeModel/app/rig.txt)
 #   ./run.sh looks           things that are round only in pictures, under an EXR sky, by a film with a look and a curve (BeeModel/app/looks.txt)
+#   ./run.sh rays            glowing blocks that light, a mirror or glass misses (BeeModel/app/rays.txt)
 #   ./run.sh parts           tables, cups and rings that fall with their dents, and a crane that lets go (BeeModel/app/parts.txt)
 #   ./run.sh joints          a car over a hanging bridge, a door, a mill, a rope and springs: Space lets it all go (BeeModel/app/joints.txt)
 #   ./run.sh physics         a wall, a ramp, dominoes and a heap: Space lets it all fall (BeeModel/app/physics.txt)
@@ -48,7 +49,7 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones|weights|rig|physics|joints|parts|looks) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones|weights|rig|physics|joints|parts|looks|rays) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
         "$bin" --size 1560x923 --do "${script//PICTURES/$PWD/BeeModel/app/pictures} run file.save_as path=\"$tmp/$what.bee\"" "$@"

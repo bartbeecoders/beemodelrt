@@ -4,7 +4,7 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 struct Thing { vec4 to0, to1, to2, back0, back1, back2; uvec2 vertices, triangles; uint matter, lamp, round, rays; vec4 size, cover; uvec2 map; uint wear, spare; }; // cover: as in common.glsl; but for a mesh with a map in its middle two where that is; map: where that is too, or 0, for the net of nodes that it wears
 struct Matter { vec4 base, glow, clear, more; }; // metallic; roughness; ior, glass, coat, its roughness; alpha, and where its tables begin: skin, glass from outside, from inside
-struct Lamp { vec4 at, x, y, dir, color, cone; }; // kind; size; glow; area; first triangle; how many of those
+struct Lamp { vec4 at, x, y, dir, color, cone; }; // kind; size; glow; area; first triangle; how many of those; twice the kinds of rays that see it, + 1: it has holes
 layout(buffer_reference, std430) readonly buffer Things { Thing v[]; };
 layout(buffer_reference, std430) readonly buffer Matters { Matter v[]; };
 layout(buffer_reference, std430) readonly buffer Lamps { Lamp v[]; };

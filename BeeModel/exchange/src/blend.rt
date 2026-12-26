@@ -548,10 +548,10 @@ impl<'a> Reader<'a> {
     }
     /// One object as a thing of its own; `None`: it can't be shown.
     fn bring(&mut self, o: &At<'a>, group: &str, folder: Option<usize>, by: &[f64; 16], shown: bool, copy: usize) -> Option<usize> {
-        // 1 hidden in views, 4 in pictures; 8 the camera doesn't see it, 256 no shadow, 512 a hole in the picture, 1024 only shadows on it.
+        // 1 hidden in views, 4 in pictures; 8 the camera doesn't see it, 16 light, 32 mirrors and 64 glass don't, 256 no shadow, 512 a hole in the picture, 1024 only shadows on it.
         let hides = hidden(o);
         if hides & 0x600 != 0 && o.int("type") == 1 { lose(&mut self.world.lost, "holdouts and shadow catchers"); }
-        if hides & 0x70 != 0 { lose(&mut self.world.lost, "what light or mirrors don't see of it (Ray Visibility)"); }
+        if hides & 0x70 != 0 && o.int("type") == 10 { lose(&mut self.world.lost, UNLIT); }
         if let Some(l) = o.go("light_linking") { if l.pointer("receiver_collection") != 0 || l.pointer("blocker_collection") != 0 { lose(&mut self.world.lost, "which things a light reaches (Light Linking)"); } }
         let matrix = times(by, &place(o, &mut self.places, &mut self.world.lost));
         let data = o.go("data");
@@ -648,7 +648,7 @@ impl<'a> Reader<'a> {
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
         let falls = if let Kind::Shape(_) = kind { self.falls(o) } else { None };
-        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new(), falls, joint: None });
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, kept_from: if o.int("type") == 1 { (hides >> 4 & 7) as u8 } else { 0 }, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new(), falls, joint: None });
         self.olds.push((copy, *o));
         if let Some(c) = o.go("rigidbody_constraint") { self.ties.push((me, c, copy)); }
         Some(me)
@@ -682,7 +682,7 @@ impl<'a> Reader<'a> {
             let to = match self.world.things.get(me) {
                 Some(t) if matches!(t.kind, Kind::Empty(_)) => me,
                 Some(t) => {
-                    let new = Thing { name: format!("{} joint", t.name), kind: Kind::Empty(0.3), stuffs: Vec::new(), unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new(), falls: None, pullers: Vec::new(), ..t.clone() };
+                    let new = Thing { name: format!("{} joint", t.name), kind: Kind::Empty(0.3), stuffs: Vec::new(), unseen: false, shadowless: false, kept_from: 0, changes: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new(), falls: None, pullers: Vec::new(), ..t.clone() };
                     if self.world.things.len() >= MOST { continue; }
                     self.world.things.push(new); self.world.things.len().saturating_sub(1)
                 }
@@ -939,7 +939,7 @@ impl<'a> Reader<'a> {
                 placed.push((is, Some(me)));
                 names.push((b.name.clone(), me));
                 if b.bends { bend.push((b.name.clone(), me)); }
-                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places, falls: None, joint: None });
+                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, kept_from: 0, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places, falls: None, joint: None });
             }
             // Those that don't take all from the one before them: what comes to the same, at each frame.
             let (from, to) = reach(rig.hows.iter().flat_map(|h| h.moves.iter()), film);
@@ -1084,6 +1084,7 @@ fn nothing(l: &Losses) -> &'static str {
     let is = |w: &str| l.list.iter().any(|o| o.what == w);
     if is(OTHER) { "all that is in it are curves, texts, particles or other things that aren't meshes" } else if is("meshes without faces") { "its meshes have no faces" } else if is("things from other files") { "what is in it comes from other files, that aren't there" } else { "there is nothing in it that BeeModel can show" }
 }
+const UNLIT: &str = "that a light leaves out matt things, gloss or glass (Ray Visibility)";
 const OTHER: &str = "curves, texts and other things that aren't meshes";
 /// Packed files are opened.
 fn opened(data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
@@ -1132,9 +1133,9 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
     if let Some(v) = scene.chain("view_layers").first() { for b in v.chain("object_bases").iter() { if b.int("flag") & 128 != 0 { if let Some(o) = b.go("object") { seen.push(o.me()); } } } }
     seen.sort_unstable();
     // Objects, the folder that each collection becomes, the instance that they come with, and what moves it if it comes with an instance.
-    struct Todo<'a> { from: At<'a>, group: String, folder: Option<usize>, by: [f64; 16], /** `None`: not in a copy. */ shown: Option<bool>, copy: usize, deep: usize }
+    struct Todo<'a> { from: At<'a>, group: String, folder: Option<usize>, by: [f64; 16], /** `None`: not in a copy. */ shown: Option<bool>, copy: usize, deep: usize, /** What the objects hide that it is a copy for: see `hidden`. */ hides: i64 }
     let mut todo: Vec<Todo> = Vec::new();
-    if let Some(m) = scene.go("master_collection") { todo.push(Todo { from: m, group: String::new(), folder: None, by: ONE, shown: None, copy: 0, deep: 0 }); }
+    if let Some(m) = scene.go("master_collection") { todo.push(Todo { from: m, group: String::new(), folder: None, by: ONE, shown: None, copy: 0, deep: 0, hides: 0 }); }
     let mut copies = 0usize;
     if let Some(s) = scene.sub("r") {
         let (w, h) = (s.int("xsch").max(1) as f32, s.int("ysch").max(1) as f32);
@@ -1169,7 +1170,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                 folder = Some(r.world.folders.len());
                 r.world.folders.push(Folder { name: c.name(), color, inside: t.folder });
             }
-            inner.push(Todo { from: c, group: t.group.clone(), folder, by: t.by, shown: match t.shown { Some(s) => Some(s && c.int("flag") & 8 == 0), None => None }, copy: t.copy, deep: t.deep.saturating_add(1) }); } } }
+            inner.push(Todo { from: c, group: t.group.clone(), folder, by: t.by, shown: match t.shown { Some(s) => Some(s && c.int("flag") & 8 == 0), None => None }, copy: t.copy, deep: t.deep.saturating_add(1), hides: t.hides }); } } }
         for c in t.from.chain("gobject").iter() {
             let o = match c.go("ob") { Some(o) => o, None => continue };
             if o.is_elsewhere() { lose(&mut r.world.lost, "things from other files"); continue; }
@@ -1190,13 +1191,15 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                     let [x, y, z] = c.three("dupli_ofs");
                     copies = copies.saturating_add(1);
                     if curves(&o, &mut r.world.lost).iter().any(|c| TURNS.contains(&c.path.as_str())) { lose(&mut r.world.lost, "movement in copies of collections"); }
-                    inner.push(Todo { from: c, group: o.name(), folder: t.folder, by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
+                    inner.push(Todo { from: c, group: o.name(), folder: t.folder, by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1), hides: t.hides | hides });
                 } continue; }
             }
             // What only scatters others isn't in pictures itself, if Blender is told so.
             let scatters = o.int("type") == 1 && (o.int("transflag") & 0x210 != 0 || !o.chain("particlesystem").is_empty());
             let shown = shown && !(scatters && o.has("duplicator_visibility_flag") && o.int("duplicator_visibility_flag") & 2 == 0);
-            if let Some(me) = r.bring(&o, &t.group, t.folder, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
+            if let Some(me) = r.bring(&o, &t.group, t.folder, &t.by, shown, t.copy) { 
+                if let Some(k) = r.world.things.get_mut(me) { if o.int("type") == 1 { k.unseen |= t.hides & 8 != 0; k.shadowless |= t.hides & 256 != 0; k.kept_from |= (t.hides >> 4 & 7) as u8; } else if o.int("type") == 10 && t.hides & 0x70 != 0 { lose(&mut r.world.lost, UNLIT); } }
+                if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
         }
         r.world.lost.now = String::new();
         while let Some(i) = inner.pop() { todo.push(i); }
