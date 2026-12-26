@@ -33,6 +33,8 @@ const NONE: u32 = u32::MAX;
 const POINTS: usize = 4096;
 /// Pieces of one face that are joined to polygons.
 const JOINED: usize = 3000;
+/// A face with more corners than this isn't looked through for places where it has no width.
+const NECKS: usize = 4096;
 
 /// To the nearest, and from halfway to the even one.
 fn near(x: f64) -> i64 {
@@ -547,6 +549,18 @@ impl<'a> Try<'a> {
         }
         true
     }
+    /// Whether all of the second one is surely beyond a side of the first, seen from above that.
+    fn apart(&self, a: &[u32; 3], b: &[u32; 3]) -> bool {
+        let p = |i: u32| { let v = self.vi[i as usize]; [v[0] as f64, v[1] as f64, v[2] as f64] };
+        let (t, o) = ([p(a[0]), p(a[1]), p(a[2])], [p(b[0]), p(b[1]), p(b[2])]);
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        (0..3).any(|i| {
+            let way = cross(sub(t[(i + 1) % 3], t[i]), n);
+            // Half a cell at least, and more than these numbers can be off.
+            let l = way[0].abs() + way[1].abs() + way[2].abs();
+            l > 0.0 && o.iter().all(|q| dot(way, sub(*q, t[i])) > l * 0.5)
+        })
+    }
     /// Two triangles: the segment that they share, if they do.
     fn pair(&mut self, ta: u32, tb: u32) -> Result<(), Stuck> {
         let (a, b) = (self.tri[ta as usize], self.tri[tb as usize]);
@@ -554,6 +568,8 @@ impl<'a> Try<'a> {
         let (mut sa, mut sb) = ([0; 3], [0; 3]);
         for k in 0..3 { sa[k] = self.side(b[0], b[1], b[2], a[k]); }
         if sa[0] == sa[1] && sa[0] == sa[2] && sa[0] != 0 { return Ok(()); }
+        // Long narrow ones have many near them that they are nowhere near to: most of the time goes there.
+        if self.apart(&a, &b) || self.apart(&b, &a) { return if self.failed { Err(Stuck) } else { Ok(()) }; }
         for k in 0..3 { sb[k] = self.side(a[0], a[1], a[2], b[k]); }
         if self.failed { return Err(Stuck); }
         if sb[0] == sb[1] && sb[0] == sb[2] { return Ok(()); }
@@ -1189,7 +1205,7 @@ impl<'a> Try<'a> {
             match self.stays(i) { 0 => {} 1 => l.add(&f.v, g as u32), _ => l.add(&[f.v[2], f.v[1], f.v[0]], g as u32) }
         }
         l.drop_pairs();
-        if !(self.solid && self.part_edges(&mut l)?) { self.join(&mut l, &done); self.straighten(&mut l); }
+        if !(self.solid && self.part_edges(&mut l)?) { self.join(&mut l, &done); self.straighten(&mut l); self.part_necks(&mut l); }
         Ok(self.pack(&l))
     }
     /// An edge that is used more than once each way: each two faces more get a corner of their own on it.
@@ -1282,6 +1298,65 @@ impl<'a> Try<'a> {
         let mut new = Loops { starts: vec![0], corners: Vec::with_capacity(l.corners.len()), of: Vec::new() };
         let mut c = Vec::new();
         for f in 0..l.count() { c.clear(); for v in l.face(f).iter() { if !goes[*v as usize] { c.push(*v); } } new.add(&c, l.of[f]); }
+        *l = new;
+    }
+    /// Where an edge of a face goes back along another edge of it: which edge that is, and what goes in there.
+    fn neck(&self, c: &[u32]) -> Option<(usize, Vec<u32>)> {
+        let n = c.len();
+        if n < 5 || n > NECKS { return None; }
+        let p: Vec<Real> = c.iter().map(|v| self.at(*v)).collect();
+        // Only what lies on it but for rounding: faces near it bend if they get corners that are off it.
+        let t = self.cell * 0.002;
+        for i in 0..n {
+            let (a, d) = (p[i], sub(p[(i + 1) % n], p[i]));
+            let l = dot(d, d);
+            // Corners in the same place as its ends are of slivers that a cut leaves, and those are no part of a wall.
+            let apart = self.cell * 8.0 * l.sqrt();
+            if !(l > apart * 2.0) { continue; }
+            // Where on it this one is, if it is.
+            let on = |q: Real| -> Option<f64> { let w = sub(q, a); let s = dot(w, d); if s < 0.0 || s > l { return None; } let x = cross(d, w); if dot(x, x) <= t * t * l { Some(s) } else { None } };
+            for j in 0..n {
+                let k = (j + 1) % n;
+                if j == i || dot(sub(p[k], p[j]), d) >= 0.0 { continue; }
+                let (s, e) = match (on(p[j]), on(p[k])) { (Some(s), Some(e)) => (s, e), _ => continue };
+                if !(s - e > apart) { continue; }
+                let mut new = Vec::new();
+                let mut close = false;
+                for (v, s) in [(k, e), (j, s)].iter() { if c[*v] != c[i] && c[*v] != c[(i + 1) % n] { new.push(c[*v]); if !(*s > apart && l - *s > apart) { close = true; } } }
+                if !new.is_empty() && !close { return Some((i, new)); }
+            }
+        }
+        None
+    }
+    /// Where two flat sides of the solids lie on each other a wall can be left that has no height for a part of it: it becomes two, and what is beside it
+    /// there gets their corners.
+    fn part_necks(&self, l: &mut Loops) {
+        let mut list: Vec<usize> = (0..l.count()).filter(|f| self.neck(l.face(*f)).is_some()).collect();
+        if list.is_empty() { return; }
+        let mut all: Vec<(Vec<u32>, u32)> = (0..l.count()).map(|f| (l.face(f).to_vec(), l.of[f])).collect();
+        let mut left = list.len() * 8;
+        while let Some(f) = list.pop() {
+            if left == 0 { break; }
+            left -= 1;
+            let (i, new) = match self.neck(&all[f].0) { Some(n) => n, None => continue };
+            let (a, b) = (all[f].0[i], all[f].0[(i + 1) % all[f].0.len()]);
+            let mut found = None;
+            for (g, c) in all.iter().enumerate() { for k in 0..c.0.len() { if c.0[k] == b && c.0[(k + 1) % c.0.len()] == a { found = Some((g, k)); } } }
+            let (g, k) = match found { Some(o) => o, None => continue };
+            // One that would touch itself there stays as it is.
+            if g == f || new.iter().any(|v| all[g].0.contains(v)) { continue; }
+            for v in new.iter() { all[g].0.insert(k + 1, *v); }
+            for v in new.iter().rev() { all[f].0.insert(i + 1, *v); }
+            // Each time it comes back to a corner that is a ring; there and back is nothing.
+            let (c, of) = (std::mem::take(&mut all[f].0), all[f].1);
+            let mut path: Vec<u32> = Vec::with_capacity(c.len());
+            let mut rings: Vec<Vec<u32>> = Vec::new();
+            for v in c { if let Some(at) = path.iter().position(|p| *p == v) { let r = path.split_off(at); if r.len() > 2 { rings.push(r); } } path.push(v); }
+            if path.len() > 2 { rings.push(path); }
+            for (n, r) in rings.into_iter().enumerate() { let at = if n == 0 { all[f].0 = r; f } else { all.push((r, of)); all.len() - 1 }; list.push(at); }
+        }
+        let mut new = Loops { starts: vec![0], corners: Vec::with_capacity(l.corners.len()), of: Vec::new() };
+        for (c, of) in all.iter() { if c.len() > 2 { new.add(c, *of); } }
         *l = new;
     }
     fn is_flat(&self, g: usize) -> bool {

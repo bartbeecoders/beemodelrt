@@ -1,6 +1,8 @@
 //! Solids with their true sides, also after they were cut from each other. The cut itself is worked out with flat faces, as always. Each face
 //! that is left knows which side it was a part of: so every side becomes the true plane, cylinder, cone, ball or ring again, and the edges and
 //! corners go to where those truly meet.
+use std::sync::Arc;
+use crate::blend::{blended, Rim};
 use crate::boolean::{boolean_loose, Boolean};
 use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
@@ -36,16 +38,16 @@ pub struct Face { pub surface: Surface, pub out: bool, pub loops: Vec<Vec<(u32, 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exact { pub points: Vec<Place>, pub edges: Vec<Edge>, pub faces: Vec<Face> }
 
-fn add(a: Place, b: Place, k: f64) -> Place { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
-fn less(a: Place, b: Place) -> Place { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn dot(a: Place, b: Place) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn cross(a: Place, b: Place) -> Place { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn long(a: Place) -> f64 { dot(a, a).sqrt() }
-fn unit(a: Place) -> Place { let l = long(a); if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 1.0] } }
-fn mid(a: Place, b: Place) -> Place { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5] }
-fn wide(v: Vec3) -> Place { [v.x as f64, v.y as f64, v.z as f64] }
+pub(crate) fn add(a: Place, b: Place, k: f64) -> Place { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+pub(crate) fn less(a: Place, b: Place) -> Place { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub(crate) fn dot(a: Place, b: Place) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub(crate) fn cross(a: Place, b: Place) -> Place { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub(crate) fn long(a: Place) -> f64 { dot(a, a).sqrt() }
+pub(crate) fn unit(a: Place) -> Place { let l = long(a); if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 1.0] } }
+pub(crate) fn mid(a: Place, b: Place) -> Place { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5] }
+pub(crate) fn wide(v: Vec3) -> Place { [v.x as f64, v.y as f64, v.z as f64] }
 /// Something at a right angle to it.
-fn beside(z: Place) -> Place { unit(cross(z, if z[0].abs() < 0.7 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) }
+pub(crate) fn beside(z: Place) -> Place { unit(cross(z, if z[0].abs() < 0.7 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) }
 
 impl Surface {
     /// How far outside of it a place is, and which way that grows.
@@ -59,7 +61,7 @@ impl Surface {
             Surface::Ring { at, z, big, small, .. } => { let (l, h, e) = round(at, z); let k = ((l - big) * (l - big) + h * h).sqrt().max(1.0e-300); (k - small, unit(add([e[0] * (l - big), e[1] * (l - big), e[2] * (l - big)], z, h))) }
         }
     }
-    fn is_flat(&self) -> bool { matches!(self, Surface::Plane { .. }) }
+    pub(crate) fn is_flat(&self) -> bool { matches!(self, Surface::Plane { .. }) }
     /// Where it has no way of its own: the tip of a cone, and where a ring meets its axis.
     fn tips(&self) -> Vec<Place> {
         match *self {
@@ -125,10 +127,12 @@ impl Frame {
 
 /// A part of a surface that goes at most half around it. `borders`: surfaces that go through it at a right angle where it may end. They say
 /// where that is if what comes next goes on smoothly, or is another part of the same. `area`: how large it was before anything was cut.
-#[derive(Clone)]
-struct Patch { surface: Surface, borders: Vec<Surface>, area: f64 }
+/// `free`: it is round in a way that no surface here is. `blend`: it is an edge that was rounded.
+#[derive(Clone, Debug)]
+pub(crate) struct Patch { pub surface: Surface, pub borders: Vec<Surface>, pub area: f64, pub free: bool, pub blend: bool }
 /// A mesh whose faces know their patch.
-struct Known { mesh: Mesh, of: Vec<u32>, patches: Vec<Patch>, /** Something in it was made of a sketch. */ drawn: bool, /** How wide what is left over by the rounding of a cut can be. */ grain: f64, /** Something in it is round, but has flat faces here. */ coarse: bool }
+#[derive(Clone)]
+pub(crate) struct Known { pub mesh: Mesh, pub of: Vec<u32>, pub patches: Vec<Patch>, /** Something in it was made of a sketch. */ drawn: bool, /** How wide what is left over by the rounding of a cut can be. */ pub grain: f64, /** Something in it is round, but has flat faces here. */ coarse: bool }
 
 /// The line through a place of an outline, at a right angle to it there.
 fn normal(s: &Side, p: Spot) -> Spot { match *s { Side::Line { from, to } => { let d = apart(to, from); [d[1], -d[0]] } Side::Arc { middle, .. } => apart(p, middle) } }
@@ -174,7 +178,7 @@ fn risen(k: &Sketch, b: &Built) -> Option<Vec<([u32; 3], Patch)>> {
             let mut borders = vec![level(low), level(low + under), level(high - over), level(high)];
             let (p, q) = ends(s);
             for e in [p, q].iter() { let d = normal(s, *e); borders.push(Surface::Plane { at: [e[0], e[1], 0.0], z: unit([-d[1], d[0], 0.0]) }); }
-            let wall = Patch { surface: upright(s), borders: borders.clone(), area: 0.0 };
+            let wall = Patch { surface: upright(s), borders: borders.clone(), area: 0.0, free: false, blend: false };
             // Below, the wall, and above.
             for part in 0..3u32 {
                 let (d, z, up, end) = match part { 0 => (under, low + under, -1.0, &below), 2 => (over, high - over, 1.0, &above), _ => (0.0, 0.0, 0.0, &all) };
@@ -183,12 +187,12 @@ fn risen(k: &Sketch, b: &Built) -> Option<Vec<([u32; 3], Patch)>> {
                     let e = end.get(n)?.get(i)?;
                     let mut borders = borders.clone();
                     if match *e { Side::Arc { radius, .. } => radius > d * 1.0e-6, _ => true } { borders.push(upright(&match (*s, *e) { (Side::Line { from: a, to: b }, Side::Line { from, .. }) => Side::Line { from, to: [from[0] + b[0] - a[0], from[1] + b[1] - a[1]] }, (_, e) => e })); }
-                    Patch { surface: rim(s, e, z, d, up, k.body.slant), borders, area: 0.0 }
+                    Patch { surface: rim(s, e, z, d, up, k.body.slant), borders, area: 0.0, free: false, blend: false }
                 };
                 out.push(([region as u32, n as u32, (i as u32) * 4 + part], patch));
             }
         } }
-        for (n, z) in [low, high].iter().enumerate() { out.push(([region as u32, CAP, n as u32], Patch { surface: level(*z), borders: Vec::new(), area: 0.0 })); }
+        for (n, z) in [low, high].iter().enumerate() { out.push(([region as u32, CAP, n as u32], Patch { surface: level(*z), borders: Vec::new(), area: 0.0, free: false, blend: false })); }
     }
     Some(out)
 }
@@ -240,10 +244,10 @@ fn spun(k: &Sketch, b: &Built, size: f64) -> Option<Vec<([u32; 3], Patch)>> {
             for part in 0..4u32 {
                 let mut b = borders.clone();
                 for n in 0..5 { b.push(cut(parts * n / 4)); }
-                out.push(([region as u32, n as u32, (i as u32) * 4 + part], Patch { surface, borders: b, area: 0.0 }));
+                out.push(([region as u32, n as u32, (i as u32) * 4 + part], Patch { surface, borders: b, area: 0.0, free: false, blend: false }));
             }
         } }
-        for (n, at) in [0, parts].iter().enumerate() { out.push(([region as u32, CAP, n as u32], Patch { surface: cut(*at), borders: Vec::new(), area: 0.0 })); }
+        for (n, at) in [0, parts].iter().enumerate() { out.push(([region as u32, CAP, n as u32], Patch { surface: cut(*at), borders: Vec::new(), area: 0.0, free: false, blend: false })); }
     }
     Some(out)
 }
@@ -285,7 +289,7 @@ fn of_sketch(k: &Sketch, steps: f64, swell: f64) -> Option<Known> {
     Some(Known { mesh, of, patches, drawn: true, grain: 0.0, coarse: false })
 }
 /// How large a face is.
-fn area(m: &Mesh, f: usize) -> f64 { let c = m.face(f); let p = |i: usize| wide(m.points()[c[i] as usize]); (1..c.len() - 1).fold([0.0; 3], |n, i| add(n, cross(less(p(i), p(0)), less(p(i + 1), p(0))), 0.5)).iter().map(|v| v * v).sum::<f64>().sqrt() }
+pub(crate) fn area(m: &Mesh, f: usize) -> f64 { let c = m.face(f); let p = |i: usize| wide(m.points()[c[i] as usize]); (1..c.len() - 1).fold([0.0; 3], |n, i| add(n, cross(less(p(i), p(0)), less(p(i + 1), p(0))), 0.5)).iter().map(|v| v * v).sum::<f64>().sqrt() }
 /// Moves what is round outward, so far that the flat faces are beyond the true sides instead of within them. What is flat stays where it is.
 fn swollen(m: &mut Mesh, of: &[u32], patches: &[Patch], miss: &[f64], much: f64) {
     let mut on: Vec<Vec<u32>> = vec![Vec::new(); m.points().len()];
@@ -324,7 +328,7 @@ fn of_faces(m: &Mesh) -> Option<Known> {
         let z = unit(unit(n).map(|v| if (v - v.round()).abs() < 1.0e-6 { v.round() } else { v }));
         let middle = c.iter().fold([0.0; 3], |a, i| add(a, p(*i), 1.0 / c.len() as f64));
         if c.iter().any(|i| dot(less(p(*i), middle), z).abs() > size * 1.0e-6) { return None; }
-        patches.push(Patch { surface: Surface::Plane { at: middle, z }, borders: Vec::new(), area: long(n) * 0.5 });
+        patches.push(Patch { surface: Surface::Plane { at: middle, z }, borders: Vec::new(), area: long(n) * 0.5, free: false, blend: false });
     }
     // Faces that nearly go on in each other stand for something round.
     let mut sides: Vec<(u32, u32, u32)> = Vec::with_capacity(m.faces().corners.len());
@@ -338,6 +342,8 @@ fn of_faces(m: &Mesh) -> Option<Known> {
 const FLAT: usize = 3000;
 /// In how many flat parts a circle is while the cut is worked out, at least.
 const STEPS: u32 = 92;
+/// The same for a round edge, across it: there are many of those, and little ends on them.
+const ACROSS: f64 = 24.0;
 /// And how many times that where it wasn't enough.
 const FINER: [f64; 3] = [1.0, 1.7, 2.8];
 /// With more flat faces than this finer ones would take too long.
@@ -345,7 +351,69 @@ const PATIENCE: usize = 30_000;
 /// How far a corner may be from where the flat faces had it, for the size of the whole.
 const STRAY: f64 = 4.0e-3;
 
+/// Parts of a circle.
+fn steps_of(a: Option<&Sketch>, b: Option<&Sketch>) -> f64 { match (a, b) { (Some(a), Some(b)) => a.body.steps.max(b.body.steps) as f64, (Some(a), None) | (None, Some(a)) => a.body.steps as f64, _ => 32.0 } }
+/// What a shown mesh was made of, for the true surfaces of its faces.
+#[derive(Clone, Debug)]
+pub struct Kin { sketch: Option<Arc<Sketch>>, /** The edges that were rounded in it. */ blends: Arc<Vec<Patch>>, others: Vec<(Mat4, Kin)> }
+impl Kin {
+    /// Of an object without what its modifiers do.
+    pub(crate) fn of(o: &crate::scene::Object) -> Kin { Kin { sketch: o.sketch().cloned(), blends: Arc::new(Vec::new()), others: Vec::new() } }
+    pub(crate) fn none() -> Kin { Kin { sketch: None, blends: Arc::new(Vec::new()), others: Vec::new() } }
+    pub(crate) fn steps(&self, o: &Kin) -> f64 { steps_of(self.sketch.as_ref().map(|s| &**s), o.sketch.as_ref().map(|s| &**s)) }
+    /// All surfaces in it, and in how few parts its circles are.
+    fn all(&self, to: &Frame, out: &mut Vec<Patch>, least: &mut f64) {
+        let own = self.sketch.as_ref().and_then(|s| { *least = least.min(s.body.steps as f64); of_sketch(s, 1.0, 0.0) }).map(|k| k.patches).unwrap_or(Vec::new());
+        out.extend(own.iter().chain(self.blends.iter().filter(|b| !b.free)).filter_map(|p| p.moved(to)));
+        for (t, k) in self.others.iter() { let f = Frame::of(t); k.all(&Frame { at: to.place(f.at), axes: f.axes.map(|a| to.way(a)) }, out, least); }
+    }
+    /// A mesh of it whose faces know what they are of, by where they lie. What is of nothing known is flat.
+    pub(crate) fn known(&self, m: &Mesh, to: &Mat4) -> Option<Known> {
+        let (mut patches, mut least) = (Vec::new(), 256.0f64);
+        self.all(&Frame::of(to), &mut patches, &mut least);
+        let size = m.points().iter().map(|p| p.length() as f64).fold(0.0f64, |a, b| a.max(b));
+        // Between its corners a flat face is this much within what it stands for, for its radius.
+        let half = std::f64::consts::PI / least.max(3.0);
+        let (deep, bend) = ((1.0 - half.cos()) * 2.2, (half * 2.5).min(1.5).cos());
+        let (flat, round): (Vec<usize>, Vec<usize>) = (0..patches.len()).partition(|i| patches[*i].surface.is_flat());
+        let first = patches.len();
+        let mut of = Vec::with_capacity(m.count());
+        for f in 0..m.count() {
+            let c = m.face(f);
+            let p = |i: usize| wide(m.points()[c[i] as usize]);
+            let middle = (0..c.len()).fold([0.0; 3], |a, i| add(a, p(i), 1.0 / c.len() as f64));
+            let z = unit((1..c.len() - 1).fold([0.0; 3], |n, i| add(n, cross(less(p(i), p(0)), less(p(i + 1), p(0))), 1.0)));
+            let on = |s: &Surface, near: f64, bend: f64| { let g = s.off(middle).1; if dot(g, z).abs() < bend { return None; } let d = (0..c.len()).map(|i| s.off(p(i)).0.abs()).fold(0.0f64, |a, b| a.max(b)); if d < near { Some(d) } else { None } };
+            if let Some(i) = flat.iter().find(|i| on(&patches[**i].surface, size * 3.0e-6, 0.999).is_some()) { of.push(*i as u32); continue; }
+            let mut best: Option<(f64, usize)> = None;
+            for i in round.iter() {
+                let r = match patches[*i].surface { Surface::Cylinder { r, .. } | Surface::Ball { r, .. } => r, Surface::Ring { big, small, .. } => big.abs() + small, Surface::Cone { at, .. } => long(less(middle, at)), Surface::Plane { .. } => 0.0 };
+                if let Some(d) = on(&patches[*i].surface, r * deep + size * 3.0e-6, bend) { if best.map(|b| d < b.0) != Some(false) { best = Some((d, *i)); } }
+            }
+            if let Some((_, i)) = best { of.push(i as u32); continue; }
+            if patches.len() > first + FLAT { return None; }
+            of.push(patches.len() as u32);
+            // One with next to no width is what an earlier cut left, and no side of its own: which way it looks is chance.
+            let around: f64 = (0..c.len()).map(|i| long(less(p(i), p((i + 1) % c.len())))).sum();
+            let left = area(m, f) * 2.0 < around * size * 6.0 / 131072.0;
+            patches.push(Patch { surface: Surface::Plane { at: middle, z }, borders: Vec::new(), area: if left { f64::INFINITY } else { 0.0 }, free: false, blend: false });
+        }
+        for (f, p) in of.iter().enumerate() { patches[*p as usize].area += area(m, f); }
+        Some(Known { mesh: m.clone(), of, patches, drawn: false, grain: size * 6.0 / 131072.0, coarse: false })
+    }
+}
+impl Patch {
+    /// `None` if it would be of no kind any more.
+    fn moved(&self, f: &Frame) -> Option<Patch> { Some(Patch { surface: self.surface.moved(f)?, borders: self.borders.iter().map(|b| b.moved(f)).collect::<Option<Vec<Surface>>>()?, area: self.area, free: self.free, blend: self.blend }) }
+}
+
 impl Scene {
+    /// What an object that is shown is made of.
+    pub(crate) fn kin(&self, id: ObjectId, deep: usize) -> Kin {
+        let o = match self.get(id) { Some(o) if deep < 16 => o, _ => return Kin::none() };
+        let others = o.modifiers.iter().filter(|m| m.on && m.name() == "Boolean").filter_map(|m| { let i = m.object?; if i == id { return None; } Some((self.beside(id, i)?.0, self.kin(i, deep + 1))) }).collect();
+        Kin { sketch: o.sketch().cloned(), blends: self.blends(id), others }
+    }
     /// What an object is, with the true surfaces of the sketches that it was made of. Each solid with the hollows in it. `None`: it isn't
     /// made of sketches that are only cut, joined or shared, or its true sides don't meet as the flat ones do; or it was told to `stop`. And whether
     /// something round in it, that isn't a sketch or was stretched, still has flat faces.
@@ -355,6 +423,8 @@ impl Scene {
         for steps in FINER.iter() {
             let k = self.known(id, 0, *steps, 0.0, stop)?;
             if !k.drawn { return None; }
+            // Finer ones wouldn't help.
+            if joined(&k).map(|j| j.has_free(&k)) == Some(true) { return None; }
             let mut shape = Vec::new();
             if let Some(all) = sewn(&k, &mut shape, false) {
                 // The inside of a ring is hollow one way and round the other: the true one can be to either side.
@@ -373,7 +443,9 @@ impl Scene {
         if deep > 16 { return None; }
         let (sketch, cuts) = (o.sketch(), o.modifiers.iter().all(|m| !m.on || m.name() == "Boolean"));
         let mut k = match sketch { Some(s) if cuts => of_sketch(s, steps, swell)?, None if cuts => of_faces(self.shared(o.mesh())?)?, _ => return of_faces(self.shown(id)) };
-        for m in o.modifiers.iter().filter(|m| m.on) {
+        // What stays sharp in the view does so here.
+        let said = self.said(id);
+        for (at, m) in o.modifiers.iter().enumerate().filter(|m| m.1.on) {
             if stop() { return None; }
             let i = m.object?;
             let (t, off) = self.beside(id, i)?;
@@ -381,8 +453,8 @@ impl Scene {
             let f = Frame::of(&t);
             // What isn't stretched evenly has other sides than these: then it counts as it is, with flat faces.
             let large = f.axes.iter().map(|a| dot(*a, *a)).fold(f64::INFINITY, |a, b| a.min(b));
-            let mut moved: Option<Vec<Patch>> = p.patches.iter().map(|p| Some(Patch { surface: p.surface.moved(&f)?, borders: p.borders.iter().map(|b| b.moved(&f)).collect::<Option<Vec<Surface>>>()?, area: p.area * large })).collect();
-            if moved.is_none() { p = of_faces(self.shown(i))?; moved = p.patches.iter().map(|p| Some(Patch { surface: p.surface.moved(&f)?, borders: Vec::new(), area: p.area * large })).collect(); }
+            let mut moved: Option<Vec<Patch>> = p.patches.iter().map(|p| Some(Patch { surface: p.surface.moved(&f)?, borders: p.borders.iter().map(|b| b.moved(&f)).collect::<Option<Vec<Surface>>>()?, area: p.area * large, free: p.free, blend: p.blend })).collect();
+            if moved.is_none() { p = of_faces(self.shown(i))?; moved = p.patches.iter().map(|p| Some(Patch { surface: p.surface.moved(&f)?, borders: Vec::new(), area: p.area * large, free: p.free, blend: p.blend })).collect(); }
             let far = p.mesh.points().iter().map(|p| p.length()).fold(0.0f32, |a, b| a.max(b)) as f64;
             let mut b = p.mesh;
             for v in b.points_mut().iter_mut() { let w = f.place(wide(*v)); *v = Vec3::new(w[0] as f32, w[1] as f32, w[2] as f32); }
@@ -402,13 +474,18 @@ impl Scene {
             k.grain = k.grain.max(p.grain).max(grain);
             k.patches.extend(moved?);
             k.mesh = r;
+            let sharp = match said.get(at) { Some(Some(w)) => w.starts_with(crate::modify::SHARP), _ => false };
+            if let Some(rim) = m.rim(ACROSS * steps, swell).filter(|_| !sharp) {
+                let second: Vec<bool> = from.iter().map(|f| *f as usize >= n).collect();
+                blended(&mut k, &second, &rim, &|a, b, _, how| boolean_loose(a, b, how, [0.0; 3], [0.0; 3])).ok()?;
+            }
         }
         Some(k)
     }
 }
 
 /// The nearest place to `p` that is on all of these.
-fn settle(p: Place, on: &[Surface], size: f64) -> Option<Place> {
+pub(crate) fn settle(p: Place, on: &[Surface], size: f64) -> Option<Place> {
     let mut p = p;
     for _ in 0..60 {
         let (mut a, mut b) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
@@ -577,7 +654,9 @@ fn plump(m: &Mesh, points: &[Place], twin: &[u32], face: &[u32], single: &[Surfa
             let around: f64 = beside.iter().map(|b| b.1).sum();
             if beside.is_empty() || area * 2.0 > around * grain { continue; }
             beside.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let on = beside.iter().find(|b| list.iter().all(|f| m.face(*f).iter().all(|p| single[b.0.0 as usize].off(points[*p as usize]).0.abs() < size * 1.0e-3)));
+            // Within one other it is a flap that sticks out of that, and no border of anything.
+            let within = beside.len() == 1;
+            let on = beside.iter().find(|b| within || list.iter().all(|f| m.face(*f).iter().all(|p| single[b.0.0 as usize].off(points[*p as usize]).0.abs() < size * 1.0e-3)));
             if let Some(b) = on { if list.iter().any(|f| area > whole(*f) * 0.5) { return false; } for f in list.iter() { kinds[*f] = b.0; } done = false; }
         }
         if done { return true; }
@@ -622,11 +701,18 @@ fn tangled(f: &Face, edges: &[Edge], paths: &[Vec<Place>], moved: &[f64], on: &[
         long(z) < around * size * 1.0e-7
     })
 }
-/// The corners, edges and faces of all of it. `shape`: what meets what in it, without where. `only`: that is enough.
-fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exact>>> {
+/// Which faces are beside each other, and what they are of: all that lies in one plane is one, and what is round is by its patch.
+pub(crate) struct Joined { pub single: Vec<Surface>, /** Of each face: its surface in `single`, and its patch if it is round. */ pub kinds: Vec<(u32, u32)>, /** It was a leftover, and is counted with what is beside it. */ pub changed: Vec<bool>, /** Of each side of a face: that face, the side after it, and the same side of the face beside it. */ pub face: Vec<u32>, pub next: Vec<u32>, pub twin: Vec<u32>, flats: Vec<u32> }
+impl Joined {
+    /// Something in it is round in a way that has no surface here.
+    fn has_free(&self, k: &Known) -> bool { self.kinds.iter().any(|n| n.1 != u32::MAX && k.patches[n.1 as usize].free) }
+    /// A patch for it.
+    pub fn name(&self, k: (u32, u32)) -> u32 { if k.1 == u32::MAX { self.flats[k.0 as usize] } else { k.1 } }
+}
+pub(crate) fn joined(k: &Known) -> Option<Joined> {
     let m = &k.mesh;
     let (count, corners) = (m.count(), &m.faces().corners);
-    if count == 0 { return None; }
+    if count == 0 || k.of.len() != count { return None; }
     let points: Vec<Place> = m.points().iter().map(|p| wide(*p)).collect();
     let (mut a, mut b) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for c in corners.iter() { let p = points[*c as usize]; for i in 0..3 { a[i] = a[i].min(p[i]); b[i] = b[i].max(p[i]); } }
@@ -644,7 +730,7 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
         to.push((i as u32, if s.is_flat() { u32::MAX } else { *p }));
     }
     // The first of all that lie in one plane, for a name.
-    let flats: Vec<u32> = single.iter().map(|s| k.patches.iter().position(|p| p.surface.is(s, size)).unwrap_or(0) as u32).collect();
+    let flats: Vec<u32> = single.iter().map(|s| { let of = |used: bool| k.patches.iter().position(|p| (!used || p.area > 0.0) && p.surface.is(s, size)); of(true).or_else(|| of(false)).unwrap_or(0) as u32 }).collect();
     let kind = |f: usize| to[used.partition_point(|u| *u < k.of[f])];
     // Each side of a face, the one after it, and the same one of the face beside it.
     let n = corners.len();
@@ -656,7 +742,24 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
     let mut twin = vec![0u32; n];
     for i in 0..n { let (x, y) = (corners[i], corners[next[i] as usize]); let j = sides.partition_point(|s| (s.0, s.1) < (y, x)); match sides.get(j) { Some(s) if s.0 == y && s.1 == x => twin[i] = s.2, _ => return None } }
     let mut kinds: Vec<(u32, u32)> = (0..count).map(|f| kind(f)).collect();
+    let was = kinds.clone();
     if !plump(m, &points, &twin, &face, &single, &mut kinds, &|f| k.patches[k.of[f] as usize].area, k.grain, size) { return None; }
+    let changed = kinds.iter().zip(was.iter()).map(|(a, b)| a != b).collect();
+    Some(Joined { single, kinds, changed, face, next, twin, flats })
+}
+/// The corners, edges and faces of all of it. `shape`: what meets what in it, without where. `only`: that is enough.
+fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exact>>> {
+    let m = &k.mesh;
+    let (count, corners) = (m.count(), &m.faces().corners);
+    if count == 0 { return None; }
+    let points: Vec<Place> = m.points().iter().map(|p| wide(*p)).collect();
+    let (mut a, mut b) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for c in corners.iter() { let p = points[*c as usize]; for i in 0..3 { a[i] = a[i].min(p[i]); b[i] = b[i].max(p[i]); } }
+    let size = long(less(b, a));
+    let j = joined(k)?;
+    if j.has_free(k) { return None; }
+    let Joined { single, kinds, face, next, twin, flats, .. } = j;
+    let n = corners.len();
     let of = |i: usize| kinds[face[i] as usize];
     let border: Vec<bool> = (0..n).map(|i| of(i) != of(twin[i] as usize)).collect();
     // Faces that hang together: as one side, and as one skin.
@@ -725,18 +828,39 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
         chains.push(list);
     }
     let name = |k: (u32, u32)| if k.1 == u32::MAX { flats[k.0 as usize] } else { k.1 };
-    for c in chains.iter() { let (a, b) = pair(c[0]); let (a, b) = (name(a), name(b)); shape.push(vec![0, a.min(b), a.max(b)]); }
-    for p in 0..points.len() { if corner[p] { let mut l: Vec<u32> = leaving(p as u32).iter().map(|o| name(of(o.1 as usize))).collect(); l.sort_unstable(); l.insert(0, 1); shape.push(l); } }
+    // Where a round edge goes on in the next one its sides may do so too, all in one corner. Rounding makes two of that, with an edge
+    // between them that is next to nothing: they are one.
+    let mut same: Vec<u32> = (0..points.len() as u32).collect();
+    let mut tiny = vec![false; chains.len()];
+    for (i, c) in chains.iter().enumerate() {
+        // Where it touches a side the flat faces meet at next to no angle: where they do is much less sure than how far apart they are.
+        let near = [c[0], twin[c[0] as usize]].iter().map(|i| &k.patches[k.of[face[*i as usize] as usize] as usize]).filter(|p| p.blend).map(|p| match p.surface { Surface::Cylinder { r, .. } | Surface::Ball { r, .. } | Surface::Ring { small: r, .. } => (k.grain * r).sqrt() * 0.5, _ => 0.0 }.max(k.grain * 2.0)).fold(0.0f64, |a, b| a.max(b));
+        let l: f64 = c.iter().map(|i| long(less(points[corners[next[*i as usize] as usize] as usize], points[corners[*i as usize] as usize]))).sum();
+        if l > near { continue; }
+        let (mut a, mut b) = (corners[c[0] as usize], corners[next[c[c.len() - 1] as usize] as usize]);
+        while same[a as usize] != a { a = same[a as usize]; }
+        while same[b as usize] != b { b = same[b as usize]; }
+        if a == b { continue; }
+        same[b as usize] = a;
+        tiny[i] = true;
+    }
+    for i in 0..same.len() { let mut a = i as u32; while same[a as usize] != a { a = same[a as usize]; } same[i] = a; }
+    for (c, _) in chains.iter().zip(tiny.iter()).filter(|c| !*c.1) { let (a, b) = pair(c[0]); let (a, b) = (name(a), name(b)); shape.push(vec![0, a.min(b), a.max(b)]); }
+    let mut meeting: Vec<(u32, u32)> = Vec::new();
+    for p in 0..points.len() { if corner[p] { for o in leaving(p as u32).iter() { if let Some((c, _)) = chain[o.1 as usize] { if !tiny[c as usize] { meeting.push((same[p], name(of(o.1 as usize)))); } } } } }
+    meeting.sort_unstable();
+    for l in meeting.chunk_by(|a, b| a.0 == b.0) { shape.push(std::iter::once(1).chain(l.iter().map(|m| m.1)).collect()); }
     let mut sides_of: Vec<Vec<u32>> = vec![Vec::new(); many];
     for f in 0..count { let l = &mut sides_of[side[f] as usize]; if l.is_empty() { l.push(2); l.push(name(kinds[f])); } }
-    for c in chains.iter() { for i in [c[0], twin[c[0] as usize]].iter() { let other = name(of(twin[*i as usize] as usize)); sides_of[side[face[*i as usize] as usize] as usize].push(other); } }
+    for (c, _) in chains.iter().zip(tiny.iter()).filter(|c| !*c.1) { for i in [c[0], twin[c[0] as usize]].iter() { let other = name(of(twin[*i as usize] as usize)); sides_of[side[face[*i as usize] as usize] as usize].push(other); } }
     for mut l in sides_of { l[2..].sort_unstable(); shape.push(l); }
     shape.push(vec![3, skins as u32]);
     shape.sort_unstable();
     if only { return Some(Vec::new()); }
     // What each edge lies on.
     let mut on: Vec<Vec<Surface>> = Vec::with_capacity(chains.len());
-    for c in chains.iter() {
+    for (c, tiny) in chains.iter().zip(tiny.iter()) {
+        if *tiny { on.push(Vec::new()); continue; }
         let i = c[0] as usize;
         let (a, b) = (of(i), of(twin[i] as usize));
         let (s, t) = (single[a.0 as usize], single[b.0 as usize]);
@@ -762,7 +886,7 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
     // Corners go to where all that comes together there meets.
     let mut place: Vec<Place> = points.clone();
     let mut meets: Vec<(u32, u32)> = Vec::with_capacity(chains.len() * 2);
-    for (n, c) in chains.iter().enumerate() { meets.push((corners[c[0] as usize], n as u32)); meets.push((corners[next[c[c.len() - 1] as usize] as usize], n as u32)); }
+    for (n, c) in chains.iter().enumerate() { meets.push((same[corners[c[0] as usize] as usize], n as u32)); meets.push((same[corners[next[c[c.len() - 1] as usize] as usize] as usize], n as u32)); }
     meets.sort_unstable();
     let mut i = 0;
     while i < meets.len() {
@@ -778,8 +902,9 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
     let mut edges: Vec<Edge> = Vec::with_capacity(chains.len());
     let mut paths: Vec<Vec<Place>> = Vec::with_capacity(chains.len());
     let mut moved: Vec<f64> = Vec::with_capacity(chains.len());
-    for (c, on) in chains.iter().zip(on.iter()) {
-        let (from, to) = (corners[c[0] as usize], corners[next[c[c.len() - 1] as usize] as usize]);
+    for ((c, on), tiny) in chains.iter().zip(on.iter()).zip(tiny.iter()) {
+        let (from, to) = (same[corners[c[0] as usize] as usize], same[corners[next[c[c.len() - 1] as usize] as usize] as usize]);
+        if *tiny { edges.push(Edge { from, to, curve: Curve::Line }); paths.push(vec![place[from as usize]]); moved.push(0.0); continue; }
         let mut path: Vec<Place> = vec![place[from as usize]];
         for i in c.iter().skip(1) { path.push(points[corners[*i as usize] as usize]); }
         path.push(place[to as usize]);
@@ -796,6 +921,16 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
     let mut faces: Vec<(usize, Face)> = Vec::with_capacity(many);
     let mut at: Vec<usize> = vec![usize::MAX; many];
     let mut seen = vec![false; n];
+    // Which way each looks, by all of it: a needle says nothing about that.
+    let mut outward = vec![0.0f64; at.len()];
+    for f in 0..count {
+        let c = m.face(f);
+        let o = points[c[0] as usize];
+        let mut z = [0.0; 3];
+        for i in 1..c.len() - 1 { z = add(z, cross(less(points[c[i] as usize], o), less(points[c[i + 1] as usize], o)), 1.0); }
+        let middle = c.iter().fold([0.0; 3], |a, i| add(a, points[*i as usize], 1.0 / c.len() as f64));
+        outward[side[f] as usize] += dot(single[kinds[f].0 as usize].off(middle).1, z);
+    }
     for s in 0..n {
         if !border[s] || seen[s] || !corner[corners[s] as usize] { continue; }
         let g = side[face[s] as usize] as usize;
@@ -803,7 +938,7 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
         loop {
             seen[i] = true;
             let e = chain[i]?;
-            if corner[corners[i] as usize] { path.push(e); }
+            if corner[corners[i] as usize] && !tiny[e.0 as usize] { path.push(e); }
             i = next[i] as usize;
             let mut turns = 0;
             while !border[i] { i = next[twin[i] as usize] as usize; turns += 1; if turns > n { return None; } }
@@ -814,13 +949,9 @@ fn sewn(k: &Known, shape: &mut Vec<Vec<u32>>, only: bool) -> Option<Vec<Vec<Exac
             at[g] = faces.len();
             let f = face[s] as usize;
             let surface = single[kinds[f].0 as usize];
-            let c = m.face(f);
-            let o = points[c[0] as usize];
-            let mut z = [0.0; 3];
-            for i in 1..c.len() - 1 { z = add(z, cross(less(points[c[i] as usize], o), less(points[c[i + 1] as usize], o)), 1.0); }
-            let middle = c.iter().fold([0.0; 3], |a, i| add(a, points[*i as usize], 1.0 / c.len() as f64));
-            faces.push((skin[f] as usize, Face { surface, out: dot(surface.off(middle).1, z) > 0.0, loops: Vec::new() }));
+            faces.push((skin[f] as usize, Face { surface, out: outward[g] > 0.0, loops: Vec::new() }));
         }
+        if path.is_empty() { return None; }
         // Where it comes by one corner twice it is two that touch there.
         let mut open: Vec<(u32, bool)> = Vec::with_capacity(path.len());
         for e in path.iter() {

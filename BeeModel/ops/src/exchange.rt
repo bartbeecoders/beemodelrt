@@ -40,6 +40,8 @@ pub struct Exported {
     pub cutters: usize,
     /// For STEP: those with flat faces there, for all of it or for something round that they were cut with.
     pub flat: usize,
+    /// Those of them that a cut left something in with no width, which couldn't be cleaned up.
+    pub rough: usize,
 }
 
 fn to_y(v: Vec3) -> Vec3 { Vec3::new(v.x, v.z, -v.y) }
@@ -49,6 +51,21 @@ pub(crate) fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 
 pub(crate) fn shown(c: f32) -> f32 { (if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }).max(0.0).min(1.0) }
 /// It turns the inside out.
 fn mirrors(m: &Mat4) -> bool { let c = |i: usize| Vec3::new(m.m[i], m.m[i + 1], m.m[i + 2]); c(0).cross(c(4)).dot(c(8)) < 0.0 }
+
+/// Whether a face that couldn't be cut in triangles really crosses itself: not by a hair, as what a cut leaves can.
+fn crosses(m: &Mesh, f: usize, hair: f32) -> bool {
+    let c = m.face(f);
+    let p = |i: u32| m.points()[i as usize];
+    let mut l: Vec<bee_scene::Vec3> = Vec::with_capacity(c.len());
+    for i in c.iter() { if l.last().map(|q| q.minus(p(*i)).length() <= hair) != Some(true) { l.push(p(*i)); } }
+    while l.len() > 1 && l[0].minus(l[l.len() - 1]).length() <= hair { l.pop(); }
+    if l.len() < 4 { return false; }
+    let (mut n, mut around) = (bee_scene::Vec3::zero(), 0.0f32);
+    for i in 0..l.len() { let (a, b) = (l[i].minus(l[0]), l[(i + 1) % l.len()].minus(l[0])); n = n.plus(a.cross(b)); around += b.minus(a).length(); }
+    if n.length() <= around * hair { return false; }
+    let k = l.len() as u32;
+    match Mesh::from_parts(l, vec![0, k], (0..k).collect()) { Some(m) => !m.cut(0, &mut Vec::new()), None => true }
+}
 
 impl Snapshot {
     /// `name`: of the file, without its ending; an OBJ says there where its colours are.
@@ -69,12 +86,12 @@ impl Snapshot {
         if form != Form::Obj {
             let mut seen: HashMap<u64, usize> = HashMap::new();
             let mut cut = Vec::new();
-            for id in ids.iter() { if s.get(*id).is_some() { crossed += *seen.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); (0..m.count()).filter(|f| m.face(*f).len() > 4 && !m.cut(*f, &mut cut)).count() }); } }
+            for id in ids.iter() { if s.get(*id).is_some() { crossed += *seen.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); let hair = m.points().iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(0.0f32, |a, b| a.max(b)) * 1.0e-5; (0..m.count()).filter(|f| m.face(*f).len() > 4 && !m.cut(*f, &mut cut) && crosses(m, *f, hair)).count() }); } }
         }
         let mut pictures = Vec::new();
         let mut moving = 0;
         let mut slanted: Vec<usize> = Vec::new();
-        let mut flat = 0;
+        let (mut flat, mut rough) = (0, 0);
         let (data, colors) = match form {
             Form::Glb => (self.glb(&ids, &mut moving, &mut slanted)?, None),
             Form::Obj => { let (d, c) = self.obj(&ids, how, name, &mut pictures); (d, Some(c)) }
@@ -83,11 +100,11 @@ impl Snapshot {
                 for id in ids.iter() { if s.get(*id).is_some() { let (closed, turned) = *known.entry(s.shown(*id).stamp()).or_insert_with(|| { let m = s.shown(*id); let c = m.is_closed(); (c, c && m.volume() < 0.0) }); if !closed { open += 1; } if turned { inside_out += 1; } } }
                 (self.stl(&ids, how)?, None)
             }
-            Form::Step => (self.step(&ids, how, name, &mut flat, &mut open, stop)?, None),
+            Form::Step => (self.step(&ids, how, name, &mut flat, &mut open, &mut rough, stop)?, None),
             Form::Gltf | Form::Blend => return Err("this kind of file can only be read".to_string()),
         };
         let unmoved = ids.iter().enumerate().filter(|(n, i)| slanted.contains(n) || s.is_bent_later(**i) || match s.get(**i).and_then(|o| o.motion()) { Some(m) => form != Form::Glb || m.tracks.iter().any(|t| t.prop > 8), None => false }).count();
-        Ok(Exported { flat, moving, unmoved, data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, netted: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && form != Form::Step && s.parts(**i).iter().any(|p| o.look(p.1).tape().is_some()), None => false }).count(), bare: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && form != Form::Step && s.parts(**i).iter().any(|p| o.look(p.1).cover.map(|c| kind(c.picture.file()).is_none()) == Some(true)), None => false }).count() })
+        Ok(Exported { flat, rough, moving, unmoved, data, colors, pictures, objects: ids.len(), open, inside_out, crossed, cutters, netted: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && form != Form::Step && s.parts(**i).iter().any(|p| o.look(p.1).tape().is_some()), None => false }).count(), bare: ids.iter().filter(|i| match s.get(**i) { Some(o) => form != Form::Stl && form != Form::Step && s.parts(**i).iter().any(|p| o.look(p.1).cover.map(|c| kind(c.picture.file()).is_none()) == Some(true)), None => false }).count() })
     }
     /// Where its points are in the file, and whether its faces run the other way there.
     fn placed(&self, id: ObjectId, o: &Object, how: &How) -> (Vec<Vec3>, bool) {

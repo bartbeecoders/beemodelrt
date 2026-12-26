@@ -1,6 +1,8 @@
 //! Modifiers: what an object goes through before it is shown, while its mesh stays what it was. Each takes a mesh and
 //! gives another one, and says why if it can't: then the mesh goes on as it came.
+use crate::blend::{blended, Rim};
 use crate::boolean::{boolean_loose, Boolean};
+use crate::exact::{Kin, Known, Patch};
 use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::reduce::{decimate, remesh};
@@ -43,7 +45,9 @@ pub static MODIFIERS: &[Sorted] = &[
         number("width", "Width", 0.0, 1000.0, 0.1, 0.005, "in metres, before the object's own scale"), whole("segments", "Segments", 1.0, 64.0, 1.0, "faces across; more is rounder"),
         number("angle", "Angle", 0.0, 180.0, 30.0, 0.5, "only edges sharper than this, in degrees")] },
     Sorted { name: "Boolean", object: true, about: "Takes another object away from it, joins it, or leaves what they share. Both should be closed.", params: &[
-        Param { name: "how", label: "Operation", sort: Sort::OneOf(&["Difference", "Union", "Intersect"]), low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away" }] },
+        Param { name: "how", label: "Operation", sort: Sort::OneOf(&["Difference", "Union", "Intersect"]), low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away" },
+        number("round", "Round edges", 0.0, 1000.0, 0.0, 0.005, "rounds the edges where the two meet, with this radius in metres, before the object's own scale; 0: they stay sharp"),
+        flag("slant", "Cut off straight", false, "cuts those edges off in a slant, by as much on each side, instead of rounding them")] },
     Sorted { name: "Decimate", object: false, about: "Leaves fewer faces for about the same shape. They become triangles, and sharp edges and creases go.", params: &[
         number("ratio", "Ratio", 0.0, 1.0, 0.5, 0.005, "how much of the triangles is left")] },
     Sorted { name: "Remesh", object: false, about: "Makes a new surface of even squares around it, closed and in one piece. Sharp edges and creases go.", params: &[
@@ -148,10 +152,15 @@ impl Modifier {
     /// `other`: the object it needs, from that one's space to this one's, and how far off that may be along each axis.
     pub fn run(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>) -> Result<Mesh, String> { self.run_before(m, other, true) }
     /// `bent`: a Skeleton comes after it.
-    pub fn run_before(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>, bent: bool) -> Result<Mesh, String> {
+    pub fn run_before(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>, bent: bool) -> Result<Mesh, String> { self.run_told(m, other, bent, None) }
+    /// Whether it is a Boolean that rounds the edges it makes.
+    pub fn rounds(&self) -> bool { self.name() == "Boolean" && self.get("round") > 0.0 }
+    /// How a Boolean rounds its edges, if it does.
+    pub(crate) fn rim(&self, steps: f64, swell: f64) -> Option<Rim> { if self.rounds() { Some(Rim { size: self.get("round") as f64, slant: self.is("slant"), inward: self.get("how") as usize == 1, steps, swell }) } else { None } }
+    /// `told`: what the two are made of.
+    pub(crate) fn run_told(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>, bent: bool, told: Option<&mut Told>) -> Result<Mesh, String> {
         if m.count() == 0 { return Ok(m.clone()); }
         if self.grows(m.faces().corners.len()) > MOST { return Err("the result would be too large".to_string()); }
-        let (mut flat, mut edges): (Option<Vec<bool>>, Option<(Vec<crate::marks::Marked>, Vec<[u32; 2]>)>) = (None, None);
         let r = match self.name() {
             "Mirror" => { let mut r = m.clone(); for i in 0..3 { if self.values[i] >= 0.5 { r = mirror(&r, i, self.get("merge"), bent && self.get("sides") < 1.5); } } r }
             "Array" => array(m, self.get("count") as usize, self.three("relative"), self.three("offset"), self.get("merge")),
@@ -170,27 +179,77 @@ impl Modifier {
                 let mut loose = [0.0f64; 3];
                 let origin = t.point(Vec3::zero());
                 for k in 0..3 { let row = Vec3::new(x(0).get(k), x(1).get(k), x(2).get(k)); loose[k] = (row.length() * far + origin.get(k).abs()) as f64; }
-                let (r, from) = boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose, [off.x as f64, off.y as f64, off.z as f64])?;
-                // What the other one leaves is of the slot with the same number, as in Blender.
-                let n = m.count();
-                if m.flat().is_some() || o.flat().is_some() { flat = Some(from.iter().map(|f| if (*f as usize) < n { m.is_flat(*f as usize) } else { o.is_flat(*f as usize - n) }).collect()); }
-                if m.marks().len() + o.marks().len() + m.seams().len() + o.seams().len() > 0 {
-                    let far = m.points().iter().chain(o.points().iter()).map(|p| p.length()).fold(0.0f32, |a, b| a.max(b)) * 1.0e-5;
-                    let (mut l, mut s) = crate::marks::along(m, &r, &|f| Some(from[f] as usize), far);
-                    let (k, t) = crate::marks::along(&o, &r, &|f| (from[f] as usize).checked_sub(n), far);
-                    l.extend(k);
-                    s.extend(t);
-                    edges = Some((l, s));
-                }
-                if m.parts().is_none() && o.parts().is_none() { r } else { r.with_parts(Some(from.iter().map(|f| if (*f as usize) < n { m.part(*f as usize) } else { o.part(*f as usize - n) }).collect())) }
+                let how = match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection };
+                let (mut r, from) = cut(m, &o, how, loose, [off.x as f64, off.y as f64, off.z as f64])?;
+                if let Some(told) = told { r = told.after(self, m, &o, t, r, &from); } else if self.rim(32.0, 0.0).is_some() { return Err("its edges can't be rounded here".to_string()); }
+                within_limit(&r)?;
+                return Ok(r);
             }
             "Smooth by angle" => return Ok(m.sharpened(self.get("angle"))),
             "Decimate" => decimate(m, self.get("ratio")),
             "Remesh" => remesh(m, self.get("size"), self.is("sharp"))?,
             _ => return Err("this version can't do that".to_string()),
         };
-        if r.points().iter().any(|p| !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) { return Err("the result would be too far away".to_string()); }
-        Ok(match self.name() { "Decimate" | "Remesh" => r.pulled_as(m), _ => { let r = r.mapped_as(m); let r = if flat.is_some() { r.with_flat(flat) } else { r }; let r = match edges { Some((l, s)) => r.with_marks(l).with_seams(s), None => r }; if self.name() == "Subdivision" && r.count() != m.count() { r.with_leans(None) } else { r } } })
+        within_limit(&r)?;
+        Ok(match self.name() { "Decimate" | "Remesh" => r.pulled_as(m), _ => { let r = r.mapped_as(m); if self.name() == "Subdivision" && r.count() != m.count() { r.with_leans(None) } else { r } } })
+    }
+}
+
+fn within_limit(r: &Mesh) -> Result<(), String> { if r.points().iter().any(|p| !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) { Err("the result would be too far away".to_string()) } else { Ok(()) } }
+/// One cut, with all that faces and edges had.
+fn cut(m: &Mesh, o: &Mesh, how: Boolean, loose: [f64; 3], off: [f64; 3]) -> Result<(Mesh, Vec<u32>), String> {
+    let (r, from) = boolean_loose(m, o, how, loose, off)?;
+    // What the other one leaves is of the slot with the same number, as in Blender.
+    let n = m.count();
+    let flat = if m.flat().is_some() || o.flat().is_some() { Some(from.iter().map(|f| if (*f as usize) < n { m.is_flat(*f as usize) } else { o.is_flat(*f as usize - n) }).collect::<Vec<bool>>()) } else { None };
+    let mut edges = None;
+    if m.marks().len() + o.marks().len() + m.seams().len() + o.seams().len() > 0 {
+        let far = m.points().iter().chain(o.points().iter()).map(|p| p.length()).fold(0.0f32, |a, b| a.max(b)) * 1.0e-5;
+        let (mut l, mut s) = crate::marks::along(m, &r, &|f| Some(from[f] as usize), far);
+        let (k, t) = crate::marks::along(o, &r, &|f| (from[f] as usize).checked_sub(n), far);
+        l.extend(k);
+        s.extend(t);
+        edges = Some((l, s));
+    }
+    let r = if m.parts().is_none() && o.parts().is_none() { r } else { r.with_parts(Some(from.iter().map(|f| if (*f as usize) < n { m.part(*f as usize) } else { o.part(*f as usize - n) }).collect())) };
+    let r = r.mapped_as(m);
+    let r = if flat.is_some() { r.with_flat(flat) } else { r };
+    Ok((match edges { Some((l, s)) => r.with_marks(l).with_seams(s), None => r }, from))
+}
+/// How a message begins that says why a cut has no round edges.
+pub(crate) const SHARP: &str = "its edges stay sharp: ";
+/// What is known of the surfaces of what goes through a stack, for its Booleans that round their edges.
+pub(crate) struct Told { /** What the mesh was at first, until something else than a Boolean changed it. */ pub own: Kin, /** And the object of each modifier. */ pub others: Vec<Option<Kin>>, /** Which modifier it is now. */ pub at: usize, /** What its faces are of, since the first cut. */ known: Option<Known>, pub blends: Vec<Patch>, /** Why the last one left its edges sharp. */ pub said: Option<String> }
+impl Told {
+    pub fn new(own: Kin, others: Vec<Option<Kin>>) -> Told { Told { own, others, at: 0, known: None, blends: Vec::new(), said: None } }
+    /// Something else changed the mesh: its faces are flat ones now.
+    fn lost(&mut self) { self.own = Kin::none(); self.known = None; }
+    /// `m` was cut with `o` to `r`: rounds the edges of that, if they can be.
+    fn after(&mut self, by: &Modifier, m: &Mesh, o: &Mesh, to: &Mat4, r: Mesh, from: &[u32]) -> Mesh {
+        let none = Kin::none();
+        let kin = match self.others.get(self.at) { Some(Some(k)) => k, _ => &none };
+        let steps = self.own.steps(kin);
+        let first = match self.known.take() { Some(k) => Some(k), None => self.own.known(m, &Mat4::identity()) };
+        let (mut k, p) = match (first, kin.known(o, to)) { (Some(a), Some(b)) if a.of.len() == m.count() => (a, b), _ => { self.own = Kin::none(); if by.rim(steps, 0.0).is_some() { self.said = Some(format!("{}it has too many flat faces to round them", SHARP)); } return r; } };
+        let (n, more) = (m.count(), k.patches.len() as u32);
+        k.of = from.iter().map(|f| if (*f as usize) < n { k.of[*f as usize] } else { more + p.of[*f as usize - n] }).collect();
+        k.patches.extend(p.patches);
+        k.grain = k.grain.max(p.grain);
+        k.mesh = r;
+        if let Some(rim) = by.rim(steps, 0.0) {
+            let second: Vec<bool> = from.iter().map(|f| *f as usize >= n).collect();
+            let sharp = k.clone();
+            let had = k.patches.len();
+            let done = blended(&mut k, &second, &rim, &|m, tool, beside, how| {
+                let tool = if m.parts().is_some() { tool.clone().with_parts(Some(beside.iter().map(|f| m.part(*f as usize)).collect())) } else { tool.clone() };
+                let tool = if m.flat().is_some() { tool.with_flat(Some(beside.iter().map(|f| m.is_flat(*f as usize)).collect())) } else { tool };
+                cut(m, &tool, how, [0.0; 3], [0.0; 3])
+            });
+            match done { Ok(()) => self.blends.extend(k.patches[had..].iter().filter(|p| p.blend).cloned()), Err(w) => { self.said = Some(format!("{}{}", SHARP, w)); k = sharp; } }
+        }
+        let r = k.mesh.clone();
+        self.known = Some(k);
+        r
     }
 }
 
@@ -595,12 +654,12 @@ fn sharp(m: &Mesh, width: f32, segments: usize, angle: f32) -> Result<Mesh, Stri
 
 /// The result of a stack, and what it was made from: it is the object's as long as that is the same.
 #[derive(Clone, Debug)]
-pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3, f32), /** Of each modifier: why it did nothing. */ pub said: Vec<Option<String>>, /** And of each Skeleton: which bone moves what. */ pub(crate) skins: Vec<Option<Arc<Skin>>> }
+pub struct Shown { pub(crate) from: From, pub mesh: Mesh, pub(crate) ball: (Vec3, f32), /** Of each modifier: why it did nothing. */ pub said: Vec<Option<String>>, /** And of each Skeleton: which bone moves what. */ pub(crate) skins: Vec<Option<Arc<Skin>>>, /** Edges that were rounded. */ pub(crate) blends: Arc<Vec<Patch>> }
 /// The stamps of its own mesh and of what others showed, with where those were.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct From { pub stamp: u64, pub mods: Arc<Vec<Modifier>>, /** With them: on which slot of this one each of theirs goes. */ pub others: Vec<Option<(u64, Mat4, Vec<u16>)>>, /** Of each Skeleton: its bones. */ pub bones: Vec<Option<Result<Rig, &'static str>>> }
 /// What has to be done for a result. It can be done on any thread.
-pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4, Vec3)>>, /** What was worked out of its bones before. */ pub(crate) skins: Vec<Option<Arc<Skin>>>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
+pub struct Work { pub(crate) from: From, pub(crate) mesh: Mesh, pub(crate) others: Vec<Option<(Mesh, Mat4, Vec3)>>, /** What was worked out of its bones before. */ pub(crate) skins: Vec<Option<Arc<Skin>>>, /** If edges are to be rounded: what it and the others are made of. */ pub(crate) kin: Option<(Kin, Vec<Option<Kin>>)>, /** Who get it. */ pub(crate) ids: Vec<ObjectId> }
 impl Work {
     /// About how many corners of faces it handles.
     pub fn cost(&self) -> usize {
@@ -615,7 +674,7 @@ impl Work {
             if g <= MOST { n = g; }
             sum = sum.saturating_add(match m.name() {
                 // Far more than to go through them; and two rough cuts may cross everywhere.
-                "Boolean" => n.saturating_mul(4),
+                "Boolean" => n.saturating_mul(if m.get("round") > 0.0 { 40 } else { 4 }),
                 "Remesh" => { let s = m.get("size").max(1.0e-6); let d: Vec<f32> = (0..3).map(|i| ((high[i] - low[i]) / s).max(1.0)).collect(); n = ((d[0] * d[1] + d[1] * d[2] + d[2] * d[0]) * 8.0) as usize; n.saturating_add((d[0] * d[1] * d[2] * 0.05) as usize) }
                 // Each vertex looks for its bone, and passes on its share a few dozen times: but only once.
                 "Skeleton" => if matches!(self.skins.get(i), Some(Some(_))) { n } else { n.saturating_mul(20) },
@@ -631,20 +690,25 @@ impl Work {
         let mut said = Vec::new();
         let mut skins: Vec<Option<Arc<Skin>>> = vec![None; self.from.mods.len()];
         let mut sum = 0usize;
+        let mut told = self.kin.map(|(own, others)| Told::new(own, others));
         for (i, m) in self.from.mods.iter().enumerate() {
             if !m.on { said.push(None); continue; }
             sum = sum.saturating_add(m.grows(mesh.faces().corners.len()));
             if sum > MOST * 3 { said.push(Some("with this one it would take too long".to_string())); continue; }
             if let Some(Some(b)) = self.from.bones.get(i) {
-                match b { Ok(j) => { if mesh.count() > 0 { let s = skinned(&mesh, j, self.skins.get(i).and_then(|s| s.as_ref())); mesh = s.bend(&mesh, j, m.is("soft")).bare(); skins[i] = Some(s); } said.push(None); } Err(w) => said.push(Some(w.to_string())) }
+                match b { Ok(j) => { if mesh.count() > 0 { let s = skinned(&mesh, j, self.skins.get(i).and_then(|s| s.as_ref())); mesh = s.bend(&mesh, j, m.is("soft")).bare(); if let Some(t) = &mut told { t.lost(); } skins[i] = Some(s); } said.push(None); } Err(w) => said.push(Some(w.to_string())) }
                 continue;
             }
             let other = match self.others.get(i) { Some(Some(o)) => Some(o), _ => None };
-            match m.run_before(&mesh, other, self.from.mods[i + 1..].iter().any(|m| m.is_skeleton())) { Ok(r) => { mesh = r; said.push(None); } Err(w) => said.push(Some(w)) }
+            if let Some(t) = &mut told { t.at = i; }
+            match m.run_told(&mesh, other, self.from.mods[i + 1..].iter().any(|m| m.is_skeleton()), told.as_mut()) {
+                Ok(r) => { mesh = r; if let Some(t) = &mut told { if m.name() != "Boolean" && m.name() != "Smooth by angle" { t.lost(); } } said.push(told.as_mut().and_then(|t| t.said.take())); }
+                Err(w) => said.push(Some(w)),
+            }
         }
         let ball = mesh.bounds();
         // It isn't the mesh that it began as, also if nothing was done.
-        (self.ids, Shown { from: self.from, mesh, ball, said, skins })
+        (self.ids, Shown { from: self.from, mesh, ball, said, skins, blends: Arc::new(told.map(|t| t.blends).unwrap_or(Vec::new())) })
     }
 }
 
