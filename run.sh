@@ -20,6 +20,7 @@
 #   ./run.sh bones           a figure that walks and waves, and a worm, with bones in them (BeeModel/app/bones.txt)
 #   ./run.sh weights         a figure with a backpack, whose bone weights were painted (BeeModel/app/weights.txt)
 #   ./run.sh rig             skeletons that Blender made, with what they move (BeeModel/app/rig.txt)
+#   ./run.sh parts           tables, cups and rings that fall with their dents, and a crane that lets go (BeeModel/app/parts.txt)
 #   ./run.sh joints          a car over a hanging bridge, a door, a mill, a rope and springs: Space lets it all go (BeeModel/app/joints.txt)
 #   ./run.sh physics         a wall, a ramp, dominoes and a heap: Space lets it all fall (BeeModel/app/physics.txt)
 #   ./run.sh large           the same with 16,384 objects, for how fast it draws (BeeModel/app/large.txt)
@@ -46,7 +47,7 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones|weights|rig|physics|joints) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones|weights|rig|physics|joints|parts) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
         "$bin" --size 1560x923 --do "${script//PICTURES/$PWD/BeeModel/app/pictures} run file.save_as path=\"$tmp/$what.bee\"" "$@"
@@ -79,5 +80,5 @@ case "$what" in
         bazel_in BeeModel build //app:beemodel
         BeeModel/bazel-bin/app/beemodel --do "click Add; click Torus; shot $tmp" "$@"
         magick "$tmp" "$out" ;;
-    *) sed -n '2,28p' "$0"; exit 2 ;;
+    *) sed -n '2,29p' "$0"; exit 2 ;;
 esac

@@ -8,7 +8,8 @@ const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg {
 /// As Blender calls them.
 pub const RIGID_KINDS: &[&str] = &["Active", "Passive"];
 pub(crate) const SET_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(RIGID_KINDS), "Active falls and is pushed; Passive stays, or goes where its keys take it, and others hit it: a floor, a wall, a ramp. Active if it isn't said"),
-    arg("shape", Kind::OneOf(RIGIDS), "what it is taken for when things hit it. Auto, the usual: a ball if it is round, or else what fits tightly around it, without its dents and holes; something passive with those keeps them. Mesh is only for what is passive"),
+    arg("shape", Kind::OneOf(RIGIDS), "what it is taken for when things hit it. Auto, the usual: a ball if it is round, or else its shape, with dents and holes: what falls is cut into at most 32 pieces for that. Mesh: finer, 64 pieces, and never a ball. Hull: without dents and holes, the quickest for many things. Children: it and all that hangs on it are one thing, as a table and its legs"),
+    arg("until", Kind::Number, "of what is Active: up to this frame it is carried by its keys, or stays if it has none; then it is let go, as fast as it was. 0: it falls from the first frame"),
     arg("mass", Kind::Number, "kilograms, 0.001 to 1000000; 1 if it isn't said"), arg("friction", Kind::Number, "0 slides as on ice, 0.5 is usual; of two that touch, both are multiplied"), arg("bounce", Kind::Number, "0 to 1: how much of its speed it comes back with; of two that touch, both are multiplied, so what bounces and what it bounces on need some"),
     arg("drag", Kind::Number, "0 to 1: what part of its speed the air takes in a second; 0.04 if it isn't said"), arg("spin_drag", Kind::Number, "the same for how it spins; 0.1 if it isn't said"), NAME];
 const NAME: Arg = arg("name", Kind::Text, "which object; without it what is selected");
@@ -28,14 +29,20 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
         let mut r = d.scene.get(*id).and_then(|o| o.rigid).unwrap_or(Rigid::new(falls.unwrap_or(true)));
         if let Some(f) = falls { r.falls = f; }
         if let Some(s) = g.text("shape").and_then(Rigids::of) { r.shape = s; }
-        for (n, to) in [("mass", &mut r.mass), ("friction", &mut r.friction), ("bounce", &mut r.bounce), ("drag", &mut r.drag), ("spin_drag", &mut r.spin_drag)].into_iter() { if let Some(v) = g.number(n) { *to = v; } }
-        if !r.is_sound() { return Err("a mass is 0.001 to 1000000 kg, friction 0 to 100, and bounce, drag and spin_drag are 0 to 1".to_string()); }
-        if r.falls && r.shape == Rigids::Mesh { return Err("what falls can't have the shape Mesh: take Hull, which leaves out its dents and holes".to_string()); }
+        for (n, to) in [("mass", &mut r.mass), ("friction", &mut r.friction), ("bounce", &mut r.bounce), ("drag", &mut r.drag), ("spin_drag", &mut r.spin_drag), ("until", &mut r.until)].into_iter() { if let Some(v) = g.number(n) { *to = v; } }
+        r.until = r.until.round();
+        if !r.is_sound() { return Err("a mass is 0.001 to 1000000 kg, friction 0 to 100, bounce, drag and spin_drag 0 to 1, and until a frame from 0 to 1000000".to_string()); }
         if let Some(o) = d.scene.edit(*id) { o.rigid = Some(r); }
     }
     // The size that it has at the first frame is the one that others feel.
     let grows = ids.iter().filter_map(|i| d.scene.get(*i)).any(|o| o.motion().map(|m| m.tracks.iter().any(|t| (6..9).contains(&t.prop))) == Some(true));
     if grows { return Ok("Its size has keys: for others it stays as large as at the first frame".to_string()); }
+    if let Some((i, p)) = ids.iter().find_map(|i| d.scene.part_of(*i).map(|p| (*i, p))) { return Ok(format!("{} is a part of {}, which has the shape Children: only its shape counts, and all else is what {} has", called(&d.scene, i), called(&d.scene, p), called(&d.scene, p))); }
+    let (start, end) = (d.scene.setup().start as f32, d.scene.setup().end as f32);
+    if let Some(u) = g.number("until") { if u > start {
+        if ids.iter().all(|i| d.scene.get(*i).and_then(|o| o.rigid).map(|r| !r.falls) == Some(true)) { return Ok("until is only for what is Active: passive things are never let go".to_string()); }
+        if u >= end { return Ok(format!("It is carried up to frame {}, but the film ends at {}: so it never falls", u, end)); }
+    } }
     // Something that can't take part is told of at once, and not wondered about later.
     if let Some((i, why)) = d.scene.left_out().into_iter().find(|l| ids.contains(&l.0)) { return Ok(format!("{} takes no part: {}", d.scene.get(i).map(|o| o.name.as_str()).unwrap_or("It"), why)); }
     let now: Vec<bool> = ids.iter().filter_map(|i| d.scene.get(*i).and_then(|o| o.rigid)).map(|r| r.falls).collect();
@@ -53,7 +60,8 @@ pub(crate) fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> 
 }
 /// Of these, those that fall.
 fn falling(d: &Doc, g: &Given) -> Result<Vec<ObjectId>, String> {
-    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.get(*i).and_then(|o| o.rigid).map(|r| r.falls) == Some(true)).collect();
+    let mut had = std::collections::HashSet::new();
+    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().map(|i| d.scene.part_of(i).unwrap_or(i)).filter(|i| had.insert(*i)).filter(|i| d.scene.get(*i).and_then(|o| o.rigid).map(|r| r.falls) == Some(true)).collect();
     if ids.is_empty() { Err("nothing of it falls: only what is active is moved by physics".to_string()) } else { Ok(ids) }
 }
 pub(crate) fn bake(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
@@ -80,6 +88,7 @@ pub(crate) fn here(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
         }
         None => d.scene.begin_here(&ids),
     };
+    if let (0, None, Some(i)) = (n, g.number("frame"), ids.iter().find(|i| d.scene.is_carried(**i))) { let u = d.scene.get(*i).and_then(|o| o.rigid).map(|r| r.until).unwrap_or(0.0); return Err(format!("{} is still carried by its keys, up to frame {}: go to a later frame first", called(&d.scene, *i), u)); }
     if n == 0 { return Err("they are where they begin: go to a later frame first, or say which with frame".to_string()); }
     Ok(format!("{} begin{} here now", many(n), if n == 1 { "s" } else { "" }))
 }
@@ -265,8 +274,12 @@ fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
 /// In a few words, or "" if it takes no part.
 pub fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
     if let Some(j) = &o.joint { return joint_told(s, id, j); }
+    if let Some(p) = s.part_of(id).filter(|_| o.is_mesh() && (o.visible || o.rigid.is_some())).and_then(|p| s.get(p)) { return format!("part of {}, which has the shape Children{}", p.name, o.rigid.map(|r| format!("; shape={}", r.shape.name())).unwrap_or(String::new())); }
     let r = match o.rigid { Some(r) if o.is_mesh() => r, _ => return String::new() };
     let mut out = format!("{} shape={} mass={} friction={} bounce={}", if r.falls { "Active" } else { "Passive" }, r.shape.name(), r.mass, r.friction, r.bounce);
+    if r.falls && r.until > s.setup().start as f32 { out.push_str(&format!(" until={} (carried up to that frame, then let go)", r.until)); }
+    let n = s.known_pieces(id);
+    if n > 1 { out.push_str(&format!(" (in {} pieces)", n)); }
     if s.fallen(id).is_some() { out.push_str(&format!("; begins at {:.3},{:.3},{:.3}", o.at.x, o.at.y, o.at.z)); }
     if r.falls && !s.rigids().iter().any(|i| s.get(*i).and_then(|o| o.rigid).map(|r| !r.falls) == Some(true)) { out.push_str("; nothing is there to fall on"); }
     if let Some((_, why)) = s.left_out().into_iter().find(|l| l.0 == id) { out.push_str(&format!("; takes no part: {}", why)); }

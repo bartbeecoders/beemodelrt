@@ -11,12 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What it is taken for when it hits others. `Auto`: a ball if it is one, or else what fits tightly around it; and what
-/// others fall on is its mesh, with every hole in it.
+/// others fall on is its mesh, with every hole in it. `Mesh`: also what falls keeps its dents, in pieces that have none.
+/// `Children`: it and all that hangs on it are one thing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rigids { Auto, Box, Ball, Hull, Mesh }
-pub const RIGIDS: &[&str] = &["Auto", "Box", "Ball", "Hull", "Mesh"];
+pub enum Rigids { Auto, Box, Ball, Hull, Mesh, Children }
+pub const RIGIDS: &[&str] = &["Auto", "Box", "Ball", "Hull", "Mesh", "Children"];
 impl Rigids {
-    pub fn of(name: &str) -> Option<Rigids> { match name { "Auto" => Some(Rigids::Auto), "Box" => Some(Rigids::Box), "Ball" => Some(Rigids::Ball), "Hull" => Some(Rigids::Hull), "Mesh" => Some(Rigids::Mesh), _ => None } }
+    pub fn of(name: &str) -> Option<Rigids> { match name { "Auto" => Some(Rigids::Auto), "Box" => Some(Rigids::Box), "Ball" => Some(Rigids::Ball), "Hull" => Some(Rigids::Hull), "Mesh" => Some(Rigids::Mesh), "Children" => Some(Rigids::Children), _ => None } }
     pub fn name(self) -> &'static str { RIGIDS[self as usize] }
 }
 /// How an object takes part. The numbers mean what they do in Blender, and begin as they do there.
@@ -33,15 +34,17 @@ pub struct Rigid {
     /// What part of its speed, and of its spin, it loses in a second.
     pub drag: f32,
     pub spin_drag: f32,
+    /// What falls is carried by its keys up to this frame, or stays, and is let go then. 0: it falls from the first one.
+    pub until: f32,
 }
 impl Rigid {
-    pub fn new(falls: bool) -> Rigid { Rigid { falls, shape: Rigids::Auto, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1 } }
-    pub fn is_sound(&self) -> bool { self.mass >= 0.001 && self.mass <= 1.0e6 && [self.bounce, self.drag, self.spin_drag].iter().all(|v| *v >= 0.0 && *v <= 1.0) && self.friction >= 0.0 && self.friction <= 100.0 }
+    pub fn new(falls: bool) -> Rigid { Rigid { falls, shape: Rigids::Auto, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1, until: 0.0 } }
+    pub fn is_sound(&self) -> bool { self.mass >= 0.001 && self.mass <= 1.0e6 && [self.bounce, self.drag, self.spin_drag].iter().all(|v| *v >= 0.0 && *v <= 1.0) && self.friction >= 0.0 && self.friction <= 100.0 && self.until >= 0.0 && self.until <= 1.0e6 }
     /// As a file has it.
-    pub fn values(&self) -> Vec<f32> { vec![self.falls as u8 as f32, self.shape as u8 as f32, self.mass, self.friction, self.bounce, self.drag, self.spin_drag] }
+    pub fn values(&self) -> Vec<f32> { let mut v = vec![self.falls as u8 as f32, self.shape as u8 as f32, self.mass, self.friction, self.bounce, self.drag, self.spin_drag]; if self.until > 0.0 { v.push(self.until); } v }
     pub fn of(v: &[f32]) -> Option<Rigid> {
-        let shape = match v.get(1).copied()? { s if s == 0.0 => Rigids::Auto, s if s == 1.0 => Rigids::Box, s if s == 2.0 => Rigids::Ball, s if s == 3.0 => Rigids::Hull, s if s == 4.0 => Rigids::Mesh, _ => return None };
-        let r = Rigid { falls: *v.get(0)? != 0.0, shape, mass: *v.get(2)?, friction: *v.get(3)?, bounce: *v.get(4)?, drag: *v.get(5)?, spin_drag: *v.get(6)? };
+        let shape = match v.get(1).copied()? { s if s == 0.0 => Rigids::Auto, s if s == 1.0 => Rigids::Box, s if s == 2.0 => Rigids::Ball, s if s == 3.0 => Rigids::Hull, s if s == 4.0 => Rigids::Mesh, s if s == 5.0 => Rigids::Children, _ => return None };
+        let r = Rigid { falls: *v.get(0)? != 0.0, shape, mass: *v.get(2)?, friction: *v.get(3)?, bounce: *v.get(4)?, drag: *v.get(5)?, spin_drag: *v.get(6)?, until: v.get(7).copied().unwrap_or(0.0) };
         if r.is_sound() { Some(r) } else { None }
     }
 }
@@ -69,6 +72,8 @@ struct Run {
     ties: Vec<(ObjectId, usize, Mat4, Along)>,
     /// Those that broke, and at which frame.
     broke: Vec<(ObjectId, usize)>,
+    /// Those that are let go later: up to which frame they are carried.
+    late: Vec<(usize, f32)>,
     /// Where each that falls is, frame by frame.
     frames: Vec<Arc<Vec<(V3, Quat)>>>,
 }
@@ -85,8 +90,10 @@ pub(crate) struct Falls {
     counts: bool,
     /// It was there for this version of the scene.
     done: u64,
+    /// Meshes that were cut into pieces: as the same one is asked for after every change.
+    cuts: Arc<Cuts>,
 }
-impl Falls { pub fn new() -> Falls { Falls { run: None, now: Arc::new(HashMap::new()), counts: true, done: u64::MAX } } }
+impl Falls { pub fn new() -> Falls { Falls { run: None, now: Arc::new(HashMap::new()), counts: true, done: u64::MAX, cuts: Arc::new(Cuts::default()) } } }
 
 fn to(v: Vec3) -> V3 { V3::new(v.x, v.y, v.z) }
 fn from(v: V3) -> Vec3 { Vec3::new(v.x, v.y, v.z) }
@@ -114,8 +121,53 @@ fn lying(m: &Mat4, scale: Vec3, turn: Vec3) -> (Vec3, Vec3) {
     let (at, turn, _) = m.parted(turn);
     (at, turn)
 }
+/// In so many pieces at most something is cut that falls: as Auto, and as Mesh.
+const ROUGH: usize = 32;
+const FINE: usize = 64;
+type Cut = Arc<Vec<Vec<Vec3>>>;
+/// Which were asked for in which run: those of the last two stay.
+#[derive(Default)]
+struct Known { run: u64, all: HashMap<(u64, usize), (Cut, u64)> }
+type Cuts = std::sync::Mutex<Known>;
+/// By what it is, and not by its number: a copy of the scene may give the same one to another mesh.
+fn print_of(mesh: &crate::Mesh) -> u64 {
+    let mut h = DefaultHasher::new();
+    let f = mesh.faces();
+    (mesh.points().len(), f.starts.len()).hash(&mut h);
+    for p in mesh.points().iter() { (p.x.to_bits() as u64 | (p.y.to_bits() as u64) << 32).hash(&mut h); p.z.to_bits().hash(&mut h); }
+    f.starts.hash(&mut h); f.corners.hash(&mut h);
+    h.finish()
+}
+/// Its pieces without dents, in its own numbers. None if it has no dents to speak of.
+fn pieces(mesh: &crate::Mesh, most: usize, cuts: &Cuts) -> Cut {
+    let key = (print_of(mesh), most);
+    if let Ok(mut c) = cuts.lock() { let run = c.run; if let Some(p) = c.all.get_mut(&key) { p.1 = run; return p.0.clone(); } }
+    let points: Vec<V3> = mesh.points().iter().map(|p| to(*p)).collect();
+    let l = Arc::new(bee_physics::pieces(&points, &corners_of(mesh), most, if most > ROUGH { 0.01 } else { 0.03 }).iter().map(|p| p.iter().map(|p| from(*p)).collect()).collect::<Vec<Vec<Vec3>>>());
+    if let Ok(mut c) = cuts.lock() { let run = c.run; if c.all.len() >= 200 { c.all.retain(|_, p| p.1 + 1 >= run); } c.all.insert(key, (l.clone(), run)); }
+    l
+}
+/// All its faces in triangles.
+fn corners_of(mesh: &crate::Mesh) -> Vec<u32> {
+    let (mut corners, mut cut) = (Vec::new(), Vec::new());
+    for f in 0..mesh.count() { let c = mesh.face(f); if c.len() == 3 { corners.extend_from_slice(c); } else { mesh.cut(f, &mut cut); for t in cut.iter() { for i in t.iter() { corners.push(c[*i as usize]); } } } }
+    corners
+}
+/// As round as a ball of a few dozen faces, on every side: also in the middles of its faces. Gives its middle and how large it is.
+fn ball(mesh: &crate::Mesh, m: &Mat4) -> Option<(V3, f32)> {
+    let mut used = vec![false; mesh.points().len()];
+    for c in mesh.faces().corners.iter() { used[*c as usize] = true; }
+    let own: Vec<Vec3> = mesh.points().iter().zip(used.iter()).filter(|p| *p.1).map(|p| *p.0).collect();
+    let first = *own.first()?;
+    let (low, high) = own.iter().fold((first, first), |(a, b), p| (Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)), Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))));
+    let middle = to(m.direction(low.plus(high).times(0.5)));
+    let off = |p: &Vec3| to(m.direction(*p)).minus(middle).length();
+    let far = own.iter().map(|p| off(p)).fold(0.0f32, |a, b| a.max(b));
+    let is = own.len() >= 24 && own.iter().all(|p| off(p) > far * 0.99) && (0..mesh.count()).all(|f| { let c = mesh.face(f); let sum = c.iter().fold(V3::ZERO, |a, i| a.plus(to(m.direction(mesh.points()[*i as usize])))); sum.times(1.0 / c.len() as f32).minus(middle).length() > far * 0.93 });
+    if is { Some((middle, far)) } else { None }
+}
 /// The shape of a mesh that lies like `m`, seen from its origin. `None` if there is nothing to hit.
-fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid) -> Option<Form> {
+fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, cuts: &Cuts) -> Option<Form> {
     if mesh.count() == 0 { return None; }
     let used: Vec<bool> = { let mut u = vec![false; mesh.points().len()]; for c in mesh.faces().corners.iter() { u[*c as usize] = true; } u };
     let own: Vec<Vec3> = mesh.points().iter().zip(used.iter()).filter(|p| *p.1).map(|p| *p.0).collect();
@@ -125,11 +177,8 @@ fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid) -> Option<Form> {
     let middle = to(m.direction(low.plus(high).times(0.5)));
     let far = points.iter().map(|p| p.minus(middle).length()).fold(0.0f32, |a, b| a.max(b));
     if !(far > 0.0) || !far.is_finite() { return None; }
-    // As round as a ball of a few dozen faces, on every side: also in the middles of its faces.
-    let round = || points.len() >= 24 && points.iter().all(|p| p.minus(middle).length() > far * 0.99) && (0..mesh.count()).all(|f| { let c = mesh.face(f); let sum = c.iter().fold(V3::ZERO, |a, i| a.plus(to(m.direction(mesh.points()[*i as usize])))); sum.times(1.0 / c.len() as f32).minus(middle).length() > far * 0.93 });
     let ground = || {
-        let (mut corners, mut cut) = (Vec::new(), Vec::new());
-        for f in 0..mesh.count() { let c = mesh.face(f); if c.len() == 3 { corners.extend_from_slice(c); } else { mesh.cut(f, &mut cut); for t in cut.iter() { for i in t.iter() { corners.push(c[*i as usize]); } } } }
+        let corners = corners_of(mesh);
         let all: Vec<V3> = mesh.points().iter().map(|p| to(m.direction(*p))).collect();
         Ground::new(&all, &corners).map(|g| Form::Ground(Arc::new(g)))
     };
@@ -137,13 +186,16 @@ fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid) -> Option<Form> {
     match r.shape {
         Rigids::Ball => Some(Form::Ball(middle, far)),
         Rigids::Box => { let p: Vec<V3> = (0..8).map(|i| to(m.direction(Vec3::new(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z })))).collect(); Hull::around(&p).map(|h| Form::Hull(h)) }
-        Rigids::Auto if round() => Some(Form::Ball(middle, far)),
+        Rigids::Auto if ball(mesh, m).is_some() => Some(Form::Ball(middle, far)),
         Rigids::Hull => hull(),
-        // What falls has no holes: its mesh is only for what others fall on.
-        _ if r.falls => hull(),
+        _ if r.falls => {
+            let l = pieces(mesh, if r.shape == Rigids::Mesh { FINE } else { ROUGH }, cuts);
+            let h: Vec<Form> = l.iter().filter_map(|p| Hull::around(&p.iter().map(|p| to(m.direction(*p))).collect::<Vec<V3>>())).map(|h| Form::Hull(h)).collect();
+            if h.len() > 1 { Some(Form::Many(h)) } else { hull() }
+        }
         Rigids::Mesh => ground(),
         // Without dents it is the same, and nothing can get inside it.
-        Rigids::Auto => { if mesh.count() <= 200 && mesh.is_closed() { if let Some(h) = Hull::around(&points) { let (a, b) = (h.weight().volume, (mesh.volume() * m.volume()).abs()); if (a - b).abs() < a * 1.0e-3 { return Some(Form::Hull(h)); } } } ground() }
+        _ => { if mesh.count() <= 200 && mesh.is_closed() { if let Some(h) = Hull::around(&points) { let (a, b) = (h.weight().volume, (mesh.volume() * m.volume()).abs()); if (a - b).abs() < a * 1.0e-3 { return Some(Form::Hull(h)); } } } ground() }
     }
 }
 
@@ -153,10 +205,81 @@ impl Scene {
     /// The same for one of them, also while a command works.
     pub fn fallen(&self, id: ObjectId) -> Option<Mat4> { self.falls.now.get(&id).cloned() }
     /// Whether it falls, or hangs on something that does.
-    pub fn falls_with(&self, id: ObjectId) -> bool { self.falls_itself(id) || self.falls.now.contains_key(&id) || self.above(id).iter().any(|i| self.falls_itself(*i)) }
+    pub fn falls_with(&self, id: ObjectId) -> bool { let root = self.root_of(id); self.falls_itself(root) && !self.is_carried(root) || self.falls.now.contains_key(&id) || self.above(root).iter().any(|i| self.falls_itself(self.root_of(*i)) && !self.is_carried(*i)) }
+    /// What it is a part of, if that falls or stays as one with all that hangs on it.
+    pub fn part_of(&self, id: ObjectId) -> Option<ObjectId> {
+        let is = |i: ObjectId, f: &dyn Fn(&Rigid) -> bool| self.get(i).filter(|o| o.is_mesh()).and_then(|o| o.rigid).map(|r| f(&r)) == Some(true);
+        // What is let go later is a thing of its own, as a crate that hangs on a hand; and so is all that hangs on that.
+        let apart = |i: ObjectId| is(i, &|r| r.falls && r.until > self.setup().start as f32);
+        let mut out = None;
+        let mut free = apart(id);
+        for i in self.above(id).into_iter() { if free { break; } if is(i, &|r| r.shape == Rigids::Children) { out = Some(i); } free = apart(i); }
+        out
+    }
+    /// The one that falls or stays, for it or for all of which it is a part.
+    pub(crate) fn root_of(&self, id: ObjectId) -> ObjectId { self.part_of(id).unwrap_or(id) }
+    /// Its own shape, and for one with children all that hangs on it.
+    fn shape_of(&self, id: ObjectId, m: &Mat4, r: &Rigid, start: f32) -> Option<Form> {
+        if r.shape != Rigids::Children { return form(self.shown(id), m, r, &self.falls.cuts); }
+        let mut l: Vec<Form> = Vec::new();
+        for i in self.with_children(&[id]).into_iter() {
+            let o = match self.get(i) { Some(o) if o.is_mesh() && (i == id || self.part_of(i) == Some(id) && (o.visible || o.rigid.is_some())) => o, _ => continue };
+            // Its own mesh as Auto; a part keeps the shape that was chosen for it.
+            let own = o.rigid.map(|r| r.shape).filter(|s| *s != Rigids::Children).unwrap_or(Rigids::Auto);
+            let p = if i == id { m.clone() } else { self.place_at(o, start) };
+            let by = to(origin(&p).minus(origin(m)));
+            let mut put = |f: Form| match f { Form::Ball(c, r) => l.push(Form::Ball(c.plus(by), r)), Form::Hull(h) => l.push(Form::Hull(h.moved(by.times(-1.0)))), _ => {} };
+            match form(self.shown(i), &p, &Rigid { falls: true, shape: own, ..*r }, &self.falls.cuts) { Some(Form::Many(k)) => for f in k.into_iter() { put(f); }, Some(f) => put(f), None => {} }
+        }
+        if l.is_empty() { None } else { Some(Form::Many(l)) }
+    }
+    /// Whether it falls later on, and until now goes by its keys.
+    pub fn is_carried(&self, id: ObjectId) -> bool { let (start, f) = (self.setup().start as f32, self.frame); self.get(self.root_of(id)).and_then(|o| o.rigid).map(|r| r.falls && r.until > start && f <= r.until) == Some(true) }
     fn falls_itself(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid).map(|r| r.falls) == Some(true) }
     /// All that takes part.
-    pub fn rigids(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.rigid.is_some() && o.is_mesh()) == Some(true)).copied().collect() }
+    pub fn rigids(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.rigid.is_some() && o.is_mesh()) == Some(true) && self.part_of(**i).is_none()).copied().collect() }
+    /// What Auto takes something that falls for: Ball, Hull, or Mesh if it has dents.
+    pub fn auto_of(&self, id: ObjectId) -> Rigids {
+        let o = match self.get(id) { Some(o) => o, None => return Rigids::Hull };
+        match form(self.shown(id), &self.place(o), &Rigid::new(true), &self.falls.cuts) { Some(Form::Ball(..)) => Rigids::Ball, Some(Form::Many(_)) => Rigids::Mesh, _ => Rigids::Hull }
+    }
+    /// Of how many pieces it is one that falls.
+    pub fn pieces_of(&self, id: ObjectId) -> usize { let o = match self.get(id) { Some(o) => o, None => return 0 }; match o.rigid.and_then(|r| self.shape_of(id, &self.place(o), &r, self.frame)) { Some(Form::Many(l)) => l.len(), Some(_) => 1, None => 0 } }
+    /// The same if it is known, as it is while things fall: without working anything out.
+    pub fn known_pieces(&self, id: ObjectId) -> usize { self.falls.run.as_ref().and_then(|r| r.falling.iter().find(|f| f.0 == id).map(|f| r.world.parts(f.1))).unwrap_or(0) }
+    /// These, and all that is one with them.
+    fn with_parts(&self, all: &[ObjectId]) -> Vec<ObjectId> {
+        let mut l = all.to_vec();
+        for id in all.iter() { if self.get(*id).and_then(|o| o.rigid).map(|r| r.shape) == Some(Rigids::Children) { l.extend(self.with_children(&[*id]).into_iter().filter(|i| self.part_of(*i) == Some(*id))); } }
+        l
+    }
+    /// Cuts the meshes that need it, several at once, for no longer than that. `true` when all are known.
+    fn cut_first(&self, all: &[ObjectId], most: Option<Duration>) -> bool {
+        let began = Instant::now();
+        let mut had = std::collections::HashSet::new();
+        let to_do: Vec<(&crate::Mesh, usize)> = self.with_parts(all).into_iter().filter_map(|i| {
+            let o = self.get(i)?;
+            let mesh = self.shown(i);
+            if !self.falls_itself(self.root_of(i)) { return None; }
+            let own = o.rigid.map(|r| r.shape).filter(|s| *s != Rigids::Children).unwrap_or(Rigids::Auto);
+            let n = match own { Rigids::Auto => ROUGH, Rigids::Mesh => FINE, _ => return None };
+            if !o.is_mesh() || mesh.count() == 0 { return None; }
+            if n == ROUGH && ball(mesh, &self.place(o)).is_some() { return None; }
+            let key = (print_of(mesh), n);
+            if self.falls.cuts.lock().map(|c| c.all.contains_key(&key)).unwrap_or(true) || !had.insert(key) { return None; }
+            Some((mesh, n))
+        }).collect();
+        if to_do.is_empty() { return true; }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || loop {
+            let (mesh, n) = match to_do.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { Some(t) => *t, None => return true };
+            pieces(mesh, n, &self.falls.cuts);
+            if most.map(|m| began.elapsed() >= m) == Some(true) { return false; }
+        };
+        let hands = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8).min(to_do.len());
+        if hands < 2 { work(); } else { std::thread::scope(|s| { for _ in 0..hands { s.spawn(&work); } }); }
+        next.load(std::sync::atomic::Ordering::Relaxed) >= to_do.len()
+    }
     /// Whether it is a box along its own axes.
     pub fn is_boxy(&self, id: ObjectId) -> bool {
         let p = self.shown(id).points();
@@ -166,7 +289,7 @@ impl Scene {
         p.iter().all(|p| (0..3).all(|i| p.get(i) - low.get(i) < near || high.get(i) - p.get(i) < near))
     }
     /// Whether Auto takes it for a ball.
-    pub fn is_round(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid.map(|r| matches!(form(self.shown(id), &self.place(o), &Rigid { shape: Rigids::Auto, ..r }), Some(Form::Ball(..))))) == Some(true) }
+    pub fn is_round(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid.map(|r| matches!(form(self.shown(id), &self.place(o), &Rigid { shape: Rigids::Auto, ..r }, &self.falls.cuts), Some(Form::Ball(..))))) == Some(true) }
     /// Whether it goes elsewhere by keys, its own or those of what it hangs on.
     pub fn is_led(&self, id: ObjectId) -> bool { let moves = |i: ObjectId| self.get(i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true); moves(id) || self.above(id).into_iter().any(|i| moves(i)) }
     /// Shows these where they begin, if any of them falls: then `true`.
@@ -221,6 +344,8 @@ impl Scene {
         for id in all.iter() {
             for v in self.get(*id).and_then(|o| o.rigid).iter().flat_map(|r| r.values()) { real(v, &mut h); }
             shape(*id, &mut h, &mut to_do);
+            // All that is one with it; what bends the meshes of those was looked at with them.
+            if self.get(*id).and_then(|o| o.rigid).map(|r| r.shape) == Some(Rigids::Children) { for i in self.with_children(&[*id]).into_iter().filter(|i| i != id) { if let Some(o) = self.get(i).filter(|o| o.is_mesh() && self.part_of(i) == Some(*id)) { (o.visible, o.rigid.map(|r| r.shape as u8)).hash(&mut h); shape(i, &mut h, &mut to_do); } } }
         }
         let holders = self.holders();
         let left = if holders.is_empty() { Vec::new() } else { self.left_out() };
@@ -236,7 +361,7 @@ impl Scene {
     fn begin(&self, key: u64, all: &[ObjectId]) -> Run {
         let s = self.setup();
         let g = s.gravity;
-        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new() };
+        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new() };
         let mut bodies: HashMap<ObjectId, (usize, Mat4)> = HashMap::new();
         for id in all.iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
@@ -245,18 +370,37 @@ impl Scene {
             // What only goes along with something that falls would be in its way.
             if !b.falls && above.iter().any(|i| self.falls_itself(*i)) { continue; }
             let m = self.place_at(o, s.start as f32);
-            let f = match form(self.shown(*id), &m, &b) { Some(f) => f, None => continue };
+            // What stays or is led keeps the mesh of each of its parts: they needn't be one for that.
+            if !b.falls && b.shape == Rigids::Children {
+                for i in self.with_parts(&[*id]).into_iter() {
+                    let p = match self.get(i) { Some(p) if p.is_mesh() && (i == *id || p.visible || p.rigid.is_some()) => p, _ => continue };
+                    let at = self.place_at(p, s.start as f32);
+                    let own = p.rigid.map(|r| r.shape).filter(|s| *s != Rigids::Children).unwrap_or(Rigids::Auto);
+                    let f = match form(self.shown(i), &at, &Rigid { shape: own, ..b }, &self.falls.cuts) { Some(f) => f, None => continue };
+                    let n = r.world.add(Thing { at: to(origin(&at)), form: f, still: true, mass: b.mass, friction: b.friction, bounce: b.bounce, drag: b.drag, spin_drag: b.spin_drag });
+                    if !bodies.contains_key(id) { bodies.insert(*id, (n, at.clone())); }
+                    if self.is_led(i) { r.led.push((i, n, at)); }
+                }
+                continue;
+            }
+            let f = match self.shape_of(*id, &m, &b, s.start as f32) { Some(f) => f, None => continue };
             let n = r.world.add(Thing { at: to(origin(&m)), form: f, still: !b.falls, mass: b.mass, friction: b.friction, bounce: b.bounce, drag: b.drag, spin_drag: b.spin_drag });
             bodies.insert(*id, (n, m.clone()));
-            if b.falls { r.falling.push((*id, n, m)); }
-            else if [*id].iter().chain(above.iter()).any(|i| self.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true)) { r.led.push((*id, n, m)); }
+            let late = b.falls && b.until > s.start as f32;
+            if late { r.world.carry(n); r.late.push((n, b.until)); }
+            if b.falls { r.falling.push((*id, n, m.clone())); }
+            // On something that falls it goes along with that, until it is let go.
+            let rides = late && above.iter().any(|i| self.falls_itself(self.root_of(*i)));
+            if rides || (late || !b.falls) && [*id].iter().chain(above.iter()).any(|i| self.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true)) { r.led.push((*id, n, m)); }
         }
+        for (n, _) in r.late.iter() { if let Some((id, _, _)) = r.led.iter().find(|l| l.1 == *n) { for i in self.above(*id).into_iter() { if let Some(b) = bodies.get(&self.root_of(i)) { if self.falls_itself(self.root_of(i)) { r.world.ride(*n, b.0); } } } } }
         let left = self.left_out();
         for id in self.holders().iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
             let j = match o.joint { Some(j) if self.idle_but(&j, &left).is_none() => j, _ => continue };
-            let (who, m) = match j.who.and_then(|w| bodies.get(&w)) { Some(b) => b.clone(), None => continue };
-            let on = match j.on { Some(o) => match bodies.get(&o) { Some(b) => Some(b.0), None => continue }, None => None };
+            let who = match j.who.and_then(|w| bodies.get(&self.root_of(w))) { Some(b) => b.0, None => continue };
+            let m = match j.who.and_then(|w| self.get(w)) { Some(o) => self.place_at(o, s.start as f32), None => continue };
+            let on = match j.on.map(|o| self.root_of(o)) { Some(o) => match bodies.get(&o) { Some(b) => Some(b.0), None => continue }, None => None };
             let place = self.place_at(o, s.start as f32);
             // What the world holds goes along with the keys of the joint, as on a crane.
             let on = if j.on.is_none() && self.is_led(*id) { let n = r.world.hand(to(origin(&place))); r.led.push((*id, n, place.clone())); Some(n) } else { on };
@@ -267,7 +411,7 @@ impl Scene {
             let k = if hinge { 0.017453292 } else { 1.0 };
             let hold = match j.kind { Joints::Fixed => Hold::Fixed, Joints::Point => Hold::Point, Joints::Hinge => Hold::Hinge, Joints::Slider => Hold::Slider, Joints::Spring => Hold::Spring(j.stiff, j.damp), Joints::Rope => Hold::Rope };
             let tie = r.world.join(bee_physics::Joint { hold, who, on, at, axes: M3 { x: col(0), y: col(1), z: col(2) }, to: end, length: if j.length > 0.0 { j.length } else { end.minus(at).length() }, limits: if j.ends && j.kind.has_way() { Some((j.low * k, j.high * k)) } else { None }, speed: j.speed * k, force: j.force, breaks: j.breaks, meet: j.meet });
-            let along = match j.on { Some(o) => match (r.falling.iter().position(|f| f.0 == o), r.led.iter().position(|f| f.0 == o)) { (Some(i), _) => Along::Falling(i), (_, Some(i)) => Along::Led(i), _ => Along::World }, None => Along::World };
+            let along = match j.on.map(|o| self.root_of(o)) { Some(o) => match (r.falling.iter().position(|f| f.0 == o), r.led.iter().position(|f| f.0 == o)) { (Some(i), _) => Along::Falling(i), (_, Some(i)) => Along::Led(i), _ => Along::World }, None => Along::World };
             if let Some(t) = tie { r.ties.push((*id, t, place, along)); }
         }
         r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
@@ -288,12 +432,16 @@ impl Scene {
             if need == 1 { self.falls.run = None; self.ride_as(HashMap::new()); self.falls.done = self.version; return true; }
             if most == Some(Duration::from_secs(0)) { return false; }
             // Modifiers may go by what moves: their shape is the one that they have at the beginning, whatever is shown now.
-            let bent = all.iter().any(|i| self.get(*i).map(|o| o.modifiers.iter().any(|m| m.on)) == Some(true));
+            let every = self.with_parts(&all);
+            let bent = every.iter().any(|i| self.get(*i).map(|o| o.modifiers.iter().any(|m| m.on)) == Some(true));
+            if !bent && !self.cut_first(&all, most) { return false; }
+            if let Ok(mut c) = self.falls.cuts.lock() { c.run += 1; }
             let run = if bent {
                 let mut then = self.clone();
                 then.show_falls(false);
                 then.show_frame(s.start as f32);
-                then.finish_these(Some(&all));
+                then.finish_these(Some(&every));
+                then.cut_first(&all, None);
                 then.begin(key, &all)
             } else { self.begin(key, &all) };
             self.falls.run = Some(Arc::new(run));
@@ -305,8 +453,12 @@ impl Scene {
             if most.map(|m| m == Duration::from_secs(0) || made > 0 && began.elapsed() >= m) == Some(true) { there = false; break; }
             made += 1;
             let f = start as f32 + run.frames.len() as f32;
-            let led: Vec<(usize, V3, Quat)> = run.led.iter().filter_map(|(id, n, m)| self.get(*id).map(|o| { let now = self.place_at(o, f); (*n, to(origin(&now)), twist(m, &now)) })).collect();
+            let led: Vec<(usize, V3, Quat)> = run.led.iter().filter(|l| !run.late.iter().any(|t| t.0 == l.1 && f > t.1)).filter_map(|(id, n, m)| self.get(*id).map(|o| { let now = self.along(&run, *id, *n, f).unwrap_or(self.place_at(o, f)); (*n, to(origin(&now)), twist(m, &now)) })).collect();
+            // What was carried by something that falls is where that has got to.
+            let puts: Vec<(usize, V3, Quat)> = run.late.iter().filter(|l| f > l.1 && f - 1.0 <= l.1).filter_map(|l| { let (id, n, m) = run.led.iter().find(|r| r.1 == l.0)?; let now = self.along(&run, *id, *n, f - 1.0)?; Some((*n, to(origin(&now)), twist(m, &now))) }).collect();
             let r = Arc::make_mut(&mut run);
+            for (n, at, q) in puts.iter() { r.world.put(*n, *at, *q, 1.0 / rate); }
+            for (n, until) in r.late.iter() { if f > *until && f - 1.0 <= *until { r.world.free(*n); } }
             r.world.go(1.0 / rate, &led);
             let l: Vec<(V3, Quat)> = r.falling.iter().map(|f| r.world.place(f.1)).collect();
             r.frames.push(Arc::new(l));
@@ -318,7 +470,9 @@ impl Scene {
                 let f = (frame - start as f32).min((run.frames.len() - 1) as f32);
                 let (i, part) = (f.floor() as usize, f - f.floor());
                 let (a, b) = (&run.frames[i], &run.frames[(i + 1).min(run.frames.len() - 1)]);
-                for (k, (id, _, m)) in run.falling.iter().enumerate() {
+                for (k, (id, n, m)) in run.falling.iter().enumerate() {
+                    // While it is carried its keys say it, also between two frames.
+                    if run.late.iter().any(|t| t.0 == *n && frame <= t.1) { continue; }
                     let ((p, q), (p2, q2)) = (a[k], b[k]);
                     now.insert(*id, if part > 0.0 { carried(m, p.plus(p2.minus(p).times(part)), q.between(q2, part)) } else { carried(m, p, q) });
                 }
@@ -338,6 +492,13 @@ impl Scene {
         } else { self.falls.run = Some(run); }
         there
     }
+    /// Where something is that is carried by what falls.
+    fn along(&self, run: &Run, id: ObjectId, n: usize, f: f32) -> Option<Mat4> {
+        if !run.late.iter().any(|l| l.0 == n) { return None; }
+        let (on, k, m) = self.above(id).into_iter().find_map(|i| { let i = self.root_of(i); run.falling.iter().find(|r| r.0 == i && !run.late.iter().any(|l| l.0 == r.1 && f <= l.1)) })?;
+        let (p, q) = run.world.place(*k);
+        Some(carried(m, p, q).times(&self.place_at(self.get(*on)?, f).inverse()?).times(&self.place_at(self.get(id)?, f)))
+    }
     /// Whether a joint has broken by now.
     pub fn is_broken(&self, id: ObjectId) -> bool { self.falls.counts && self.was_broken(id) }
     /// The same also while a command works.
@@ -347,12 +508,12 @@ impl Scene {
     pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.falls_itself(*i)) }
     /// Those that take part, but can't: they have no faces, or only go along with something that falls.
     pub fn left_out(&self) -> Vec<(ObjectId, &'static str)> {
-        self.rigids().into_iter().filter_map(|i| { let o = self.get(i)?; if self.shown(i).count() == 0 { Some((i, "it has no faces")) } else if o.rigid.map(|r| r.falls) == Some(false) && self.above(i).iter().any(|a| self.falls_itself(*a)) { Some((i, "it hangs on something that falls, and only goes along")) } else { None } }).collect()
+        self.rigids().into_iter().filter_map(|i| { let o = self.get(i)?; if self.shown(i).count() == 0 && !(o.rigid.map(|r| r.shape) == Some(Rigids::Children) && self.with_children(&[i]).iter().any(|c| *c != i && self.shown(*c).count() > 0)) { Some((i, "it has no faces")) } else if { let m = self.place_at(o, self.setup().start as f32).m; (0..3).all(|k| (0..3).all(|j| m[k * 4 + j] == 0.0)) } { Some((i, "its size is 0")) } else if o.rigid.map(|r| r.falls) == Some(false) && self.above(i).iter().any(|a| self.falls_itself(*a)) { Some((i, "it hangs on something that falls, and only goes along")) } else { None } }).collect()
     }
     /// Keys for where physics has these from the first frame to the last, in place of it: as they are seen from what they
     /// hang on. How many there were.
     pub fn bake(&mut self, ids: &[ObjectId]) -> usize {
-        let these: Vec<ObjectId> = ids.iter().filter(|i| self.falls_itself(**i)).copied().collect();
+        let these: Vec<ObjectId> = ids.iter().filter(|i| self.falls_itself(**i) && self.part_of(**i).is_none()).copied().collect();
         let mut run = self.clone();
         run.roll_back();
         run.falls.counts = true;
@@ -377,7 +538,8 @@ impl Scene {
                 for (i, k) in l.iter().enumerate() { if i > 0 && i + 1 < l.len() && of(&l[i - 1]) == of(k) && of(k) == of(&l[i + 1]) { continue; } t.keys.push(crate::keys::Key { between: crate::keys::Between::Linear, ..crate::keys::Key::new(k.0, of(k)) }); }
                 t.fit();
             });
-            if let Some(o) = self.edit(*id) { o.rigid = None; }
+            let parts = if self.get(*id).and_then(|o| o.rigid).map(|r| r.shape) == Some(Rigids::Children) { self.with_children(&[*id]).into_iter().filter(|i| i == id || self.part_of(*i) == Some(*id)).collect() } else { vec![*id] };
+            for id in parts.iter() { if self.get(*id).map(|o| o.rigid.is_some()) == Some(true) { if let Some(o) = self.edit(*id) { o.rigid = None; } } }
         }
         these.len()
     }
@@ -391,12 +553,13 @@ impl Scene {
         for id in self.holders().iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
             let j = match o.joint { Some(j) if self.idle_but(&j, &left).is_none() => j, _ => continue };
-            let goes = |i: Option<ObjectId>| i.map(|i| ids.contains(&i)) == Some(true);
+            let goes = |i: Option<ObjectId>| i.map(|i| ids.contains(&self.root_of(i))) == Some(true);
             if !goes(j.who) && !goes(j.on) { continue; }
             // One that broke on the way holds nothing any more.
             if then.was_broken(*id) { if let Some(o) = self.edit(*id) { o.joint = Some(Joint { loose: true, on: None, ..j }); } continue; }
             // Where both were at the start, and where they will be.
-            let both = |i: ObjectId| self.get(i).map(|o| { let m = self.place_at(o, start); let n = if ids.contains(&i) { then.fallen(i).unwrap_or(m.clone()) } else { m.clone() }; (m, n) });
+            // A part goes along with what it is a part of.
+            let both = |i: ObjectId| { let r = self.root_of(i); let (o, whole) = (self.get(i)?, self.get(r)?); let (m, w) = (self.place_at(o, start), self.place_at(whole, start)); let n = match then.fallen(r).filter(|_| ids.contains(&r)) { Some(n) => { let q = twist(&w, &n); carried(&m, to(origin(&n)).plus(q.matrix().of(to(origin(&m).minus(origin(&w))))), q.after(Quat::NONE)) } None => m.clone() }; Some((m, n)) };
             let place = self.place_at(o, start);
             let (m, m2) = match j.who.and_then(|w| both(w)) { Some(b) => b, None => continue };
             let (n, n2) = match j.on { Some(o) => match both(o) { Some(b) => b, None => continue }, None => (Mat4::identity(), Mat4::identity()) };
@@ -427,7 +590,7 @@ impl Scene {
             let (at, turn) = lying(&m, o.scale, o.turn);
             // Its keys said where it begins: now this does.
             if o.motion().map(|m| m.tracks.iter().any(|t| t.prop < 6)) == Some(true) { self.edit_keys(*id, |m| m.keep(|p, _| p >= 6)); }
-            if let Some(o) = self.edit(*id) { o.at = at; o.turn = turn; n += 1; }
+            if let Some(o) = self.edit(*id) { o.at = at; o.turn = turn; if let Some(r) = &mut o.rigid { r.until = 0.0; } n += 1; }
         }
         for (id, m) in places.iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
@@ -550,15 +713,16 @@ mod tests {
     #[test]
     fn shapes_that_are_meant() {
         let one = Mat4::identity();
-        let f = |m: &Mesh, r: Rigid| form(m, &one, &r);
+        let cuts = Cuts::default();
+        let f = |m: &Mesh, r: Rigid| form(m, &one, &r, &cuts);
         let (on, off) = (Rigid::new(true), Rigid::new(false));
         assert!(matches!(f(&Mesh::uv_sphere(1.0, 32, 16), on), Some(Form::Ball(_, r)) if (r - 1.0).abs() < 1.0e-4));
         assert!(matches!(f(&Mesh::cube(1.0), on), Some(Form::Hull(h)) if h.points.len() == 8));
         assert!(matches!(f(&Mesh::cube(1.0), off), Some(Form::Hull(_))) && matches!(f(&Mesh::plane(1.0), off), Some(Form::Ground(_))) && matches!(f(&Mesh::torus(1.0, 0.3, 24, 12), off), Some(Form::Ground(_))));
-        assert!(matches!(f(&Mesh::torus(1.0, 0.3, 24, 12), Rigid { shape: Rigids::Mesh, ..on }), Some(Form::Hull(_))));
+        assert!(matches!(f(&Mesh::torus(1.0, 0.3, 24, 12), Rigid { shape: Rigids::Mesh, ..on }), Some(Form::Many(_))));
         // Stretched, a ball isn't one.
-        assert!(matches!(form(&Mesh::uv_sphere(1.0, 32, 16), &Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(1.0, 1.0, 2.0)), &on), Some(Form::Hull(_))));
-        assert!(f(&Mesh::empty(), on).is_none() && form(&Mesh::cube(1.0), &Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::zero()), &on).is_none());
+        assert!(matches!(form(&Mesh::uv_sphere(1.0, 32, 16), &Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(1.0, 1.0, 2.0)), &on, &cuts), Some(Form::Hull(_))));
+        assert!(f(&Mesh::empty(), on).is_none() && form(&Mesh::cube(1.0), &Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::zero()), &on, &cuts).is_none());
         for r in [on, off, Rigid { shape: Rigids::Box, mass: 3.0, ..on }].iter() { assert!(Rigid::of(&r.values()) == Some(*r)); }
         assert!(Rigid::of(&[1.0, 9.0, 1.0, 1.0, 0.0, 0.0, 0.0]).is_none() && Rigid::of(&[1.0, 0.0, f32::NAN, 1.0, 0.0, 0.0, 0.0]).is_none() && Rigid::of(&[]).is_none());
     }
@@ -633,6 +797,151 @@ mod tests {
         s.show_falls(false);
         s.begin_here(&[bar]);
         assert!(j_of(&s, id).loose && s.idle(&j_of(&s, id)).is_some());
+    }
+    /// A tabletop with four legs that hang on it.
+    fn table(s: &mut Scene, at: Vec3) -> ObjectId {
+        let top = put(s, "Top", Mesh::cube(1.0), at, Some(Rigid { shape: Rigids::Children, mass: 5.0, ..Rigid::new(true) }));
+        s.edit(top).unwrap().scale = Vec3::new(1.2, 0.8, 0.1);
+        for (x, y) in [(-0.5, -0.3), (0.5, -0.3), (-0.5, 0.3), (0.5, 0.3f32)].iter() {
+            let leg = put(s, "Leg", Mesh::cube(1.0), at.plus(Vec3::new(*x, *y, -0.5)), None);
+            s.edit(leg).unwrap().scale = Vec3::new(0.1, 0.1, 0.9);
+            s.hang(leg, top).unwrap();
+        }
+        top
+    }
+    /// Changed at whatever frame, the parts have the shape that they have at the beginning.
+    #[test]
+    fn parts_with_modifiers_and_many_meshes() {
+        let rest = |changed: f32| {
+            let (mut s, _, b) = scene();
+            s.remove(&[b]);
+            let top = put(&mut s, "Top", Mesh::cube(1.0), Vec3::new(0.0, 0.0, 3.0), Some(Rigid { shape: Rigids::Children, ..Rigid::new(true) }));
+            let leg = put(&mut s, "Leg", Mesh::cube(1.0), Vec3::new(0.0, 0.0, 2.0), None);
+            let cutter = put(&mut s, "Cutter", Mesh::cube(2.0), Vec3::new(9.0, 0.0, 2.0), None);
+            s.edit(cutter).unwrap().visible = false;
+            s.edit_keys(cutter, |m| for (f, x) in [(1.0, 9.0), (60.0, 0.0)].iter() { m.track_of(0).keys.push(crate::keys::Key::new(*f, *x)); });
+            s.edit(leg).unwrap().modifiers = { let mut m = crate::Modifier::new("Boolean").unwrap(); m.object = Some(cutter); Arc::new(vec![m]) };
+            s.hang(leg, top).unwrap();
+            s.commit("");
+            s.set_frame(changed);
+            s.edit_setup(|u| u.gravity[2] = -9.0);
+            s.commit("");
+            s.set_frame(100.0);
+            at(&s, top).z
+        };
+        let (a, b) = (rest(100.0), rest(1.0));
+        assert!((a - b).abs() < 1.0e-4 && a > 1.2, "{} {}", a, b);
+        // Of very many meshes each is cut once.
+        let cuts = Cuts::default();
+        let mut s = Scene::new();
+        let ids: Vec<ObjectId> = (0..230).map(|i| put(&mut s, "Ring", Mesh::torus(1.0, 0.2 + i as f32 * 1.0e-4, 8, 4), Vec3::zero(), None)).collect();
+        let l: Vec<Mesh> = ids.iter().map(|i| s.shown(*i).clone()).collect();
+        for _ in 0..3 { cuts.lock().unwrap().run += 1; for m in l.iter() { pieces(m, ROUGH, &cuts); } assert!(cuts.lock().unwrap().all.len() == 230); }
+    }
+    /// What stays keeps the meshes of all its parts: a floor is flat, however large.
+    #[test]
+    fn what_stays_with_its_parts() {
+        let (mut s, floor, b) = scene();
+        s.remove(&[floor]);
+        let post = put(&mut s, "Post", Mesh::cube(1.0), Vec3::new(0.0, 0.0, -3.0), Some(Rigid { shape: Rigids::Children, ..Rigid::new(false) }));
+        let wide = put(&mut s, "Wide", Mesh::plane(60.0), Vec3::zero(), None);
+        s.hang(wide, post).unwrap();
+        s.commit("");
+        s.set_frame(80.0);
+        assert!((at(&s, b).z - 0.5).abs() < 0.01 && s.left_out().is_empty(), "{:?}", at(&s, b));
+        s.edit(b).unwrap().scale = Vec3::zero(); s.commit("");
+        assert!(s.left_out().len() == 1);
+    }
+    /// A hat that is let go later goes along with what it hangs on, also if that falls; and doesn't push it.
+    #[test]
+    fn carried_by_what_falls() {
+        let (mut s, _, _) = scene();
+        let head = put(&mut s, "Head", Mesh::cube(1.0), Vec3::new(6.0, 0.0, 9.0), Some(Rigid::new(true)));
+        let hat = put(&mut s, "Hat", Mesh::cube(0.4), Vec3::new(6.0, 0.0, 9.71), Some(Rigid { until: 15.0, ..Rigid::new(true) }));
+        s.hang(hat, head).unwrap();
+        s.commit("");
+        let mut high = Vec::new();
+        for f in 10..20 { s.set_frame(f as f32); high.push(at(&s, hat).z); }
+        assert!(high.windows(2).all(|w| w[1] < w[0] && w[0] - w[1] < 0.6) && s.falls_with(hat), "{:?}", high);
+        let (mut t, _, _) = scene();
+        let alone = put(&mut t, "Head", Mesh::cube(1.0), Vec3::new(6.0, 0.0, 9.0), Some(Rigid::new(true)));
+        t.commit(""); t.set_frame(15.0); s.set_frame(15.0);
+        assert!((at(&t, alone).z - at(&s, head).z).abs() < 0.01);
+    }
+    #[test]
+    fn a_table_of_several_objects() {
+        let (mut s, _, cube) = scene();
+        s.edit(cube).unwrap().at = Vec3::new(4.0, 0.0, 0.5);
+        let top = table(&mut s, Vec3::new(0.0, 0.0, 2.0));
+        let box_ = put(&mut s, "Box", Mesh::cube(0.3), Vec3::new(0.0, 0.0, 0.15), Some(Rigid::new(true)));
+        s.commit("");
+        s.set_frame(72.0);
+        // It stands on its legs, over the box.
+        let floor = at(&s, box_).z - 0.15;
+        assert!((at(&s, top).z - floor - 0.95).abs() < 0.02 && floor.abs() < 0.02, "{:?} {:?}", at(&s, top), at(&s, box_));
+        let leg = s.with_children(&[top])[1];
+        assert!((at(&s, leg).z - floor - 0.45).abs() < 0.02 && s.part_of(leg) == Some(top) && s.pieces_of(top) == 5);
+        // Another shape of a leg makes it fall otherwise.
+        let key = s.cause(&s.rigids());
+        s.edit(leg).unwrap().scale.z = 0.5; s.commit("");
+        assert!(s.cause(&s.rigids()) != key);
+        // A leg that a rope holds, holds all of it.
+        s.roll_back();
+        let none = s.add_mesh(Mesh::empty());
+        let mut o = Object::new("Joint", none); o.what = crate::lamp::What::Empty(0.5);
+        s.set_frame(1.0);
+        o.at = Vec3::new(-0.5, -0.3, 4.5);
+        o.joint = Some(Joint { who: Some(leg), ..Joint::new(Joints::Rope) });
+        let id = s.add(o);
+        s.commit("");
+        assert!(s.idle(&j_of(&s, id)).is_none());
+        s.set_frame(100.0);
+        assert!((at(&s, leg).minus(at(&s, id)).length() - 3.0).abs() < 0.02, "{:?} {:?} {:?}", at(&s, leg), at(&s, id), at(&s, top));
+        // Both ends on the same thing hold nothing.
+        assert!(s.idle(&Joint { on: Some(top), ..j_of(&s, id) }).is_some());
+        // Baked, its legs stay with it.
+        s.set_frame(1.0);
+        assert!(s.bake(&[top]) == 1);
+        s.commit(""); s.set_frame(100.0);
+        assert!(at(&s, leg).minus(at(&s, id)).length() < 3.1);
+    }
+    #[test]
+    fn let_go_later() {
+        let (mut s, floor, cube) = scene();
+        s.edit(floor).unwrap().scale = Vec3::new(5.0, 5.0, 1.0);
+        let mut t = Track::new(0);
+        t.keys = vec![crate::keys::Key { between: Between::Linear, ..crate::keys::Key::new(1.0, 0.0) }, crate::keys::Key { between: Between::Linear, ..crate::keys::Key::new(49.0, 4.0) }];
+        s.edit(cube).unwrap().at.z = 5.0;
+        s.edit_keys(cube, |m| m.tracks.push(t));
+        s.edit(cube).unwrap().rigid = Some(Rigid { until: 25.0, drag: 0.0, ..Rigid::new(true) });
+        // Without keys it only waits.
+        let w = put(&mut s, "Waits", Mesh::cube(1.0), Vec3::new(0.0, 5.0, 3.0), Some(Rigid { until: 10.0, ..Rigid::new(true) }));
+        s.commit("");
+        s.set_frame(24.5);
+        assert!((at(&s, cube).x - 23.5 / 12.0).abs() < 1.0e-4 && at(&s, cube).z == 5.0 && s.is_carried(cube) && !s.falls_with(cube));
+        s.set_frame(10.0);
+        assert!(at(&s, w).z == 3.0);
+        // Then it goes on as fast, and falls.
+        s.set_frame(37.0);
+        assert!((at(&s, cube).x - 3.0).abs() < 0.02 && (at(&s, cube).z - (5.0 - 9.81 * 0.125)).abs() < 0.05 && !s.is_carried(cube) && s.falls_with(cube), "{:?}", at(&s, cube));
+        assert!(at(&s, w).z < 0.6, "{:?}", at(&s, w));
+        // Hanging on a hand that is one with its fingers, it is let go all the same.
+        let hand = put(&mut s, "Hand", Mesh::cube(0.2), Vec3::new(0.0, -8.0, 4.0), Some(Rigid { shape: Rigids::Children, ..Rigid::new(false) }));
+        let held = put(&mut s, "Held", Mesh::cube(0.4), Vec3::new(0.0, -8.0, 3.6), Some(Rigid { until: 20.0, ..Rigid::new(true) }));
+        s.hang(held, hand).unwrap();
+        s.commit("");
+        assert!(s.part_of(held).is_none() && s.pieces_of(hand) <= 1);
+        s.set_frame(20.0);
+        let up = at(&s, held).z;
+        s.set_frame(37.0);
+        assert!(up == 3.6 && at(&s, held).z < 2.0, "{} {:?}", up, at(&s, held));
+        // From there on, it is let go at once.
+        let was = at(&s, cube);
+        s.show_falls(false);
+        assert!(s.begin_here(&[cube]) == 1);
+        let r = s.get(cube).unwrap().rigid.unwrap();
+        assert!(r.until == 0.0 && at(&s, cube).minus(was).length() < 1.0e-3);
+        assert!(Rigid::of(&Rigid { until: 25.0, shape: Rigids::Children, ..r }.values()) == Some(Rigid { until: 25.0, shape: Rigids::Children, ..r }) && r.values().len() == 7);
     }
     fn j_of(s: &Scene, id: ObjectId) -> Joint { s.get(id).unwrap().joint.unwrap() }
 }
