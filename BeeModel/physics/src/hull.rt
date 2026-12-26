@@ -1,0 +1,200 @@
+//! The smallest shape without dents around some points: what a loose thing hits others with.
+use crate::tree::Bounds;
+use crate::vector::{v3, M3, V3};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Face { pub normal: V3, /** How far its plane is from the middle. */ pub far: f32, first: u32, many: u32 }
+/// Its two corners, and the faces beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge { pub a: u32, pub b: u32, pub left: u32, pub right: u32 }
+#[derive(Clone, Debug)]
+pub struct Hull { pub points: Vec<V3>, pub faces: Vec<Face>, corners: Vec<u32>, pub edges: Vec<Edge>, /** From its middle to its farthest corner. */ pub radius: f32 }
+
+/// So many corners at most: what has more is made a little simpler.
+const CORNERS: usize = 128;
+/// What a body is, by its shape: where its weight is, how much of it, and how hard it is to turn, for a density of 1.
+pub struct Weight { pub middle: V3, pub volume: f32, pub spin: M3 }
+
+pub(crate) type W = [f64; 3];
+pub(crate) fn wide(p: V3) -> W { [p.x as f64, p.y as f64, p.z as f64] }
+pub(crate) fn slim(p: W) -> V3 { v3(p[0] as f32, p[1] as f32, p[2] as f32) }
+pub(crate) fn less(a: W, b: W) -> W { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub(crate) fn cross(a: W, b: W) -> W { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub(crate) fn dot(a: W, b: W) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn unit(a: W) -> W { let n = dot(a, a).sqrt(); if n > 1.0e-300 { [a[0] / n, a[1] / n, a[2] / n] } else { [0.0, 0.0, 1.0] } }
+/// Points on a grid so fine that it doesn't matter, and yet so coarse that which side of a plane they are on is worked out
+/// without any rounding. So thin faces and points in one plane can't tear the hull.
+type G = [i64; 3];
+const GRID: f64 = 1048576.0;
+fn beyond(p: &[G], t: &Tri, q: usize) -> i128 { let (a, q) = (p[t.c[0]], p[q]); (0..3).map(|i| t.m[i] as i128 * (q[i] - a[i]) as i128).sum() }
+/// `m`: across it, not as long as 1; `out`: the points outside it, of which `best` is the farthest.
+struct Tri { c: [usize; 3], m: G, n: W, d: f64, gone: bool, out: Vec<usize>, best: usize, most: f64 }
+fn tri(g: &[G], a: usize, b: usize, c: usize) -> Tri {
+    let (u, v) = ([g[b][0] - g[a][0], g[b][1] - g[a][1], g[b][2] - g[a][2]], [g[c][0] - g[a][0], g[c][1] - g[a][1], g[c][2] - g[a][2]]);
+    let m = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let n = unit([m[0] as f64, m[1] as f64, m[2] as f64]);
+    Tri { c: [a, b, c], m, n, d: dot(n, [g[a][0] as f64, g[a][1] as f64, g[a][2] as f64]), gone: false, out: Vec::new(), best: 0, most: 0.0 }
+}
+
+impl Hull {
+    /// How large its surface is.
+    pub(crate) fn surface(&self) -> f32 { self.faces.iter().map(|f| { let c = &self.corners[f.first as usize..(f.first + f.many) as usize]; (2..c.len()).map(|i| { let o = self.points[c[0] as usize]; self.points[c[i - 1] as usize].minus(o).cross(self.points[c[i] as usize].minus(o)).length() * 0.5 }).sum::<f32>() }).sum() }
+    /// `None` if there are no points. What is flat gets some thickness.
+    pub fn around(all: &[V3]) -> Option<Hull> { Hull::simple(all, CORNERS) }
+    /// With so many corners at most.
+    pub(crate) fn simple(all: &[V3], most: usize) -> Option<Hull> {
+        let mut b = Bounds::none();
+        for p in all.iter() { if !p.is_finite() { return None; } b = b.with(*p); }
+        if all.is_empty() { return None; }
+        let size = b.high.minus(b.low).length();
+        if !(size > 0.0) { return None; }
+        let points = all;
+        if let Some(h) = Hull::found(points, size as f64, most) { return Some(h); }
+        // Flat, or a line: as thick as a hundredth of its size, across whatever it lies in.
+        let a = points[0];
+        let far = points.iter().fold(a, |x, p| if p.minus(a).length() > x.minus(a).length() { *p } else { x }).minus(a).unit();
+        let off = points.iter().map(|p| { let d = p.minus(a); d.minus(far.times(d.dot(far))) }).fold(V3::ZERO, |x, d| if d.length() > x.length() { d } else { x });
+        let t = size * 0.005;
+        let n = if off.length() > size * 1.0e-4 { far.cross(off.unit()).unit() } else { far.aside() };
+        let m = far.cross(n).unit();
+        let mut thick: Vec<V3> = Vec::new();
+        for p in points.iter() { if off.length() > size * 1.0e-4 { thick.push(p.plus(n.times(t))); thick.push(p.minus(n.times(t))); } else { for (i, j) in [(t, t), (t, -t), (-t, t), (-t, -t)].iter() { thick.push(p.plus(n.times(*i)).plus(m.times(*j))); } } }
+        if let Some(h) = Hull::found(&thick, size as f64, most) { return Some(h); }
+        Hull::boxed(b.grown(t))
+    }
+    fn boxed(b: Bounds) -> Option<Hull> { let p: Vec<V3> = (0..8).map(|i| v3(if i & 1 == 0 { b.low.x } else { b.high.x }, if i & 2 == 0 { b.low.y } else { b.high.y }, if i & 4 == 0 { b.low.z } else { b.high.z })).collect(); Hull::found(&p, b.high.minus(b.low).length() as f64, CORNERS) }
+    /// `None` if they are in one plane, or it can't be told which are.
+    fn found(points: &[V3], size: f64, most: usize) -> Option<Hull> {
+        let first = wide(*points.first()?);
+        let low = points.iter().fold(first, |a, p| { let p = wide(*p); [a[0].min(p[0]), a[1].min(p[1]), a[2].min(p[2])] });
+        let cell = size / GRID;
+        let mut g: Vec<G> = points.iter().map(|p| { let q = less(wide(*p), low); [(q[0] / cell).round() as i64, (q[1] / cell).round() as i64, (q[2] / cell).round() as i64] }).collect();
+        g.sort_unstable();
+        g.dedup();
+        let p: Vec<W> = g.iter().map(|q| [q[0] as f64, q[1] as f64, q[2] as f64]).collect();
+        // From here on in cells.
+        let near = GRID * 2.0e-6;
+        let far = |f: &dyn Fn(W) -> f64| -> (usize, f64) { let (mut i, mut m) = (0, -1.0); for (k, q) in p.iter().enumerate() { let d = f(*q); if d > m { m = d; i = k; } } (i, m) };
+        // Four that aren't in one plane to begin with.
+        let a = 0;
+        let (b, d) = far(&|q| { let d = less(q, p[a]); dot(d, d).sqrt() });
+        if !(d > near) { return None; }
+        let along = unit(less(p[b], p[a]));
+        let (c, d) = far(&|q| { let x = cross(less(q, p[a]), along); dot(x, x).sqrt() });
+        if !(d > GRID * 1.0e-4) { return None; }
+        let n = unit(cross(less(p[b], p[a]), less(p[c], p[a])));
+        let (e, d) = far(&|q| dot(n, less(q, p[a])).abs());
+        if !(d > GRID * 1.0e-4) { return None; }
+        let (b, c) = if dot(n, less(p[e], p[a])) > 0.0 { (c, b) } else { (b, c) };
+        let mut t = vec![tri(&g, a, b, c), tri(&g, a, e, b), tri(&g, b, e, c), tri(&g, c, e, a)];
+        // Each point goes with the face that it is farthest outside of; what is outside of none is done with.
+        let give = |t: &mut Vec<Tri>, from: usize, all: &[usize]| for i in all.iter() {
+            let (mut best, mut most) = (usize::MAX, near);
+            for (k, f) in t.iter().enumerate().skip(from) { let d = dot(f.n, p[*i]) - f.d; if d > most { most = d; best = k; } }
+            if let Some(f) = t.get_mut(best) { f.out.push(*i); if most > f.most { f.most = most; f.best = *i; } }
+        };
+        let left: Vec<usize> = (0..p.len()).filter(|i| ![a, b, c, e].contains(i)).collect();
+        give(&mut t, 0, &left);
+        for _ in 4..most {
+            // The one that sticks out farthest is next.
+            let q = match t.iter().filter(|t| !t.out.is_empty()).max_by(|a, b| a.most.total_cmp(&b.most).then(b.best.cmp(&a.best))) { Some(t) => t.best, None => break };
+            let mut open: HashMap<(usize, usize), bool> = HashMap::new();
+            let mut lines: Vec<(usize, usize)> = Vec::new();
+            let mut lost: Vec<usize> = Vec::new();
+            for t in t.iter_mut() { if beyond(&g, t, q) > 0 { t.gone = true; lost.append(&mut t.out); for k in 0..3 { let e = (t.c[k], t.c[(k + 1) % 3]); open.insert(e, true); lines.push(e); } } }
+            t.retain(|t| !t.gone);
+            let from = t.len();
+            for (i, j) in lines.iter() { if !open.contains_key(&(*j, *i)) { let n = tri(&g, *i, *j, q); t.push(n); } }
+            lost.retain(|i| *i != q);
+            give(&mut t, from, &lost);
+        }
+        // Without joining any faces it is a hull in any case.
+        [near * 40.0, near * 2.0, -1.0].iter().filter_map(|n| Hull::joined(&p, &t, *n)).next().map(|h| h.sized(cell, low))
+    }
+    /// From cells to metres.
+    fn sized(mut self, cell: f64, low: W) -> Hull {
+        for p in self.points.iter_mut() { let q = wide(*p); *p = slim([q[0] * cell + low[0], q[1] * cell + low[1], q[2] * cell + low[2]]); }
+        for f in 0..self.faces.len() { let n = self.faces[f].normal; self.faces[f].far = self.ring(f).iter().map(|i| n.dot(self.points[*i as usize])).fold(-f32::MAX, |a, b| a.max(b)); }
+        self.radius = self.points.iter().map(|p| p.length()).fold(0.0, |a, b| a.max(b));
+        self
+    }
+    /// Triangles that lie in one plane become one face.
+    fn joined(p: &[W], t: &[Tri], near: f64) -> Option<Hull> {
+        let mut beside: HashMap<(usize, usize), usize> = HashMap::new();
+        for (i, t) in t.iter().enumerate() { for k in 0..3 { beside.insert((t.c[k], t.c[(k + 1) % 3]), i); } }
+        let mut of = vec![usize::MAX; t.len()];
+        // The largest first: a thin one doesn't know well which way it looks.
+        let mut order: Vec<usize> = (0..t.len()).collect();
+        let area = |i: usize| { let x = cross(less(p[t[i].c[1]], p[t[i].c[0]]), less(p[t[i].c[2]], p[t[i].c[0]])); dot(x, x) };
+        order.sort_by(|a, b| area(*b).total_cmp(&area(*a)).then(a.cmp(b)));
+        let mut planes: Vec<(W, f64)> = Vec::new();
+        for first in order.iter() {
+            if of[*first] != usize::MAX { continue; }
+            let (n, d) = (t[*first].n, t[*first].d);
+            let k = planes.len();
+            of[*first] = k;
+            let mut work = vec![*first];
+            while let Some(i) = work.pop() {
+                for e in 0..3 {
+                    let j = *beside.get(&(t[i].c[(e + 1) % 3], t[i].c[e]))?;
+                    if of[j] == usize::MAX && t[j].c.iter().all(|c| (dot(n, p[*c]) - d).abs() < near) && dot(n, t[j].n) > 0.0 { of[j] = k; work.push(j); }
+                }
+            }
+            planes.push((n, d));
+        }
+        if planes.len() < 4 { return None; }
+        let mut h = Hull { points: Vec::new(), faces: Vec::new(), corners: Vec::new(), edges: Vec::new(), radius: 0.0 };
+        let mut place: HashMap<usize, u32> = HashMap::new();
+        let mut sides: HashMap<(u32, u32), u32> = HashMap::new();
+        for (k, (n, _)) in planes.iter().enumerate() {
+            let mut next: HashMap<usize, usize> = HashMap::new();
+            let mut start = usize::MAX;
+            for i in 0..t.len() { if of[i] == k { for e in 0..3 { let (a, b) = (t[i].c[e], t[i].c[(e + 1) % 3]); if of[*beside.get(&(b, a))?] != k { if next.insert(a, b).is_some() { return None; } start = start.min(a); } } } }
+            let mut ring: Vec<usize> = Vec::new();
+            let mut at = start;
+            loop { ring.push(at); at = *next.get(&at)?; if at == start { break; } if ring.len() > next.len() { return None; } }
+            if ring.len() != next.len() || ring.len() < 3 { return None; }
+            let first = h.corners.len() as u32;
+            let mut far = -f64::MAX;
+            for i in ring.iter() { far = far.max(dot(*n, p[*i])); let q = match place.get(i) { Some(q) => *q, None => { let q = h.points.len() as u32; h.points.push(slim(p[*i])); place.insert(*i, q); q } }; h.corners.push(q); }
+            for j in 0..ring.len() { sides.insert((h.corners[first as usize + j], h.corners[first as usize + (j + 1) % ring.len()]), k as u32); }
+            h.faces.push(Face { normal: slim(*n), far: far as f32, first, many: ring.len() as u32 });
+        }
+        for (k, f) in h.faces.iter().enumerate() {
+            let c = &h.corners[f.first as usize..(f.first + f.many) as usize];
+            for j in 0..c.len() { let (a, b) = (c[j], c[(j + 1) % c.len()]); if a < b { h.edges.push(Edge { a, b, left: k as u32, right: *sides.get(&(b, a))? }); } }
+        }
+        h.radius = h.points.iter().map(|p| p.length()).fold(0.0, |a, b| a.max(b));
+        Some(h)
+    }
+    pub fn ring(&self, f: usize) -> &[u32] { let f = &self.faces[f]; &self.corners[f.first as usize..(f.first + f.many) as usize] }
+    /// Seen from another middle.
+    pub fn moved(mut self, by: V3) -> Hull {
+        for p in self.points.iter_mut() { *p = p.minus(by); }
+        for f in self.faces.iter_mut() { f.far -= f.normal.dot(by); }
+        self.radius = self.points.iter().map(|p| p.length()).fold(0.0, |a, b| a.max(b));
+        self
+    }
+    /// As if it were full of one stuff.
+    pub fn weight(&self) -> Weight {
+        let base = wide(self.points[0]);
+        let (mut volume, mut middle, mut c) = (0.0f64, [0.0f64; 3], [[0.0f64; 3]; 3]);
+        for f in 0..self.faces.len() {
+            let r = self.ring(f);
+            for k in 1..r.len() - 1 {
+                let q = [less(wide(self.points[r[0] as usize]), base), less(wide(self.points[r[k] as usize]), base), less(wide(self.points[r[k + 1] as usize]), base)];
+                let v = dot(q[0], cross(q[1], q[2]));
+                volume += v / 6.0;
+                let s = [q[0][0] + q[1][0] + q[2][0], q[0][1] + q[1][1] + q[2][1], q[0][2] + q[1][2] + q[2][2]];
+                for i in 0..3 { middle[i] += v / 24.0 * s[i]; for j in 0..3 { c[i][j] += v / 120.0 * (s[i] * s[j] + q[0][i] * q[0][j] + q[1][i] * q[1][j] + q[2][i] * q[2][j]); } }
+            }
+        }
+        if !(volume > 0.0) { return Weight { middle: V3::ZERO, volume: 0.0, spin: M3::ZERO }; }
+        for i in 0..3 { middle[i] /= volume; }
+        for i in 0..3 { for j in 0..3 { c[i][j] -= volume * middle[i] * middle[j]; } }
+        let all = c[0][0] + c[1][1] + c[2][2];
+        let at = |i: usize, j: usize| (if i == j { all } else { 0.0 } - c[i][j]) as f32;
+        Weight { middle: slim([middle[0] + base[0], middle[1] + base[1], middle[2] + base[2]]), volume: volume as f32, spin: M3 { x: v3(at(0, 0), at(0, 1), at(0, 2)), y: v3(at(1, 0), at(1, 1), at(1, 2)), z: v3(at(2, 0), at(2, 1), at(2, 2)) } }
+    }
+}

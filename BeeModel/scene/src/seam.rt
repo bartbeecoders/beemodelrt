@@ -37,10 +37,13 @@ impl Topo {
 
 fn key(p: Vec3) -> [u32; 3] { let b = |v: f32| if v == 0.0 { 0 } else { v.to_bits() }; [b(p.x), b(p.y), b(p.z)] }
 
-/// The seams of `new`, which was made of `old`: between the same places, also where an edge has been cut in several.
-pub(crate) fn carried(old: &Mesh, new: &Mesh) -> Vec<[u32; 2]> {
+/// The seams of `new`, which was made of `old`.
+pub(crate) fn carried(old: &Mesh, new: &Mesh) -> Vec<[u32; 2]> { followed(old, new, old.seams()).into_iter().map(|e| e.1).collect() }
+/// Where these edges of `old` are in `new`, which was made of it, each with its place among them: between the same places, also where
+/// an edge has been cut in several.
+pub(crate) fn followed(old: &Mesh, new: &Mesh, edges: &[[u32; 2]]) -> Vec<(usize, [u32; 2])> {
     let t = Topo::of(new);
-    if Arc::ptr_eq(&old.points, &new.points) { return old.seams().iter().filter(|s| !t.between(s[0], s[1]).is_none()).map(|s| *s).collect(); }
+    if Arc::ptr_eq(&old.points, &new.points) { return edges.iter().enumerate().filter(|s| !t.between(s.1[0], s.1[1]).is_none()).map(|s| (s.0, *s.1)).collect(); }
     let n = new.points().len();
     let mut starts = vec![0u32; n + 1];
     for e in t.edges.iter() { for p in e.iter() { starts[*p as usize + 1] += 1; } }
@@ -49,18 +52,22 @@ pub(crate) fn carried(old: &Mesh, new: &Mesh) -> Vec<[u32; 2]> {
     let mut near = vec![0u32; t.edges.len() * 2];
     for e in t.edges.iter() { for (a, b) in [(e[0], e[1]), (e[1], e[0])].iter() { near[next[*a as usize] as usize] = *b; next[*a as usize] += 1; } }
     let around = |p: u32| &near[starts[p as usize] as usize..starts[p as usize + 1] as usize];
-    // Only the places where seams end are looked for.
+    // Only the places where they end are looked for.
     let mut at: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
-    for s in old.seams().iter() { for p in s.iter() { at.entry(key(old.points()[*p as usize])).or_insert_with(Vec::new); } }
+    for s in edges.iter() { for p in s.iter() { at.entry(key(old.points()[*p as usize])).or_insert_with(Vec::new); } }
     for i in 0..n { if let Some(l) = at.get_mut(&key(new.points()[i])) { if l.len() < 64 { l.push(i as u32); } } }
-    let mut out = Vec::new();
-    for s in old.seams().iter() {
+    let (mut out, mut gone) = (Vec::new(), Vec::new());
+    for (nth, s) in edges.iter().enumerate() {
         let (a, b) = (old.points()[s[0] as usize], old.points()[s[1] as usize]);
         let (end, d) = (key(b), b.minus(a));
         let long = d.dot(d);
         let mut found = false;
-        for from in at.get(&key(a)).map(|l| l.as_slice()).unwrap_or(&[]).iter() {
-            for q in around(*from).iter() { if key(new.points()[*q as usize]) == end { out.push([*from, *q]); found = true; } }
+        // The point with the same number first, if it is still there: others may only lie in the same place.
+        let mine = if (s[0] as usize) < n && key(new.points()[s[0] as usize]) == key(a) { Some(s[0]) } else { None };
+        let there = at.get(&key(a)).map(|l| l.as_slice()).unwrap_or(&[]);
+        for from in mine.iter().chain(there.iter().filter(|p| Some(**p) != mine)) {
+            if found && !mine.is_none() { break; }
+            for q in around(*from).iter() { if key(new.points()[*q as usize]) == end { out.push((nth, [*from, *q])); found = true; } }
             if found || !(long > 0.0) { continue; }
             // Along the straight line from the one to the other, as long as there are edges on it.
             let (mut p, mut t0, mut path) = (*from, 0.0f32, Vec::new());
@@ -73,14 +80,37 @@ pub(crate) fn carried(old: &Mesh, new: &Mesh) -> Vec<[u32; 2]> {
                     if k > t0 + 1.0e-6 && k < 1.0 + 1.0e-5 && off.dot(off) <= 1.0e-8 * long && best.map(|b| k < b.0) != Some(false) { best = Some((k, *q)); }
                 }
                 let (k, q) = match best { Some(b) => b, None => break };
-                path.push([p, q]);
+                path.push((nth, [p, q]));
                 p = q;
                 t0 = k;
                 if key(new.points()[p as usize]) == end { out.append(&mut path); found = true; break; }
             }
         }
         // Moved, but with the same numbers.
-        if !found && (s[1] as usize) < n && at.get(&key(a)).map(|l| l.is_empty()) == Some(true) && !t.between(s[0], s[1]).is_none() { out.push(*s); }
+        if !found && (s[1] as usize) < n && at.get(&key(a)).map(|l| l.is_empty()) == Some(true) && !t.between(s[0], s[1]).is_none() { out.push((nth, *s)); found = true; }
+        if !found { gone.push(nth); }
+    }
+    // Several in a row that became one, as the points between them went.
+    if gone.is_empty() { return out; }
+    let stays = |p: u32| at.get(&key(old.points()[p as usize])).map(|l| !l.is_empty()) == Some(true);
+    let mut by: HashMap<u32, Vec<usize>> = HashMap::new();
+    for i in gone.iter() { for p in edges[*i].iter() { by.entry(*p).or_insert_with(Vec::new).push(*i); } }
+    let mut used = vec![false; edges.len()];
+    for i in gone.iter() {
+        if used[*i] || stays(edges[*i][0]) == stays(edges[*i][1]) { continue; }
+        let first = if stays(edges[*i][0]) { edges[*i][0] } else { edges[*i][1] };
+        let (mut at_one, mut p) = (*i, first);
+        loop {
+            used[at_one] = true;
+            p = if edges[at_one][0] == p { edges[at_one][1] } else { edges[at_one][0] };
+            if stays(p) { break; }
+            let next = match by.get(&p) { Some(l) if l.len() == 2 => if l[0] == at_one { l[1] } else { l[0] }, _ => break };
+            if used[next] { break; }
+            at_one = next;
+        }
+        if p == first || !stays(p) { continue; }
+        let end = key(old.points()[p as usize]);
+        for from in at.get(&key(old.points()[first as usize])).map(|l| l.as_slice()).unwrap_or(&[]).iter() { for q in around(*from).iter() { if key(new.points()[*q as usize]) == end { out.push((*i, [*from, *q])); } } }
     }
     out
 }

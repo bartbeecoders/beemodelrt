@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Up to four triangles: a corner and two sides, and which they are.
 #[derive(Clone, Copy)]
 struct Pack { v: [[f32; 4]; 9], id: [u32; 4] }
-struct Body { tree: Tree, packs: Vec<Pack>, /** Of smooth ones: a direction for each point, and the points of each triangle. */ round: Option<(Vec<Vec3>, Vec<[u32; 3]>)>, /** Where the corners of each triangle are in a picture, if the mesh says so. */ map: Option<Vec<[[f32; 2]; 3]>> }
+struct Body { tree: Tree, packs: Vec<Pack>, /** Of smooth ones: a direction for each point or corner, and which of them each triangle has. */ round: Option<(Vec<Vec3>, Vec<[u32; 3]>)>, /** Where the corners of each triangle are in a picture, if the mesh says so. */ map: Option<Vec<[[f32; 2]; 3]>> }
 struct Item { /** A picture on it, what that comes down to, and the object's scale. */ cover: Option<(bee_scene::Cover, [f32; 4], Vec3)>, body: u32, to: Mat4, back: Mat4, matter: u32, /** Which light it is, or `NONE`. */ lamp: u32, /** The rays that it is there for. */ rays: u32, /** The net of nodes on it, and the box that is for. */ net: Option<(Arc<Tape>, Box01, Vec3)> }
 pub const NONE: u32 = u32::MAX;
 /// Of something with more triangles the light is only found by chance.
 const GLOWING: usize = 400_000;
 /// Where the picture is seen from.
-pub struct Lookout { pub eye: Vec3, pub right: Vec3, pub up: Vec3, pub back: Vec3, /** Half the picture, one metre away; or in metres, if it is flat. */ pub half: (f32, f32), pub flat: bool, pub lens: f32, pub focus: f32 }
+pub struct Lookout { pub eye: Vec3, pub right: Vec3, pub up: Vec3, pub back: Vec3, /** Half the picture, one metre away; or in metres, if it is flat. */ pub half: (f32, f32), pub flat: bool, pub lens: f32, pub focus: f32, /** Nothing nearer than this is seen. */ pub near: f32 }
 
 pub struct Stage {
     bodies: Vec<Body>,
@@ -70,7 +70,16 @@ fn body(m: &Mesh, smooth: bool, part: Option<u16>, stop: &AtomicBool) -> Body {
         packs.push(k);
         packs.len() as u32 - 1
     });
-    let round = if smooth {
+    let round = if smooth && m.is_split(true) {
+        // A direction for each corner: at a sharp edge those of one point aren't the same.
+        let (mut t, mut cut) = (Vec::with_capacity(count), Vec::new());
+        for f in 0..m.count() {
+            if part.is_some() && part != Some(m.part(f)) { continue; }
+            let (from, long) = (m.faces().starts[f], m.face(f).len());
+            if long == 3 { t.push([from, from + 1, from + 2]); } else { m.cut(f, &mut cut); for k in cut.iter() { t.push([from + k[0] as u32, from + k[1] as u32, from + k[2] as u32]); } }
+        }
+        Some((m.corner_looks(true), t))
+    } else if smooth {
         let mut sum = vec![Vec3::zero(); p.len()];
         for f in 0..m.count() { let n = m.normal(f); for c in m.face(f).iter() { sum[*c as usize] = sum[*c as usize].plus(n); } }
         for s in sum.iter_mut() { *s = s.unit(); }
@@ -115,7 +124,7 @@ impl Set {
             if s.shown(*id).count() == 0 || cutters.contains(&id.number()) { continue; }
             // Squashed flat it is still seen: next to nothing is thick enough for a ray.
             let thickened = |v: Vec3| { let most = v.x.abs().max(v.y.abs()).max(v.z.abs()).max(1.0e-6); let thick = |s: f32| if s.abs() < most * 1.0e-6 { most * 1.0e-6 } else { s }; Vec3::new(thick(v.x), thick(v.y), thick(v.z)) };
-            let to = if o.parent().is_none() { Mat4::placed(o.at, o.turn, thickened(o.scale)) } else {
+            let to = if s.is_own(o) { Mat4::placed(o.at, o.turn, thickened(o.scale)) } else {
                 let (m, f) = (s.place(o), s.flat(o));
                 let size = thickened(f.scale);
                 // One that its parents make slanted stays that, unless it is flat.
@@ -177,8 +186,12 @@ impl Lookout {
     pub fn through(o: &bee_scene::Object, aspect: f32) -> Lookout {
         let (right, up, back) = o.ways();
         let l = match o.lens() { Some(l) => *l, None => bee_scene::Lens::new() };
-        let h = (l.fov(aspect) * 0.5 * 0.017453292).tan();
-        Lookout { eye: o.at, right, up, back, half: (h * aspect, h), flat: false, lens: if l.stop > 0.0 { l.length * 0.0005 / l.stop } else { 0.0 }, focus: l.focus }
+        let h = l.half(aspect);
+        let (x, y) = l.moved(aspect);
+        let side = right.times(x).plus(up.times(y));
+        let flat = l.wide > 0.0;
+        // A picture that lies to the side is seen askew: what is in the middle of it is past `back`.
+        Lookout { eye: if flat { o.at.plus(side) } else { o.at }, right, up, back: if flat { back } else { back.minus(side) }, half: (h * aspect, h), flat, lens: if l.stop > 0.0 { (if flat { 0.5 } else { l.length * 0.0005 }) / l.stop } else { 0.0 }, focus: l.focus, near: l.near }
     }
     /// As a view does. `all`: around everything that there is.
     pub fn of(view: &Camera, aspect: f32, all: &Bounds) -> Lookout {
@@ -188,7 +201,7 @@ impl Lookout {
             // Just before all that there is: from farther off, single precision would be too coarse for something small.
             let far = (0..8).map(|k| corner(all, k).minus(view.target).dot(back)).fold(0.0f32, |a, b| if b.is_finite() { a.max(b) } else { a });
             view.target.plus(back.times(far * 1.001 + view.distance * 0.01))
-        } else { view.eye() }, right, up, back, half: (h * aspect, h), flat: view.flat, lens: 0.0, focus: view.distance }
+        } else { view.eye() }, right, up, back, half: (h * aspect, h), flat: view.flat, lens: 0.0, focus: view.distance, near: 0.0 }
     }
 }
 pub fn corner(b: &Bounds, k: usize) -> Vec3 { Vec3::new(if k & 1 == 0 { b.low[0] } else { b.high[0] }, if k & 2 == 0 { b.low[1] } else { b.high[1] }, if k & 4 == 0 { b.low[2] } else { b.high[2] }) }

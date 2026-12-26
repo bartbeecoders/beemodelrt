@@ -69,11 +69,16 @@ pub struct Object {
     pub pullers: Arc<Vec<Option<ObjectId>>>,
     /// What its mesh is made of, if that is a sketch.
     pub(crate) sketch: Option<Arc<crate::sketch::Sketch>>,
+    /// How it falls, or is fallen on: see `fall`. And which one it is, for finding where physics has it.
+    pub rigid: Option<crate::fall::Rigid>,
+    /// What it holds together, if it is a joint: see `joint`.
+    pub joint: Option<crate::joint::Joint>,
+    pub(crate) who: crate::fall::Who,
 }
 
 impl Object {
     pub fn new(name: &str, mesh: MeshId) -> Object {
-        Object { name: name.to_string(), mesh, selected: false, hung: None, moves: None, posed: 1.0, pullers: Arc::new(Vec::new()), sketch: None, folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, net: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), more: Arc::new(Vec::new()), what: What::Mesh }
+        Object { name: name.to_string(), mesh, selected: false, hung: None, moves: None, posed: 1.0, pullers: Arc::new(Vec::new()), sketch: None, rigid: None, joint: None, who: crate::fall::Who(None), folder: 0, locked: false, absent: false, at: Vec3::zero(), turn: Vec3::zero(), scale: Vec3::new(1.0, 1.0, 1.0), color: [0.72, 0.72, 0.72], metallic: 0.0, roughness: 0.5, paint: crate::paint::Paint::new(), cover: None, net: None, material: String::new(), smooth: false, visible: true, unseen: false, shadowless: false, group: String::new(), modifiers: Arc::new(Vec::new()), more: Arc::new(Vec::new()), what: What::Mesh }
     }
     pub fn mesh(&self) -> MeshId { self.mesh }
     /// A copy that is of no sketch.
@@ -91,7 +96,7 @@ impl Object {
     pub fn is_sound(&self) -> bool {
         for v in [self.at, self.turn, self.scale].iter() { for i in 0..3 { if !(v.get(i).abs() <= LIMIT) { return false; } } }
         if !match &self.what { What::Mesh => true, What::Empty(l) => *l > 0.0 && *l <= 1.0e4, What::Bone(b) => b.is_sound(), What::Light(l) => l.is_sound(), What::Camera(l) => l.is_sound() } { return false; }
-        [self.metallic, self.roughness].iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.paint.is_sound() && self.color.iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.moves.as_ref().map(|m| m.is_sound()) != Some(false) && self.more.len() < crate::parts::SLOTS && self.more.iter().all(|s| s.is_sound())
+        [self.metallic, self.roughness].iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.paint.is_sound() && self.color.iter().all(|c| *c >= 0.0 && *c <= 1.0) && self.moves.as_ref().map(|m| m.is_sound()) != Some(false) && self.rigid.map(|r| r.is_sound()) != Some(false) && self.joint.map(|j| j.is_sound()) != Some(false) && self.more.len() < crate::parts::SLOTS && self.more.iter().all(|s| s.is_sound())
     }
 }
 
@@ -109,7 +114,7 @@ impl Change {
 }
 impl Object {
     /// The same, but for whether it is selected.
-    pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.hung == o.hung && (match (&self.moves, &o.moves) { (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.is_like(b), (None, None) => true, _ => false }) && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.group == o.group && self.folder == o.folder && self.locked == o.locked && self.absent == o.absent && self.modifiers == o.modifiers && self.what == o.what }
+    pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.rigid == o.rigid && self.joint == o.joint && self.hung == o.hung && (match (&self.moves, &o.moves) { (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.is_like(b), (None, None) => true, _ => false }) && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.group == o.group && self.folder == o.folder && self.locked == o.locked && self.absent == o.absent && self.modifiers == o.modifiers && self.what == o.what }
 }
 
 #[derive(Clone)]
@@ -135,13 +140,15 @@ pub struct Scene {
     open: Option<(Option<ObjectId>, Option<ObjectId>, Setup, Arc<Vec<Folder>>)>,
     /// What objects with modifiers show, by `ObjectId::number`. It is no part of the document: it can be made again.
     results: HashMap<u64, Arc<Shown>>,
+    /// Where physics has what falls: see `fall`. No part of the document either.
+    pub(crate) falls: crate::fall::Falls,
 }
 impl PartialEq for Scene {
     fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.editing == o.editing && self.setup == o.setup && self.folders == o.folders && self.objects == o.objects && self.meshes == o.meshes }
 }
 
 impl Scene {
-    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), frame: 1.0, active: None, editing: None, setup: Setup::new(), folders: Arc::new(Vec::new()), ids: Vec::new(), version: 0, stamp: 0, sound: 0, open: None, results: HashMap::new() } }
+    pub fn new() -> Scene { Scene { objects: Table::new(), meshes: Table::new(), frame: 1.0, active: None, editing: None, setup: Setup::new(), folders: Arc::new(Vec::new()), ids: Vec::new(), version: 0, stamp: 0, sound: 0, open: None, results: HashMap::new(), falls: crate::fall::Falls::new() } }
     pub fn version(&self) -> u64 { self.version }
     /// In the order they were made.
     pub fn ids(&self) -> &[ObjectId] { &self.ids }
@@ -304,7 +311,7 @@ impl Scene {
         self.version = 1 << 62 | n;
     }
     /// Does all of that here and now.
-    pub fn finish(&mut self) { self.finish_these(None) }
+    pub fn finish(&mut self) { self.finish_these(None); if !self.fall(None) { return; } self.finish_these(None) }
     /// At most so many of what there is to do; `true` if there may be more.
     pub fn finish_some(&mut self, most: usize) -> bool {
         let w = self.work();
@@ -462,7 +469,7 @@ impl Scene {
     /// A copy, as it was before the open transaction.
     pub fn before(&self) -> Scene {
         let (active, editing, setup, folders) = match &self.open { Some(a) => a.clone(), None => (self.active, self.editing, self.setup.clone(), self.folders.clone()) };
-        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), frame: self.frame, active, editing, setup, folders, ids: Vec::new(), version: self.version, stamp: self.stamp, sound: self.sound, open: None, results: self.results.clone() };
+        let mut s = Scene { objects: self.objects.before(), meshes: self.meshes.before(), frame: self.frame, active, editing, setup, folders, ids: Vec::new(), version: self.version, stamp: self.stamp, sound: self.sound, open: None, results: self.results.clone(), falls: self.falls.clone() };
         s.list();
         s
     }
@@ -542,6 +549,7 @@ impl Scene {
         if object.parent().map(|p| self.get(p).is_none()) == Some(true) { object.hung = None; }
         match self.meshes.edit(object.mesh.0) { Some(m) => m.users += 1, None => panic!("an object without a mesh") }
         let id = ObjectId(self.objects.add(object));
+        if let Some(o) = self.objects.edit(id.0) { o.who = crate::fall::Who(Some(id)); }
         self.ids.push(id);
         id
     }
@@ -572,6 +580,7 @@ impl Scene {
         let going: HashSet<u64> = ids.iter().filter(|i| self.get(**i).is_some()).map(|i| i.number()).collect();
         let left: Vec<ObjectId> = self.ids.iter().filter(|i| !going.contains(&i.number()) && self.get(**i).and_then(|o| o.parent()).map(|p| going.contains(&p.number())) == Some(true)).map(|i| *i).collect();
         self.let_all_go(&left);
+        self.let_loose(&|i| going.contains(&i.number()));
         let (mut list, mut unused): (Vec<Id>, Vec<Id>) = (Vec::new(), Vec::new());
         let mut seen = HashSet::new();
         for id in ids.iter() {

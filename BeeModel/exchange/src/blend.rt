@@ -2,9 +2,9 @@
 use crate::bones::{alike, boned, by_name, groups, shares, skeleton, undone};
 use crate::dna::{At, Blend};
 use crate::nodes::{first, hot, input, Nodes, Tex};
-use crate::world::{miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
+use crate::world::{Falls, Held, miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::moves::{curves, socket, Curve, Moves};
-use crate::zstd::{unzstd, MARK};
+use crate::zstd::{unzstd, MARK, unzstd_first};
 use crate::bones::Bony;
 use std::sync::Arc;
 
@@ -64,6 +64,22 @@ fn setting(o: &At, name: &str) -> Option<f32> {
     None
 }
 fn inside<'a>(p: &At<'a>) -> Vec<At<'a>> { match p.sub("data") { Some(d) => d.chain("group"), None => Vec::new() } }
+/// The first number with a fraction among what somebody set, also in groups.
+fn first_real(p: &At, deep: usize) -> Option<f32> {
+    for v in inside(p).iter() {
+        let r = match v.int("type") {
+            6 if deep < 4 => first_real(v, deep.saturating_add(1)),
+            2 | 8 => { let d = v.sub("data")?; let (a, b) = (d.int("val") as i32, d.int("val2") as i32); Some(if v.int("type") == 2 { f32::from_bits(a as u32) } else { f64::from_bits((b as u32 as u64).wrapping_shl(32) | a as u32 as u64) as f32 }) }
+            _ => None,
+        };
+        if r.is_some() { return r; }
+    }
+    None
+}
+/// Whether a switch is on among what somebody set, or in the group of that name.
+fn is_told(p: &At, name: &str, within: bool, deep: usize) -> bool {
+    inside(p).iter().any(|v| { let mine = within || v.letters("name").as_str() == name; match v.int("type") { 6 if deep < 4 => is_told(v, name, mine, deep.saturating_add(1)), 1 | 10 if mine => v.sub("data").map(|d| d.int("val") != 0) == Some(true), _ => false } })
+}
 /// Whether it has normals that were set by hand.
 fn is_bent(m: &At) -> bool {
     if let Some(s) = m.sub("attribute_storage") { for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() { if a.letters("name").as_str() == "custom_normal" { return true; } } }
@@ -83,7 +99,8 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
         None => Vec::new(),
     };
     // Without it, all are smooth.
-    let flat = match marks(m, "sharp_face", Of::Flag, "pdata", 2) { Some(s) if s.single => if s.data.first().map(|b| *b != 0) == Some(true) { count } else { 0 }, Some(s) => s.data.iter().filter(|b| **b != 0).count(), None => 0 };
+    let flat: Vec<bool> = match marks(m, "sharp_face", Of::Flag, "pdata", 2) { Some(s) if s.single => vec![s.data.first().map(|b| *b != 0) == Some(true); count], Some(s) => s.data.iter().take(count).map(|b| *b != 0).collect(), None => Vec::new() };
+    let flats = flat.iter().filter(|f| **f).count();
     if marks(m, "custom_normal", Of::Two, "ldata", 3).is_some() || is_bent(m) { lose(lost, "normals of its own"); }
     let edges = m.int("totedge").max(0) as usize;
     let mut others: Vec<(String, Vec<[f32; 2]>)> = Vec::new();
@@ -96,9 +113,19 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
         let all = on.single && on.data.first().map(|b| *b != 0) == Some(true);
         for (i, e) in ends.chunks_exact(2).enumerate() { if all || !on.single && on.data.get(i).map(|b| *b != 0) == Some(true) { if let [a, b] = e { if (*a as usize) < points.len() && (*b as usize) < points.len() { seams.push([*a, *b]); } } } }
     }
+    let mut told: Vec<([u32; 2], bool, f32)> = Vec::new();
+    if let Some(e) = marks(m, ".edge_verts", Of::Pair, "edata", 1) {
+        let (sharp, crease) = (marks(m, "sharp_edge", Of::Flag, "edata", 1), marks(m, "crease_edge", Of::Real, "edata", 1));
+        let hard: Vec<f32> = match &crease { Some(c) => f32s(c.data), None => Vec::new() };
+        if sharp.is_some() || crease.is_some() { for (i, e) in u32s(e.data).chunks_exact(2).enumerate() {
+            let is = match &sharp { Some(s) => s.data.get(if s.single { 0 } else { i }).map(|b| *b != 0) == Some(true), None => false };
+            let k = match &crease { Some(c) => match hard.get(if c.single { 0 } else { i }) { Some(k) if *k > 0.0 => k.min(1.0), _ => 0.0 }, None => 0.0 };
+            if let [a, b] = e { if (is || k > 0.0) && a != b && (*a as usize) < points.len() && (*b as usize) < points.len() { told.push(([*a, *b], is, k)); } }
+        } }
+    }
+    if marks(m, "crease_vert", Of::Real, "vdata", 0).is_some() { lose(lost, "creases of single vertices"); }
     let shares = shares(m, points.len());
-    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flat.saturating_mul(2) < count, shares };
-    if flat > 0 && flat < count { lose(lost, "mix of smooth and flat faces in one object"); }
+    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flats < count, flat: if flats > 0 && flats < count { flat } else { Vec::new() }, marks: told, shares };
     if s.points.iter().any(|p| { let [x, y, z] = p; !(x.is_finite() && y.is_finite() && z.is_finite()) }) { s.points.clear(); s.shares = (Vec::new(), Vec::new()); }
     if sort_out(&mut s) { lose(lost, "damaged faces"); }
     if !s.corners.is_empty() {
@@ -457,7 +484,7 @@ type Which = (usize, u64);
 type InCopy = (usize, Which);
 /// Something that another is cut with: whose change that is, and where that copy is.
 struct Waits<'a> { thing: usize, change: usize, other: At<'a>, copy: usize, by: [f64; 16] }
-struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places<'a>, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
+struct Reader<'a> { world: World, /** The joints: whose they are. */ ties: Vec<(usize, At<'a>, usize)>, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places<'a>, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
 /// By where they were, sorted, their numbers here.
 fn place_of(list: &[(Which, usize)], old: Which) -> Option<usize> { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(i) => match list.get(i) { Some(o) => Some(o.1), None => None }, Err(_) => None } }
 /// `false` if it is there already.
@@ -533,7 +560,11 @@ impl<'a> Reader<'a> {
             (1, Some(m)) => {
                 let n = match place_of(&self.shapes, m.me()) { Some(n) => n, None => { let s = shape(&m, &mut self.world.lost); note(&mut self.shapes, m.me(), self.world.shapes.len()); self.world.shapes.push(s); self.world.shapes.len().saturating_sub(1) } };
                 if m.pointer("key") != 0 { lose(&mut self.world.lost, "shape keys"); }
-                if match self.world.shapes.get(n) { Some(s) => s.corners.is_empty(), None => true } { lose(&mut self.world.lost, "meshes without faces"); return None; }
+                if match self.world.shapes.get(n) { Some(s) => s.corners.is_empty(), None => true } {
+                    let made = o.chain("modifiers").iter().any(|m| m.kind() == "NodesModifierData");
+                    lose(&mut self.world.lost, if made { "what geometry nodes make (things that they put in place can stay hidden)" } else { "meshes without faces" });
+                    return None;
+                }
                 Kind::Shape(n)
             }
             (10, Some(l)) => {
@@ -563,12 +594,15 @@ impl<'a> Reader<'a> {
                 Kind::Light { lamp, color, power, size: match lamp { 1 => l.float("sun_angle").to_degrees(), 3 => w, _ => l.float("radius") }, height: if wide { l.float("area_sizey") } else { w }, cone: l.float("spotsize").to_degrees(), soft: l.float("spotblend") }
             }
             (11, Some(c)) => {
-                if c.int("type") != 0 { lose(&mut self.world.lost, "cameras without perspective"); }
+                if c.int("type") > 1 { lose(&mut self.world.lost, "cameras that see all around"); }
                 let (w, h) = self.size;
                 // Here a length is always for 36 mm along the longer side.
                 let wide = match c.int("sensor_fit") { 1 => c.float("sensor_x") * w.max(h) / w, 2 => c.float("sensor_y") * w.max(h) / h, _ => c.float("sensor_x") };
-                if c.float("shiftx") != 0.0 || c.float("shifty") != 0.0 { lose(&mut self.world.lost, "cameras that are shifted"); }
-                if c.float("clip_start") > 0.5 { lose(&mut self.world.lost, "cameras that don't see what is near"); }
+                // What Blender measures by is the longer side, unless it is told which.
+                let by = match c.int("sensor_fit") { 1 => w, 2 => h, _ => w.max(h) } / w.max(h);
+                let broad = if c.int("type") == 1 && by > 0.0 { (c.float("ortho_scale") / by).max(0.001).min(1.0e6) } else { 0.0 };
+                let shift = [c.float("shiftx") * by, c.float("shifty") * by].map(|v| if v.abs() <= 10.0 { v } else if v > 0.0 { 10.0 } else if v < 0.0 { -10.0 } else { 0.0 });
+                if [c.float("shiftx") * by, c.float("shifty") * by].iter().any(|v| !(v.abs() <= 10.0)) { lose(&mut self.world.lost, "how far a camera is shifted, beyond 10"); }
                 let d = c.sub("dof");
                 let (stop, mut focus) = match &d { Some(d) if d.int("flag") & 1 != 0 => (d.float("aperture_fstop"), d.float("focus_distance")), _ => (0.0, 10.0) };
                 if let Some(f) = match &d { Some(d) if stop > 0.0 => d.go("focus_object"), _ => None } {
@@ -576,7 +610,9 @@ impl<'a> Reader<'a> {
                     let ([.., x, y, z, _], [.., i, j, k, _]) = (a, b);
                     focus = ((x - i) * (x - i) + (y - j) * (y - j) + (z - k) * (z - k)).sqrt() as f32;
                 }
-                Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus }
+                // One number out of range isn't a reason to forget the others.
+                let stop = if stop > 0.0 { if stop < 0.1 || stop > 128.0 { lose(&mut self.world.lost, "an f-stop below 0.1 or above 128"); } stop.max(0.1).min(128.0) } else { 0.0 };
+                Kind::Camera { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus, wide: broad, shift, near: c.float("clipsta").max(0.0).min(1.0e6) }
             }
             (25, Some(a)) if a.is_elsewhere() => { lose(&mut self.world.lost, "things from other files"); return None; }
             // The skeleton itself is a bone that all others hang on.
@@ -587,7 +623,7 @@ impl<'a> Reader<'a> {
             (0, _) => Kind::Empty(o.float("empty_drawsize").max(0.001).min(1.0e4)),
             _ => { lose(&mut self.world.lost, OTHER); return None; }
         };
-        if o.int("transflag") & 0xf0 != 0 || !o.chain("particlesystem").is_empty() { lose(&mut self.world.lost, "particles, and copies on faces or vertices"); }
+        if o.int("transflag") & 0x210 != 0 || !o.chain("particlesystem").is_empty() { lose(&mut self.world.lost, "particles, and copies on faces or vertices"); }
         // A slot belongs to the object, or to its mesh.
         let mut stuffs = Vec::new();
         if let (Kind::Shape(_), Some(d)) = (kind, data) {
@@ -604,15 +640,81 @@ impl<'a> Reader<'a> {
         let me = self.world.things.len();
         let mut changes = Vec::new();
         if let (Kind::Shape(_), Some(d)) = (kind, data) {
-            let creased = creased(&d);
             // Bent by what it hangs on, as older files have it.
             if o.int("partype") & 15 == 4 { if let Some(p) = o.go("parent") { if p.int("type") == 25 { self.waits.push(Waits { thing: me, change: 0, other: p, copy, by: *by }); changes.push(Change { name: "Skeleton", on: true, values: vec![("soft", [0.0; 3])], thing: None }); } } }
-            for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m, creased) { if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
+            let mut torn = false;
+            for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m) {
+                if m.kind() == "EdgeSplitModifierData" { torn = true; } else if torn && c.name == "Subdivision" { lose(&mut self.world.lost, "Edge Split before a Subdivision (it tears the mesh open)"); } if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
-        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new() });
+        let falls = if let Kind::Shape(_) = kind { self.falls(o) } else { None };
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new(), falls, joint: None });
         self.olds.push((copy, *o));
+        if let Some(c) = o.go("rigidbody_constraint") { self.ties.push((me, c, copy)); }
         Some(me)
+    }
+    /// What holds its rigid bodies together: once all of them are here. `pace`: in how many parts it cuts a second.
+    fn tie(&mut self, pace: f32) {
+        for (me, c, copy) in std::mem::take(&mut self.ties).into_iter() {
+            self.world.lost.now = match self.world.things.get(me) { Some(t) => t.name.clone(), None => continue };
+            let flag = c.int("flag");
+            if flag & 1 == 0 { lose(&mut self.world.lost, "joints that are switched off"); continue; }
+            let (a, b) = match (c.go("ob1"), c.go("ob2")) { (Some(a), Some(b)) => (a, b), _ => { lose(&mut self.world.lost, "joints that hold only one thing (Blender leaves those out too)"); continue; } };
+            let (a, b) = match (among(&self.things, (copy, a.me())), among(&self.things, (copy, b.me()))) { (Some(a), Some(b)) if a != b => (a, b), _ => { lose(&mut self.world.lost, "joints whose two things aren't both here"); continue; } };
+            let within = |v: f32, most: f32| if v.is_finite() { v.max(-most).min(most) } else { 0.0 };
+            // It breaks by the push in each part of a second.
+            let breaks = if flag & 8 != 0 { within(c.float("breaking_threshold").max(0.0) * pace, 1.0e9) } else { 0.0 };
+            let mut h = Held { kind: "Fixed", who: a, on: b, ends: false, low: 0.0, high: 0.0, speed: 0.0, force: 0.0, breaks, meet: flag & 4 == 0 };
+            match c.int("type") {
+                8 => {}
+                0 => h.kind = "Point",
+                1 => { h.kind = "Hinge"; h.ends = flag & 0x400 != 0; h.low = within(c.float("limit_ang_z_lower").to_degrees(), 180.0); h.high = within(c.float("limit_ang_z_upper").to_degrees(), 180.0); }
+                // How far this one goes is counted for the second of the two.
+                k @ (3 | 9) => { if k == 9 { lose(&mut self.world.lost, "that a piston turns too (it only slides)"); } h.kind = "Slider"; (h.who, h.on) = (b, a); h.ends = flag & 0x20 != 0; h.low = within(c.float("limit_lin_x_lower"), 1.0e4); h.high = within(c.float("limit_lin_x_upper"), 1.0e4); }
+                11 if flag & 0x8000 != 0 => { h.kind = "Turns"; h.speed = within(c.float("motor_ang_target_velocity").to_degrees(), 1.0e5); h.force = within(c.float("motor_ang_max_impulse").max(0.0), 1.0e9); }
+                11 if flag & 0x4000 != 0 => { h.kind = "Pushes"; h.speed = within(c.float("motor_lin_target_velocity"), 1.0e5); h.force = within(c.float("motor_lin_max_impulse").max(0.0), 1.0e9); }
+                11 => continue,
+                _ => { lose(&mut self.world.lost, "joints of Blender's general kind, and its springs"); continue; }
+            }
+            // From more to less there are no ends, as there.
+            if h.low > h.high { h.ends = false; (h.low, h.high) = (h.high, h.low); }
+            // It has a place of its own here, also if it was on one of the two there.
+            let to = match self.world.things.get(me) {
+                Some(t) if matches!(t.kind, Kind::Empty(_)) => me,
+                Some(t) => {
+                    let new = Thing { name: format!("{} joint", t.name), kind: Kind::Empty(0.3), stuffs: Vec::new(), unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new(), falls: None, pullers: Vec::new(), ..t.clone() };
+                    if self.world.things.len() >= MOST { continue; }
+                    self.world.things.push(new); self.world.things.len().saturating_sub(1)
+                }
+                None => continue,
+            };
+            if let Some(t) = self.world.things.get_mut(to) { t.joint = Some(h); }
+        }
+        self.world.lost.now = String::new();
+    }
+    /// Its rigid body: ours go by nearly the same numbers.
+    fn falls(&mut self, o: &At<'a>) -> Option<Falls> {
+        let b = o.go("rigidbody_object")?;
+        let flag = b.int("flag");
+        // What is led by keys, or isn't let go yet, stays or goes where it is led.
+        // The keys that let it go: up to the frame before the last one that says so.
+        let mut none = Losses::new();
+        let (mut last, mut turns, mut was, mut held): (Option<f32>, u32, Option<bool>, bool) = (None, 0, None, false);
+        for c in curves(o, &mut none).iter() {
+            if c.path != "rigid_body.kinematic" { continue; }
+            for k in c.is.of(0, 1.0, 0.0).keys.iter() {
+                let on = k.value > 0.5;
+                if was.is_none() { held = on; } else if was != Some(on) { turns = turns.saturating_add(1); }
+                if on { last = None; } else if last.is_none() { last = Some(k.at); }
+                was = Some(on);
+            }
+        }
+        let until = match last { Some(f) if held => (f - 1.0).max(0.0), _ => 0.0 };
+        if turns > 1 || turns == 1 && !held { lose(&mut self.world.lost, "things that are carried after they fell (they are let go once)"); }
+        let falls = b.int("type") == 0 && flag & 0x20 == 0 && match was { Some(_) => !held || last.is_some(), None => flag & 1 == 0 };
+        let shape = match (b.int("shape"), falls) { (0, _) => "Box", (1, _) => "Ball", (6, _) => "Mesh", (7, _) => "Children", _ => "Hull" };
+        let within = |v: f32, most: f32| if v.is_finite() { v.max(0.0).min(most) } else { 0.0 };
+        Some(Falls { falls, shape, mass: within(b.float("mass"), 1.0e6).max(0.001), friction: within(b.float("friction"), 100.0), bounce: within(b.float("restitution"), 1.0), drag: within(b.float("lin_damping"), 1.0), spin_drag: within(b.float("ang_damping"), 1.0), until: if falls { until } else { 0.0 }, stands: o.int("index") == 2947 })
     }
     /// What moves of each thing, and where that isn't its own doing.
     fn stir(&mut self) {
@@ -674,7 +776,7 @@ impl<'a> Reader<'a> {
         let all = curves(o, &mut self.world.lost);
         for c in all.iter() {
             let p = c.path.as_str();
-            if TURNS.contains(&p) { continue; }
+            if TURNS.contains(&p) || p == "rigid_body.kinematic" { continue; }
             if p == "hide_render" { out.push(c.is.of(21, -1.0, 1.0)); }
             else if matches!(kind, Kind::Bone { .. }) && boned(p).is_some() {}
             else if p.starts_with("pose.") { lose(&mut self.world.lost, "movement of bones"); }
@@ -700,7 +802,7 @@ impl<'a> Reader<'a> {
                 Kind::Camera { length, .. } => {
                     let raw = d.float("lens");
                     let k = if raw != 0.0 { length / raw } else { 1.0 };
-                    match p { "lens" => out.push(c.is.of(18, k, 0.0)), "dof.aperture_fstop" if stops => out.push(c.is.of(19, 1.0, 0.0)), "dof.focus_distance" => out.push(c.is.of(20, 1.0, 0.0)), _ => lose(&mut self.world.lost, "movement of some settings of lights and cameras") }
+                    match p { "lens" => out.push(c.is.of(18, k, 0.0)), "dof.aperture_fstop" if stops => out.push(c.is.of(19, 1.0, 0.0)), "dof.focus_distance" => out.push(c.is.of(20, 1.0, 0.0)), "ortho_scale" | "shift_x" | "shift_y" | "clip_start" => lose(&mut self.world.lost, "movement of a camera's Orthographic Scale, Shift or Clip Start"), _ => lose(&mut self.world.lost, "movement of some settings of lights and cameras") }
                 }
                 _ => {}
             }
@@ -727,7 +829,7 @@ impl<'a> Reader<'a> {
         }
     }
     /// What hangs on what; and an empty that nothing hangs on is of no use here.
-    fn hang(&mut self) {
+    fn hang(&mut self, pace: f32) {
         let mut found: Vec<(Option<usize>, Option<([f64; 16], [f64; 16])>)> = Vec::new();
         for (i, (copy, o)) in self.olds.iter().enumerate() {
             let (mut up, mut to, mut direct) = (o.go("parent"), None, true);
@@ -755,10 +857,11 @@ impl<'a> Reader<'a> {
         for (t, (to, own)) in self.world.things.iter_mut().zip(found.into_iter()) { t.parent = to; t.own = own; }
         self.stir();
         self.limbs();
+        self.tie(pace);
         let all = &mut self.world.things;
-        let mut used: Vec<bool> = all.iter().map(|t| !matches!(t.kind, Kind::Empty(_))).collect();
+        let mut used: Vec<bool> = all.iter().map(|t| !matches!(t.kind, Kind::Empty(_)) || t.joint.is_some()).collect();
         for i in 0..all.len() {
-            if !matches!(all.get(i), Some(t) if !matches!(t.kind, Kind::Empty(_))) { continue; }
+            if !matches!(all.get(i), Some(t) if !matches!(t.kind, Kind::Empty(_)) || t.joint.is_some()) { continue; }
             let mut up = match all.get(i) { Some(t) => t.parent, None => None };
             while let Some(p) = up { match used.get_mut(p) { Some(u) if !*u => *u = true, _ => break } up = match all.get(p) { Some(t) => t.parent, None => None }; }
         }
@@ -771,6 +874,7 @@ impl<'a> Reader<'a> {
             t.parent = of(t.parent);
             for c in t.changes.iter_mut() { c.thing = of(c.thing); }
             for p in t.pullers.iter_mut() { *p = of(*p); }
+            t.joint = match t.joint { Some(h) => match (of(Some(h.who)), of(Some(h.on))) { (Some(who), Some(on)) => Some(Held { who, on, ..h }), _ => None }, None => None };
             all.push(t);
         }
         self.world.camera = of(self.world.camera);
@@ -835,7 +939,7 @@ impl<'a> Reader<'a> {
                 placed.push((is, Some(me)));
                 names.push((b.name.clone(), me));
                 if b.bends { bend.push((b.name.clone(), me)); }
-                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places });
+                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places, falls: None, joint: None });
             }
             // Those that don't take all from the one before them: what comes to the same, at each frame.
             let (from, to) = reach(rig.hows.iter().flat_map(|h| h.moves.iter()), film);
@@ -882,7 +986,7 @@ impl<'a> Reader<'a> {
         self.world.lost.now = String::new();
         self.olds = olds;
     }
-    fn change(&mut self, m: &At<'a>, creased: bool) -> Option<(Change, Option<At<'a>>)> {
+    fn change(&mut self, m: &At<'a>) -> Option<(Change, Option<At<'a>>)> {
         let base = m.sub("modifier")?;
         let lost = &mut self.world.lost;
         let flag = |b: bool| [if b { 1.0 } else { 0.0 }, 0.0, 0.0];
@@ -920,7 +1024,7 @@ impl<'a> Reader<'a> {
                 values.push(("even", flag(m.int("flag") & 2 != 0)));
                 "Solidify"
             }
-            "SubsurfModifierData" => { if creased && m.int("flags") & 16 != 0 { lose(lost, "creases of edges"); } if m.int("levels") != m.int("renderLevels") { lose(lost, "another number of subdivisions in pictures (as while working here)"); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); "Subdivision" }
+            "SubsurfModifierData" => { if m.int("levels") != m.int("renderLevels") { lose(lost, "another number of subdivisions in pictures (as while working here)"); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); values.push(("creases", flag(m.int("flags") & 16 != 0))); "Subdivision" }
             "BevelModifierData" => {
                 let how = m.int("lim_flags");
                 if m.int("affect_type") == 0 || how & 6 != 0 { lose(lost, "bevels of vertices, or by weight or group"); return None; }
@@ -956,9 +1060,17 @@ impl<'a> Reader<'a> {
             }
             "DecimateModifierData" => { if m.int("mode") != 0 { lose(lost, "modifiers that aren't here"); return None; } values.push(("ratio", v("percent"))); "Decimate" }
             "RemeshModifierData" => { if m.int("mode") != 3 { lose(lost, "modifiers that aren't here"); return None; } values.push(("size", v("voxel_size"))); values.push(("sharp", flag(false))); "Remesh" }
-            // Edges that are sharp by their angle: the 3D view does that by itself.
-            "NodesModifierData" => { let n = match m.go("node_group") { Some(g) => g.name(), None => String::new() }; if !n.starts_with("Smooth by Angle") && !n.starts_with("Auto Smooth") { lose(lost, "geometry nodes"); } return None; }
-            "WeightedNormalModifierData" | "TriangulateModifierData" | "EdgeSplitModifierData" => return None,
+            "NodesModifierData" => {
+                let n = match m.go("node_group") { Some(g) => g.name(), None => String::new() };
+                if !n.starts_with("Smooth by Angle") && !n.starts_with("Auto Smooth") { lose(lost, "geometry nodes"); return None; }
+                // The one number that it is given is the angle.
+                let a = match m.sub("settings").and_then(|s| s.go("properties")) { Some(p) => first_real(&p, 0), None => None };
+                if m.sub("settings").and_then(|s| s.go("properties")).map(|p| is_told(&p, "Socket_1", false, 0)) == Some(true) { lose(lost, "Ignore Sharpness of Smooth by Angle"); }
+                values.push(("angle", [a.unwrap_or(0.523_598_8) * DEGREES, 0.0, 0.0]));
+                "Smooth by angle"
+            }
+            "EdgeSplitModifierData" => { if m.int("flags") & 2 == 0 { return None; } values.push(("angle", [m.float("split_angle") * DEGREES, 0.0, 0.0])); "Smooth by angle" }
+            "WeightedNormalModifierData" | "TriangulateModifierData" => return None,
             _ => { lose(lost, "modifiers that aren't here"); return None; }
         };
         if !m.text("defgrp_name").is_empty() { lose(lost, "groups of vertices that modifiers go by"); }
@@ -968,8 +1080,6 @@ impl<'a> Reader<'a> {
 
 fn hidden(o: &At) -> i64 { o.int(if o.has("visibility_flag") { "visibility_flag" } else { "restrictflag" }) }
 fn among(list: &[(InCopy, usize)], what: InCopy) -> Option<usize> { match list.binary_search_by(|t| t.0.cmp(&what)) { Ok(i) => match list.get(i) { Some(t) => Some(t.1), None => None }, Err(_) => None } }
-/// Whether some of its edges stay sharp when it is subdivided.
-fn creased(m: &At) -> bool { marks(m, "crease_edge", Of::Real, "edata", 1).is_some() }
 /// Why nothing of a file is left.
 fn nothing(l: &Losses) -> &'static str {
     let is = |w: &str| l.list.iter().any(|o| o.what == w);
@@ -981,6 +1091,14 @@ fn opened(data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     let open = if data.starts_with(&MARK) { Some(unzstd(data, 8_000_000_000)?) } else if data.starts_with(&[0x1f, 0x8b]) { return Err("it is from Blender 2.9 or older: save it again with a newer one") } else { None };
     if !(match &open { Some(o) => o.as_slice(), None => data }).starts_with(b"BLENDER") { return Err("it isn't a Blender file"); }
     Ok(open)
+}
+/// Whether it is a Blender file that is too old to be read: a newer Blender has to save it again.
+pub fn is_old_blend(data: &[u8]) -> bool {
+    if data.starts_with(&[0x1f, 0x8b]) { return true; }
+    // Newer ones have more before their version.
+    let old = |d: &[u8]| match d.get(..12) { Some([b'B', b'L', b'E', b'N', b'D', b'E', b'R', b'-' | b'_', b'v' | b'V', a, b, c]) => [*a, *b, *c].iter().all(|c| c.is_ascii_digit()) && [*a, *b, *c] < [b'4', b'0', b'1'], _ => false };
+    if !data.starts_with(&MARK) { return old(data); }
+    old(&unzstd_first(data))
 }
 /// The other files that one has things from. `path`: where it is itself, as the first file sees it, which is "".
 pub fn blend_needs(data: &[u8], path: &str) -> Vec<String> {
@@ -1005,7 +1123,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
     let now = match At::all(&all, 0, b"GLOB").first() { Some(g) => g.pointer("curscene"), None => 0 };
     let mut scene = match scenes.first() { Some(s) => *s, None => return Err("there is no scene in it") };
     for s in scenes.iter() { if s.old == now { scene = *s; } }
-    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new(), moves: Vec::new(), at: None, rigs: Vec::new(), poses: Vec::new() }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
+    let mut r = Reader { world: World::new(), ties: Vec::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new(), moves: Vec::new(), at: None, rigs: Vec::new(), poses: Vec::new() }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
     r.world.lost = lost;
     if scenes.len() > 1 { lose(&mut r.world.lost, "other scenes"); }
     if f.version > 503 { lose(&mut r.world.lost, "things that only newer versions of Blender know"); }
@@ -1028,6 +1146,11 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         r.world.film = Some((from, to.max(from), s.int("cfra") as f32 + s.float("subframe"), rate));
         if s.has("framelen") && s.float("framelen") > 0.0 && (s.float("framelen") - 1.0).abs() > 1.0e-4 { lose(&mut r.world.lost, "Time Remapping (all moves at the pace of its keys)"); }
         if (s.float("xasp") - s.float("yasp")).abs() > 0.001 { lose(&mut r.world.lost, "pixels that aren't square"); }
+    }
+    if let Some(p) = scene.sub("physics_settings") {
+        let [x, y, z] = p.three("gravity");
+        let g = [x as f32, y as f32, z as f32];
+        r.world.gravity = Some(if p.int("flag") & 1 == 0 { [0.0; 3] } else if g.iter().all(|v| v.abs() <= 1000.0) { g } else { [0.0, 0.0, -9.81] });
     }
     let camera = match scene.go("camera") { Some(c) => c.me(), None => NOBODY };
     let mut done: Vec<InCopy> = Vec::new();
@@ -1071,6 +1194,9 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
                     inner.push(Todo { from: c, group: o.name(), folder: t.folder, by: times(&matrix, &moved([-x, -y, -z])), shown: Some(shown && c.int("flag") & 8 == 0), copy: copies, deep: t.deep.saturating_add(1) });
                 } continue; }
             }
+            // What only scatters others isn't in pictures itself, if Blender is told so.
+            let scatters = o.int("type") == 1 && (o.int("transflag") & 0x210 != 0 || !o.chain("particlesystem").is_empty());
+            let shown = shown && !(scatters && o.has("duplicator_visibility_flag") && o.int("duplicator_visibility_flag") & 2 == 0);
             if let Some(me) = r.bring(&o, &t.group, t.folder, &t.by, shown, t.copy) { if o.me() == camera && t.copy == 0 { r.world.camera = Some(me); } }
         }
         r.world.lost.now = String::new();
@@ -1142,7 +1268,8 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
             }
         } }
     } else { r.world.sky = Some([0.0; 3]); }
-    r.hang();
+    let parts = match scene.go("rigidbody_world") { Some(w) => { /* In a frame, whatever it is called there. */ w.int("steps_per_second").max(w.int("substeps_per_frame")).max(1) as f32 * match r.world.film { Some((_, _, _, rate)) => rate, None => 24.0 } } None => 240.0 };
+    r.hang(parts);
     if r.world.things.is_empty() { return Err(nothing(&r.world.lost)); }
     Ok(r.world)
 }

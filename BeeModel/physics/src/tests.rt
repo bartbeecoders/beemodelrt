@@ -1,0 +1,774 @@
+use super::*;
+use crate::vector::v3;
+
+fn block(x: f32, y: f32, z: f32) -> Form { Form::Hull(Hull::around(&(0..8).map(|i| v3(if i & 1 == 0 { -x } else { x }, if i & 2 == 0 { -y } else { y }, if i & 4 == 0 { -z } else { z }).times(0.5)).collect::<Vec<V3>>()).unwrap()) }
+fn thing(at: V3, form: Form) -> Thing { Thing { at, form, still: false, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1 } }
+fn world() -> World { World::new(v3(0.0, 0.0, -9.81)) }
+/// A floor of so many squares each way, each in two triangles, at a height of 0.
+fn floor(n: u32, wide: f32) -> Form {
+    let mut p = Vec::new();
+    for y in 0..=n { for x in 0..=n { p.push(v3((x as f32 / n as f32 - 0.5) * wide, (y as f32 / n as f32 - 0.5) * wide, 0.0)); } }
+    let mut c = Vec::new();
+    for y in 0..n { for x in 0..n { let a = y * (n + 1) + x; c.extend_from_slice(&[a, a + 1, a + n + 2, a, a + n + 2, a + n + 1]); } }
+    Form::Ground(std::sync::Arc::new(Ground::new(&p, &c).unwrap()))
+}
+fn still(at: V3, form: Form) -> Thing { Thing { still: true, ..thing(at, form) } }
+fn run(w: &mut World, seconds: f32) { for _ in 0..(seconds * 24.0).round() as usize { w.go(1.0 / 24.0, &[]); } }
+
+#[test]
+fn hulls_of_points() {
+    let h = match block(1.0, 2.0, 3.0) { Form::Hull(h) => h, _ => return };
+    assert!(h.points.len() == 8 && h.faces.len() == 6 && h.edges.len() == 12);
+    let w = h.weight();
+    assert!((w.volume - 6.0).abs() < 1.0e-4 && w.middle.length() < 1.0e-5 && (w.spin.x.x - 6.0 / 12.0 * 13.0).abs() < 1.0e-3 && (w.spin.z.z - 6.0 / 12.0 * 5.0).abs() < 1.0e-3);
+    // Points inside, twice, and on its faces change nothing.
+    let mut p = h.points.clone();
+    for i in 0..40 { let f = i as f32 / 40.0; p.push(v3(f - 0.5, 1.0 - f * 2.0, 1.5)); p.push(v3(0.2 * f, 0.1, 0.0)); p.push(v3(0.5, 1.0, 1.5)); }
+    let k = Hull::around(&p).unwrap();
+    assert!(k.points.len() == 8 && k.faces.len() == 6);
+    // A round one: every edge has two faces, and nothing is outside.
+    let mut seed = 7u32;
+    let mut any = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 * 2.0 - 1.0 };
+    for n in [4, 5, 9, 30, 90, 700].iter() {
+        for round in 0..20 {
+            let p: Vec<V3> = (0..*n).map(|_| { let v = v3(any(), any(), any()); if round % 2 == 0 { v } else { v.unit() } }).collect();
+            let h = Hull::around(&p).unwrap();
+            assert!(h.points.len() + h.faces.len() == h.edges.len() + 2, "{} points", n);
+            for f in h.faces.iter() { for q in h.points.iter() { assert!(f.normal.dot(*q) <= f.far + 1.0e-4); } }
+            assert!(h.weight().volume > 0.0);
+        }
+    }
+    // Flat, a line, one point.
+    let sheet = Hull::around(&[v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(1.0, 1.0, 0.0), v3(0.0, 1.0, 0.0)]).unwrap();
+    assert!(sheet.faces.len() == 6 && sheet.weight().volume < 0.02);
+    assert!(Hull::around(&[v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)]).is_some() && Hull::around(&[V3::ZERO; 3]).is_none() && Hull::around(&[]).is_none() && Hull::around(&[v3(f32::NAN, 0.0, 0.0), V3::ZERO]).is_none());
+}
+#[test]
+fn falling_as_it_should() {
+    let mut w = world();
+    let i = w.add(Thing { drag: 0.0, ..thing(v3(0.0, 0.0, 100.0), Form::Ball(V3::ZERO, 0.5)) });
+    run(&mut w, 2.0);
+    // Half of g times the square of the time.
+    assert!((w.place(i).0.z - (100.0 - 0.5 * 9.81 * 4.0)).abs() < 0.03, "{}", w.place(i).0.z);
+}
+#[test]
+fn lying_on_a_floor() {
+    for ground in [block(20.0, 20.0, 1.0), floor(1, 20.0), floor(40, 20.0)].into_iter() {
+        let top = if let Form::Hull(_) = &ground { -0.5 } else { 0.0 };
+        let mut w = world();
+        w.add(still(v3(0.0, 0.0, top), ground));
+        let i = w.add(thing(v3(0.3, 0.2, 2.0), block(1.0, 1.0, 1.0)));
+        let b = w.add(thing(v3(3.0, 0.2, 2.0), Form::Ball(V3::ZERO, 0.5)));
+        run(&mut w, 3.0);
+        let (p, q) = w.place(i);
+        assert!((p.z - 0.5).abs() < 0.01 && (p.x - 0.3).abs() < 0.01 && q.w.abs() > 0.9999, "{:?} {:?}", p, q);
+        assert!((w.place(b).0.z - 0.5).abs() < 0.01 && w.rests(i) && w.rests(b), "{:?}", w.place(b));
+    }
+}
+#[test]
+fn a_tower_stands() {
+    for (n, wide) in [(10usize, 1.0f32), (20, 1.0), (10, 0.2), (10, 0.05), (10, 0.02)].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(8, 20.0)));
+        let l: Vec<usize> = (0..*n).map(|i| w.add(thing(v3(0.0, 0.0, (i as f32 + 0.5) * wide), block(*wide, *wide, *wide)))).collect();
+        run(&mut w, 10.0);
+        for (i, k) in l.iter().enumerate() { let (p, q) = w.place(*k); assert!((p.z - (i as f32 + 0.5) * wide).abs() < (0.015 + 0.012 * i as f32) * wide && p.x.abs() < 0.06 * wide && p.y.abs() < 0.06 * wide && q.w.abs() > 0.999, "{} of {}: {:?} {:?}", i, n, p, q); }
+        assert!(l.iter().all(|k| w.rests(*k)));
+    }
+}
+#[test]
+fn a_slope_holds_or_not() {
+    // It holds up to where the tangent of the slope is the friction: here 0.6 * 0.6.
+    for (degrees, holds) in [(15.0f32, true), (17.0, true), (21.0, false), (30.0, false)].iter() {
+        let a = degrees.to_radians();
+        let mut w = world();
+        let tilt = |p: V3| v3(p.x * a.cos() + p.z * a.sin(), p.y, -p.x * a.sin() + p.z * a.cos());
+        let at = |x: f32, y: f32, z: f32| Form::Hull(Hull::around(&(0..8).map(|i| tilt(v3(if i & 1 == 0 { -x } else { x }, if i & 2 == 0 { -y } else { y }, if i & 4 == 0 { -z } else { z }))).collect::<Vec<V3>>()).unwrap());
+        w.add(Thing { friction: 0.6, ..still(V3::ZERO, at(50.0, 5.0, 0.5)) });
+        let i = w.add(Thing { friction: 0.6, drag: 0.0, ..thing(tilt(v3(-30.0, 0.0, 1.0)), at(0.5, 0.5, 0.5)) });
+        let was = w.place(i).0;
+        run(&mut w, 2.0);
+        let far = w.place(i).0.minus(was).length();
+        // Down the slope, less what friction takes.
+        let should = 0.5 * 9.81 * (a.sin() - 0.36 * a.cos()).max(0.0) * 4.0;
+        assert!((far - should).abs() < 0.03 + should * 0.05 && (far < 0.02) == *holds, "{} degrees: {} and not {}", degrees, far, should);
+    }
+}
+#[test]
+fn bouncing() {
+    let mut w = world();
+    w.add(Thing { bounce: 1.0, ..still(V3::ZERO, floor(1, 20.0)) });
+    let i = w.add(Thing { bounce: 0.8, drag: 0.0, ..thing(v3(0.0, 0.0, 2.5), Form::Ball(V3::ZERO, 0.5)) });
+    let (mut low, mut high) = (false, 0.0f32);
+    for _ in 0..40 { w.go(1.0 / 24.0, &[]); let z = w.place(i).0.z; if z < 0.75 { low = true; } if low { high = high.max(z); } }
+    // From two metres it comes back to 0.8 * 0.8 of that.
+    assert!((high - 0.5 - 1.28).abs() < 0.1, "{}", high);
+}
+/// Nothing is caught by the lines in a floor.
+#[test]
+fn sliding_over_tiles() {
+    let go = |ground: Form, form: Form| {
+        let mut w = world();
+        w.add(Thing { friction: 0.2, ..still(V3::ZERO, ground) });
+        let i = w.add(thing(v3(-8.0, 0.13, 0.5), form));
+        w.shove(i, v3(8.0, 0.3, 0.0), V3::ZERO);
+        let mut high = 0.0f32;
+        for _ in 0..48 { w.go(1.0 / 24.0, &[]); high = high.max(w.place(i).0.z); }
+        (w.place(i).0, high)
+    };
+    for form in [block(1.0, 1.0, 1.0), Form::Ball(V3::ZERO, 0.5)].into_iter() {
+        let (one, _) = go(floor(1, 40.0), form.clone());
+        let (many, high) = go(floor(57, 40.0), form);
+        assert!(one.minus(many).length() < 0.1 && high < 0.51, "{:?} {:?} {}", one, many, high);
+    }
+}
+#[test]
+fn fast_things_stay_on_their_side() {
+    for speed in [5.0f32, 20.0, 60.0, 200.0].iter() {
+        for form in [block(0.1, 0.1, 0.1), Form::Ball(V3::ZERO, 0.05)].into_iter() {
+            for ground in [floor(1, 20.0), block(20.0, 20.0, 0.02)].into_iter() {
+                let mut w = world();
+                w.add(still(V3::ZERO, ground));
+                let i = w.add(thing(v3(0.0, 0.0, 3.0), form.clone()));
+                w.shove(i, v3(0.5, 0.0, -speed), V3::ZERO);
+                run(&mut w, 1.0);
+                assert!(w.place(i).0.z > 0.0, "at {} it is at {:?}", speed, w.place(i).0);
+            }
+        }
+    }
+}
+#[test]
+fn what_is_led_carries_and_pushes() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 40.0)));
+    let lift = w.add(Thing { friction: 1.0, ..still(v3(0.0, 0.0, 0.5), block(4.0, 4.0, 1.0)) });
+    let on = w.add(Thing { friction: 1.0, ..thing(v3(0.0, 0.0, 1.5), block(1.0, 1.0, 1.0)) });
+    let by = w.add(thing(v3(4.0, 0.0, 0.5), block(1.0, 1.0, 1.0)));
+    run(&mut w, 2.0);
+    assert!(w.rests(on) && w.rests(by));
+    for f in 0..96 { w.go(1.0 / 24.0, &[(lift, v3((f + 1) as f32 / 24.0, 0.0, 0.5), Quat::NONE)]); }
+    // Four metres on: the one on it went along, and the other one was woken and pushed.
+    assert!((w.place(lift).0.x - 4.0).abs() < 1.0e-4 && (w.place(on).0.x - 4.0).abs() < 0.15 && w.place(on).0.z > 1.45 && (w.place(by).0.x - 6.5).abs() < 0.1, "{:?} {:?}", w.place(on), w.place(by));
+}
+#[test]
+fn a_heap_comes_to_rest_and_is_the_same_each_time() {
+    let make = || {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(20, 30.0)));
+        for (x, y) in [(3.0f32, 0.0f32), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)].iter() { w.add(still(v3(*x, *y, 2.0), if *x != 0.0 { block(1.0, 7.0, 4.0) } else { block(7.0, 1.0, 4.0) })); }
+        let mut seed = 5u32;
+        let mut any = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+        for i in 0..150 {
+            let at = v3(any() * 2.0 - 1.0, any() * 2.0 - 1.0, 1.0 + i as f32 * 0.5);
+            let form = match i % 3 { 0 => Form::Ball(V3::ZERO, 0.2 + any() * 0.2), 1 => block(0.3 + any() * 0.5, 0.3 + any() * 0.5, 0.3 + any() * 0.5), _ => Form::Hull(Hull::around(&(0..24).map(|_| v3(any() - 0.5, any() - 0.5, any() - 0.5)).collect::<Vec<V3>>()).unwrap()) };
+            w.add(thing(at, form));
+        }
+        w
+    };
+    let (mut a, mut b) = (make(), make());
+    run(&mut a, 25.0); run(&mut b, 25.0);
+    let awake = (5..a.len()).filter(|i| !a.rests(*i)).count();
+    for i in 5..a.len() { assert!(a.place(i) == b.place(i)); let p = a.place(i).0; assert!(p.is_finite() && p.z > -0.02, "{} is at {:?}", i, p); }
+    assert!(awake < 12 && a.depth() < 0.03, "{} are awake, {} deep", awake, a.depth());
+}
+/// Each one knocks over the next.
+#[test]
+fn dominoes() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 40.0)));
+    let l: Vec<usize> = (0..20).map(|i| w.add(thing(v3(i as f32 * 0.5, 0.0, 0.5), block(0.12, 0.6, 1.0)))).collect();
+    run(&mut w, 2.0);
+    assert!(l.iter().all(|i| w.place(*i).1.w.abs() > 0.9999));
+    let ball = w.add(Thing { mass: 2.0, ..thing(v3(-1.0, 0.0, 0.9), Form::Ball(V3::ZERO, 0.2)) });
+    w.shove(ball, v3(4.0, 0.0, 0.0), V3::ZERO);
+    run(&mut w, 6.0);
+    assert!(l.iter().all(|i| w.place(*i).1.w.abs() < 0.95), "{:?}", l.iter().map(|i| w.place(*i).1.w).collect::<Vec<f32>>());
+}
+/// Thrown up with a spin about its middle axis it flips over and back, and has as much of it as before, the same way.
+#[test]
+fn spinning_free() {
+    let mut w = World::new(V3::ZERO);
+    let i = w.add(Thing { drag: 0.0, spin_drag: 0.0, ..thing(V3::ZERO, block(1.0, 0.2, 0.5)) });
+    w.shove(i, V3::ZERO, v3(0.1, 0.1, 8.0));
+    let heavy = v3((0.04 + 0.25) / 12.0, (1.0 + 0.25) / 12.0, (1.0 + 0.04) / 12.0);
+    let now = |w: &World| { let m = w.place(i).1.matrix(); let s = m.back(w.speed(i).1); let l = v3(s.x * heavy.x, s.y * heavy.y, s.z * heavy.z); (m.of(l), s.dot(l)) };
+    let (l, e) = now(&w);
+    let mut least = 1.0f32;
+    for _ in 0..240 { w.go(1.0 / 24.0, &[]); let (m, f) = now(&w); assert!(m.minus(l).length() < l.length() * 0.06 && f < e * 1.01 && f > e * 0.9, "{:?} {:?} {} {}", m, l, f, e); least = least.min(w.place(i).1.matrix().of(v3(0.0, 0.0, 1.0)).z); }
+    assert!(least < -0.8, "{}", least);
+}
+/// With a box on each side of it, however heavy: nothing leaves through the floor.
+#[test]
+fn a_heavy_thing_falls_on_a_light_one() {
+    for heavy in [100.0f32, 1.0e6].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(4, 2000.0)));
+        let a = w.add(Thing { mass: 1.0, ..thing(v3(0.0, 0.0, 3.0), block(1.0, 1.0, 1.0)) });
+        w.add(Thing { mass: *heavy, ..thing(v3(0.0, 0.0, 5.0), block(1.0, 1.0, 1.0)) });
+        for _ in 0..200 { w.go(1.0 / 24.0, &[]); assert!(w.place(a).0.z > 0.0, "{} {:?}", heavy, w.place(a)); }
+    }
+}
+/// What lands flat comes up flat, and lands again so.
+#[test]
+fn bouncing_flat() {
+    let mut w = world();
+    w.add(Thing { bounce: 1.0, ..still(V3::ZERO, floor(4, 20.0)) });
+    let i = w.add(Thing { bounce: 0.6, ..thing(v3(0.0, 0.0, 3.0), block(1.0, 1.0, 1.0)) });
+    let mut most = 0.0f32;
+    for f in 0..240 { w.go(1.0 / 24.0, &[]); let (p, q) = w.place(i); assert!(q.matrix().of(v3(0.0, 0.0, 1.0)).z > 0.9995, "{} {:?}", f, q); if f > 20 { most = most.max(p.z); } }
+    assert!(most > 1.2 && most < 1.6 && w.rests(i), "{}", most);
+}
+/// Small, thin and round things that are thrown at a floor of triangles stay above it.
+#[test]
+fn thin_things_stay_above() {
+    let mut seed = 11u32;
+    let mut any = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+    let mut through = Vec::new();
+    for (name, form) in [("rod", block(0.02, 0.02, 0.3)), ("plank", block(0.02, 0.1, 1.0)), ("coin", block(0.03, 0.03, 0.003)), ("tile", block(0.01, 0.2, 0.2)), ("ball", Form::Ball(V3::ZERO, 0.01))].iter() {
+        for speed in [5.0f32, 10.0, 20.0, 40.0].iter() {
+            let mut w = world();
+            w.add(still(V3::ZERO, floor(20, 40.0)));
+            let l: Vec<usize> = (0..100).map(|i| {
+                let q = Quat::NONE.turned(v3(any() * 6.0 - 3.0, any() * 6.0 - 3.0, any() * 6.0 - 3.0), 1.0);
+                let f = match form { Form::Hull(h) => Form::Hull(Hull::around(&h.points.iter().map(|p| q.matrix().of(*p)).collect::<Vec<V3>>()).unwrap()), f => f.clone() };
+                let n = w.add(thing(v3((i % 10) as f32 * 3.0 - 14.0, (i / 10) as f32 * 3.0 - 14.0, 1.0), f));
+                w.shove(n, v3(any() * 2.0 - 1.0, any() * 2.0 - 1.0, -1.0).unit().times(*speed), V3::ZERO);
+                n
+            }).collect();
+            run(&mut w, 1.0);
+            // Not those that got to the rim of it.
+            let n = l.iter().filter(|i| { let p = w.place(**i).0; p.z < -0.01 && p.x.abs() < 20.0 && p.y.abs() < 20.0 }).count();
+            if n > 0 { through.push((*name, *speed, n)); }
+        }
+    }
+    assert!(through.is_empty(), "{:?}", through);
+}
+/// Far from its middle, with twins, nearly flat: every hull is one, and as large as its points.
+#[test]
+fn hulls_of_bad_points() {
+    let mut seed = 5u32;
+    let mut any = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+    for n in 0..600 {
+        let q = Quat::NONE.turned(v3(any() * 6.0, any() * 6.0, any() * 6.0), 1.0).matrix();
+        let off = v3(any(), any(), any()).unit().times([0.0, 3.0, 10.0, 30.0][n % 4]);
+        let l: Vec<V3> = match n % 3 {
+            0 => { let k = [16, 32, 48][n / 3 % 3]; (0..k * 2).map(|i| { let a = (i / 2) as f32 * 6.2831853 / k as f32; v3(a.cos() * 0.5, a.sin() * 0.5, (i % 2) as f32 - 0.5) }).collect() }
+            1 => (0..60).flat_map(|_| { let p = v3(any(), any(), any()); vec![p, p.plus(v3(any(), any(), any()).times(3.0e-4))] }).collect(),
+            _ => (0..90).map(|_| v3(any(), any(), any() * 1.0e-3)).collect(),
+        };
+        let l: Vec<V3> = l.iter().map(|p| q.of(p.plus(off))).collect();
+        let h = Hull::around(&l).unwrap();
+        for f in h.faces.iter() {
+            let far = l.iter().map(|p| p.dot(f.normal)).fold(-f32::MAX, |a, b| a.max(b));
+            // A flat one is made a little thicker.
+            assert!((far - f.far).abs() < 2.0e-3 || n % 3 == 2 && f.far - far < 0.01 && f.far > far - 2.0e-3, "{}: {} and {}", n, far, f.far);
+            assert!(h.points.iter().all(|p| p.dot(f.normal) < f.far + 2.0e-4), "{}", n);
+        }
+    }
+}
+/// How long a second of it takes. Run it alone, with `--nocapture --ignored`.
+#[test]
+#[ignore]
+fn how_fast() {
+    for n in [100usize, 1000, 3000].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(100, 60.0)));
+        for i in 0..*n { let (x, y, z) = (i % 10, i / 10 % 10, i / 100); w.add(thing(v3(x as f32 * 1.1 - 5.0 + z as f32 * 0.07, y as f32 * 1.1 - 5.0, z as f32 * 1.1 + 1.0), if i % 4 == 0 { Form::Ball(V3::ZERO, 0.5) } else { block(1.0, 1.0, 1.0) })); }
+        let t = std::time::Instant::now();
+        let (mut most, mut last) = (0.0f64, 0.0);
+        for _ in 0..96 { let t = std::time::Instant::now(); w.go(1.0 / 24.0, &[]); last = t.elapsed().as_secs_f64() * 1000.0; most = most.max(last); }
+        println!("{} things: {:.1} ms a frame, at most {:.1}, the last {:.1}; {:.4} deep", n, t.elapsed().as_secs_f64() * 1000.0 / 96.0, most, last, w.depth());
+    }
+}
+#[test]
+fn a_ball_rolls_down_the_least_slope() {
+    // One degree: 5/14 g sin(a) t², had it nothing to brake it.
+    let mut w = world();
+    let a = 1.0f32.to_radians();
+    w.gravity = v3(9.81 * a.sin(), 0.0, -9.81 * a.cos());
+    w.add(still(V3::ZERO, floor(1, 100.0)));
+    let b = w.add(Thing { drag: 0.0, spin_drag: 0.0, ..thing(v3(0.0, 0.0, 0.5), Form::Ball(V3::ZERO, 0.5)) });
+    run(&mut w, 4.0);
+    let far = w.place(b).0.x / (5.0 / 14.0 * 9.81 * a.sin() * 16.0);
+    assert!(far > 0.9 && far < 1.01 && !w.rests(b), "{}", far);
+}
+/// What rolls by doesn't wake what lies there, and what bumps into it does.
+#[test]
+fn only_what_comes_wakes() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 100.0)));
+    let i = w.add(thing(v3(0.0, 0.0, 0.5), block(1.0, 1.0, 1.0)));
+    let b = w.add(thing(v3(-3.0, 1.004, 0.5), Form::Ball(V3::ZERO, 0.5)));
+    run(&mut w, 1.5);
+    assert!(w.rests(i) && w.rests(b));
+    w.shove(b, v3(3.0, 0.0, 0.0), v3(0.0, 6.0, 0.0));
+    for _ in 0..48 { w.go(1.0 / 24.0, &[]); assert!(w.rests(i)); }
+    assert!(w.place(b).0.x > 1.0);
+    w.shove(b, v3(-3.0, -1.5, 0.0), V3::ZERO);
+    let mut woke = false;
+    for _ in 0..48 { w.go(1.0 / 24.0, &[]); woke |= !w.rests(i); }
+    assert!(woke);
+}
+
+const WAYS: M3 = M3 { x: V3 { x: 1.0, y: 0.0, z: 0.0 }, y: V3 { x: 0.0, y: 1.0, z: 0.0 }, z: V3 { x: 0.0, y: 0.0, z: 1.0 } };
+/// Z of the joint is Y of the world.
+const LYING: M3 = M3 { x: V3 { x: 0.0, y: 0.0, z: 1.0 }, y: V3 { x: 1.0, y: 0.0, z: 0.0 }, z: V3 { x: 0.0, y: 1.0, z: 0.0 } };
+fn joint(hold: Hold, who: usize, on: Option<usize>, at: V3) -> Joint { Joint { hold, who, on, at, axes: WAYS, to: V3::ZERO, length: 1.0, limits: None, speed: 0.0, force: 0.0, breaks: 0.0, meet: false } }
+fn free(at: V3, form: Form) -> Thing { Thing { drag: 0.0, spin_drag: 0.0, ..thing(at, form) } }
+/// How far apart the two ends of a joint are that was at `at`, for two that were at `p` and `q`.
+fn apart(w: &World, a: usize, p: V3, b: usize, q: V3, at: V3) -> f32 {
+    let end = |i: usize, p: V3| { let (x, q) = w.place(i); x.plus(q.matrix().of(at.minus(p))) };
+    end(a, p).minus(end(b, q)).length()
+}
+#[test]
+fn a_pendulum_keeps_time() {
+    // A ball on a rope, on a point and on a hinge: two metres, and as long there and back as sums say.
+    for hold in [Hold::Rope, Hold::Point, Hold::Hinge].iter() {
+        let mut w = world();
+        let a = 0.2f32;
+        let at = v3(2.0 * a.sin(), 0.0, -2.0 * a.cos());
+        let b = w.add(free(at, Form::Ball(V3::ZERO, 0.1)));
+        w.join(Joint { to: at, length: 2.0, axes: LYING, ..joint(*hold, b, None, V3::ZERO) }).unwrap();
+        let (mut last, mut times, mut t, mut most) = (at.x, Vec::new(), 0.0f32, 0.0f32);
+        for _ in 0..2400 { w.go(1.0 / 240.0, &[]); t += 1.0 / 240.0; let p = w.place(b).0; if last > 0.0 && p.x <= 0.0 { times.push(t); } last = p.x; if t > 8.0 { most = most.max(p.x); } assert!((p.length() - 2.0).abs() < 2.0e-3 && p.y.abs() < 1.0e-3); }
+        let long = (times[2] - times[0]) / 2.0;
+        // On a stiff arm the ball turns too.
+        let sum = 6.2831853 * ((if *hold == Hold::Hinge { 4.0 + 0.4 * 0.01 } else { 4.0 }) / (2.0 * 9.81f32)).sqrt() * (1.0 + a * a / 16.0);
+        assert!((long / sum - 1.0).abs() < 0.01 && most > at.x * 0.97 && most < at.x * 1.01, "{:?} {} {} {}", hold, long, sum, most / at.x);
+    }
+}
+#[test]
+fn a_door_turns_one_way_only() {
+    let mut w = world();
+    let d = w.add(free(v3(0.5, 0.0, 1.0), block(1.0, 0.05, 2.0)));
+    let j = Joint { limits: Some((-1.0, 0.5)), ..joint(Hold::Hinge, d, None, v3(0.0, 0.0, 1.0)) };
+    w.join(j).unwrap();
+    w.shove(d, V3::ZERO, v3(0.0, 0.0, 3.0));
+    let (mut low, mut high) = (0.0f32, 0.0f32);
+    for _ in 0..480 {
+        w.go(1.0 / 24.0, &[]);
+        let (p, q) = w.place(d);
+        let x = q.matrix().x;
+        let a = x.y.atan2(x.x); low = low.min(a); high = high.max(a);
+        assert!(q.matrix().z.z > 0.9999 && (p.z - 1.0).abs() < 3.0e-3);
+    }
+    assert!(high > 0.45 && high < 0.52 && low > -1.03, "{} {}", low, high);
+}
+#[test]
+fn what_is_driven_goes_so_fast() {
+    // A wheel on an axle, and a block on a rail with an end.
+    let mut w = world();
+    let b = w.add(thing(v3(0.0, 0.0, 5.0), Form::Ball(V3::ZERO, 0.5)));
+    w.join(Joint { axes: LYING, speed: 3.0, force: 10.0, ..joint(Hold::Hinge, b, None, v3(0.0, 0.0, 5.0)) }).unwrap();
+    let c = w.add(thing(v3(9.0, 0.0, 5.0), block(1.0, 1.0, 1.0)));
+    w.join(Joint { speed: 2.0, force: 50.0, limits: Some((-1.0, 3.0)), ..joint(Hold::Slider, c, None, v3(9.0, 0.0, 5.0)) }).unwrap();
+    run(&mut w, 1.0);
+    assert!((w.speed(b).1.y - 3.0).abs() < 0.02 && w.place(b).0.minus(v3(0.0, 0.0, 5.0)).length() < 1.0e-3);
+    let p = w.place(c).0;
+    assert!((w.speed(c).0.x - 2.0).abs() < 0.02 && (p.x - 11.0).abs() < 0.05 && (p.z - 5.0).abs() < 1.0e-3, "{:?}", p);
+    run(&mut w, 2.0);
+    assert!((w.place(c).0.x - 12.0).abs() < 0.01);
+    // One that is too weak doesn't lift it.
+    let mut w = world();
+    let c = w.add(thing(v3(0.0, 0.0, 5.0), block(1.0, 1.0, 1.0)));
+    w.join(Joint { axes: M3 { x: v3(0.0, 0.0, 1.0), y: v3(1.0, 0.0, 0.0), z: v3(0.0, 1.0, 0.0) }, speed: 1.0, force: 9.0, limits: Some((-1.0, 3.0)), ..joint(Hold::Slider, c, None, v3(0.0, 0.0, 5.0)) }).unwrap();
+    run(&mut w, 6.0);
+    assert!((w.place(c).0.z - 4.0).abs() < 0.01, "{:?}", w.place(c).0);
+}
+#[test]
+fn springs_hang_as_far_as_they_should() {
+    for (k, c) in [(100.0, 2.0), (10000.0, 50.0), (20.0, 20.0)].iter() {
+        let mut w = world();
+        let b = w.add(thing(v3(0.0, 0.0, -1.0), block(0.2, 0.2, 0.2)));
+        w.join(Joint { to: v3(0.0, 0.0, -1.0), ..joint(Hold::Spring(*k, *c), b, None, V3::ZERO) }).unwrap();
+        run(&mut w, 12.0);
+        let z = -w.place(b).0.z - 1.0;
+        assert!((z - 9.81 / k).abs() < 9.81 / k * 0.05 + 1.0e-4, "{}: {}", k, z);
+    }
+    // As often as sums say, and it goes on.
+    let mut w = world();
+    w.gravity = V3::ZERO;
+    let b = w.add(free(v3(0.0, 0.0, -1.5), block(0.2, 0.2, 0.2)));
+    w.join(Joint { to: v3(0.0, 0.0, -1.5), ..joint(Hold::Spring(100.0, 0.0), b, None, V3::ZERO) }).unwrap();
+    let (mut times, mut last) = (Vec::new(), -1.5f32);
+    for i in 0..480 { w.go(1.0 / 240.0, &[]); let z = w.place(b).0.z; if last < -1.0 && z >= -1.0 { times.push(i as f32 / 240.0); } last = z; }
+    assert!(((times[2] - times[0]) / 2.0 - 0.62832).abs() < 0.01, "{:?}", times);
+}
+/// Twenty links between two walls, and a weight at the end of a chain: nothing comes apart, and all comes to rest.
+#[test]
+fn chains_hold() {
+    let mut w = world();
+    let form = || block(0.45, 0.2, 0.1);
+    let at = |i: usize| v3(i as f32 * 0.5, 0.0, 5.0);
+    let l: Vec<usize> = (0..20).map(|i| w.add(thing(at(i), form()))).collect();
+    let between = |i: usize| v3(i as f32 * 0.5 - 0.25, 0.0, 5.0);
+    for i in 0..20 { w.join(Joint { axes: LYING, ..joint(Hold::Hinge, l[i], if i == 0 { None } else { Some(l[i - 1]) }, between(i)) }).unwrap(); }
+    w.join(Joint { axes: LYING, ..joint(Hold::Hinge, l[19], None, between(20).minus(v3(0.0, 0.0, 0.0))) }).unwrap();
+    let mut worst = 0.0f32;
+    for _ in 0..1440 { w.go(1.0 / 24.0, &[]); for i in 1..20 { worst = worst.max(apart(&w, l[i - 1], at(i - 1), l[i], at(i), between(i))); } }
+    println!("a bridge of 20: {:.4} apart at worst", worst);
+    assert!(worst < 0.01 && l.iter().all(|i| w.rests(*i)), "{}", worst);
+    for heavy in [1.0, 20.0, 200.0, 1000.0].iter() {
+        let mut w = world();
+        let at = |i: usize| v3(0.0, 0.0, -0.5 * i as f32 - 0.25);
+        let l: Vec<usize> = (0..10).map(|i| w.add(thing(at(i), block(0.1, 0.1, 0.45)))).collect();
+        for i in 0..10 { w.join(joint(Hold::Point, l[i], if i == 0 { None } else { Some(l[i - 1]) }, v3(0.0, 0.0, -0.5 * i as f32))).unwrap(); }
+        let b = w.add(Thing { mass: *heavy, ..thing(v3(0.0, 0.0, -5.5), Form::Ball(V3::ZERO, 0.5)) });
+        w.join(joint(Hold::Point, b, Some(l[9]), v3(0.0, 0.0, -5.0))).unwrap();
+        w.shove(b, v3(3.0, 0.0, 0.0), V3::ZERO);
+        let mut worst = 0.0f32;
+        for _ in 0..120 { w.go(1.0 / 24.0, &[]); for i in 1..10 { worst = worst.max(apart(&w, l[i - 1], at(i - 1), l[i], at(i), v3(0.0, 0.0, -0.5 * i as f32))); } }
+        println!("{} kg on a chain of 1 kg links: {:.4} apart at worst, middle at {:?}", heavy, worst, w.place(b).0);
+        assert!(worst < 0.05 * heavy.max(20.0) / 20.0, "{} {}", heavy, worst);
+    }
+}
+#[test]
+fn as_if_they_were_one() {
+    // A beam of ten, held at one end.
+    let mut w = world();
+    let l: Vec<usize> = (0..10).map(|i| w.add(thing(v3(i as f32 + 0.5, 0.0, 5.0), block(1.0, 0.5, 0.5)))).collect();
+    for i in 0..10 { w.join(joint(Hold::Fixed, l[i], if i == 0 { None } else { Some(l[i - 1]) }, v3(i as f32, 0.0, 5.0))).unwrap(); }
+    run(&mut w, 60.0);
+    println!("a beam of 10 hangs {:.3} down, rests {}", 5.0 - w.place(l[9]).0.z, w.rests(l[9]));
+    assert!(5.0 - w.place(l[9]).0.z < 0.3 && w.rests(l[9]));
+    // Two that are one fall and land as one, and don't push each other though they are in each other.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let (a, b) = (w.add(thing(v3(0.0, 0.0, 3.0), block(1.0, 1.0, 1.0))), w.add(thing(v3(0.7, 0.0, 3.0), block(1.0, 1.0, 1.0))));
+    w.join(joint(Hold::Fixed, a, Some(b), v3(0.5, 0.0, 3.0))).unwrap();
+    run(&mut w, 4.0);
+    let d = w.place(b).0.minus(w.place(a).0);
+    assert!((d.x - 0.7).abs() < 2.0e-3 && d.z.abs() < 2.0e-3 && (w.place(a).0.z - 0.5).abs() < 0.01 && w.rests(a) && w.rests(b));
+}
+#[test]
+fn it_breaks() {
+    let one = |breaks: f32| {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 20.0)));
+        let b = w.add(Thing { mass: 2.0, ..thing(v3(0.0, 0.0, 3.0), block(1.0, 1.0, 1.0)) });
+        let t = w.join(Joint { breaks, ..joint(Hold::Fixed, b, None, v3(0.0, 0.0, 3.0)) }).unwrap();
+        run(&mut w, 3.0);
+        (w.is_broken(t), w.place(b).0.z)
+    };
+    // Two kilograms are 19.6 newtons.
+    let (a, b, c) = (one(19.0), one(21.0), one(0.0));
+    assert!(a.0 && (a.1 - 0.5).abs() < 0.01 && !b.0 && (b.1 - 3.0).abs() < 0.01 && !c.0, "{:?} {:?}", a, b);
+    // Two in each other whose joint breaks aren't shot apart.
+    let mut w = world();
+    w.gravity = V3::ZERO;
+    let (a, b) = (w.add(free(V3::ZERO, block(1.0, 1.0, 1.0))), w.add(free(v3(0.5, 0.0, 0.0), block(1.0, 1.0, 1.0))));
+    let t = w.join(Joint { breaks: 1.0, ..joint(Hold::Fixed, a, Some(b), v3(0.25, 0.0, 0.0)) }).unwrap();
+    w.shove(b, v3(1.0, 0.0, 0.0), V3::ZERO);
+    run(&mut w, 0.1);
+    assert!(w.is_broken(t));
+    w.shove(a, V3::ZERO, V3::ZERO); w.shove(b, v3(1.0, 0.0, 0.0), V3::ZERO);
+    run(&mut w, 3.0);
+    assert!(w.speed(b).0.x < 1.01 && w.place(b).0.x - w.place(a).0.x > 1.0, "{:?}", w.speed(b));
+}
+/// What is led pulls along what hangs on it, also when that rests; and what is held by nothing that moves can't be joined.
+#[test]
+fn it_follows_what_is_led() {
+    let mut w = world();
+    let hand = w.add(still(v3(0.0, 0.0, 5.0), block(0.2, 0.2, 0.2)));
+    let b = w.add(thing(v3(0.0, 0.0, 3.0), Form::Ball(V3::ZERO, 0.2)));
+    w.join(Joint { to: v3(0.0, 0.0, 3.0), length: 2.0, ..joint(Hold::Rope, b, Some(hand), v3(0.0, 0.0, 5.0)) }).unwrap();
+    run(&mut w, 3.0);
+    assert!(w.rests(b));
+    for i in 1..=48 { w.go(1.0 / 24.0, &[(hand, v3(i as f32 / 12.0, 0.0, 5.0), Quat::NONE)]); }
+    assert!(w.place(b).0.x > 2.5 && !w.rests(b));
+    assert!(w.join(joint(Hold::Fixed, hand, None, V3::ZERO)).is_none() && w.join(joint(Hold::Fixed, b, Some(b), V3::ZERO)).is_none() && w.join(joint(Hold::Fixed, 99, None, V3::ZERO)).is_none());
+    // Held the other way round it is the same.
+    let mut w = world();
+    let hand = w.add(still(v3(0.0, 0.0, 5.0), block(0.2, 0.2, 0.2)));
+    let b = w.add(thing(v3(0.0, 0.0, 3.0), Form::Ball(V3::ZERO, 0.2)));
+    w.join(Joint { to: v3(0.0, 0.0, 5.0), length: 2.0, ..joint(Hold::Rope, hand, Some(b), v3(0.0, 0.0, 3.0)) }).unwrap();
+    run(&mut w, 3.0);
+    assert!((w.place(b).0.z - 3.0).abs() < 0.01 && w.rests(b));
+}
+/// Something in free fall that is joined doesn't stop in the air, and turns on as it did.
+#[test]
+fn joined_in_the_air() {
+    let mut w = world();
+    w.gravity = V3::ZERO;
+    let (a, b) = (w.add(free(v3(-0.5, 0.0, 0.0), block(1.0, 0.3, 0.3))), w.add(free(v3(0.5, 0.0, 0.0), block(1.0, 0.3, 0.3))));
+    w.join(joint(Hold::Fixed, a, Some(b), V3::ZERO)).unwrap();
+    w.shove(a, v3(0.0, -1.0, 0.0), v3(0.0, 0.0, 2.0)); w.shove(b, v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 2.0));
+    run(&mut w, 10.0);
+    assert!((w.speed(a).1.z - 2.0).abs() < 0.05 && w.place(a).0.plus(w.place(b).0).length() < 0.01, "{:?} {:?}", w.speed(a), w.place(a).0.plus(w.place(b).0));
+}
+
+/// Many joints on one light thing: nothing gets going by itself.
+#[test]
+fn a_hub_of_many() {
+    for (hold, n) in [(Hold::Point, 6), (Hold::Hinge, 8), (Hold::Fixed, 10), (Hold::Point, 20)].iter() {
+        let mut w = world();
+        let hub = w.add(thing(V3::ZERO, Form::Ball(V3::ZERO, 0.5)));
+        w.join(joint(Hold::Fixed, hub, None, V3::ZERO)).unwrap();
+        let far = if *n > 12 { 3.0 } else { 1.0 };
+        let l: Vec<(usize, V3)> = (0..*n).map(|i| { let k = i as f32 / *n as f32 * 6.2831853; let p = v3(k.cos() * far, k.sin() * far, 0.0); (w.add(thing(p, Form::Ball(V3::ZERO, 0.2))), p) }).collect();
+        for (i, p) in l.iter() { w.join(joint(*hold, *i, Some(hub), *p)).unwrap(); }
+        for _ in 0..120 { w.go(1.0 / 24.0, &[]); for (i, p) in l.iter() { assert!(w.speed(*i).0.length() < 3.0 && apart(&w, hub, V3::ZERO, *i, *p, *p) < 0.1, "{:?} {} {:?}", hold, n, w.speed(*i)); } }
+    }
+}
+#[test]
+fn what_the_reviewer_found() {
+    // Things that only touch go on doing so when their joint breaks.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let (a, b) = (w.add(thing(v3(0.0, 0.0, 0.5), block(1.0, 1.0, 1.0))), w.add(Thing { mass: 4.0, ..thing(v3(0.0, 0.0, 1.5), block(1.0, 1.0, 1.0)) }));
+    let t = w.join(Joint { breaks: 5.0, ..joint(Hold::Fixed, b, Some(a), v3(0.0, 0.0, 1.0)) }).unwrap();
+    run(&mut w, 3.0);
+    assert!(w.is_broken(t) && (w.place(b).0.z - 1.5).abs() < 0.01, "{:?}", w.place(b));
+    // Half a turn is an end like any other.
+    for speed in [3.0, 0.0f32].iter() {
+        let mut w = world(); w.gravity = V3::ZERO;
+        let d = w.add(free(v3(0.5, 0.0, 0.0), block(1.0, 0.1, 0.1)));
+        w.join(Joint { limits: Some((-1.0, 3.1415927)), speed: *speed, force: *speed * 3.0, ..joint(Hold::Hinge, d, None, V3::ZERO) }).unwrap();
+        w.shove(d, V3::ZERO, v3(0.0, 0.0, 3.0));
+        for _ in 0..240 { w.go(1.0 / 24.0, &[]); let x = w.place(d).1.matrix().x; let a = x.y.atan2(x.x); assert!(a > -1.05 || a < -3.0, "{}", a); assert!(w.speed(d).1.length() < 4.0); }
+    }
+    // A weak motor gets there, and a wheel on an axle without drag turns on.
+    let mut w = world(); w.gravity = V3::ZERO;
+    let b = w.add(Thing { mass: 10.0, ..free(V3::ZERO, Form::Ball(V3::ZERO, 0.5)) });
+    w.join(Joint { speed: 3.0, force: 0.5, ..joint(Hold::Hinge, b, None, V3::ZERO) }).unwrap();
+    let c = w.add(free(v3(5.0, 0.0, 0.0), Form::Ball(V3::ZERO, 0.5)));
+    w.join(joint(Hold::Hinge, c, None, v3(5.0, 0.0, 0.0))).unwrap();
+    w.shove(c, V3::ZERO, v3(0.0, 0.0, 0.15));
+    run(&mut w, 3.0);
+    assert!((w.speed(c).1.z - 0.15).abs() < 0.01, "{:?}", w.speed(c));
+    run(&mut w, 7.0);
+    assert!((w.speed(b).1.z - 3.0).abs() < 0.05, "{:?}", w.speed(b));
+    // Nothing rests in the middle of a swing.
+    for (long, deg) in [(10.0, 5.0f32), (4.0, 1.3)].iter() {
+        let mut w = world();
+        let at = v3(long * deg.to_radians().sin(), 0.0, -long * deg.to_radians().cos());
+        let b = w.add(thing(at, Form::Ball(V3::ZERO, 0.3)));
+        w.join(Joint { to: at, length: *long, ..joint(Hold::Rope, b, None, V3::ZERO) }).unwrap();
+        for _ in 0..200 { run(&mut w, 1.0); if w.rests(b) { break; } }
+        assert!(w.place(b).0.x.abs() < long * 0.0045, "{} {}", w.rests(b), w.place(b).0.x);
+    }
+    // As heavy and as large as can be.
+    let mut w = world();
+    let b = w.add(Thing { mass: 1.0e6, ..thing(V3::ZERO, block(300.0, 300.0, 300.0)) });
+    w.join(joint(Hold::Fixed, b, None, v3(-150.0, 0.0, 0.0))).unwrap();
+    run(&mut w, 4.0);
+    assert!(w.place(b).0.length() < 1.0, "{:?}", w.place(b).0);
+}
+
+/// What is turned about Z: rings of points, each one a radius and a height, closed from the last to the first.
+fn lathe(line: &[(f32, f32)], n: usize, closed: bool) -> (Vec<V3>, Vec<u32>) {
+    let m = line.len();
+    let p = (0..n).flat_map(|i| { let a = i as f32 / n as f32 * 6.2831853; line.iter().map(move |l| v3(l.0 * a.cos(), l.0 * a.sin(), l.1)).collect::<Vec<V3>>() }).collect();
+    let mut c = Vec::new();
+    for i in 0..n { for k in 0..if closed { m } else { m - 1 } { let q = |i: usize, k: usize| ((i % n) * m + k % m) as u32; let (a, b, d, e) = (q(i, k), q(i + 1, k), q(i + 1, k + 1), q(i, k + 1)); c.extend_from_slice(&[a, b, d, a, d, e]); } }
+    (p, c)
+}
+/// Several boxes, each by its two corners, in one mesh.
+fn boxes(l: &[(V3, V3)]) -> (Vec<V3>, Vec<u32>) {
+    let (mut p, mut c) = (Vec::new(), Vec::new());
+    for (a, b) in l.iter() {
+        let n = p.len() as u32;
+        for i in 0..8 { p.push(v3(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z })); }
+        for f in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]].iter() { for k in [0, 1, 2, 0, 2, 3].iter() { c.push(n + f[*k as usize]); } }
+    }
+    (p, c)
+}
+fn many(m: &(Vec<V3>, Vec<u32>), most: usize) -> (Form, usize, f32) {
+    let l = pieces(&m.0, &m.1, most, 0.02);
+    let h: Vec<Hull> = l.iter().filter_map(|p| Hull::around(p)).collect();
+    let v = h.iter().map(|h| h.weight().volume).sum();
+    (Form::Many(h.into_iter().map(|h| Form::Hull(h)).collect()), l.len(), v)
+}
+const CUP: &[(f32, f32)] = &[(0.0, 0.0), (0.4, 0.0), (0.5, 1.0), (0.42, 1.0), (0.32, 0.1), (0.0, 0.1)];
+#[test]
+fn shapes_in_pieces() {
+    let ring = [(1.0, -0.1), (1.2, -0.1), (1.2, 0.1), (1.0, 0.1)];
+    // How much is really there. A little may be missing inside of what is thick, but nothing of its surface.
+    let cup = 0.2477;
+    let chair = [(v3(-0.5, -0.5, 1.0), v3(0.5, 0.5, 1.1)), (v3(-0.5, -0.5, 0.0), v3(-0.4, -0.4, 1.0)), (v3(0.4, -0.5, 0.0), v3(0.5, -0.4, 1.0)), (v3(-0.5, 0.4, 0.0), v3(-0.4, 0.5, 1.0)), (v3(0.4, 0.4, 0.0), v3(0.5, 0.5, 1.0)), (v3(-0.5, 0.4, 1.1), v3(0.5, 0.5, 2.0))];
+    for (name, m, most, volume, off) in [("ring", lathe(&ring, 48, true), 32, 3.14159 * 0.44 * 0.2, 0.25), ("cup", lathe(CUP, 32, false), 32, cup, 0.35), ("cup of 16", lathe(CUP, 32, false), 16, cup, 0.8), ("fine cup", lathe(CUP, 1024, false), 32, cup, 0.35), ("ring", lathe(&ring, 48, true), 32, 3.14159 * 0.44 * 0.2, 0.25), ("chair", boxes(&chair), 32, 0.1 + 0.04 + 0.09, 0.2)].iter() {
+        let t = std::time::Instant::now();
+        let (_, n, v) = many(m, *most);
+        println!("{}: {} pieces, {:.3} of {:.3}, in {:.1} ms", name, n, v, volume, t.elapsed().as_secs_f32() * 1000.0);
+        assert!(n > 1 && n <= *most && v > volume * 0.9 && v < volume * (1.0 + off), "{} {} {}", name, v, volume);
+    }
+    // An L in one closed piece is cut where it bends.
+    let l = [v3(0.0, 0.0, 0.0), v3(2.0, 0.0, 0.0), v3(2.0, 0.0, 1.0), v3(1.0, 0.0, 1.0), v3(1.0, 0.0, 3.0), v3(0.0, 0.0, 3.0)];
+    let mut p: Vec<V3> = l.to_vec(); p.extend(l.iter().map(|p| p.plus(v3(0.0, 1.0, 0.0))));
+    let mut c: Vec<u32> = Vec::new();
+    for t in [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]].iter() { c.extend(t.iter()); c.extend([t[0] + 6, t[2] + 6, t[1] + 6].iter()); }
+    for i in 0..6u32 { let k = (i + 1) % 6; c.extend([i, i + 6, k + 6, i, k + 6, k].iter()); }
+    let (_, n, v) = many(&(p, c), 32);
+    assert!(n <= 3 && (v - 4.0).abs() < 0.01, "{} {}", n, v);
+    // What has no dents is left as it is, whole or inside out; and what is nothing is nothing.
+    let (b, mut c) = boxes(&[(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0))]);
+    assert!(pieces(&b, &c, 32, 0.02).is_empty());
+    for t in c.chunks_mut(3) { t.swap(0, 1); }
+    assert!(pieces(&b, &c, 32, 0.02).is_empty() && pieces(&[], &[], 32, 0.02).is_empty() && pieces(&b, &[0, 1, 99], 32, 0.02).is_empty() && pieces(&[V3::ZERO; 3], &[0, 1, 2], 32, 0.02).is_empty());
+}
+#[test]
+fn a_cup_holds_and_a_chair_stands() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let cup = w.add(Thing { mass: 1.0, ..thing(v3(0.0, 0.0, 0.5), many(&lathe(CUP, 32, false), 32).0) });
+    let ball = w.add(Thing { mass: 0.2, ..thing(v3(0.05, 0.0, 2.5), Form::Ball(V3::ZERO, 0.15)) });
+    // A ring falls over a pole.
+    w.add(still(v3(5.0, 0.0, 1.0), block(0.4, 0.4, 2.0)));
+    let ring = w.add(thing(v3(5.1, 0.0, 3.0), many(&lathe(&[(0.6, -0.1), (0.8, -0.1), (0.8, 0.1), (0.6, 0.1)], 32, true), 32).0));
+    // A table, with a box under it and one on it.
+    let table = boxes(&[(v3(-0.5, -0.5, 0.9), v3(0.5, 0.5, 1.0)), (v3(-0.5, -0.5, 0.0), v3(-0.4, -0.4, 0.9)), (v3(0.4, -0.5, 0.0), v3(0.5, -0.4, 0.9)), (v3(-0.5, 0.4, 0.0), v3(-0.4, 0.5, 0.9)), (v3(0.4, 0.4, 0.0), v3(0.5, 0.5, 0.9))]);
+    let t = w.add(Thing { mass: 5.0, ..thing(v3(-5.0, 0.0, 0.3), many(&table, 32).0) });
+    let (under, on) = (w.add(thing(v3(-5.0, 0.0, 0.15), block(0.3, 0.3, 0.3))), w.add(thing(v3(-5.2, 0.1, 1.8), block(0.3, 0.3, 0.3))));
+    run(&mut w, 5.0);
+    let at = |i: usize| w.place(i).0;
+    assert!(at(cup).z.abs() < 0.01 && at(cup).x.abs() < 0.1 && (at(ball).z - 0.25).abs() < 0.03, "{:?} {:?}", at(cup), at(ball));
+    assert!((at(ring).z - 0.1).abs() < 0.02 && (at(ring).x - 5.0).abs() < 0.45, "{:?}", at(ring));
+    assert!(at(t).z.abs() < 0.01 && (at(under).z - 0.15).abs() < 0.01 && (at(on).z - 1.15).abs() < 0.01, "{:?} {:?} {:?}", at(t), at(under), at(on));
+    for _ in 0..15 { if !w.rests(ball) { run(&mut w, 1.0); } }
+    for i in [cup, ball, ring, t, under, on].iter() { assert!(w.rests(*i), "{}", i); }
+}
+#[test]
+fn as_heavy_as_its_parts() {
+    // Cut in two or whole, it falls and turns as one.
+    let whole = Hull::around(&boxes(&[(v3(-1.0, -0.2, -0.1), v3(1.0, 0.2, 0.1))]).0).unwrap();
+    let half = |a: f32, b: f32| Form::Hull(Hull::around(&boxes(&[(v3(a, -0.2, -0.1), v3(b, 0.2, 0.1))]).0).unwrap());
+    let mut w = world(); w.gravity = V3::ZERO;
+    let (a, b) = (w.add(free(V3::ZERO, Form::Hull(whole))), w.add(free(v3(0.0, 9.0, 0.0), Form::Many(vec![half(-1.0, 0.3), half(0.3, 1.0)]))));
+    for i in [a, b].iter() { w.shove(*i, v3(0.0, 0.0, 1.0), v3(0.5, 2.0, 1.0)); }
+    run(&mut w, 1.0);
+    let ((p, q), (r, s)) = (w.place(a), w.place(b));
+    assert!(p.minus(r.minus(v3(0.0, 9.0, 0.0))).length() < 1.0e-3 && q.matrix().x.minus(s.matrix().x).length() < 0.01, "{:?} {:?}", p, r);
+}
+#[test]
+fn carried_and_let_go() {
+    let mut w = world();
+    let (b, c) = (w.add(free(v3(0.0, 0.0, 5.0), block(1.0, 1.0, 1.0))), w.add(free(v3(1.5, 0.0, 5.0), block(1.0, 1.0, 1.0))));
+    w.carry(b);
+    // What hangs on it is carried too.
+    w.join(joint(Hold::Fixed, c, Some(b), v3(0.75, 0.0, 5.0))).unwrap();
+    for i in 1..25 { w.go(1.0 / 24.0, &[(b, v3(i as f32 / 12.0, 0.0, 5.0), Quat::NONE)]); }
+    assert!((w.place(b).0.x - 2.0).abs() < 1.0e-5 && (w.place(c).0.x - 3.5).abs() < 0.05 && (w.place(c).0.z - 5.0).abs() < 0.05, "{:?}", w.place(c));
+    w.free(b);
+    run(&mut w, 0.5);
+    let p = w.place(b).0;
+    assert!((p.x - 3.0).abs() < 0.05 && (p.z - 5.0 + 9.81 * 0.125).abs() < 0.08, "{:?}", p);
+}
+
+/// Dented things in a heap: none goes through the floor or through another, and all come to rest.
+#[test]
+fn a_heap_of_cups() {
+    let chair = boxes(&[(v3(-0.4, -0.4, 0.0), v3(0.4, 0.4, 0.1)), (v3(-0.4, -0.4, -0.5), v3(-0.3, -0.3, 0.0)), (v3(0.3, -0.4, -0.5), v3(0.4, -0.3, 0.0)), (v3(-0.4, 0.3, -0.5), v3(-0.3, 0.4, 0.0)), (v3(0.3, 0.3, -0.5), v3(0.4, 0.4, 0.0)), (v3(-0.4, 0.3, 0.1), v3(0.4, 0.4, 0.8))]);
+    let cup = lathe(CUP, 24, false);
+    let ring = lathe(&[(0.35, -0.08), (0.5, -0.08), (0.5, 0.08), (0.35, 0.08)], 24, true);
+    let of = |m: &(Vec<V3>, Vec<u32>), i: usize| { let q = Quat::NONE.turned(v3(0.3 + i as f32, 1.0, i as f32 * 0.7), 0.9).matrix(); let p: Vec<V3> = m.0.iter().map(|p| q.of(*p)).collect(); let l = pieces(&p, &m.1, 16, 0.03); Form::Many(l.iter().filter_map(|p| Hull::around(p)).map(|h| Form::Hull(h)).collect()) };
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 40.0)));
+    let l: Vec<usize> = (0..27).map(|i| w.add(thing(v3((i % 3) as f32 * 1.2, (i / 3 % 3) as f32 * 1.2, 1.5 + (i / 9) as f32 * 1.5), of([&chair, &cup, &ring][i % 3], i)))).collect();
+    let t = std::time::Instant::now();
+    let mut rest = 0.0;
+    for s in 0..40 { run(&mut w, 1.0); if l.iter().all(|i| w.rests(*i)) { rest = s as f32 + 1.0; break; } }
+    println!("27 dented things: rest after {} s, deep {:.4}, {:.2} ms a frame, moving {}", rest, w.depth(), t.elapsed().as_secs_f32() * 1000.0 / 24.0 / if rest > 0.0 { rest } else { 40.0 }, l.iter().filter(|i| !w.rests(**i)).count());
+    assert!(l.iter().all(|i| w.place(*i).0.z > -0.05) && w.depth() < 0.03 && rest > 0.0);
+}
+
+#[test]
+#[ignore]
+fn how_fast_with_dents() {
+    let ring = lathe(&[(0.35, -0.08), (0.5, -0.08), (0.5, 0.08), (0.35, 0.08)], 24, true);
+    let form = many(&ring, 16).0;
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(100, 60.0)));
+    for i in 0..500 { let (x, y, z) = (i % 7, i / 7 % 7, i / 49); w.add(thing(v3(x as f32 * 0.8, y as f32 * 0.8, z as f32 * 0.4 + 0.5), form.clone())); }
+    let t = std::time::Instant::now();
+    for _ in 0..96 { w.go(1.0 / 24.0, &[]); }
+    println!("500 rings: {:.1} ms a frame; {:.4} deep; {:?}", t.elapsed().as_secs_f64() * 1000.0 / 96.0, w.depth(), w.place(250).0);
+}
+/// A box in triangles, each side in so many squares.
+fn brick(low: V3, high: V3, n: u32, m: &mut (Vec<V3>, Vec<u32>)) {
+    let (l, h) = ([low.x, low.y, low.z], [high.x, high.y, high.z]);
+    for i in 0..3 { for up in [false, true].iter() {
+        let first = m.0.len() as u32;
+        for a in 0..=n { for b in 0..=n {
+            let mut p = [0.0f32; 3];
+            let (u, v) = ((i + 1) % 3, (i + 2) % 3);
+            p[i] = if *up { h[i] } else { l[i] };
+            p[u] = l[u] + (h[u] - l[u]) * a as f32 / n as f32; p[v] = l[v] + (h[v] - l[v]) * b as f32 / n as f32;
+            m.0.push(v3(p[0], p[1], p[2]));
+        } }
+        for a in 0..n { for b in 0..n { let q = |a: u32, b: u32| first + a * (n + 1) + b; let c = [q(a, b), q(a + 1, b), q(a + 1, b + 1), q(a, b + 1)]; for k in (if *up { [0usize, 1, 2, 0, 2, 3] } else { [0usize, 2, 1, 0, 3, 2] }).iter() { m.1.push(c[*k]); } } }
+    } }
+}
+/// How far the corners of a mesh are outside of all pieces, at most.
+fn uncovered(m: &(Vec<V3>, Vec<u32>), l: &[Vec<V3>]) -> f32 {
+    let h: Vec<Hull> = l.iter().filter_map(|p| Hull::around(p)).collect();
+    m.1.iter().map(|i| m.0[*i as usize]).map(|p| h.iter().map(|h| h.faces.iter().map(|s| s.normal.dot(p) - s.far).fold(f32::MIN, |a, b| a.max(b))).fold(f32::MAX, |a, b| a.min(b))).fold(0.0, |a, b| a.max(b))
+}
+#[test]
+fn thin_parts_and_parts_inside_out() {
+    let table = |n: u32, thin: f32, apart: f32| { let mut m = (Vec::new(), Vec::new()); brick(v3(-1.0, -0.6, 0.0), v3(1.0, 0.6, 0.08), n, &mut m); for (x, y) in [(-0.9, -0.5), (0.9, -0.5), (0.9, 0.5), (-0.9, 0.5)].iter() { brick(v3(x - thin, y - thin, -0.9), v3(x + thin, y + thin, -apart), n, &mut m); } m };
+    // Legs of 1 and 3 cm, in very many triangles.
+    for thin in [0.005, 0.015].iter() { let m = table(30, *thin, 0.0); let l = pieces(&m.0, &m.1, 16, 0.05); assert!(m.1.len() / 3 > 50_000 && l.len() >= 5 && uncovered(&m, &l) < 0.03, "{} {}", l.len(), uncovered(&m, &l)); }
+    // One leg inside out hits things all the same.
+    let mut m = table(1, 0.05, 0.01);
+    for t in m.1[36..72].chunks_mut(3) { t.swap(0, 1); }
+    let l = pieces(&m.0, &m.1, 16, 0.05);
+    assert!(l.len() == 5 && uncovered(&m, &l) < 0.01, "{} {}", l.len(), uncovered(&m, &l));
+    // And so does a card of two sides; but a hollow is no thing.
+    let mut m = (Vec::new(), Vec::new());
+    brick(v3(-1.0, -1.0, 0.0), v3(1.0, 1.0, 0.5), 1, &mut m);
+    let n = m.0.len() as u32;
+    m.0.extend([v3(0.0, 0.0, 3.0), v3(1.0, 0.0, 4.0), v3(-1.0, 0.0, 4.0)].iter());
+    m.1.extend([n, n + 1, n + 2, n, n + 2, n + 1].iter());
+    assert!(pieces(&m.0, &m.1, 16, 0.05).len() == 2);
+    let mut m = (Vec::new(), Vec::new());
+    brick(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0), 1, &mut m); brick(v3(-0.5, -0.5, -0.5), v3(0.5, 0.5, 0.5), 1, &mut m);
+    for t in m.1[36..72].chunks_mut(3) { t.swap(0, 1); }
+    assert!(pieces(&m.0, &m.1, 16, 0.05).is_empty());
+}
+#[test]
+fn what_rests_on_something_falls_with_it() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(4, 30.0)));
+    let plate = w.add(thing(v3(0.0, 0.0, 5.0), block(2.0, 2.0, 0.2)));
+    w.carry(plate);
+    let l: Vec<usize> = (0..3).map(|i| w.add(thing(v3(0.0, 0.0, 5.36 + i as f32 * 0.51), block(0.5, 0.5, 0.5)))).collect();
+    let far = w.add(thing(v3(9.0, 0.0, 0.25), block(0.5, 0.5, 0.5)));
+    run(&mut w, 4.0);
+    assert!(l.iter().all(|i| w.rests(*i)) && w.rests(far));
+    w.free(plate);
+    assert!(l.iter().all(|i| !w.rests(*i)) && w.rests(far));
+    run(&mut w, 4.0);
+    assert!(l.iter().all(|i| w.place(*i).0.z < 2.0), "{:?}", l.iter().map(|i| w.place(*i).0.z).collect::<Vec<f32>>());
+}
+/// Nothing of a cup sticks out over its mouth, however many sides it has.
+#[test]
+fn cups_are_open() {
+    for sides in [8usize, 12, 24, 48].iter() { for (inner, bottom) in [(0.47f32, 0.12f32), (0.5, 0.05), (0.35, 0.3)].iter() {
+        let m = lathe(&[(0.0, 0.0), (0.55, 0.0), (0.55, 1.1), (*inner, 1.1), (*inner, *bottom), (0.0, *bottom)], *sides, false);
+        let h: Vec<Hull> = pieces(&m.0, &m.1, 32, 0.03).iter().filter_map(|p| Hull::around(p)).collect();
+        let (mut all, mut shut) = (0, 0);
+        for i in 0..40 { for k in 0..40 {
+            let p = v3((i as f32 - 19.5) / 20.0 * inner, (k as f32 - 19.5) / 20.0 * inner, 1.05);
+            if p.x.hypot(p.y) > inner * 0.9 { continue; }
+            all += 1;
+            if h.iter().any(|h| h.faces.iter().all(|s| s.normal.dot(p) < s.far)) { shut += 1; }
+        } }
+        assert!(shut * 100 <= all * 12 && h.len() <= 32, "{} {}: {} of {}", sides, inner, shut, all);
+    } }
+}
+/// Pressed between the floor and what is carried, it comes out gently when that is let go.
+#[test]
+fn let_go_under_pressure() {
+    for deep in [0.01f32, 0.05, 0.1, 0.2].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(4, 30.0)));
+        let a = w.add(thing(v3(0.0, 0.0, 0.5), block(1.0, 1.0, 1.0)));
+        let b = w.add(thing(v3(0.0, 0.0, 1.5 - deep), block(1.0, 1.0, 1.0)));
+        w.carry(b);
+        run(&mut w, 0.5);
+        w.free(b);
+        let mut top = 0.0f32;
+        for _ in 0..72 { run(&mut w, 1.0 / 24.0); top = top.max(w.place(b).0.z); }
+        assert!(top < 1.8 && (w.place(b).0.z - 1.5).abs() < 0.05 && (w.place(a).0.z - 0.5).abs() < 0.05, "{}: {} {:?}", deep, top, w.place(b).0);
+    }
+}

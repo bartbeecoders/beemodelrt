@@ -340,18 +340,58 @@ def mesh(d):
             u.data.foreach_set("uv", take("<f4", c * 2))
         if d["slots"]: m.polygons.foreach_set("material_index", take("<u4", f).astype(np.int32))
     m.update(calc_edges=True)
-    if d["seams"] and len(m.edges):
-        cut = np.sort(take("<u4", d["seams"] * 2).astype(np.int64).reshape(-1, 2), axis=1)
+    cut = np.sort(take("<u4", d["seams"] * 2).astype(np.int64).reshape(-1, 2), axis=1)
+    told = np.sort(take("<u4", d["marks"] * 2).astype(np.int64).reshape(-1, 2), axis=1)
+    how = take("<f4", d["marks"] * 2).reshape(-1, 2)
+    if d["flat"] and f: m.polygons.foreach_set("use_smooth", take("<u4", f) == 0)
+    if (d["seams"] or d["marks"]) and len(m.edges):
         e = np.empty(len(m.edges) * 2, dtype=np.int32)
         m.edges.foreach_get("vertices", e)
         e = np.sort(e.astype(np.int64).reshape(-1, 2), axis=1)
-        m.edges.foreach_set("use_seam", np.isin(e[:, 0] * n + e[:, 1], cut[:, 0] * n + cut[:, 1]))
+        e = e[:, 0] * n + e[:, 1]
+        if d["seams"]: m.edges.foreach_set("use_seam", np.isin(e, cut[:, 0] * n + cut[:, 1]))
+        if d["marks"]:
+            order = np.argsort(e)
+            at = order[np.minimum(np.searchsorted(e[order], told[:, 0] * n + told[:, 1]), len(e) - 1)]
+            fits = e[at] == told[:, 0] * n + told[:, 1]
+            sharp, crease = np.zeros(len(e), dtype=bool), np.zeros(len(e), dtype=np.float32)
+            sharp[at[fits]] = how[fits, 0] > 0.5
+            crease[at[fits]] = how[fits, 1]
+            if sharp.any(): m.edges.foreach_set("use_edge_sharp", sharp)
+            if crease.any(): m.attributes.new("crease_edge", "FLOAT", "EDGE").data.foreach_set("value", crease)
     m.validate()
     return m
 "#, r#"
+def by_angle():
+    # Blender's own, that comes with it.
+    if "by_angle" not in found:
+        found["by_angle"] = None
+        try:
+            import os
+            for p in ("nodes", "geometry_nodes"):
+                for n in ("geometry_nodes_essentials.blend", "smooth_by_angle.blend"):
+                    f = os.path.join(bpy.utils.system_resource("DATAFILES"), "assets", p, n)
+                    if found["by_angle"] or not os.path.exists(f): continue
+                    with bpy.data.libraries.load(f, link=True) as (has, got):
+                        if "Smooth by Angle" in has.node_groups: got.node_groups = ["Smooth by Angle"]
+                    if got.node_groups: found["by_angle"] = got.node_groups[0]
+        except Exception as e: print("by angle:", e)
+    return found["by_angle"]
+found = {}
 def change(o, d, all):
     k = d["kind"]
-    kinds = {"Mirror": "MIRROR", "Array": "ARRAY", "Solidify": "SOLIDIFY", "Subdivision": "SUBSURF", "Bevel": "BEVEL", "Boolean": "BOOLEAN", "Decimate": "DECIMATE", "Remesh": "REMESH"}
+    kinds = {"Mirror": "MIRROR", "Array": "ARRAY", "Solidify": "SOLIDIFY", "Subdivision": "SUBSURF", "Bevel": "BEVEL", "Boolean": "BOOLEAN", "Decimate": "DECIMATE", "Remesh": "REMESH", "Smooth by angle": "EDGE_SPLIT"}
+    if k == "Smooth by angle":
+        g = by_angle()
+        if g is not None:
+            m = o.modifiers.new("Smooth by Angle", "NODES")
+            m.node_group = g
+            m.show_viewport = m.show_render = d["on"]
+            key = next(i.identifier for i in g.interface.items_tree if i.item_type == "SOCKET" and i.in_out == "INPUT" and i.name == "Angle")
+            try: getattr(m.properties.inputs, key).value = math.radians(d["angle"])
+            except AttributeError: m[key] = math.radians(d["angle"])
+            m.use_pin_to_last = d is all[-1]
+            return
     m = o.modifiers.new(k, kinds[k])
     if m is None: missed.add(k); return
     m.show_viewport = m.show_render = d["on"]
@@ -374,6 +414,11 @@ def change(o, d, all):
     elif k == "Subdivision":
         m.levels = m.render_levels = int(d["levels"])
         m.subdivision_type = "SIMPLE" if d["simple"] > 0.5 else "CATMULL_CLARK"
+        m.use_creases = d["creases"] > 0.5
+    elif k == "Smooth by angle":
+        m.split_angle = math.radians(d["angle"])
+        m.use_edge_angle = True
+        m.use_edge_sharp = False
     elif k == "Bevel":
         m.width = d["width"]
         m.segments = int(d["segments"])
@@ -410,11 +455,15 @@ def lens(d):
     c = bpy.data.cameras.new("Camera")
     c.lens = d[0]
     c.sensor_width = 36
+    if d[3] > 0:
+        c.type = "ORTHO"
+        c.ortho_scale = d[3]
+    c.shift_x, c.shift_y = d[4], d[5]
     c.dof.use_dof = d[1] > 0
     if d[1] > 0: c.dof.aperture_fstop = d[1]
     c.dof.focus_distance = d[2]
-    c.clip_start = 0.01
-    c.clip_end = 10000
+    c.clip_start = d[6] if d[6] > 0 else 0.01
+    c.clip_end = max(10000, c.clip_start * 1000)
     return c
 "#, r#"
 def world(u):
@@ -541,6 +590,91 @@ for o, d in zip(all, T["objects"]):
         o.matrix_parent_inverse = mathutils.Matrix(d["fix"])
     stir(o, d)
 u = T["setup"]
+S.gravity = u["gravity"]
+"#, r#"
+def body(o, d):
+    with bpy.context.temp_override(object=o, active_object=o, selected_objects=[o]): bpy.ops.rigidbody.object_add(type="ACTIVE" if d["falls"] else "PASSIVE")
+    b = o.rigid_body
+    b.collision_shape = d["shape"]
+    b.mass, b.friction, b.restitution, b.linear_damping, b.angular_damping = d["values"]
+    b.kinematic = d["led"]
+    # Blender keeps a gap of 4 cm around things: more than small ones are tall.
+    b.use_margin, b.collision_margin = True, 0.0 if d["shape"] in ("BOX", "SPHERE") else 0.001
+def tie(o, kind, first, second, meet):
+    # It goes by what is active in the layer, whatever the context says.
+    L = bpy.context.view_layer
+    was, L.objects.active = L.objects.active, o
+    bpy.ops.rigidbody.constraint_add(type=kind)
+    L.objects.active = was
+    c = o.rigid_body_constraint
+    c.object1, c.object2, c.disable_collisions = first, second, not meet
+    return c
+def hold(o, j, who, on):
+    low, high, speed, force, breaks = j["values"]
+    # How far it slides is counted for the second of the two there, and how far it turns for the first one.
+    c = tie(o, j["kind"], *((on, who) if j["kind"] == "SLIDER" else (who, on)), j["meet"])
+    if j["ends"] and j["kind"] == "HINGE": c.use_limit_ang_z, c.limit_ang_z_lower, c.limit_ang_z_upper = True, math.radians(low), math.radians(high)
+    if j["ends"] and j["kind"] == "SLIDER": c.use_limit_lin_x, c.limit_lin_x_lower, c.limit_lin_x_upper = True, low, high
+    if breaks > 0: c.use_breaking, c.breaking_threshold = True, breaks / (u["rate"] * S.rigidbody_world.substeps_per_frame)
+    if force > 0 and j["kind"] in ("HINGE", "SLIDER"):
+        # A motor is another joint there, and turns about X.
+        m = bpy.data.objects.new(o.name + " motor", None)
+        S.collection.objects.link(m)
+        bpy.context.view_layer.update()
+        m.matrix_world = o.matrix_world @ (mathutils.Matrix.Rotation(-math.pi / 2, 4, "Y") if j["kind"] == "HINGE" else mathutils.Matrix.Identity(4))
+        m.empty_display_size = o.empty_display_size
+        c = tie(m, "MOTOR", who, on, j["meet"])
+        if j["kind"] == "HINGE": c.use_motor_ang, c.motor_ang_target_velocity, c.motor_ang_max_impulse = True, math.radians(speed), force
+        else: c.use_motor_lin, c.motor_lin_target_velocity, c.motor_lin_max_impulse = True, speed, force
+bodies = [(o, d["rigid"]) for o, d in zip(all, T["objects"]) if "rigid" in d]
+if bodies:
+    try:
+        bpy.ops.rigidbody.world_add()
+        for o, d in bodies: body(o, d)
+        for o, d in bodies:
+            if d["until"] > S.frame_start:
+                # Carried by its keys, and then let go.
+                for f, on in ((S.frame_start, True), (math.floor(d["until"]), True), (math.floor(d["until"]) + 1, False)):
+                    o.rigid_body.kinematic = on
+                    o.rigid_body.keyframe_insert("kinematic", frame=f)
+        bpy.context.view_layer.update()
+        for o, d in zip(all, T["objects"]):
+            even = max(o.scale) - min(o.scale) < 1e-5 * max(map(abs, o.scale)) if "parts" in d else True
+            for i, shape, near in d.get("parts", []):
+                # Blender goes by the scale of what they are a part of, but not by their own: so a copy stands for each, with its size in its mesh.
+                p = all[i]
+                try: m = bpy.data.meshes.new_from_object(p.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+                except RuntimeError: missed.add("some parts of what is one with others"); continue
+                k = o.matrix_world.inverted_safe() @ p.matrix_world
+                m.transform(k)
+                if k.determinant() < 0: m.flip_normals()
+                at = [v.co for v in m.vertices]
+                if not at: continue
+                mid = mathutils.Vector([(min(v[n] for v in at) + max(v[n] for v in at)) / 2 for n in range(3)])
+                m.transform(mathutils.Matrix.Translation(-mid))
+                q = bpy.data.objects.new(p.name + " shape", m)
+                S.collection.objects.link(q)
+                q.parent, q.location = o, mid
+                # By this it is known when it comes back.
+                q.pass_index = 2947
+                q.hide_render, q.display_type, q.hide_select = True, "WIRE", True
+                body(q, {"falls": True, "shape": shape if shape == "MESH" or shape == "SPHERE" and even else "CONVEX_HULL", "values": d["rigid"]["values"], "led": False})
+        nail = None
+        for o, d in zip(all, T["objects"]):
+            j = d.get("joint")
+            if not j: continue
+            if j["on"] is None and nail is None:
+                # Blender's joints need something at both ends.
+                nail = bpy.data.objects.new("Held by the world", bpy.data.meshes.new("Held by the world"))
+                nail.data.from_pydata([(0, 0, 0), (0.01, 0, 0), (0, 0.01, 0), (0, 0, 0.01)], [], [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)])
+                S.collection.objects.link(nail)
+                nail.hide_render, nail.display_type = True, "WIRE"
+                nail.rigid_body or body(nail, {"falls": False, "shape": "CONVEX_HULL", "values": [1, 0, 0, 0, 0], "led": False})
+                nail.rigid_body.collision_collections = [i == 19 for i in range(20)]
+            hold(o, j, all[j["who"]], nail if j["on"] is None else all[j["on"]])
+        c = S.rigidbody_world.point_cache
+        c.frame_start, c.frame_end = u["start"], max(u["end"], u["start"] + 1)
+    except Exception as e: missed.add("all of the physics (%s)" % " ".join(str(e).split())[:120])
 S.frame_start, S.frame_end = u["start"], u["end"]
 rate = u["rate"]
 S.render.fps = max(1, round(rate)) if abs(rate - round(rate)) < 1e-3 else math.ceil(rate)

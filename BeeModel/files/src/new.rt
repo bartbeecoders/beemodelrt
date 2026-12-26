@@ -19,16 +19,23 @@
 //!     SLOT  only if something is made of several materials: how many slots there are but for the first ones, and for each: its object, its material's name as in PAIN,
 //!           how many values, and those f32 each: colour (3), metallic, roughness, and then as PAIN has them. An object's own are in their order
 //!     MATS  behind the MESH that it is of, if its faces aren't all of the first slot: for each face u16 which slot, from 0
+//!     MARK  behind the MESH that it is of, if it has any: how many of its faces are flat though it is smooth u32, those u32 each; then for each
+//!           edge that is told something its two points u32 each, u32 (1 sharp), and its crease f32
 //!     SEAM  behind the MESH that it is of, if it has any: for each edge where it is cut open for a picture, its two points u32 each
 //!     SCEN  only if it isn't the usual: the camera + 1 or 0, how many values, and those f32 each: how a picture is made
 //!     PICT  for each picture that is used: its name's length u32, that in UTF-8, and its file as it was. SCEN counts them from 1
 //!     NETS  only if a material is a net of nodes: how many, for each how many words and those u32 each; then how many slots are of them, and for each: its
 //!           object, its slot from 0 and its net from 0
-//!     KEYS  only if something moves: the frame that is shown f32, how many numbers have keys, and for each: its object, which of its numbers, how many
+//!     KEYS  only if something has keys, or another frame than the first is shown: that frame that is shown f32, how many numbers have keys, and for each: its object, which of its numbers, how many
 //!           keys, and for each of those 7 words: frame, value, marks u32 (0 constant, 1 linear, 2 Bezier; 16 handles put by hand, 32 selected; 64 with 16: in one line, without: each straight to the next key; in the first key also what is before it << 8 and what is after the last << 12: 0 it stays, 1 straight on, 2 again, 3 again from there, 4 to and fro), its left handle and its right one, two f32 each
 //!     DRAW  only if something is made of a sketch: how many, and for each: its object, how many words, and those u32 each
 //!     PULL  behind the MESH that it is of, if it was painted how much bones pull on it: for each point four u16, which of its object's bones, and four f32, how much
 //!     WHOM  only with such a mesh: how many objects, and for each: its object, how many bones, and for each u32: its object + 1, or 0
+//!     BODY  only if something falls or is fallen on: how many, and for each: its object, how many values, and those f32 each: 1 if it falls, its shape (0 by itself, 1 box, 2 ball,
+//!           3 hull, 4 mesh), mass, friction, bounce, and what part of its speed and of its spin it loses in a second
+//!     JOIN  only if there are joints: how many, and for each: its object, what it holds + 1 or 0, by what that is held + 1 or 0 for the world (all ones: by something that is gone), how many values, and those f32 each: its kind (0 fixed,
+//!           1 point, 2 hinge, 3 slider, 4 spring, 5 rope), 1 if it has ends, those two, how fast and how hard it is driven, how stiff a spring is and what it loses, how long it is, when it breaks,
+//!           and 1 if the two hit each other
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
@@ -50,6 +57,7 @@ const SCEN: u32 = 0x4e45_4353;
 const MAPS: u32 = 0x5350_414d;
 const MATS: u32 = 0x5354_414d;
 const SEAM: u32 = 0x4d41_4553;
+const MARK: u32 = 0x4b52_414d;
 const PULL: u32 = 0x4c4c_5550;
 const WHOM: u32 = 0x4d4f_4857;
 const SLOT: u32 = 0x544f_4c53;
@@ -57,6 +65,8 @@ const PICT: u32 = 0x5443_4950;
 const NETS: u32 = 0x5354_454e;
 const KEYS: u32 = 0x5359_454b;
 const DRAW: u32 = 0x5741_5244;
+const BODY: u32 = 0x5944_4f42;
+const JOIN: u32 = 0x4e49_4f4a;
 const END: u32 = 0x2044_4e45;
 const RECORD: u32 = 60;
 const LONG: u32 = 68;
@@ -167,6 +177,25 @@ impl Writer {
         let mut n = 0u32;
         for (i, t) in all.iter().enumerate() { for (name, values) in t.more.iter() { n = n.saturating_add(1); stuff(&mut b, i as u32, name, values); } }
         self.some(SLOT, n, &b);
+        let mut b: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for (i, t) in all.iter().enumerate() {
+            if t.rigid.is_empty() { continue; }
+            n = n.saturating_add(1);
+            put(&mut b, i as u32); put(&mut b, t.rigid.len() as u32);
+            for v in t.rigid.iter() { put(&mut b, v.to_bits()); }
+        }
+        self.some(BODY, n, &b);
+        let mut b: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for (i, t) in all.iter().enumerate() {
+            let (who, on, v) = match &t.joint { Some(j) => (j.0, j.1, &j.2), None => continue };
+            n = n.saturating_add(1);
+            let one = |p: Option<u32>| match p { Some(p) => p.saturating_add(1), None => 0 };
+            put(&mut b, i as u32); put(&mut b, one(who)); put(&mut b, one(on)); put(&mut b, v.len() as u32);
+            for v in v.iter() { put(&mut b, v.to_bits()); }
+        }
+        self.some(JOIN, n, &b);
     }
     /// A part with so many of something, if there are any.
     fn some(&mut self, name: u32, n: u32, b: &[u8]) {
@@ -192,6 +221,14 @@ impl Writer {
     pub fn seams(&mut self, seams: &[[u32; 2]]) {
         self.head(SEAM, (seams.len() as u64).saturating_mul(8));
         for e in seams.iter() { for p in e.iter() { put(&mut self.out, *p); } }
+        self.round();
+    }
+    /// What faces and edges of the shape that was written last are told about how they look.
+    pub fn marks(&mut self, flat: &[u32], marks: &[([u32; 2], u32, f32)]) {
+        self.head(MARK, (flat.len() as u64).saturating_mul(4).saturating_add((marks.len() as u64).saturating_mul(16)).saturating_add(4));
+        put(&mut self.out, flat.len() as u32);
+        for f in flat.iter() { put(&mut self.out, *f); }
+        for (e, how, crease) in marks.iter() { for p in e.iter() { put(&mut self.out, *p); } put(&mut self.out, *how); put(&mut self.out, crease.to_bits()); }
         self.round();
     }
     /// How much bones pull on the points of the shape that was written last.
@@ -227,7 +264,8 @@ impl Writer {
         self.some(DRAW, all.len() as u32, &b);
     }
     pub fn tracks(&mut self, frame: f32, all: &[Track]) {
-        if all.is_empty() { return; }
+        // What falls moves too, though it has no keys.
+        if all.is_empty() && frame == 1.0 { return; }
         let mut b: Vec<u8> = Vec::new();
         put(&mut b, frame.to_bits());
         put(&mut b, all.len() as u32);
@@ -271,7 +309,7 @@ pub fn write(f: &File) -> Vec<u8> {
     let mut w = Writer::new();
     if !f.of.is_empty() { w.of(&f.of); }
     if let Some(v) = &f.view { w.view(v, f.active); }
-    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } if !s.pulls.is_empty() { w.pulls(&s.pulls); } }
+    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } if !s.flat.is_empty() || !s.marks.is_empty() { w.marks(&s.flat, &s.marks); } if !s.pulls.is_empty() { w.pulls(&s.pulls); } }
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
@@ -296,10 +334,12 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut foldered: Option<&[u8]> = None;
     let mut modified: Option<&[u8]> = None;
     let (mut lamps, mut setup): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+    let mut bodies: Option<&[u8]> = None;
     let mut hangs: Option<&[u8]> = None;
     let mut paints: Option<&[u8]> = None;
     let mut slots: Option<&[u8]> = None;
     let mut whom: Option<&[u8]> = None;
+    let mut joints: Option<&[u8]> = None;
     let mut nets: Option<&[u8]> = None;
     let mut keys: Option<&[u8]> = None;
     let mut drawn: Option<&[u8]> = None;
@@ -330,6 +370,8 @@ pub fn read(d: &[u8]) -> Option<File> {
             FOLD => foldered = Some(c),
             MODS => modified = Some(c),
             LAMP => lamps = Some(c),
+            BODY => bodies = Some(c),
+            JOIN => joints = Some(c),
             HANG => hangs = Some(c),
             PAIN => paints = Some(c),
             SLOT => slots = Some(c),
@@ -342,6 +384,17 @@ pub fn read(d: &[u8]) -> Option<File> {
                 let mut seams: Vec<[u32; 2]> = Vec::with_capacity(c.len() / 8);
                 for w in c.chunks_exact(8) { seams.push([word(w, 0)?, word(w, 4)?]); }
                 match f.shapes.last_mut() { Some(s) if s.seams.is_empty() && seams.iter().all(|e| { let [a, b] = e; a != b && (*a as usize) < s.points.len() && (*b as usize) < s.points.len() }) => s.seams = seams, _ => lose(&mut f.lost, "seams of some shapes") }
+            }
+            MARK => {
+                let many = word(c, 0)? as usize;
+                let split = many.checked_mul(4)?.checked_add(4)?;
+                let (mut flat, mut marks): (Vec<u32>, Vec<([u32; 2], u32, f32)>) = (Vec::new(), Vec::new());
+                for w in c.get(4..split)?.chunks_exact(4) { flat.push(word(w, 0)?); }
+                for w in c.get(split..)?.chunks_exact(16) { marks.push(([word(w, 0)?, word(w, 4)?], word(w, 8)?, real(w, 12)?)); }
+                match f.shapes.last_mut() {
+                    Some(s) if s.flat.is_empty() && s.marks.is_empty() && flat.iter().all(|k| (*k as usize) < s.starts.len().saturating_sub(1)) && marks.iter().all(|m| { let ([a, b], _, k) = m; a != b && (*a as usize) < s.points.len() && (*b as usize) < s.points.len() && *k >= 0.0 && *k <= 1.0 }) => { s.flat = flat; s.marks = marks; }
+                    _ => lose(&mut f.lost, "flat faces, sharp edges and creases of some shapes"),
+                }
             }
             PULL => {
                 let mut pulls: Vec<[(u32, f32); 4]> = Vec::with_capacity(c.len() / 24);
@@ -408,7 +461,7 @@ pub fn read(d: &[u8]) -> Option<File> {
         let t = Thing {
             name: name(part(c, from, long)?), shape: word(c, at)?,
             at: sound(three(c, at.checked_add(4)?)?, 0.0), turn: sound(three(c, at.checked_add(16)?)?, 0.0), scale: sound(three(c, at.checked_add(28)?)?, 1.0),
-            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(), pullers: Vec::new(),
+            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(), pullers: Vec::new(), rigid: Vec::new(), joint: None,
         };
         at = from.checked_add(long)?;
         if t.shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }
@@ -437,6 +490,29 @@ pub fn read(d: &[u8]) -> Option<File> {
             at = next;
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "lights and cameras that aren't there"); continue; } };
             if let Some(t) = f.things.get_mut(place as usize) { t.lamp = Some((kind, v)); }
+        }
+    }
+    if let Some(m) = bodies {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let thing = word(m, at)?;
+            let (v, next) = values(m, at.checked_add(4)?)?;
+            at = next;
+            let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "physics of objects that aren't there"); continue; } };
+            if let Some(t) = f.things.get_mut(place as usize) { t.rigid = v; }
+        }
+    }
+    if let Some(m) = joints {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let (thing, who, on) = (word(m, at)?, word(m, at.checked_add(4)?)?, word(m, at.checked_add(8)?)?);
+            let (v, next) = values(m, at.checked_add(12)?)?;
+            at = next;
+            let one = |p: u32| match p.checked_sub(1).and_then(|p| places.get(p as usize)) { Some(p) if *p > 0 => Some(*p - 1), _ => None };
+            let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "joints that aren't there"); continue; } };
+            // Held by something that is gone is not held by the world.
+            let (who, on) = match (one(who), one(on)) { (w, None) if on != 0 => { if on != u32::MAX { lose(&mut f.lost, "what some joints hold"); } (w, Some(u32::MAX)) } p => p };
+            if let Some(t) = f.things.get_mut(place as usize) { t.joint = Some((who, on, v)); }
         }
     }
     if let Some(m) = whom {

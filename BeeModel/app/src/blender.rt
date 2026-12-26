@@ -17,7 +17,22 @@ impl Desk {
     fn new() -> Result<Desk, String> {
         let path = std::env::temp_dir().join(format!("beemodel-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
         // Not one that is there already: another user may have made it.
+        swept();
         match std::fs::DirBuilder::new().mode(0o700).create(&path) { Ok(_) => Ok(Desk { path }), Err(e) => Err(format!("there is no place to work in: {}", e)) }
+    }
+}
+/// Those of a BeeModel of this user that ended before it could take them away.
+fn swept() {
+    use std::os::unix::fs::MetadataExt;
+    let me = match std::fs::metadata("/proc/self") { Ok(m) => m.uid(), Err(_) => return };
+    let all = match std::fs::read_dir(std::env::temp_dir()) { Ok(a) => a, Err(_) => return };
+    for e in all.filter_map(|e| e.ok()) {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let numbers: Vec<Option<u32>> = match n.strip_prefix("beemodel-") { Some(r) => r.split('-').map(|w| w.parse().ok()).collect(), None => continue };
+        let pid = match numbers.as_slice() { [Some(p), Some(_)] => *p, _ => continue };
+        // Not a link, and not another's.
+        let ours = match std::fs::symlink_metadata(e.path()) { Ok(m) => m.is_dir() && m.uid() == me && m.mode() & 0o777 == 0o700, Err(_) => false };
+        if ours && !Path::new(&format!("/proc/{}", pid)).exists() { let _ = std::fs::remove_dir_all(e.path()); }
     }
 }
 impl Drop for Desk { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); } }
@@ -33,18 +48,19 @@ fn blenders() -> Vec<String> {
     out
 }
 /// Whether it came so far as to begin, and its version.
-fn run(program: &str, desk: &Path, stop: &AtomicBool) -> (bool, Result<String, String>) {
+fn run(program: &str, desk: &Path, more: &str, stop: &AtomicBool) -> (bool, Result<String, String>) {
     let place = desk.to_string_lossy().into_owned();
     let script = desk.join("make.py").to_string_lossy().into_owned();
     // Without the user's own settings and add-ons: those could change what comes out.
-    let words = [program, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "3", "--python", script.as_str(), "--", place.as_str()];
+    let words = [program, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "3", "--python", script.as_str(), "--", place.as_str(), more];
     let mut h = match Helper::start(&words, desk) { Ok(h) => h, Err(e) => return (false, Err(e)) };
     let since = Instant::now();
-    let (mut here, mut done, mut wrong) = (false, None, String::new());
+    let (mut here, mut done, mut wrong, mut missed) = (false, None, String::new(), String::new());
     loop {
         while let Some(l) = h.hear() {
             let l = String::from_utf8_lossy(&l).into_owned();
             if l.starts_with("BEE here") { here = true; }
+            if let Some(m) = l.strip_prefix("BEE missed ") { missed.push_str(&format!("; this Blender didn't take {}", m.trim())); }
             if let Some(v) = l.strip_prefix("BEE done ") { done = Some(v.trim().to_string()); }
             if let Some(w) = l.strip_prefix("BEE wrong ") { wrong = w.trim().to_string(); }
         }
@@ -53,9 +69,52 @@ fn run(program: &str, desk: &Path, stop: &AtomicBool) -> (bool, Result<String, S
         if since.elapsed().as_secs_f32() > LONG { return (true, Err("Blender took too long".to_string())); }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if let Some(v) = done { return (true, Ok(v)); }
+    if let Some(v) = done { return (true, Ok(format!("{}{}", v, missed))); }
+    if !here && !wrong.is_empty() { return (false, Err(wrong)); }
     if wrong.is_empty() { wrong = h.wrong().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it ended without a word").trim().chars().take(300).collect(); }
-    (here, Err(if here { format!("Blender couldn't make it: {}", wrong) } else { format!("it can't start: {}", wrong) }))
+    (here, Err(if here { format!("Blender couldn't do it: {}", wrong) } else { format!("it can't start: {}", wrong) }))
+}
+
+/// By the first that can start; its version, or what is wrong and whether one did start.
+fn any(desk: &Path, more: &str, stop: &AtomicBool) -> Result<String, (bool, String)> {
+    let mut wrong = "it isn't on this computer".to_string();
+    for program in blenders().iter() {
+        let (here, r) = run(program, desk, more, stop);
+        match r { Ok(v) => return Ok(v), Err(e) if here => return Err((true, e)), Err(e) => wrong = e }
+    }
+    Err((false, wrong))
+}
+/// Opens a file and saves it as this Blender does. Nothing in it is run, and what it says of places of other files stays.
+const AGAIN: &str = r#"
+import bpy, sys, os
+desk, path = sys.argv[sys.argv.index("--") + 1:][:2]
+# Another one may be newer.
+if bpy.app.version < (4, 1, 0):
+    print("BEE wrong Blender 4.1 or newer is needed, and the one here is", bpy.app.version_string, flush=True)
+    sys.exit(3)
+print("BEE here", flush=True)
+try:
+    try: bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=False)
+    except RuntimeError as e:
+        # It says so as well if only a part is missing, as a picture.
+        if os.path.realpath(bpy.data.filepath) != os.path.realpath(path): raise
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(desk, "again.blend"), copy=True, relative_remap=False, compress=False)
+    print("BEE done", bpy.app.version_string, flush=True)
+except Exception as e:
+    print("BEE wrong", " ".join(str(e).split())[:300], flush=True)
+    sys.exit(3)
+"#;
+/// An old file as a newer Blender saves it. The file itself stays as it is.
+pub fn again(path: &Path, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    let desk = Desk::new()?;
+    std::fs::write(desk.path.join("make.py"), AGAIN).map_err(|e| format!("there is no room to work in: {}", e))?;
+    // Blender works in another folder.
+    let whole = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    match any(&desk.path, &whole.to_string_lossy(), stop) {
+        Ok(_) => std::fs::read(desk.path.join("again.blend")).map_err(|e| format!("Blender left no file: {}", e)),
+        Err((true, e)) => Err(e),
+        Err((false, e)) => Err(format!("it is from an old Blender (4.0 or before), and only a newer one can open it here, but {}. Install Blender, or say in BEE_BLENDER where it is", e)),
+    }
 }
 
 pub fn export(path: &Path, scene: &Snapshot, selected: bool, stop: &AtomicBool) -> Result<Wrote, String> {
@@ -66,13 +125,7 @@ pub fn export(path: &Path, scene: &Snapshot, selected: bool, stop: &AtomicBool) 
     put("numbers.bin", &b.numbers)?;
     put("make.py", FOR_BLENDER.concat().as_bytes())?;
     for (n, p) in b.pictures.iter() { put(n, p.file())?; }
-    // One that can't even start isn't the end, if there is another.
-    let (mut version, mut wrong) = (None, "it isn't on this computer".to_string());
-    for program in blenders().iter() {
-        let (here, r) = run(program, &desk.path, stop);
-        match r { Ok(v) => { version = Some(v); break; } Err(e) if here => return Err(e), Err(e) => wrong = e }
-    }
-    let version = match version { Some(v) => v, None => return Err(format!("Blender has to make this kind of file, but {}. Install it, or say in BEE_BLENDER where it is", wrong)) };
+    let version = match any(&desk.path, "", stop) { Ok(v) => v, Err((true, e)) => return Err(e), Err((false, e)) => return Err(format!("Blender has to make this kind of file, but {}. Install it, or say in BEE_BLENDER where it is", e)) };
     let data = std::fs::read(desk.path.join("out.blend")).map_err(|e| format!("Blender left no file: {}", e))?;
     let new = Ready::new(path, &data, true, false).map_err(|e| e.to_string())?;
     if stop.load(Ordering::SeqCst) { new.leave(); return Err("it was stopped".to_string()); }

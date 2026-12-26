@@ -2,7 +2,7 @@
 //! here: only Blender knows for sure how each of its versions wants it.
 use crate::document::Snapshot;
 use crate::exchange::{light, lying, quoted};
-use bee_scene::{Motion, Kind as Sort, Net, Lamp, Mesh, ObjectId, What, Wrap};
+use bee_scene::{Rigids, Motion, Kind as Sort, Net, Lamp, Mesh, ObjectId, What, Wrap};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -51,7 +51,11 @@ impl Shapes {
         if let Some(u) = map { for [a, b] in u.iter() { self.bin.extend_from_slice(&a.to_le_bytes()); self.bin.extend_from_slice(&b.to_le_bytes()); } }
         if let Some(k) = slots { for k in k.iter() { self.bin.extend_from_slice(&(*k as u32).to_le_bytes()); } }
         for e in m.seams().iter() { for p in e.iter() { self.bin.extend_from_slice(&p.to_le_bytes()); } }
-        self.all.push(format!("{{\"seams\":{},\"name\":{},\"at\":{},\"points\":{},\"faces\":{},\"corners\":{},\"map\":{},\"slots\":{},\"smooth\":{}}}", m.seams().len(), quoted(name), from, m.points().len(), m.count(), m.corners(), map.is_some(), slots.is_some(), smooth));
+        for k in m.marks().iter() { for p in k.ends.iter() { self.bin.extend_from_slice(&p.to_le_bytes()); } }
+        for k in m.marks().iter() { self.bin.extend_from_slice(&(if k.sharp { 1.0f32 } else { 0.0 }).to_le_bytes()); self.bin.extend_from_slice(&k.crease.to_le_bytes()); }
+        let flat = if smooth { m.flat() } else { None };
+        if let Some(l) = flat { for f in l.iter() { self.bin.extend_from_slice(&(*f as u32).to_le_bytes()); } }
+        self.all.push(format!("{{\"marks\":{},\"flat\":{},\"seams\":{},\"name\":{},\"at\":{},\"points\":{},\"faces\":{},\"corners\":{},\"map\":{},\"slots\":{},\"smooth\":{}}}", m.marks().len(), flat.is_some(), m.seams().len(), quoted(name), from, m.points().len(), m.count(), m.corners(), map.is_some(), slots.is_some(), smooth));
         self.all.len() - 1
     }
 }
@@ -65,7 +69,7 @@ impl Snapshot {
         let shown = want.clone();
         // A cutter may itself be cut; and what something hangs on may hang too.
         loop {
-            let more: Vec<u64> = s.ids().iter().filter(|i| want.contains(&i.number())).filter_map(|i| s.get(*i)).flat_map(|o| o.modifiers.iter().filter_map(|m| m.object).chain(o.parent()).collect::<Vec<ObjectId>>()).filter(|i| s.get(*i).is_some()).map(|i| i.number()).filter(|n| !want.contains(n)).collect();
+            let more: Vec<u64> = s.ids().iter().filter(|i| want.contains(&i.number())).filter_map(|i| s.get(*i).map(|o| (i, o))).flat_map(|(id_of, o)| o.modifiers.iter().filter_map(|m| m.object).chain(o.parent()).chain(if o.rigid.map(|r| r.shape) == Some(Rigids::Children) { s.with_children(&[*id_of]).into_iter().filter(|i| s.part_of(*i).is_some() && s.get(*i).map(|o| o.rigid.is_some()) == Some(true)).collect() } else { Vec::new() }).collect::<Vec<ObjectId>>()).filter(|i| s.get(*i).is_some()).map(|i| i.number()).filter(|n| !want.contains(n)).collect();
             if more.is_empty() { break; }
             want.extend(more);
         }
@@ -90,6 +94,29 @@ impl Snapshot {
             let v3 = |v: bee_scene::Vec3| row(&[v.x, v.y, v.z]);
             let mut line = format!("{{\"name\":{},\"group\":{},\"folder\":{},\"locked\":{},\"at\":{},\"turn\":{},\"scale\":{},\"unseen\":{},\"shadowless\":{},\"hidden\":{},\"cutter\":{},\"selected\":{}", quoted(&o.name), quoted(&o.group), o.folder, o.locked, v3(o.at), v3(o.turn), v3(o.scale), o.unseen, o.shadowless, !shown.contains(&id.number()) || o.absent, cutters.contains(&id.number()), s.is_selected(*id));
             if let (Some(p), Some(f)) = (o.parent().and_then(|p| place.get(&p.number())), o.fix()) { let m = &f.m; line.push_str(&format!(",\"parent\":{},\"fix\":[{},{},{},[0,0,0,1]]", p, row(&[m[0], m[4], m[8], m[12]]), row(&[m[1], m[5], m[9], m[13]]), row(&[m[2], m[6], m[10], m[14]]))); }
+            if let (Some(r), true) = (o.rigid, o.is_mesh() && s.part_of(*id).is_none()) {
+                // Auto is what it is taken for here: a ball if it is round, a mesh if it has dents.
+                let of = |id: ObjectId, shape: Rigids| match shape { Rigids::Box => "BOX", Rigids::Ball => "SPHERE", Rigids::Mesh => "MESH", Rigids::Hull => "CONVEX_HULL", Rigids::Children => "COMPOUND", Rigids::Auto => if s.is_boxy(id) { "BOX" } else if !r.falls { "MESH" } else { match s.auto_of(id) { Rigids::Ball => "SPHERE", Rigids::Mesh => "MESH", _ => "CONVEX_HULL" } } };
+                let shape = of(*id, r.shape);
+                // All that is one with it: Blender takes only what hangs right on it, and not itself.
+                if r.shape == Rigids::Children {
+                    let l: Vec<String> = s.with_children(&[*id]).into_iter().filter_map(|i| { let c = s.get(i).filter(|c| c.is_mesh() && (i == *id || s.part_of(i) == Some(*id) && (c.visible || c.rigid.is_some())) && s.shown(i).count() > 0)?; let own = c.rigid.map(|r| r.shape).filter(|k| *k != Rigids::Children).unwrap_or(Rigids::Auto); Some(format!("[{},\"{}\",{}]", place.get(&i.number())?, of(i, own), c.parent() == Some(*id))) }).collect();
+                    line.push_str(&format!(",\"parts\":[{}]", l.join(",")));
+                    if r.falls { note("a thing with parts has its weight there where its own middle is, so it may tip over otherwise"); }
+                }
+                line.push_str(&format!(",\"rigid\":{{\"falls\":{},\"shape\":\"{}\",\"values\":{},\"led\":{},\"until\":{}}}", r.falls, shape, row(&[r.mass, r.friction, r.bounce, r.drag, r.spin_drag]), !r.falls && s.is_led(*id), if r.falls { r.until } else { 0.0 }));
+                if r.falls { note("what falls begins there as it does here, but Blender lets it fall a little differently: bake it to keys first if it has to be the same"); }
+            }
+            if let Some(j) = o.joint { if s.idle(&j).is_none() {
+                use bee_scene::Joints;
+                let at = |i: Option<ObjectId>| i.and_then(|i| place.get(&i.number()).copied());
+                let kind = match j.kind { Joints::Fixed => "FIXED", Joints::Point => "POINT", Joints::Hinge => "HINGE", Joints::Slider => "SLIDER", Joints::Spring | Joints::Rope => "" };
+                match (at(j.who), at(j.on)) {
+                    _ if kind.is_empty() => note("ropes and springs aren't there (bake to keys first, and what they hold moves as here)"),
+                    (Some(a), b) if b.is_some() || j.on.is_none() => line.push_str(&format!(",\"joint\":{{\"kind\":\"{}\",\"who\":{},\"on\":{},\"ends\":{},\"values\":{},\"meet\":{}}}", kind, a, b.map(|b| b.to_string()).unwrap_or("null".to_string()), j.ends, row(&[j.low, j.high, j.speed, j.force, j.breaks]), j.meet)),
+                    _ => note("joints whose two things don't both go there"),
+                }
+            } }
             let f = s.flat(o);
             let of_stuff = o.is_mesh();
             if let Some(m) = o.motion() {
@@ -104,7 +131,7 @@ impl Snapshot {
                 What::Empty(l) => line.push_str(&format!(",\"empty\":{}", l)),
                 What::Bone(b) => { note("bones are empties there"); line.push_str(&format!(",\"empty\":{}", b.long * 0.25)); }
                 What::Light(l) => line.push_str(&format!(",\"light\":{{\"kind\":\"{}\",\"color\":{},\"power\":{},\"size\":{},\"height\":{},\"cone\":{},\"soft\":{}}}", match l.lamp { Lamp::Point => "POINT", Lamp::Sun => "SUN", Lamp::Spot => "SPOT", Lamp::Area => "AREA" }, row(&linear(o.color)), l.power, big(l), l.height, l.cone, l.soft)),
-                What::Camera(l) => line.push_str(&format!(",\"lens\":{}", row(&[l.length, l.stop, l.focus]))),
+                What::Camera(l) => line.push_str(&format!(",\"lens\":{}", row(&[l.length, l.stop, l.focus, l.wide, l.shift[0], l.shift[1], l.near]))),
                 What::Mesh => {
                     // Bones don't go there yet: it is as they bend it now, with what else its modifiers did.
                     let bent = o.modifiers.iter().any(|m| m.on && m.is_skeleton());
@@ -164,7 +191,7 @@ impl Snapshot {
         let u = s.setup();
         let camera = match s.camera().and_then(|c| place.get(&c.number()).map(|i| *i)) { Some(i) => i.to_string(), None => "null".to_string() };
         let sky = match &u.around { Some(p) => picture(p).to_string(), None => "null".to_string() };
-        let setup = format!("{{\"camera\":{},\"sky\":{},\"strength\":{},\"around\":{},\"turn\":{},\"width\":{},\"height\":{},\"samples\":{},\"bounces\":{},\"noise\":{},\"denoise\":{},\"exposure\":{},\"start\":{},\"end\":{},\"rate\":{},\"now\":{},\"film\":\"{}\"}}", camera, row(&linear(u.sky)), u.strength, sky, u.turn, u.width, u.height, u.samples, u.bounces, u.noise, u.denoise, u.exposure, u.start, u.end, u.rate, s.frame(), u.film.name());
+        let setup = format!("{{\"camera\":{},\"sky\":{},\"strength\":{},\"around\":{},\"turn\":{},\"width\":{},\"height\":{},\"samples\":{},\"bounces\":{},\"noise\":{},\"denoise\":{},\"exposure\":{},\"start\":{},\"end\":{},\"rate\":{},\"now\":{},\"gravity\":{},\"film\":\"{}\"}}", camera, row(&linear(u.sky)), u.strength, sky, u.turn, u.width, u.height, u.samples, u.bounces, u.noise, u.denoise, u.exposure, u.start, u.end, u.rate, s.frame(), row(&u.gravity), u.film.name());
         let named: Vec<String> = pictures.iter().map(|p| format!("[{},{}]", quoted(&p.0), quoted(&p.1.name))).collect();
         let table = format!("{{\"folders\":[{}],\"setup\":{},\"pictures\":[{}],\"stuffs\":[{}],\"meshes\":[{}],\"objects\":[{}]}}", s.folders().iter().map(|f| format!("{{\"id\":{},\"inside\":{},\"color\":{},\"name\":{}}}", f.id, f.inside, f.color, quoted(&f.name))).collect::<Vec<String>>().join(","), setup, named.join(","), stuffs.join(","), shapes.all.join(","), objects.join(","));
         Ok(ForBlender { table, numbers: shapes.bin, pictures, objects: objects.len(), notes })

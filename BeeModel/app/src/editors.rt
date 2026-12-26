@@ -1,6 +1,7 @@
 //! The other editors: a list of the objects, the active one's values, the history, and the keys.
 use crate::{BeeModel, HEAD};
 use bee_scene::{SHOWN_AS, Wrap, WRAPS, Film, Lamp, What, FILMS, LAMPS, Object, ObjectId, Sort, LIMIT, MODIFIERS};
+use bee_ops::SIZES;
 use bee_shell::{quoted, Area, Color, Icon, Rect, Stats, Ui};
 
 /// What a panel's sections belong to, so that one stays folded whatever is active.
@@ -8,8 +9,8 @@ const ALL: u64 = u64::MAX;
 
 /// What Properties shows: one at a time, chosen at its left.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Tab { Object, Modifiers, Material, Data, World, Render, View }
-const TABS: &[(Tab, Icon, &str)] = &[(Tab::Object, Icon::Object, "Object tab"), (Tab::Modifiers, Icon::Modifier, "Modifiers tab"), (Tab::Material, Icon::Material, "Material tab"), (Tab::Data, Icon::Light, "Light tab"), (Tab::World, Icon::World, "World tab"), (Tab::Render, Icon::RenderOn, "Render tab"), (Tab::View, Icon::Overlays, "View tab")];
+pub enum Tab { Object, Modifiers, Physics, Material, Data, World, Render, View }
+const TABS: &[(Tab, Icon, &str)] = &[(Tab::Object, Icon::Object, "Object tab"), (Tab::Modifiers, Icon::Modifier, "Modifiers tab"), (Tab::Physics, Icon::Physics, "Physics tab"), (Tab::Material, Icon::Material, "Material tab"), (Tab::Data, Icon::Light, "Light tab"), (Tab::World, Icon::World, "World tab"), (Tab::Render, Icon::RenderOn, "Render tab"), (Tab::View, Icon::Overlays, "View tab")];
 const STRIP: f32 = 34.0;
 
 pub fn body(a: &Area) -> Rect { Rect::new(a.rect.x, a.rect.y + HEAD, a.rect.w, (a.rect.h - HEAD).max(0.0)) }
@@ -33,9 +34,11 @@ impl BeeModel {
     pub fn properties(&mut self, ui: &mut Ui, a: &Area, stats: &Stats) {
         let b = body(a);
         let active = match self.model.scene().active() { Some(id) => match self.model.scene().get(id) { Some(o) => Some((id, o.clone())), None => None }, None => None };
-        let tabs: Vec<(Tab, Icon, &str)> = TABS.iter().filter(|t| match (&active, t.0) { (_, Tab::World) | (_, Tab::Render) | (_, Tab::View) => true, (None, _) => false, (Some(_), Tab::Object) => true, (Some((_, o)), Tab::Data) => !o.is_mesh(), (Some((_, o)), _) => o.is_mesh() }).map(|t| match &active { Some((_, o)) if t.0 == Tab::Data => if o.light().is_some() { (Tab::Data, Icon::Light, "Light tab") } else if o.bone().is_some() { (Tab::Data, Icon::Armature, "Bone tab") } else if o.is_empty() { (Tab::Data, Icon::Empty, "Empty tab") } else { (Tab::Data, Icon::Camera, "Camera tab") }, _ => *t }).collect();
+        let tabs: Vec<(Tab, Icon, &str)> = TABS.iter().filter(|t| match (&active, t.0) { (_, Tab::World) | (_, Tab::Render) | (_, Tab::View) => true, (None, _) => false, (Some(_), Tab::Object) => true, (Some((_, o)), Tab::Data) => !o.is_mesh(), (Some((_, o)), Tab::Physics) => o.is_mesh() || o.joint.is_some(), (Some((_, o)), _) => o.is_mesh() }).map(|t| match &active { Some((_, o)) if t.0 == Tab::Data => if o.light().is_some() { (Tab::Data, Icon::Light, "Light tab") } else if o.bone().is_some() { (Tab::Data, Icon::Armature, "Bone tab") } else if o.is_empty() { (Tab::Data, Icon::Empty, "Empty tab") } else { (Tab::Data, Icon::Camera, "Camera tab") }, _ => *t }).collect();
         // What was looked at last, if this object has that.
-        let wanted = self.tabs.get(&a.id).map(|t| *t).unwrap_or(Tab::Object);
+        let mut wanted = self.tabs.get(&a.id).map(|t| *t).unwrap_or(Tab::Object);
+        // Of a joint that is what it is about.
+        if let Some((id, o)) = &active { if self.about != Some(*id) { self.about = Some(*id); if o.joint.is_some() && wanted == Tab::Object { wanted = Tab::Physics; self.tabs.insert(a.id, wanted); } } }
         let mut tab = if tabs.iter().any(|t| t.0 == wanted) { wanted } else { tabs[0].0 };
         let strip = ui.theme.strip;
         ui.panel_on(&format!("tabs{}", a.id), Rect::new(b.x, b.y, STRIP, b.h), strip);
@@ -71,6 +74,7 @@ impl BeeModel {
                 let mut v = [o.at.x, o.at.y, o.at.z];
                 if let Some(i) = ui.vector("Location", &mut v, " m", 0.02, -far, far) { o.at = o.at.with(i, v[i]); changed = Some(["Location X", "Location Y", "Location Z"][i]); }
                 self.key_mark(ui, id, "Location");
+                if let Some(m) = self.model.scene().fallen(id).filter(|_| self.model.scene().falls_with(id)) { let [.., x, y, z, _] = m.m; ui.label(&format!("Begins there. Now at {:.2}, {:.2}, {:.2}", x, y, z)); }
                 let mut v = [o.turn.x, o.turn.y, o.turn.z];
                 if let Some(i) = ui.vector("Rotation", &mut v, "°", 0.5, -far, far) { o.turn = o.turn.with(i, v[i]); changed = Some(["Rotation X", "Rotation Y", "Rotation Z"][i]); }
                 self.key_mark(ui, id, "Rotation");
@@ -184,9 +188,28 @@ impl BeeModel {
                         if l.lamp == Lamp::Spot { if ui.number("Cone", &mut l.cone, 0.5, 1.0, 180.0) { changed = Some("Cone"); } ui.tip("Degrees from side to side"); if ui.slider("Soft edge", &mut l.soft, 0.0, 1.0) { changed = Some("Soft edge"); } }
                     }
                     What::Camera(l) => {
-                        if ui.number("Lens", &mut l.length, 0.2, 1.0, 5000.0) { changed = Some("Lens"); }
-                        ui.tip("In mm: 50 is usual, 24 is wide, 100 brings things closer");
-                        self.key_mark(ui, id, "Lens");
+                        let flat = l.wide > 0.0;
+                        if ui.named_chooser("Type", if flat { "Orthographic" } else { "Perspective" }) {
+                            // As much as it showed where it is sharp.
+                            if ui.item_if("Perspective", "", true, !flat) && flat { l.wide = 0.0; changed = Some("Camera type"); }
+                            if ui.item_if("Orthographic", "", true, flat) && !flat { l.wide = (l.focus * 36.0 / l.length).max(0.001).min(1.0e6); changed = Some("Camera type"); }
+                            ui.end_menu();
+                        }
+                        ui.tip("Orthographic: without perspective, as in a drawing. What is far away is as large as what is near");
+                        if l.wide > 0.0 {
+                            if ui.number("Ortho scale", &mut l.wide, 0.02, 0.001, 1.0e6) { changed = Some("Ortho scale"); }
+                            ui.tip("How many metres the longer side of the picture shows");
+                        } else {
+                            if ui.number("Lens", &mut l.length, 0.2, 1.0, 5000.0) { changed = Some("Lens"); }
+                            ui.tip("In mm: 50 is usual, 24 is wide, 100 brings things closer");
+                            self.key_mark(ui, id, "Lens");
+                        }
+                        if ui.number("Shift X", &mut l.shift[0], 0.002, -10.0, 10.0) { changed = Some("Shift X"); }
+                        ui.tip("Moves the picture to the side without turning the camera");
+                        if ui.number("Shift Y", &mut l.shift[1], 0.002, -10.0, 10.0) { changed = Some("Shift Y"); }
+                        ui.tip("Moves the picture up without tilting the camera, so walls stay upright");
+                        if ui.number("Clip start", &mut l.near, 0.01, 0.0, 1.0e6) { changed = Some("Clip start"); }
+                        ui.tip("What is nearer than this many metres isn't seen, so the camera can stand behind a wall");
                         if ui.number("f-stop", &mut l.stop, 0.05, 0.0, 128.0) { if l.stop > 0.0 && l.stop < 0.1 { l.stop = 0.0; } changed = Some("f-stop"); }
                         ui.tip("0: everything is sharp. 1.4: only what is at the focus is");
                         self.key_mark(ui, id, "f-stop");
@@ -285,6 +308,7 @@ impl BeeModel {
                 self.sketch_values(ui, id);
             } if ui.section("Rules of the sketch") { self.sketch_rules(ui, id); } }
             if tab == Tab::Modifiers && ui.section("Modifiers") { self.modifiers(ui, id, &mut o, &mut changed, &mut order); }
+            if tab == Tab::Physics && ui.section("Physics") { self.physics(ui, id, &mut o, &mut changed, &mut order); }
             if let Some(name) = changed { self.model.tweak(id, &o, name); }
             if gone { order = Some("object.delete".to_string()); }
             if let Some(o) = order { self.model.end_tweak(); self.order(ui, &o); }
@@ -309,7 +333,20 @@ impl BeeModel {
             if ui.number("Sky strength", &mut s.strength, 0.01, 0.0, 1.0e6) { changed = Some("Sky strength"); }
             ui.tip("The light from all around, in pictures");
         }
+        if tab == Tab::World && ui.section("Gravity") {
+            let mut v = s.gravity;
+            if let Some(i) = ui.vector("Gravity", &mut v, "", 0.02, -1000.0, 1000.0) { s.gravity = v; changed = Some(["Gravity X", "Gravity Y", "Gravity Z"][i]); }
+            ui.tip("Which way things with physics fall, and how much faster in each second, in metres: -9.81 along Z is as on Earth");
+        }
         if tab == Tab::Render && ui.section("Render") {
+            let longest = s.width.max(s.height);
+            if ui.named_chooser("Size", SIZES.iter().find(|z| z.1 == longest).map(|z| z.0).unwrap_or("Its own")) {
+                for (n, side) in SIZES.iter() { if ui.item_if(n, &side.to_string(), true, *side == longest) { order = Some(match *n { "HD" => "render.size to=HD", "Full HD" => "render.size to=\"Full HD\"", "QHD" => "render.size to=QHD", "4K" => "render.size to=4K", _ => "render.size to=8K" }); } }
+                if ui.item_if("Twice as large", "200%", longest <= 4096, false) { order = Some("render.size percent=200"); }
+                if ui.item_if("Half as large", "50%", s.width.min(s.height) >= 8, false) { order = Some("render.size percent=50"); }
+                ui.end_menu();
+            }
+            ui.tip("How many pixels the longer side has. The shape of the picture stays as it is");
             for (label, v, step, low, high, tip) in [("Picture width", &mut s.width, 1.0f32, 4i32, 8192i32, "In pixels"), ("Picture height", &mut s.height, 1.0, 4, 8192, "In pixels"), ("Samples", &mut s.samples, 1.0, 1, 65536, "Rays for each pixel: four times as many halve the grain"), ("Bounces", &mut s.bounces, 0.05, 0, 64, "How often light is thrown on")] {
                 let mut x = *v as i32;
                 if ui.whole(label, &mut x, step, low, high) { *v = x.max(0) as u32; changed = Some(label); }
@@ -345,6 +382,128 @@ impl BeeModel {
         ui.end_panel();
     }
 
+    /// How it falls or is fallen on.
+    fn physics(&mut self, ui: &mut Ui, id: ObjectId, o: &mut Object, changed: &mut Option<&'static str>, order: &mut Option<String>) {
+        if let Some(j) = o.joint { self.joint(ui, id, j, o, changed, order); return; }
+        if let Some(p) = self.model.scene().part_of(id) {
+            let name = self.model.scene().get(p).map(|o| o.name.clone()).unwrap_or(String::new());
+            ui.explain(&format!("It is a part of {}, which has the shape Children: they fall or stay as one, and only its shape is its own.", name));
+            let mut r = o.rigid.unwrap_or(bee_scene::Rigid::new(true));
+            let was = r.shape;
+            if ui.named_chooser("Shape", r.shape.name()) { for n in bee_scene::RIGIDS.iter().filter(|n| **n != "Children") { if ui.item_if(n, "", true, *n == r.shape.name()) { if let Some(k) = bee_scene::Rigids::of(n) { r.shape = k; } } } ui.end_menu(); }
+            if r.shape != was { o.rigid = Some(r); *changed = Some("Physics"); }
+            if ui.button(&format!("Select {}", name)) { *order = Some(format!("select.object name={}", quoted(&name))); }
+            return;
+        }
+        let mut r = match o.rigid {
+            Some(r) => r,
+            None => {
+                if ui.button("Falls (active)") { *order = Some("physics.add kind=Active".to_string()); }
+                ui.tip("What is selected falls when the film plays, and is pushed by what hits it");
+                if ui.button("Stays (passive)") { *order = Some("physics.add kind=Passive".to_string()); }
+                ui.tip("For a floor, a wall or what pushes others: it stays, or goes where its keys take it, and others hit it");
+                return;
+            }
+        };
+        let was = r;
+        let kinds = [("Falls (active)", true), ("Stays (passive)", false)];
+        if ui.named_chooser("Type", if r.falls { kinds[0].0 } else { kinds[1].0 }) { for (n, f) in kinds.iter() { if ui.item_if(n, "", true, *f == r.falls) { r.falls = *f; } } ui.end_menu(); }
+        if ui.named_chooser("Shape", r.shape.name()) { for n in bee_scene::RIGIDS.iter() { if ui.item_if(n, "", true, *n == r.shape.name()) { if let Some(s) = bee_scene::Rigids::of(n) { r.shape = s; } } } ui.end_menu(); }
+        ui.tip(if r.falls { "Auto: as it is, in up to 32 pieces. Mesh: up to 64. Hull: without dents. Children: one with all that hangs on it" } else { "What it is taken for when something hits it. Auto: its mesh, with its dents and holes" });
+        if r.falls { let n = self.model.scene().known_pieces(id); if n > 1 { ui.label(&format!("In {} pieces without dents", n)); } }
+        if r.falls { ui.number("Mass", &mut r.mass, 0.05, 0.001, 1.0e6); ui.tip("In kilograms. Heavy things push light ones away; they don't fall faster"); }
+        ui.number("Friction", &mut r.friction, 0.01, 0.0, 100.0);
+        ui.tip("0 slides as on ice. Of two that touch, both are multiplied");
+        ui.slider("Bounce", &mut r.bounce, 0.0, 1.0);
+        ui.tip("How much of its speed it comes back with. Of two that touch, both are multiplied: what it falls on needs some too");
+        if r.falls {
+            ui.slider("Drag", &mut r.drag, 0.0, 1.0);
+            ui.tip("What part of its speed it loses in a second");
+            ui.slider("Spin drag", &mut r.spin_drag, 0.0, 1.0);
+            ui.tip("The same for how it spins");
+        }
+        if r.falls {
+            let start = self.model.scene().setup().start as f32;
+            let mut late = r.until > start;
+            if ui.checkbox("Let go later", &mut late) { let last = o.motion().and_then(|m| m.tracks.iter().filter(|t| t.prop < 6).filter_map(|t| t.keys.last().map(|k| k.at)).fold(None, |a: Option<f32>, k| Some(a.map(|a| a.max(k)).unwrap_or(k)))); let now = self.model.scene().frame().round(); r.until = if !late { 0.0 } else if now > start { now } else { last.unwrap_or(start + 24.0).round().max(start + 1.0) }; }
+            ui.tip("Until then it is carried by its keys, or stays if it has none; then it falls, as fast as it was");
+            if late { let mut f = r.until as i32; if ui.whole("Up to frame", &mut f, 1.0, start as i32 + 1, 1_000_000) { r.until = f as f32; } }
+        }
+        if r != was && r.is_sound() { o.rigid = Some(r); *changed = Some("Physics"); }
+        if let Some((_, why)) = self.model.scene().left_out().into_iter().find(|l| l.0 == id) { ui.label(&format!("Takes no part: {}", why)); }
+        if r.falls && o.motion().map(|m| (0..6).any(|p| m.track(p).is_some())) == Some(true) && r.until <= self.model.scene().setup().start as f32 { ui.label("Its keys count only for where it begins"); }
+        if r.falls {
+            let plays = self.model.plays();
+            if ui.button(if plays { "Stop" } else { "Let it fall" }) { *order = Some("time.play".to_string()); }
+            ui.tip("Plays the film, from the frame that is shown");
+            if ui.button("Begin where it is now") { *order = Some("physics.here".to_string()); }
+            ui.tip("What is selected begins where it lies at this frame. So a heap is made by letting things fall");
+            if ui.button("Bake to keys") { *order = Some("physics.bake".to_string()); }
+            ui.tip("Keys in place of physics, to change them by hand, and for Blender");
+        }
+        for i in self.model.scene().joints_of(id).iter() {
+            let name = self.model.scene().get(*i).map(|o| o.name.clone()).unwrap_or(String::new());
+            if ui.button(&format!("{}##joint{}", name, i.number())) { *order = Some(format!("select.object name={}", quoted(&name))); }
+            ui.tip("A joint that holds it: click to select that");
+        }
+        if ui.button("Add a joint…") { *order = Some("app.joint_menu".to_string()); }
+        ui.tip("Holds it to something else: select that last. Or to the world, if nothing else is selected");
+        if ui.button("No physics") { *order = Some("physics.remove".to_string()); }
+    }
+    /// What a joint holds, and how.
+    fn joint(&mut self, ui: &mut Ui, id: ObjectId, was: bee_scene::Joint, o: &mut Object, changed: &mut Option<&'static str>, order: &mut Option<String>) {
+        use bee_scene::Joints;
+        let mut j = was;
+        if ui.named_chooser("Joint", j.kind.name()) { for n in bee_scene::JOINTS.iter() { if ui.item_if(n, "", true, *n == j.kind.name()) { if let Some(k) = Joints::of(n) { j = j.as_a(k); } } } ui.end_menu(); }
+        ui.tip(match j.kind { Joints::Fixed => "The two are as if they were one", Joints::Point => "It turns about this place, any way", Joints::Hinge => "It turns about Z of this joint, as a door or a wheel does", Joints::Slider => "It goes along X of this joint, and doesn't turn", Joints::Spring => "It is drawn to a length, from here to the middle of what is held", Joints::Rope => "No further from here than its length" });
+        let s = self.model.scene();
+        for held in [true, false].iter() {
+            let now = if *held { j.who } else { j.on };
+            let none = if *held || j.loose { "Choose…" } else { "The world" };
+            let name = now.and_then(|i| s.get(i)).map(|o| o.name.clone()).unwrap_or(none.to_string());
+            if ui.named_chooser(if *held { "Holds" } else { "To" }, &name) {
+                let mut to = None;
+                if !*held && ui.item_if("The world##none", "", true, now.is_none() && !j.loose) { to = Some(None); }
+                for i in s.rigids().iter().filter(|i| Some(**i) != if *held { j.on } else { j.who }) { if let Some(o) = s.get(*i) { if ui.item_if(&format!("{}##{}", o.name, i.number()), "", true, now == Some(*i)) { to = Some(Some(*i)); } } }
+                if let Some(t) = to { if *held { j.who = t; } else { j.on = t; j.loose = false; } }
+                ui.end_menu();
+            }
+            ui.tip(if *held { "What is held. Everything with physics is in the list" } else { "What it is held by" });
+        }
+        if j.kind.has_way() {
+            let hinge = j.kind == Joints::Hinge;
+            let (most, step) = if hinge { (180.0, 1.0) } else { (1.0e4, 0.01) };
+            ui.checkbox("It has ends", &mut j.ends);
+            ui.tip(if hinge { "How far it turns, in degrees, from how it lies at the first frame" } else { "How far it goes, in metres, from where it is at the first frame" });
+            if j.ends { let h = j.high; ui.number("From", &mut j.low, step, -most, h); let l = j.low; ui.number("To ", &mut j.high, step, l, most); }
+            let mut driven = j.force > 0.0;
+            if ui.checkbox("Motor", &mut driven) { if driven { j.force = 100.0; if j.speed == 0.0 { j.speed = if hinge { 90.0 } else { 1.0 }; } } else { j.force = 0.0; } }
+            if j.force > 0.0 {
+                ui.number("Speed", &mut j.speed, step, -1.0e5, 1.0e5);
+                ui.tip(if hinge { "Degrees a second. 0 is a brake" } else { "Metres a second. 0 is a brake" });
+                ui.number("Strength", &mut j.force, 1.0, 0.001, 1.0e9);
+                ui.tip(if hinge { "Newton metres. If it is too weak it doesn't get that fast" } else { "Newtons: to lift a kilogram takes 10" });
+            }
+        }
+        if j.kind == Joints::Spring {
+            ui.number("Stiffness", &mut j.stiff, 1.0, 0.0, 1.0e9);
+            ui.tip("Newtons for each metre: at 100, a kilogram hangs 10 cm lower");
+            ui.number("Damping", &mut j.damp, 0.05, 0.0, 1.0e9);
+            ui.tip("How soon it stops going up and down");
+        }
+        if j.kind.has_length() { let mut own = j.length > 0.0; if ui.checkbox("Its own length", &mut own) { j.length = if own { 1.0 } else { 0.0 }; } ui.tip("Off: as long as it is at the first frame"); if own { ui.number("Length", &mut j.length, 0.01, 0.001, 1.0e4); ui.tip("In metres"); } }
+        ui.number("Breaks at", &mut j.breaks, 1.0, 0.0, 1.0e9);
+        ui.tip("Newtons, or newton metres, that pull it apart. 0: it never breaks");
+        ui.checkbox("The two collide", &mut j.meet);
+        ui.tip("Whether what it joins hits each other as well");
+        if j != was && j.is_sound() { o.joint = Some(j); *changed = Some("Joint"); }
+        let others = s.selected().iter().filter(|i| **i != id && s.get(**i).map(|o| o.joint.is_some()) == Some(true)).count();
+        if others > 0 { if ui.button(&format!("Give {} more the same", others)) { *order = Some("joint.set same=true".to_string()); } ui.tip("What you change here is for the active joint. This gives the other selected ones the same values; what each holds stays"); }
+        if j.on.is_some() && s.is_led(id) { ui.label("Its keys count only for where it begins"); }
+        if let Some(why) = s.idle(&j) { ui.explain(&format!("It does nothing: {}.", why)); } else if s.is_broken(id) { ui.label("It is broken at this frame"); }
+        if ui.button(if self.model.plays() { "Stop" } else { "Let it fall" }) { *order = Some("time.play".to_string()); }
+        ui.tip("Plays the film, from the frame that is shown");
+    }
     /// The slots of an object, if it has several, and what can be done with them. Gives the one that all below is about.
     fn slot_list(&mut self, ui: &mut Ui, id: ObjectId, o: &Object, order: &mut Option<String>) -> usize {
         if self.slot.0 != id.number() { self.slot = (id.number(), 0, 0); }

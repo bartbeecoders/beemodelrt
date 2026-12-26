@@ -4,7 +4,7 @@ use crate::model::Model;
 use bee_exchange::miss as lose;
 use bee_exchange::{By, Kind, Lie, Shape, Thing, World};
 use bee_exchange::{Moves, Stuff as Stuffed, Web};
-use bee_scene::{Bone, PULLERS, STILL, Between, Beyond, Hand, Key, Track, Values, Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
+use bee_scene::{Rigid, Joint, Joints, Rigids, Bone, PULLERS, STILL, Between, Beyond, Hand, Key, Track, Values, Flows, Kind as Sort, Net, Point, Stuff, SLOTS, Cover, Lamp, Lens, Light, Mat4, Mesh, MeshId, Modifier, Names, Object, ObjectId, Paint, Picture, Scene, Vec3, What, Wrap, LIMIT, STACK};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -180,6 +180,7 @@ fn mesh(s: &Shape, slots: Option<&[u16]>, by: Option<&[f64; 16]>, lies: &[&Lie])
     let all = laid_each(s, lies);
     let mut map = all.clone();
     let mut seams = s.seams.clone();
+    let (mut flat, mut marks) = (s.flat.clone(), s.marks.clone());
     if let Some(slots) = slots {
         map.clear();
         starts = vec![0];
@@ -190,9 +191,13 @@ fn mesh(s: &Shape, slots: Option<&[u16]>, by: Option<&[f64; 16]>, lies: &[&Lie])
         for c in corners.iter_mut() { let i = *c as usize; if new[i] == u32::MAX { new[i] = kept.len() as u32; kept.push(points[i]); } *c = new[i]; }
         seams.retain(|e| e.iter().all(|p| new[*p as usize] != u32::MAX));
         for p in seams.iter_mut().flatten() { *p = new[*p as usize]; }
+        marks.retain(|k| k.0.iter().all(|p| new[*p as usize] != u32::MAX));
+        for k in marks.iter_mut() { for p in k.0.iter_mut() { *p = new[*p as usize]; } }
+        flat = flat.iter().enumerate().filter(|f| slots.contains(&s.slots[f.0])).map(|f| *f.1).collect();
         points = kept;
     }
     Mesh::from_parts(points, starts, corners).map(|m| if map.is_empty() { m } else { m.with_map(Some(map)) }).map(|m| if seams.is_empty() { m } else { m.with_seams(seams) })
+        .map(|m| if marks.is_empty() { m } else { m.with_marks(marks.iter().map(|k| bee_scene::Marked { ends: k.0, sharp: k.1, crease: k.2 }).collect()) }).map(|m| if flat.is_empty() { m } else { m.with_flat(Some(flat)) })
 }
 /// Which groups of its points bones go by.
 fn bends(t: &Thing) -> Vec<bool> { t.pullers.iter().map(|p| p.is_some()).collect() }
@@ -446,7 +451,7 @@ impl Model {
                 let (at, turn, size, bent) = match (&t.own, exact.get(nth_thing)) { (Some((_, own)), Some(true)) => parts(own, 1.0), _ => parts(&t.matrix, scale as f64) };
                 slants.push(bent);
                 if !(at.x.abs() <= LIMIT && at.y.abs() <= LIMIT && at.z.abs() <= LIMIT) || !(size.x.abs() <= LIMIT && size.y.abs() <= LIMIT && size.z.abs() <= LIMIT) { return Err("it reaches farther than a million metres: import it smaller".to_string()); }
-                let put = |o: &mut Object| { o.at = at; o.turn = turn; o.scale = size; o.visible = t.shown; o.unseen = t.unseen; o.shadowless = t.shadowless; o.locked = t.locked; o.folder = t.folder.and_then(|i| folders.get(i)).map(|f| *f).unwrap_or(0); o.group = t.group.clone(); };
+                let put = |o: &mut Object| { o.at = at; o.turn = turn; o.scale = size; o.visible = t.shown; o.unseen = t.unseen; o.shadowless = t.shadowless; o.locked = t.locked; o.folder = t.folder.and_then(|i| folders.get(i)).map(|f| *f).unwrap_or(0); o.group = t.group.clone(); o.rigid = t.falls.map(|f| Rigid { falls: f.falls, shape: Rigids::of(f.shape).unwrap_or(Rigids::Auto), mass: f.mass, friction: f.friction, bounce: f.bounce, drag: f.drag, spin_drag: f.spin_drag, until: f.until }).filter(|r| r.is_sound()); };
                 match &t.kind {
                     Kind::Shape(n) => {
                         let s = &world.shapes[*n];
@@ -582,9 +587,9 @@ impl Model {
                         o.what = What::Light(l);
                         of.push(Some(d.scene.add(o)));
                     }
-                    Kind::Camera { length, stop, focus } => {
+                    Kind::Camera { length, stop, focus, wide, shift, near } => {
                         let turn = match (&t.own, exact.get(nth_thing)) { (Some((_, own)), Some(true)) => looks(own), _ => looks(&t.matrix) };
-                        let mut l = Lens { length: length.max(1.0).min(5000.0), stop: *stop, focus: (focus * scale).max(0.001).min(1.0e6) };
+                        let mut l = Lens { length: length.max(1.0).min(5000.0), stop: *stop, focus: (focus * scale).max(0.001).min(1.0e6), wide: if *wide > 0.0 { (wide * scale).max(0.001).min(1.0e6) } else { 0.0 }, shift: *shift, near: (near * scale).max(0.0).min(1.0e6) };
                         if !l.is_sound() { l = Lens::new(); }
                         let mut o = Object::new(&names.take(&t.name), d.scene.add_mesh(Mesh::empty()));
                         put(&mut o);
@@ -615,6 +620,10 @@ impl Model {
                 if let (Some(a), Some(b)) = (of[i].and_then(|i| d.scene.get(i)), to.and_then(|b| d.scene.get(b))) { if let Some(m) = d.scene.place(a).to_other(&d.scene.place(b)) { if m.inverse().is_some() { held.insert((i, k), m); } } }
             } }
             // Now that all is where it was when the file was saved: what moves.
+            if world.things.iter().any(|t| t.falls.is_some()) {
+                if first { if let Some(g) = world.gravity { d.scene.edit_setup(|s| s.gravity = g); } }
+                else if world.gravity.map(|g| g != d.scene.setup().gravity) == Some(true) { lose(&mut lost, "how strong its gravity is (the scene has its own)"); }
+            }
             if let (true, Some((from, to, now, rate))) = (first, world.film) {
                 d.scene.edit_setup(|s| { let mut n = s.clone(); n.start = from; n.end = to; n.rate = (rate as f64 * 1000.0).round() as f32 / 1000.0; if n.is_sound() { *s = n; } });
                 d.scene.set_out(now);
@@ -689,6 +698,43 @@ impl Model {
                 let pullers: Vec<Option<ObjectId>> = t.pullers.iter().take(PULLERS).map(|p| p.and_then(|p| of.get(p).copied().flatten())).collect();
                 if let Some(o) = d.scene.edit(id) { *o.modify() = stack; if pullers.iter().any(|p| p.is_some()) { o.pullers = Arc::new(pullers); } }
             }
+            // What only stands for the shape of something that is one with others: we put it there ourselves.
+            let up = |i: usize| of.get(i).copied().flatten();
+            for (i, t) in world.things.iter().enumerate() {
+                let f = match &t.falls { Some(f) => f, None => continue };
+                if f.stands { if let Some(id) = up(i) { d.scene.remove(&[id]); new.retain(|n| *n != id); } }
+                else if f.shape == "Children" && !world.things.iter().any(|o| o.parent == Some(i) && o.falls.map(|f| f.stands) == Some(true)) { lost.now = t.name.clone(); lose(&mut lost, "how compounds fall there (here their own mesh and all that hangs on them count, and their weight is in the middle of that)"); }
+            }
+            // What stands for the world there.
+            let nails: Vec<usize> = world.things.iter().enumerate().filter(|(_, t)| t.name.starts_with("Held by the world") && t.falls.map(|f| f.falls) == Some(false)).map(|t| t.0).collect();
+            // What holds what, and then the motors, which are apart there.
+            for motors in [false, true].iter() { for (i, t) in world.things.iter().enumerate() {
+                let h = match t.joint { Some(h) if (h.kind == "Turns" || h.kind == "Pushes") == *motors => h, _ => continue };
+                lost.now = t.name.clone();
+                let at = |i: usize| of.get(i).copied().flatten();
+                let nail = |i: usize| nails.contains(&i);
+                let (id, who, on) = match (at(i), at(h.who), at(h.on)) { (Some(i), Some(a), Some(b)) => if nail(h.who) && !nail(h.on) { (i, None, Some(b)) } else { (i, Some(a), if nail(h.on) { None } else { Some(b) }) }, _ => { lose(&mut lost, "joints whose two things aren't both here"); continue; } };
+                if !motors {
+                    let kind = match Joints::of(h.kind) { Some(k) => k, None => continue };
+                    let k = if kind == Joints::Slider { scale } else { 1.0 };
+                    // Held the other way round, what the world holds is the other one.
+                    let (who, on, turned) = match who { None => (on, None, true), w => (w, on, false) };
+                    let h = if turned { bee_exchange::Held { low: -h.high, high: -h.low, ..h } } else { h };
+                    let j = Joint { who, on, ends: h.ends, breaks: h.breaks, meet: h.meet, ..Joint::new(kind) };
+                    let j = if kind.has_way() && h.ends { Joint { low: h.low * k, high: h.high * k, ..j } } else { j };
+                    if let Some(o) = d.scene.edit(id) { if !o.is_mesh() && j.is_sound() { o.joint = Some(j); } }
+                    continue;
+                }
+                let kind = if h.kind == "Turns" { Joints::Hinge } else { Joints::Slider };
+                let way = |i: ObjectId, k: usize| d.scene.get(i).map(|o| { let w = d.scene.flat(o).ways(); [w.0, w.1, w.2][k] }).unwrap_or(Vec3::zero());
+                // The joint of the same two, if it goes the way that the motor does.
+                let found = d.scene.holders().into_iter().filter_map(|k| { let j = d.scene.get(k)?.joint?; let same = if j.who == who && j.on == on { 1.0 } else if j.who == on && j.on == who { -1.0 } else { return None }; let turn = way(id, 0).dot(way(k, if kind == Joints::Hinge { 2 } else { 0 })); if j.kind != kind || turn.abs() < 0.999 { None } else { Some((k, j, same * turn.signum())) } }).next();
+                match found {
+                    Some((k, j, sign)) => { let j = Joint { speed: h.speed * sign * if kind == Joints::Slider { scale } else { 1.0 }, force: h.force, ..j }; if let Some(o) = d.scene.edit(k) { if j.is_sound() { o.joint = Some(j); } } d.scene.remove(&[id]); new.retain(|i| *i != id); }
+                    None => lose(&mut lost, "motors without a hinge or a slider along the same axis"),
+                }
+            } }
+            for i in nails.iter() { if let Some(id) = of.get(*i).copied().flatten() { if !d.scene.holders().iter().any(|k| d.scene.get(*k).and_then(|o| o.joint).map(|j| j.who == Some(id) || j.on == Some(id)) == Some(true)) { d.scene.remove(&[id]); new.retain(|n| *n != id); } } }
             lost.now = String::new();
             if new.is_empty() { return Err("nothing in it can be used".to_string()); }
             if first {

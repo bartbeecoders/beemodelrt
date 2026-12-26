@@ -1,0 +1,259 @@
+//! A shape with dents and holes, cut into pieces that have none: a cup, a chair, a ring. What falls hits others with those.
+use std::rc::Rc;
+use crate::hull::{cross, dot, less, slim, wide, Hull, W};
+use crate::vector::V3;
+use std::collections::HashMap;
+
+/// A triangle; and whether it is of the shape itself, or closes a cut.
+type T = ([W; 3], bool);
+/// `solid`: closed all around, so that it has a volume of its own.
+struct Piece { t: Vec<T>, solid: bool, hull: Hull, excess: f64, /** What it was cut from, and its corners in there, where cuts meet inside of it. */ from: Rc<Vec<T>>, inner: Vec<V3> }
+
+/// Of a mesh with more triangles, corners that lie close together count as one.
+const LARGE: usize = 6000;
+/// Between two of these it is seen how wide a piece is.
+const WAYS: [W; 9] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.70710678, 0.70710678, 0.0], [0.70710678, -0.70710678, 0.0], [0.70710678, 0.0, 0.70710678], [0.70710678, 0.0, -0.70710678], [0.0, 0.70710678, 0.70710678], [0.0, 0.70710678, -0.70710678]];
+
+fn six(t: &[T]) -> f64 { let o = match t.first() { Some(t) => t.0[0], None => return 0.0 }; t.iter().map(|t| dot(less(t.0[0], o), cross(less(t.0[1], o), less(t.0[2], o)))).sum() }
+fn area(t: &[T]) -> f64 { t.iter().filter(|t| t.1).map(|t| { let c = cross(less(t.0[1], t.0[0]), less(t.0[2], t.0[0])); dot(c, c).sqrt() * 0.5 }).sum() }
+/// Its farthest points in many directions: enough to know how large its hull is.
+fn outer(t: &[T], looks: &[W], ways: &[W; 3]) -> Vec<V3> {
+    // As if it were as wide as it is long: or else all looks at something thin see the same few corners.
+    let mut span = [(f64::MAX, f64::MIN); 3];
+    for t in t.iter().filter(|t| t.1) { for p in t.0.iter() { for i in 0..3 { let d = dot(*p, ways[i]); span[i] = (span[i].0.min(d), span[i].1.max(d)); } } }
+    let most = span.iter().map(|s| s.1 - s.0).fold(1.0e-300, |a: f64, b| a.max(b));
+    let k: Vec<f64> = span.iter().map(|s| most / (s.1 - s.0).max(most * 0.001)).collect();
+    let looks: Vec<W> = looks.iter().map(|l| { let mut w = [0.0; 3]; for i in 0..3 { for j in 0..3 { w[j] += ways[i][j] * l[i] * k[i]; } } w }).collect();
+    let mut best: Vec<(f64, W)> = vec![(f64::MIN, [0.0; 3]); looks.len()];
+    for t in t.iter().filter(|t| t.1) { for p in t.0.iter() { for (b, l) in best.iter_mut().zip(looks.iter()) { let d = dot(*p, *l); if d > b.0 { *b = (d, *p); } } } }
+    best.iter().filter(|b| b.0 > f64::MIN).map(|b| slim(b.1)).collect()
+}
+/// Evenly all around.
+fn looks(n: usize) -> Vec<W> { (0..n).map(|i| { let z = 1.0 - (2.0 * i as f64 + 1.0) / n as f64; let (r, a) = ((1.0 - z * z).sqrt(), i as f64 * 2.399963229728653); [r * a.cos(), r * a.sin(), z] }).collect() }
+fn volume(p: &[V3]) -> f64 { Hull::around(p).map(|h| h.weight().volume as f64).unwrap_or(0.0) }
+
+impl Piece {
+    fn of(t: Vec<T>, solid: bool, looks: &[W], from: &Rc<Vec<T>>) -> Option<Piece> {
+        // All corners if there are few, or else the outer ones.
+        let mut points: Vec<V3> = if t.len() <= 40 { t.iter().filter(|t| t.1).flat_map(|t| t.0.iter().map(|p| slim(*p)).collect::<Vec<V3>>()).collect() } else { outer(&t, looks, &own_ways(&t)) };
+        let mut hull = Hull::around(&points)?;
+        let mut inner = Vec::new();
+        if t.iter().any(|t| !t.1) {
+            // What closes it may stick out where there is nothing: only what was inside before is one of its corners.
+            let mid = wide(points.iter().fold(V3::ZERO, |a, p| a.plus(*p)).times(1.0 / points.len() as f32));
+            let near = hull.radius * 1.0e-3;
+            let out: Vec<W> = t.iter().filter(|t| !t.1).flat_map(|t| t.0.iter()).copied().filter(|p| { let p = slim(*p); hull.faces.iter().any(|f| f.normal.dot(p) > f.far + near) }).collect();
+            let mut best: Vec<(f64, W)> = vec![(f64::MIN, [0.0; 3]); if out.is_empty() { 0 } else { 32.min(looks.len()) }];
+            for (b, l) in best.iter_mut().zip(looks.iter().step_by((looks.len() / 32).max(1))) { for p in out.iter() { let d = dot(*p, *l); if d > b.0 { *b = (d, *p); } } }
+            for (_, p) in best.iter() {
+                let q = slim(*p);
+                if inner.contains(&q) { continue; }
+                if is_in(from, [p[0] + (mid[0] - p[0]) * 0.02, p[1] + (mid[1] - p[1]) * 0.02, p[2] + (mid[2] - p[2]) * 0.02]) { inner.push(q); }
+            }
+            if !inner.is_empty() { points.extend(inner.iter()); hull = Hull::around(&points)?; }
+        }
+        let all = hull.weight().volume as f64;
+        // A sheet is taken to be as thick as a hundredth of its size.
+        let holds = if solid { (six(&t) / 6.0).max(0.0) } else { area(&t) * hull.radius as f64 * 0.02 };
+        Some(Piece { t, solid, excess: (all - holds).max(0.0), hull, from: from.clone(), inner })
+    }
+}
+/// Both sides of a plane, each closed there if it was closed before; and how long the cut is.
+fn halves(t: &[T], n: W, far: f64, solid: bool) -> (Vec<T>, Vec<T>, f64) {
+    let mut long = 0.0;
+    let (mut up, mut down): (Vec<T>, Vec<T>) = (Vec::with_capacity(t.len()), Vec::with_capacity(t.len()));
+    let mut first: Option<W> = None;
+    for (c, own) in t.iter() {
+        let d = [dot(c[0], n) - far, dot(c[1], n) - far, dot(c[2], n) - far];
+        let over = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0];
+        if over == [true; 3] { up.push((*c, *own)); continue; }
+        if over == [false; 3] { down.push((*c, *own)); continue; }
+        // The one that is alone on its side, and the two others in order.
+        let i = if over[1] == over[2] { 0 } else if over[2] == over[0] { 1 } else { 2 };
+        let (a, b, e) = (c[i], c[(i + 1) % 3], c[(i + 2) % 3]);
+        let (da, db, de) = (d[i], d[(i + 1) % 3], d[(i + 2) % 3]);
+        let on = |p: W, q: W, x: f64, y: f64| { let k = x / (x - y); [p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k, p[2] + (q[2] - p[2]) * k] };
+        let (p, q) = (on(a, b, da, db), on(a, e, da, de));
+        if *own { let d = less(p, q); long += dot(d, d).sqrt(); }
+        let (alone, others) = if over[i] { (&mut up, &mut down) } else { (&mut down, &mut up) };
+        alone.push(([a, p, q], *own));
+        others.push(([p, b, e], *own));
+        others.push(([p, e, q], *own));
+        if solid {
+            let o = *first.get_or_insert(p);
+            alone.push(([o, q, p], false));
+            others.push(([o, p, q], false));
+        }
+    }
+    (up, down, long)
+}
+/// The three ways in which it is longest and thinnest, by where its surface is.
+fn own_ways(t: &[T]) -> [W; 3] {
+    let (mut sum, mut mid) = (0.0, [0.0f64; 3]);
+    let of = |t: &T| { let c = cross(less(t.0[1], t.0[0]), less(t.0[2], t.0[0])); (dot(c, c).sqrt(), [(t.0[0][0] + t.0[1][0] + t.0[2][0]) / 3.0, (t.0[0][1] + t.0[1][1] + t.0[2][1]) / 3.0, (t.0[0][2] + t.0[1][2] + t.0[2][2]) / 3.0]) };
+    for t in t.iter().filter(|t| t.1) { let (a, m) = of(t); sum += a; for i in 0..3 { mid[i] += a * m[i]; } }
+    for i in 0..3 { mid[i] /= sum.max(1.0e-300); }
+    let mut m = [[0.0f64; 3]; 3];
+    for t in t.iter().filter(|t| t.1) { let (a, p) = of(t); let d = less(p, mid); for i in 0..3 { for j in 0..3 { m[i][j] += a * d[i] * d[j]; } } }
+    // Turned about one axis after the other, until nothing is left beside the middle line.
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0f64]];
+    for _ in 0..8 { for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)].iter() {
+        let (p, q) = (*p, *q);
+        if m[p][q].abs() < 1.0e-12 * (m[0][0] + m[1][1] + m[2][2]) { continue; }
+        let k = (m[q][q] - m[p][p]) / (2.0 * m[p][q]);
+        let t = if k >= 0.0 { 1.0 } else { -1.0 } / (k.abs() + (k * k + 1.0).sqrt());
+        let c = 1.0 / (t * t + 1.0).sqrt();
+        let s = t * c;
+        for i in 0..3 { let (a, b) = (m[i][p], m[i][q]); m[i][p] = c * a - s * b; m[i][q] = s * a + c * b; }
+        for i in 0..3 { let (a, b) = (m[p][i], m[q][i]); m[p][i] = c * a - s * b; m[q][i] = s * a + c * b; }
+        for i in 0..3 { let (a, b) = (v[p][i], v[q][i]); v[p][i] = c * a - s * b; v[q][i] = s * a + c * b; }
+    } }
+    v
+}
+/// Where to cut it: so that what comes of it leaves the least empty.
+fn cut(p: &Piece, few: &[W]) -> Option<(W, f64)> {
+    let all = p.hull.weight().volume as f64;
+    let mut best: Option<(f64, W, f64)> = None;
+    let ways = own_ways(&p.t);
+    let mut look = |n: W, far: f64, best: &mut Option<(f64, W, f64)>| {
+        let (a, b, long) = halves(&p.t, n, far, false);
+        if !a.iter().any(|t| t.1) || !b.iter().any(|t| t.1) { return; }
+        let (u, v) = (volume(&outer(&a, few, &ways)), volume(&outer(&b, few, &ways)));
+        // Nothing comes of a side that is flat.
+        if !(u > all * 1.0e-6) || !(v > all * 1.0e-6) { return; }
+        // Of those that are as good, the shortest one: across a ring, and not along it. And one that makes two alike.
+        let bad = u + v + all * 0.01 * long / p.hull.radius as f64 + (u - v).abs() * 0.03 + if n[0] == 1.0 || n[1] == 1.0 || n[2] == 1.0 { 0.0 } else { all * 0.01 };
+        if best.map(|b| bad < b.0) != Some(false) { *best = Some((bad, n, far)); }
+    };
+    for n in WAYS.iter().chain(ways.iter()) {
+        let (low, high) = p.t.iter().filter(|t| t.1).flat_map(|t| t.0.iter().map(|c| dot(*c, *n)).collect::<Vec<f64>>()).fold((f64::MAX, f64::MIN), |(a, b), d| (a.min(d), b.max(d)));
+        let wide = high - low;
+        if !(wide > 0.0) { continue; }
+        // Along its larger flat sides: there a leg ends and a seat begins.
+        let mut flat: Vec<(f64, f64)> = Vec::new();
+        for (c, own) in p.t.iter() {
+            if !*own { continue; }
+            let m = cross(less(c[1], c[0]), less(c[2], c[0]));
+            let (size, d) = (dot(m, m).sqrt(), dot(c[0], *n));
+            if dot(m, *n).abs() < size * 0.9999 || d - low < wide * 0.01 || high - d < wide * 0.01 { continue; }
+            match flat.iter_mut().find(|f| (f.0 - d).abs() < wide * 1.0e-3) { Some(f) => f.1 += size, None => if flat.len() < 200 { flat.push((d, size)); } }
+        }
+        flat.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for f in flat.iter().take(6) { look(*n, f.0, &mut best); }
+        for i in 1..6 { look(*n, low + wide * i as f64 / 6.0, &mut best); }
+    }
+    best.map(|b| (b.1, b.2))
+}
+/// Those that hang together, each apart; and whether each is closed.
+fn loose(points: &[W], corners: &[u32]) -> Vec<(Vec<T>, bool)> {
+    let mut top: Vec<u32> = (0..points.len() as u32).collect();
+    fn find(top: &mut Vec<u32>, mut i: u32) -> u32 { while top[i as usize] != i { let n = top[top[i as usize] as usize]; top[i as usize] = n; i = n; } i }
+    for c in corners.chunks(3) { for k in 1..3 { let (a, b) = (find(&mut top, c[0]), find(&mut top, c[k])); if a != b { top[a.max(b) as usize] = a.min(b); } } }
+    let mut of: HashMap<u32, usize> = HashMap::new();
+    let mut out: Vec<(Vec<T>, bool)> = Vec::new();
+    let mut sides: HashMap<(u32, u32), i32> = HashMap::new();
+    for c in corners.chunks(3) { for k in 0..3 { let (a, b) = (c[k], c[(k + 1) % 3]); *sides.entry((a.min(b), a.max(b))).or_insert(0) += if a < b { 1 } else { -1 }; } }
+    for c in corners.chunks(3) {
+        let r = find(&mut top, c[0]);
+        let n = out.len();
+        let i = *of.entry(r).or_insert(n);
+        if i == n { out.push((Vec::new(), true)); }
+        out[i].0.push(([points[c[0] as usize], points[c[1] as usize], points[c[2] as usize]], true));
+        for k in 0..3 { let (a, b) = (c[k], c[(k + 1) % 3]); if sides.get(&(a.min(b), a.max(b))) != Some(&0) { out[i].1 = false; } }
+    }
+    out
+}
+
+fn span(t: &[T]) -> (W, W) { t.iter().flat_map(|t| t.0.iter()).fold(([f64::MAX; 3], [f64::MIN; 3]), |(a, b), p| ([a[0].min(p[0]), a[1].min(p[1]), a[2].min(p[2])], [b[0].max(p[0]), b[1].max(p[1]), b[2].max(p[2])])) }
+/// Whether a closed one goes round this place: by how much of all that is seen from there it covers.
+fn is_in(t: &[T], p: W) -> bool {
+    let (low, high) = span(t);
+    if (0..3).any(|i| p[i] < low[i] || p[i] > high[i]) { return false; }
+    let len = |a: W| dot(a, a).sqrt();
+    let all: f64 = t.iter().map(|t| { let (a, b, c) = (less(t.0[0], p), less(t.0[1], p), less(t.0[2], p)); let (x, y, z) = (len(a), len(b), len(c)); 2.0 * dot(a, cross(b, c)).atan2(x * y * z + dot(a, b) * z + dot(b, c) * x + dot(c, a) * y) }).sum();
+    all.abs() > 6.2831853
+}
+/// The same with fewer triangles: corners that lie close together are one. Finer where something thin would vanish.
+fn rough(t: &[T]) -> Option<Vec<T>> {
+    let (low, high) = span(t);
+    let d = less(high, low);
+    let size = dot(d, d).sqrt() * 0.5;
+    if !(size > 0.0) { return None; }
+    for fine in [28.0, 56.0, 112.0].iter() {
+        let grid = size / fine;
+        let mut had: HashMap<(i64, i64, i64), (u32, W)> = HashMap::new();
+        let mut at = |q: W| { let n = had.len() as u32; *had.entry(((q[0] / grid).round() as i64, (q[1] / grid).round() as i64, (q[2] / grid).round() as i64)).or_insert((n, q)) };
+        let new: Vec<[(u32, W); 3]> = t.iter().map(|t| [at(t.0[0]), at(t.0[1]), at(t.0[2])]).filter(|c| c[0].0 != c[1].0 && c[1].0 != c[2].0 && c[2].0 != c[0].0).collect();
+        // Two that lie back to back are what is left of something thin.
+        let mut sides: HashMap<[u32; 3], u32> = HashMap::new();
+        let name = |c: &[(u32, W); 3]| { let mut k = [c[0].0, c[1].0, c[2].0]; k.sort(); k };
+        for c in new.iter() { *sides.entry(name(c)).or_insert(0) += 1; }
+        let mut used = vec![false; had.len()];
+        for c in new.iter() { if sides.get(&name(c)) == Some(&1) { for k in c.iter() { used[k.0 as usize] = true; } } }
+        let gone = used.iter().filter(|u| !**u).count();
+        if gone * 100 <= used.len() { return Some(new.into_iter().map(|c| ([c[0].1, c[1].1, c[2].1], true)).collect()); }
+    }
+    None
+}
+
+/// The corners of each piece: at most so many of them, and fewer if they leave no more than `near` of the whole empty.
+/// Empty if it is about as large as its hull: then that is what it is.
+pub fn pieces(points: &[V3], corners: &[u32], most: usize, near: f32) -> Vec<Vec<V3>> {
+    if corners.len() < 3 || corners.iter().any(|c| *c as usize >= points.len()) || points.iter().any(|p| !p.is_finite()) { return Vec::new(); }
+    let mut p: Vec<W> = points.iter().map(|p| wide(*p)).collect();
+    let mut c: Vec<u32> = corners[..corners.len() / 3 * 3].to_vec();
+    let one = match Hull::around(&c.iter().map(|i| points[*i as usize]).collect::<Vec<V3>>()) { Some(h) => h, None => return Vec::new() };
+    let whole = one.weight().volume as f64;
+    if !(whole > 0.0) { return Vec::new(); }
+    // The same place twice is one corner: what is cut along its seams hangs together after all.
+    let grid = one.radius.max(1.0e-20) as f64 * 1.0e-5;
+    let large = c.len() / 3 > LARGE;
+    let mut had: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let same: Vec<u32> = p.iter().enumerate().map(|(i, q)| *had.entry(((q[0] / grid).round() as i64, (q[1] / grid).round() as i64, (q[2] / grid).round() as i64)).or_insert(i as u32)).collect();
+    for k in c.iter_mut() { *k = same[*k as usize]; }
+    let c: Vec<u32> = c.chunks(3).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).flat_map(|t| t.to_vec()).collect();
+    let (many, few) = (looks(60), looks(32));
+    let mut all = loose(&p, &c);
+    p.clear();
+    if large { for a in all.iter_mut() { if a.0.len() > 200 { if let Some(t) = rough(&a.0) { a.0 = t; } } } }
+    // Inside out as a whole, or only a hollow in another one.
+    let sum: f64 = all.iter().filter(|a| a.1).map(|a| six(&a.0)).sum();
+    if sum < 0.0 { for a in all.iter_mut() { for t in a.0.iter_mut() { t.0.swap(1, 2); } } }
+    // Two sides back to back, with nothing between them, are a sheet.
+    for a in all.iter_mut() { let (low, high) = span(&a.0); let d = less(high, low); if a.1 && six(&a.0).abs() < dot(d, d).powf(1.5) * 1.0e-9 { a.1 = false; } }
+    let turned: Vec<usize> = (0..all.len()).filter(|i| all[*i].1 && six(&all[*i].0) < 0.0).collect();
+    let hollow: Vec<usize> = turned.iter().copied().filter(|i| { let p = all[*i].0[0].0[0]; all.iter().any(|a| a.1 && six(&a.0) > 0.0 && is_in(&a.0, p)) }).collect();
+    for i in turned.iter() { for t in all[*i].0.iter_mut() { t.0.swap(1, 2); } }
+    let mut n = 0;
+    all.retain(|_| { n += 1; hollow.binary_search(&(n - 1)).is_err() });
+    // Very many crumbs: those beside each other are one.
+    while all.len() > most.max(1) {
+        let mid = |a: &(Vec<T>, bool)| { let n = a.0.len() as f64; let s = a.0.iter().fold([0.0; 3], |s, t| [s[0] + t.0[0][0], s[1] + t.0[0][1], s[2] + t.0[0][2]]); [s[0] / n, s[1] / n, s[2] / n] };
+        let mids: Vec<W> = all.iter().map(|a| mid(a)).collect();
+        let span = |i: usize| mids.iter().fold((f64::MAX, f64::MIN), |(a, b), m| (a.min(m[i]), b.max(m[i])));
+        let i = (0..3).fold(0, |k, i| { let (a, b) = (span(i), span(k)); if a.1 - a.0 > b.1 - b.0 { i } else { k } });
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by(|a, b| mids[*a][i].total_cmp(&mids[*b][i]));
+        let mut next: Vec<(Vec<T>, bool)> = Vec::new();
+        let (n, mut left) = (all.len(), all.len() - most.max(1));
+        let mut k = 0;
+        while k < n { let mut a = std::mem::take(&mut all[order[k]]); if left > 0 && k + 1 < n { let b = std::mem::take(&mut all[order[k + 1]]); a.0.extend(b.0); a.1 &= b.1; left -= 1; k += 1; } next.push(a); k += 1; }
+        all = next;
+    }
+    let mut l: Vec<Piece> = all.into_iter().filter_map(|(t, s)| { let from = Rc::new(t.clone()); Piece::of(t, s, &many, &from) }).collect();
+    let near = near as f64;
+    // What is wide and thin counts for more than its volume says: it would be a lid over a hole.
+    let size = one.radius as f64;
+    let bad = |p: &Piece| p.excess * size / (2.0 * p.hull.weight().volume as f64 / p.hull.surface().max(1.0e-30) as f64).max(size * 0.02);
+    while l.len() < most {
+        let (i, worst) = l.iter().enumerate().fold((0, -1.0), |b, (i, p)| { let w = bad(p); if w > b.1 { (i, w) } else { b } });
+        let left: f64 = l.iter().map(|p| p.excess).sum();
+        if worst < whole * near * 0.05 || left < whole * near && worst < whole * near * 0.3 { break; }
+        let (n, far) = match cut(&l[i], &few) { Some(c) => c, None => { l[i].excess = 0.0; continue; } };
+        let (a, b, _) = halves(&l[i].t, n, far, l[i].solid);
+        match (Piece::of(a, l[i].solid, &many, &l[i].from), Piece::of(b, l[i].solid, &many, &l[i].from)) { (Some(a), Some(b)) => { l[i] = a; l.push(b); } _ => { l[i].excess = 0.0; } }
+    }
+    // One that is all but its hull is that.
+    if l.len() <= 1 { return Vec::new(); }
+    l.into_iter().filter_map(|p| Hull::simple(&p.t.iter().filter(|t| t.1).flat_map(|t| t.0.iter().map(|p| slim(*p)).collect::<Vec<V3>>()).chain(p.inner.iter().copied()).collect::<Vec<V3>>(), 48)).map(|h| h.points).collect()
+}

@@ -4,11 +4,19 @@ pub type Spot = [f64; 2];
 /// One side of an outline. `left`: counterclockwise. A whole circle begins and ends at the same place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Wall { Line { from: Spot, to: Spot }, Arc { middle: Spot, radius: f64, from: Spot, to: Spot, left: bool } }
+/// How the rounded edges of two walls meet: as a quarter of a circle, where the walls go on into each other; as one of an ellipse, between
+/// flat walls; or along a curve of these places, which are three for each part after the first. All go up.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bend { Circle, Ellipse, Free(Vec<[f64; 3]>) }
+/// Edges that are rounded, or cut off straight, `size` far. For each outline: how it is on the face at the end, with a wall for each that it
+/// has below, some with no radius; and what is between each wall and the one before it. `None`: that outline keeps its edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rim { pub size: f64, pub flat: bool, pub loops: Vec<Option<(Vec<Wall>, Vec<Bend>)>> }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Solid {
     /// An outline that goes up from `low` to `high`: around it counterclockwise first, and then around its holes clockwise. `at`: where its
-    /// middle is, and then its three axes, which are at right angles and one long.
-    Up { at: [[f64; 3]; 4], loops: Vec<Vec<Wall>>, low: f64, high: f64 },
+    /// middle is, and then its three axes, which are at right angles and one long. `under` and `over`: how its edges there are rounded.
+    Up { at: [[f64; 3]; 4], loops: Vec<Vec<Wall>>, low: f64, high: f64, under: Option<Rim>, over: Option<Rim> },
     /// An outline that turns around an axis, by an angle up to a whole turn. Its places are how far from the axis and how far along it, and it
     /// goes around counterclockwise as those two are drawn. `at`: see `turn`.
     Turn { at: [[f64; 3]; 4], loops: Vec<Vec<Wall>>, angle: f64 },
@@ -59,62 +67,161 @@ fn less(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { let ([a, b, c], [d, e, f]) = (a,
 fn unit(a: [f64; 3]) -> [f64; 3] { let [x, y, z] = a; let l = (x * x + y * y + z * z).sqrt(); if l > 0.0 { [x / l, y / l, z / l] } else { [0.0, 0.0, 1.0] } }
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { let ([a, b, c], [d, e, f]) = (a, b); [b * f - c * e, c * d - a * f, a * e - b * d] }
 
+/// An outline at one height: a corner where each wall begins, and the edges between them. A wall without a length has none.
+struct Floor<'a> { z: f64, walls: &'a [Wall], corners: Vec<(u32, Spot)>, edges: Vec<Option<u32>> }
+/// What is between two of them: walls straight up, or a rounded edge.
+#[derive(Clone, Copy)]
+enum Storey<'a> { Wall, /** Where its middle is, how large it is, and whether the outline is the wall's below it. */ Edge { middle: f64, size: f64, flat: bool, over: bool, bends: &'a [Bend] } }
+/// Where an outline lies.
+#[derive(Clone, Copy)]
+struct Frame { at: [[f64; 3]; 4] }
+impl Frame {
+    fn way(&self, x: f64, y: f64, z: f64) -> [f64; 3] { let [_, [a, b, c], [d, e, f], [g, h, i]] = self.at; [a * x + d * y + g * z, b * x + e * y + h * z, c * x + f * y + i * z] }
+    fn spot(&self, p: Spot, z: f64) -> [f64; 3] { let ([x, y], [[a, b, c], _, _, _]) = (p, self.at); let [d, e, f] = self.way(x, y, z); [a + d, b + e, c + f] }
+}
+fn from(w: &Wall) -> Spot { match *w { Wall::Line { from, .. } | Wall::Arc { from, .. } => from } }
+fn away(a: Spot, b: Spot) -> (f64, Spot) { let ([x, y], [u, v]) = (a, b); let l = ((u - x) * (u - x) + (v - y) * (v - y)).sqrt(); (l, if l > 0.0 { [(u - x) / l, (v - y) / l] } else { [1.0, 0.0] }) }
+fn floor<'a>(o: &mut Out, f: &Frame, z: f64, walls: &'a [Wall]) -> Floor<'a> {
+    let none = |w: &Wall| match w { Wall::Arc { radius, .. } => *radius <= 0.0, _ => false };
+    let mut corners: Vec<(u32, Spot)> = Vec::with_capacity(walls.len().saturating_add(1));
+    let mut same = false;
+    let mut left = walls.len();
+    for w in walls.iter() {
+        left = left.saturating_sub(1);
+        // A wall that has come to one place has one corner, that of the next as well.
+        let had = if same { corners.last().copied() } else if left == 0 && none(w) { corners.first().copied() } else { None };
+        let c = match had { Some(c) => c, None => (o.corner(f.spot(from(w), z)), from(w)) };
+        corners.push(c);
+        same = none(w);
+    }
+    if let Some(c) = corners.first().copied() { corners.push(c); }
+    let mut edges = Vec::with_capacity(walls.len());
+    for (w, (a, b)) in walls.iter().zip(corners.iter().zip(corners.iter().skip(1))) {
+        edges.push(if none(w) { None } else { Some(match *w {
+            Wall::Line { .. } => o.straight((a.0, f.spot(a.1, z)), (b.0, f.spot(b.1, z))),
+            Wall::Arc { middle: c, radius, from, left, .. } => {
+                let (_, [dx, dy]) = away(c, from);
+                // A circle goes counterclockwise around its Z.
+                let p = o.place(f.spot(c, z), f.way(0.0, 0.0, if left { 1.0 } else { -1.0 }), f.way(dx, dy, 0.0));
+                let k = o.put(&format!("CIRCLE('',#{},{})", p, real(radius)));
+                o.edge(a.0, b.0, k)
+            }
+        }) });
+    }
+    Floor { z, walls, corners, edges }
+}
+/// The edges that go up from the corners of one floor to those of the next.
+fn uprights(o: &mut Out, f: &Frame, low: &Floor, high: &Floor, how: Storey) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(low.corners.len());
+    let bends: &[Bend] = match how { Storey::Edge { bends, .. } => bends, Storey::Wall => &[] };
+    let mut bends = bends.iter();
+    for (a, b) in low.corners.iter().zip(high.corners.iter()).take(low.walls.len()) {
+        let bend = bends.next();
+        let ends = ((a.0, f.spot(a.1, low.z)), (b.0, f.spot(b.1, high.z)));
+        let e = match (how, bend) {
+            (Storey::Edge { .. }, Some(Bend::Free(path))) => curve(o, f, a.0, b.0, path),
+            (Storey::Edge { middle, size, flat: false, over, .. }, Some(bend)) => {
+                // Its middle is over the corner that is further in.
+                let (inner, outer) = if over { (b.1, a.1) } else { (a.1, b.1) };
+                let (l, [dx, dy]) = away(inner, outer);
+                let p = o.place(f.spot(inner, middle), f.way(dy, -dx, 0.0), f.way(dx, dy, 0.0));
+                let c = if *bend == Bend::Circle { o.put(&format!("CIRCLE('',#{},{})", p, real(size))) } else { o.put(&format!("ELLIPSE('',#{},{},{})", p, real(l), real(size))) };
+                o.edge(a.0, b.0, c)
+            }
+            _ => o.straight(ends.0, ends.1),
+        };
+        out.push(e);
+    }
+    if let Some(e) = out.first().copied() { out.push(e); }
+    out
+}
+/// A curve of the third degree through every third of these places.
+fn curve(o: &mut Out, f: &Frame, a: u32, b: u32, path: &[[f64; 3]]) -> u32 {
+    let mut points: Vec<u32> = Vec::with_capacity(path.len());
+    for [x, y, z] in path.iter().copied() { points.push(o.point(f.spot([x, y], z))); }
+    let parts = path.len().saturating_sub(1) / 3;
+    let knots: Vec<String> = (0..=parts).map(|k| format!("{}.", k)).collect();
+    let often: Vec<&str> = (0..=parts).map(|k| if k == 0 || k == parts { "4" } else { "3" }).collect();
+    let c = o.put(&format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)", list(&points), often.join(","), knots.join(",")));
+    o.edge(a, b, c)
+}
+/// The surface over a wall, and whether it looks outward by itself. `w`: the wall, `n`: what is left of it at the end of a rounded edge.
+fn over(o: &mut Out, f: &Frame, low: f64, w: &Wall, n: &Wall, how: Storey) -> (u32, bool) {
+    let up = f.way(0.0, 0.0, 1.0);
+    match (how, *w) {
+        (Storey::Wall, Wall::Line { from, to }) => { let (_, [dx, dy]) = away(from, to); (o.plane(f.spot(from, low), f.way(dy, -dx, 0.0), f.way(dx, dy, 0.0)), true) }
+        (Storey::Wall, Wall::Arc { middle, radius, from, left, .. }) => { let (_, [dx, dy]) = away(middle, from); let p = o.place(f.spot(middle, low), up, f.way(dx, dy, 0.0)); (o.put(&format!("CYLINDRICAL_SURFACE('',#{},{})", p, real(radius))), left) }
+        (Storey::Edge { middle: z, size, flat, over, .. }, Wall::Line { from: a, to }) => {
+            let (_, [dx, dy]) = away(a, to);
+            if flat {
+                let h = std::f64::consts::FRAC_1_SQRT_2;
+                return (o.plane(f.spot(a, z), f.way(dy * h, -dx * h, if over { h } else { -h }), f.way(dx, dy, 0.0)), true);
+            }
+            let p = o.place(f.spot(from(n), z), f.way(dx, dy, 0.0), up);
+            (o.put(&format!("CYLINDRICAL_SURFACE('',#{},{})", p, real(size))), true)
+        }
+        (Storey::Edge { middle: z, size, flat, over, .. }, Wall::Arc { middle: c, radius, from, left, .. }) => {
+            let (_, [dx, dy]) = away(c, from);
+            let first = f.way(dx, dy, 0.0);
+            let inner = match *n { Wall::Arc { radius, .. } => radius, _ => 0.0 };
+            if flat {
+                // It widens along its axis, and begins where it is widest.
+                let end = if over { z + size } else { z - size };
+                let (wide, at, out) = if radius > inner { (radius, z, !over) } else { (inner, end, over) };
+                let p = o.place(f.spot(c, at), f.way(0.0, 0.0, if out { 1.0 } else { -1.0 }), first);
+                return (o.put(&format!("CONICAL_SURFACE('',#{},{},{})", p, real(wide), real(std::f64::consts::FRAC_PI_4))), left);
+            }
+            let p = o.place(f.spot(c, z), up, first);
+            let s = if inner <= size * 1.0e-6 { o.put(&format!("SPHERICAL_SURFACE('',#{},{})", p, real(size))) }
+                else if inner > size * (1.0 + 1.0e-6) { o.put(&format!("TOROIDAL_SURFACE('',#{},{},{})", p, real(inner), real(size))) }
+                // It would go through itself: only its outside is meant.
+                else { o.put(&format!("DEGENERATE_TOROIDAL_SURFACE('',#{},{},{},.T.)", p, real(inner), real(size))) };
+            (s, true)
+        }
+    }
+}
 /// An outline with what goes up from it. Gives its faces.
-fn up(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], low: f64, high: f64) -> Vec<u32> {
-    let [middle, ax, ay, az] = *at;
-    let way = |x: f64, y: f64, z: f64| -> [f64; 3] { let ([a, b, c], [d, e, f], [g, h, i]) = (ax, ay, az); [a * x + d * y + g * z, b * x + e * y + h * z, c * x + f * y + i * z] };
-    let spot = |p: Spot, z: f64| -> [f64; 3] { let ([x, y], [a, b, c]) = (p, middle); let [d, e, f] = way(x, y, z); [a + d, b + e, c + f] };
-    let down = way(0.0, 0.0, -1.0);
+fn up(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], (low, high): (f64, f64), (under, above): (&Option<Rim>, &Option<Rim>)) -> Vec<u32> {
+    let f = Frame { at: *at };
     let mut faces = Vec::new();
     let (mut tops, mut bottoms) = (Vec::new(), Vec::new());
     for (n, l) in loops.iter().enumerate() {
-        // The corners, and the edges that go up from them; the first again at the end.
-        let mut ends: Vec<(u32, u32, u32, Spot)> = Vec::with_capacity(l.len().saturating_add(1));
-        for w in l.iter() {
-            let p = match w { Wall::Line { from, .. } => *from, Wall::Arc { from, .. } => *from };
-            let (a, b) = (spot(p, low), spot(p, high));
-            let (va, vb) = (o.corner(a), o.corner(b));
-            let e = o.straight((va, a), (vb, b));
-            ends.push((va, vb, e, p));
+        fn of(r: &Option<Rim>, n: usize) -> Option<(&Rim, &(Vec<Wall>, Vec<Bend>))> { let r = r.as_ref()?; Some((r, r.loops.get(n)?.as_ref()?)) }
+        // From below: the face there, the wall from where to where, and the face above.
+        let mut floors: Vec<Floor> = Vec::with_capacity(4);
+        let mut storeys: Vec<Storey> = Vec::with_capacity(3);
+        let mut from = low;
+        if let Some((r, (walls, bends))) = of(under, n) { floors.push(floor(o, &f, low, walls)); from = low + r.size; storeys.push(Storey::Edge { middle: from, size: r.size, flat: r.flat, over: false, bends }); }
+        floors.push(floor(o, &f, from, l));
+        storeys.push(Storey::Wall);
+        let to = match of(above, n) { Some((r, _)) => high - r.size, None => high };
+        floors.push(floor(o, &f, to, l));
+        if let Some((r, (walls, bends))) = of(above, n) { floors.push(floor(o, &f, high, walls)); storeys.push(Storey::Edge { middle: to, size: r.size, flat: r.flat, over: true, bends }); }
+        for ((a, b), how) in floors.iter().zip(floors.iter().skip(1)).zip(storeys.iter()) {
+            let sides = uprights(o, &f, a, b, *how);
+            let (wall, end) = match how { Storey::Edge { over: false, .. } => (b.walls, a.walls), _ => (a.walls, b.walls) };
+            for (((w, n), (below, above)), (first, next)) in wall.iter().zip(end.iter()).zip(a.edges.iter().zip(b.edges.iter())).zip(sides.iter().zip(sides.iter().skip(1))) {
+                let (s, same) = over(o, &f, a.z, w, n, *how);
+                let mut path = Vec::with_capacity(4);
+                if let Some(e) = below { path.push((*e, true)); }
+                path.push((*next, true));
+                if let Some(e) = above { path.push((*e, false)); }
+                path.push((*first, false));
+                let bound = o.bound(&path, true);
+                faces.push(o.face(&[bound], s, same));
+            }
         }
-        if let Some(f) = ends.first().copied() { ends.push(f); }
-        let (mut under, mut over) = (Vec::with_capacity(l.len()), Vec::with_capacity(l.len()));
-        for (w, (a, b)) in l.iter().zip(ends.iter().zip(ends.iter().skip(1))) {
-            let (below, above, surface, same) = match *w {
-                Wall::Line { from, to } => {
-                    let e = o.straight((a.0, spot(from, low)), (b.0, spot(to, low)));
-                    let f = o.straight((a.1, spot(from, high)), (b.1, spot(to, high)));
-                    let ([x, y], [u, v]) = (from, to);
-                    let d = unit([u - x, v - y, 0.0]);
-                    let [dx, dy, _] = d;
-                    let s = o.plane(spot(from, low), way(dy, -dx, 0.0), way(dx, dy, 0.0));
-                    (e, f, s, true)
-                }
-                Wall::Arc { middle: c, radius, from, left, .. } => {
-                    let ([x, y], [u, v]) = (c, from);
-                    let [dx, dy, _] = unit([u - x, v - y, 0.0]);
-                    // A circle goes counterclockwise around its Z.
-                    let z = if left { az } else { down };
-                    let start = way(dx, dy, 0.0);
-                    let mut round = |h: f64, from: u32, to: u32| { let p = o.place(spot(c, h), z, start); let k = o.put(&format!("CIRCLE('',#{},{})", p, real(radius))); o.edge(from, to, k) };
-                    let (e, f) = (round(low, a.0, b.0), round(high, a.1, b.1));
-                    let p = o.place(spot(c, low), az, start);
-                    let s = o.put(&format!("CYLINDRICAL_SURFACE('',#{},{})", p, real(radius)));
-                    (e, f, s, left)
-                }
-            };
-            let bound = o.bound(&[(below, true), (b.2, true), (above, false), (a.2, false)], true);
-            faces.push(o.face(&[bound], surface, same));
-            under.push((below, false));
-            over.push((above, true));
-        }
-        under.reverse();
-        bottoms.push(o.bound(&under, n == 0));
-        tops.push(o.bound(&over, n == 0));
+        let ring = |e: Option<&Floor>, on: bool| -> Vec<(u32, bool)> { match e { Some(e) => e.edges.iter().flatten().map(|e| (*e, on)).collect(), None => Vec::new() } };
+        let mut first = ring(floors.first(), false);
+        first.reverse();
+        bottoms.push(o.bound(&first, n == 0));
+        let last = ring(floors.last(), true);
+        tops.push(o.bound(&last, n == 0));
     }
-    let s = o.plane(spot([0.0, 0.0], low), down, ax);
+    let (down, up, ax) = (f.way(0.0, 0.0, -1.0), f.way(0.0, 0.0, 1.0), f.way(1.0, 0.0, 0.0));
+    let s = o.plane(f.spot([0.0, 0.0], low), down, ax);
     faces.push(o.face(&bottoms, s, true));
-    let s = o.plane(spot([0.0, 0.0], high), az, ax);
+    let s = o.plane(f.spot([0.0, 0.0], high), up, ax);
     faces.push(o.face(&tops, s, true));
     faces
 }
@@ -200,9 +307,15 @@ fn turn(o: &mut Out, at: &[[f64; 3]; 4], loops: &[Vec<Wall>], angle: f64) -> Vec
                     let s = if none(x, size) { o.put(&format!("SPHERICAL_SURFACE('',#{},{})", p, real(radius))) }
                         else if x > radius + size * 1.0e-6 { o.put(&format!("TOROIDAL_SURFACE('',#{},{},{})", p, real(x), real(radius))) }
                         else {
-                            // It would go through itself: as what turns, then.
-                            let c = o.place(add(middle, mix(first, x, axis, y)), mix(side, -1.0, axis, 0.0), first);
+                            // It would go through itself: as what turns, then, and only the arc of it. A whole circle would go over the
+                            // axis, and then a place on it can be two.
+                            let (start, stop) = if left { (from, to) } else { (to, from) };
+                            let ([r, h], [u, v]) = (start, stop);
+                            let t = (v - y).atan2(u - x) - (h - y).atan2(r - x);
+                            let t = if t <= 1.0e-12 { t + std::f64::consts::TAU } else { t };
+                            let c = o.place(add(middle, mix(first, x, axis, y)), mix(side, -1.0, axis, 0.0), unit(mix(first, r - x, axis, h - y)));
                             let c = o.put(&format!("CIRCLE('',#{},{})", c, real(radius)));
+                            let c = o.put(&format!("TRIMMED_CURVE('',#{},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", c, real(t)));
                             let (m, z) = (o.point(middle), o.way(axis));
                             let z = o.put(&format!("AXIS1_PLACEMENT('',#{},#{})", m, z));
                             o.put(&format!("SURFACE_OF_REVOLUTION('',#{},#{})", c, z))
@@ -290,7 +403,7 @@ pub fn write_step(name: &str, when: &str, bodies: &[Body]) -> Vec<u8> {
         for s in b.solids.iter() {
             let (mut shells, mut closed) = (Vec::new(), true);
             for s in s.iter() { match s {
-                Solid::Up { at, loops, low, high } => shells.push(up(&mut o, at, loops, *low, *high)),
+                Solid::Up { at, loops, low, high, under, over } => shells.push(up(&mut o, at, loops, (*low, *high), (under, over))),
                 Solid::Turn { at, loops, angle } => shells.extend(turn(&mut o, at, loops, *angle)),
                 Solid::Flat { points, faces, closed: c } => { shells.push(flat(&mut o, points, faces)); closed = closed && *c; }
             } }

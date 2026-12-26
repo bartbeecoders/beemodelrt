@@ -1,0 +1,243 @@
+//! Rounded and cut edges of what is made of a sketch: a corner of an outline that becomes an arc, and an outline that is moved inward, as
+//! it is at each height of a rounded rim.
+use crate::sketch::{dot, full, less, long, turn, Side, Spot};
+
+/// Sides that meet at less than this angle go on smoothly. Those that touch by a rule do so to about a tenth of it.
+const SMOOTH: f64 = 1.0e-3;
+/// A line without an end, or a whole circle.
+#[derive(Clone, Copy)]
+enum Track { Straight(Spot, Spot), Round(Spot, f64) }
+
+fn along(p: Spot, d: Spot, by: f64) -> Spot { [p[0] + d[0] * by, p[1] + d[1] * by] }
+fn unit(d: Spot) -> Spot { let l = long(d).max(1.0e-300); [d[0] / l, d[1] / l] }
+/// To the left of a way.
+fn left(d: Spot) -> Spot { [-d[1], d[0]] }
+pub(crate) fn ends(s: &Side) -> (Spot, Spot) { match *s { Side::Line { from, to } | Side::Arc { from, to, .. } => (from, to) } }
+/// Which way a side goes at a place on it.
+fn way(s: &Side, p: Spot) -> Spot { match *s { Side::Line { from, to } => unit(less(to, from)), Side::Arc { middle, left: l, .. } => { let d = left(unit(less(p, middle))); if l { d } else { [-d[0], -d[1]] } } } }
+/// A side that is moved to its left by `d`. `None`: an arc would have less than no radius.
+fn beside(s: &Side, d: f64) -> Option<Track> {
+    match *s {
+        Side::Line { from, to } => { let w = unit(less(to, from)); Some(Track::Straight(along(from, left(w), d), w)) }
+        Side::Arc { middle, radius, left, .. } => { let r = if left { radius - d } else { radius + d }; if r >= 0.0 { Some(Track::Round(middle, r)) } else { None } }
+    }
+}
+/// Where two of them meet: of two such places the one that is nearer to `by`.
+fn meet(a: Track, b: Track, by: Spot) -> Option<Spot> {
+    let nearer = |p: Spot, q: Spot| if long(less(p, by)) <= long(less(q, by)) { p } else { q };
+    match (a, b) {
+        (Track::Straight(p, d), Track::Straight(q, e)) => { let k = turn(d, e); if k.abs() < 1.0e-9 { return None; } Some(along(p, d, turn(less(q, p), e) / k)) }
+        (Track::Straight(p, d), Track::Round(c, r)) | (Track::Round(c, r), Track::Straight(p, d)) => {
+            let foot = along(p, d, dot(less(c, p), d));
+            let h = r * r - dot(less(foot, c), less(foot, c));
+            if h < 0.0 { return None; }
+            Some(nearer(along(foot, d, h.sqrt()), along(foot, d, -h.sqrt())))
+        }
+        (Track::Round(c, r), Track::Round(m, s)) => {
+            let l = long(less(m, c));
+            if !(l > 1.0e-12) { return None; }
+            let d = unit(less(m, c));
+            let x = (l * l + r * r - s * s) / (2.0 * l);
+            let h = r * r - x * x;
+            if h < 0.0 { return None; }
+            let foot = along(c, d, x);
+            Some(nearer(along(foot, left(d), h.sqrt()), along(foot, left(d), -h.sqrt())))
+        }
+    }
+}
+/// Whether one side goes on into the next without a corner.
+pub fn smooth(a: &Side, b: &Side) -> bool { let p = ends(b).0; let (d, e) = (way(a, p), way(b, p)); turn(d, e).abs() < SMOOTH && dot(d, e) > 0.0 }
+/// Where the corner between two sides goes when both are moved to their left by `d`.
+pub fn corner(a: &Side, b: &Side, d: f64) -> Option<Spot> {
+    let p = ends(b).0;
+    let (n, m) = (left(way(a, p)), left(way(b, p)));
+    let both = [n[0] + m[0], n[1] + m[1]];
+    if smooth(a, b) { return Some(along(p, unit(both), d)); }
+    let k = 1.0 + dot(n, m);
+    // They go back along each other.
+    if k < 1.0e-6 { return None; }
+    meet(beside(a, d)?, beside(b, d)?, along(p, both, d / k))
+}
+/// How far around an arc goes from one place on it to another, in its own way.
+fn sweep(middle: Spot, is_left: bool, from: Spot, to: Spot) -> f64 { let (a, b) = (less(from, middle), less(to, middle)); let t = turn(a, b).atan2(dot(a, b)); full(if is_left { t } else { -t }) }
+/// The same, between -half and half a turn.
+fn swing(middle: Spot, is_left: bool, from: Spot, to: Spot) -> f64 { let (a, b) = (less(from, middle), less(to, middle)); let t = turn(a, b).atan2(dot(a, b)); if is_left { t } else { -t } }
+
+/// A closed outline, all of it moved to its left by `d`. Each side stays: an arc may shrink to one place, and is there with no radius then.
+/// `None`: there is no room for that.
+pub fn inset(l: &[Side], d: f64) -> Option<Vec<Side>> {
+    if d == 0.0 { return Some(l.to_vec()); }
+    if let [Side::Arc { middle, radius, from, left, .. }] = *l {
+        let r = if left { radius - d } else { radius + d };
+        if !(r > radius * 1.0e-5) { return None; }
+        let p = along(middle, unit(less(from, middle)), r);
+        return Some(vec![Side::Arc { middle, radius: r, from: p, to: p, left }]);
+    }
+    let n = l.len();
+    let mut at: Vec<Spot> = Vec::with_capacity(n);
+    let mut wide: Vec<f64> = vec![0.0; n];
+    // An arc that is as wide as it is moved by has nothing left.
+    for (i, s) in l.iter().enumerate() { if let Side::Arc { radius, left, .. } = *s { let r = if left { radius - d } else { radius + d }; if r < -d.abs() * 1.0e-6 { return None; } wide[i] = if r > d.abs() * 1.0e-6 { r } else { 0.0 }; } }
+    let gone = |i: usize| match l[i] { Side::Arc { middle, .. } if wide[i] == 0.0 => Some(middle), _ => None };
+    for i in 0..n {
+        let was = (i + n - 1) % n;
+        at.push(match (gone(was), gone(i)) { (Some(_), Some(_)) => return None, (Some(m), None) | (None, Some(m)) => m, _ => corner(&l[was], &l[i], d)? });
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (from, to) = (at[i], at[(i + 1) % n]);
+        out.push(match l[i] {
+            Side::Line { from: p, to: q } => { let w = less(q, p); if !(dot(less(to, from), w) > dot(w, w) * 1.0e-9) { return None; } Side::Line { from, to } }
+            Side::Arc { middle, left, from: p, to: q, .. } => {
+                if wide[i] > 0.0 && !(sweep(middle, left, p, q) - swing(middle, left, p, from) + swing(middle, left, q, to) > 1.0e-9) { return None; }
+                Side::Arc { middle, radius: wide[i], from, to, left }
+            }
+        });
+    }
+    Some(out)
+}
+
+/// Whether two sides have a place in common, by their true circles.
+pub(crate) fn touch(a: &Side, b: &Side) -> bool {
+    let on = |s: &Side, p: Spot| match *s {
+        Side::Line { from, to } => { let w = less(to, from); let t = dot(less(p, from), w); t >= 0.0 && t <= dot(w, w) }
+        Side::Arc { middle, left, from, to, .. } => from == to || sweep(middle, left, from, p) <= sweep(middle, left, from, to),
+    };
+    let both = |p: Spot, q: Spot| on(a, p) && on(b, p) || on(a, q) && on(b, q);
+    match (*a, *b) {
+        (Side::Line { from: p, to: q }, Side::Line { from: r, to: s }) => crate::sketch::cross(p, q, r, s),
+        (Side::Line { from, to }, Side::Arc { middle, radius, .. }) | (Side::Arc { middle, radius, .. }, Side::Line { from, to }) => {
+            let w = unit(less(to, from));
+            let foot = along(from, w, dot(less(middle, from), w));
+            let far = long(less(foot, middle));
+            if radius <= 0.0 || far > radius { return false; }
+            let h = (radius * radius - far * far).sqrt();
+            both(along(foot, w, h), along(foot, w, -h))
+        }
+        (Side::Arc { middle: c, radius: r, from, .. }, Side::Arc { middle: m, radius: s, from: other, .. }) => {
+            if r <= 0.0 || s <= 0.0 { return false; }
+            let l = long(less(m, c));
+            if l > r + s || l < (r - s).abs() { return false; }
+            // One and the same circle.
+            if l <= r * 1.0e-9 { return on(b, from) || on(a, other); }
+            let d = unit(less(m, c));
+            let x = (l * l + r * r - s * s) / (2.0 * l);
+            let h = (r * r - x * x).max(0.0).sqrt();
+            let foot = along(c, d, x);
+            both(along(foot, left(d), h), along(foot, left(d), -h))
+        }
+    }
+}
+
+/// What a corner of an outline gets: how large, and whether it is cut off straight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cut { /** Of the outline, the side that begins there. */ pub side: usize, pub size: f64, pub flat: bool }
+/// A closed outline with these corners rounded: an arc that touches both sides, or a line that begins as far from the corner on both.
+/// Gives which of the sides are new. `Err`: for which of the cuts there is no room.
+pub(crate) fn rounded(l: &[Side], cuts: &[Cut]) -> Result<(Vec<Side>, Vec<bool>), usize> {
+    let n = l.len();
+    if n < 2 || cuts.is_empty() { return Ok((l.to_vec(), vec![false; n])); }
+    // For each side: where it begins and ends then, how much of it is gone there, and by which cut.
+    let mut now: Vec<(Spot, Spot)> = l.iter().map(|s| ends(s)).collect();
+    let mut lost = vec![(0.0f64, 0.0f64, 0usize, 0usize); n];
+    let mut new: Vec<Option<Side>> = vec![None; n];
+    for (k, c) in cuts.iter().enumerate() {
+        let i = c.side;
+        if i >= n { continue; }
+        let was = (i + n - 1) % n;
+        let (a, b) = (&l[was], &l[i]);
+        if smooth(a, b) { continue; }
+        let p = ends(b).0;
+        let to_left = turn(way(a, p), way(b, p)) > 0.0;
+        let (from, to) = if c.flat {
+            let back = |s: &Side, by: f64| -> Option<Spot> { match *s {
+                Side::Line { .. } => Some(along(p, way(s, p), by)),
+                Side::Arc { middle, radius, left, .. } => { let h = by / (2.0 * radius); if !(h.abs() < 1.0) { return None; } let t = 2.0 * h.asin() * if left { 1.0 } else { -1.0 }; let r = less(p, middle); Some([middle[0] + r[0] * t.cos() - r[1] * t.sin(), middle[1] + r[0] * t.sin() + r[1] * t.cos()]) }
+            } };
+            match (back(a, -c.size), back(b, c.size)) { (Some(x), Some(y)) => { new[i] = Some(Side::Line { from: x, to: y }); (x, y) } _ => return Err(k) }
+        } else {
+            let middle = corner(a, b, if to_left { c.size } else { -c.size }).ok_or(k)?;
+            let foot = |s: &Side| match *s { Side::Line { .. } => { let w = way(s, p); Some(along(p, w, dot(less(middle, p), w))) } Side::Arc { middle: m, radius, .. } => { let d = less(middle, m); if long(d) > radius * 1.0e-9 { Some(along(m, unit(d), radius)) } else { None } } };
+            match (foot(a), foot(b)) { (Some(x), Some(y)) => { new[i] = Some(Side::Arc { middle, radius: c.size, from: x, to: y, left: to_left }); (x, y) } _ => return Err(k) }
+        };
+        now[was].1 = from;
+        now[i].0 = to;
+        // How much of each side goes: along a line, or around an arc.
+        let gone = |s: &Side, q: Spot, ahead: bool| match *s {
+            Side::Line { .. } => dot(less(q, p), way(s, p)) * if ahead { 1.0 } else { -1.0 },
+            Side::Arc { middle, left, .. } => if ahead { sweep(middle, left, p, q) } else { sweep(middle, left, q, p) },
+        };
+        let (x, y) = (gone(a, from, false), gone(b, to, true));
+        if !(x > 0.0 && y > 0.0) { return Err(k); }
+        lost[was].1 = x; lost[was].2 = k;
+        lost[i].0 = y; lost[i].3 = k;
+    }
+    let (mut out, mut fresh) = (Vec::with_capacity(n * 2), Vec::with_capacity(n * 2));
+    for i in 0..n {
+        if let Some(s) = new[i] { out.push(s); fresh.push(true); }
+        let whole = match l[i] { Side::Line { from, to } => long(less(to, from)), Side::Arc { middle, left, from, to, .. } => sweep(middle, left, from, to) };
+        let (x, y, k, m) = lost[i];
+        // The one that takes more of it.
+        if x + y > whole * (1.0 + 1.0e-7) { return Err(if x > y { m } else { k }); }
+        // Two arcs that meet in its middle leave nothing of it.
+        if x + y >= whole * (1.0 - 1.0e-7) { continue; }
+        let (from, to) = now[i];
+        out.push(match l[i] { Side::Line { .. } => Side::Line { from, to }, Side::Arc { middle, radius, left, .. } => Side::Arc { middle, radius, from, to, left } });
+        fresh.push(false);
+    }
+    // Where a side is gone, both arcs end at one and the same place.
+    let m = out.len();
+    for i in 0..m { let p = ends(&out[i]).1; match &mut out[(i + 1) % m] { Side::Line { from, .. } | Side::Arc { from, .. } => *from = p } }
+    Ok((out, fresh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sketch::ring;
+    fn square(a: f64) -> Vec<Side> { let p = [[0.0, 0.0], [a, 0.0], [a, a], [0.0, a]]; (0..4).map(|i| Side::Line { from: p[i], to: p[(i + 1) % 4] }).collect() }
+    fn area(l: &[Side]) -> f64 { let r = ring(l, 4096); (0..r.len()).map(|i| turn(r[i], r[(i + 1) % r.len()]) * 0.5).sum() }
+    fn all(size: f64, flat: bool, n: usize) -> Vec<Cut> { (0..n).map(|side| Cut { side, size, flat }).collect() }
+    #[test]
+    fn corners_become_arcs_that_touch() {
+        let pi = std::f64::consts::PI;
+        let (l, new) = rounded(&square(2.0), &all(0.5, false, 4)).unwrap();
+        assert!(l.len() == 8 && new.iter().filter(|n| **n).count() == 4);
+        assert!((area(&l) - (4.0 - (4.0 - pi) * 0.25)).abs() < 1.0e-5);
+        for i in 0..8 { assert!(smooth(&l[i], &l[(i + 1) % 8])); }
+        assert!((area(&rounded(&square(2.0), &all(0.5, true, 4)).unwrap().0) - 3.5).abs() < 1.0e-9);
+        // As large as there is room for: a circle, of four arcs. A little more, and there is none.
+        let (l, _) = rounded(&square(2.0), &all(1.0, false, 4)).unwrap();
+        assert!(l.len() == 4 && (area(&l) - pi).abs() < 1.0e-5);
+        assert!(rounded(&square(2.0), &all(1.001, false, 4)).is_err());
+        // Clockwise, and so with its corners to the right.
+        let back: Vec<Side> = square(2.0).iter().rev().map(|s| match *s { Side::Line { from, to } => Side::Line { from: to, to: from }, s => s }).collect();
+        assert!((area(&rounded(&back, &all(0.5, false, 4)).unwrap().0) + (4.0 - (4.0 - pi) * 0.25)).abs() < 1.0e-5);
+    }
+    #[test]
+    fn corners_between_lines_and_arcs() {
+        // A half disc, its two corners rounded.
+        let half = vec![Side::Line { from: [-1.0, 0.0], to: [1.0, 0.0] }, Side::Arc { middle: [0.0; 2], radius: 1.0, from: [1.0, 0.0], to: [-1.0, 0.0], left: true }];
+        for flat in [false, true].iter() {
+            let (l, _) = rounded(&half, &all(0.2, *flat, 2)).unwrap();
+            assert!(l.len() == 4 && area(&l) < area(&half) && area(&l) > area(&half) - 0.1);
+            for i in 0..4 { let j = (i + 1) % 4; assert!(long(less(ends(&l[i]).1, ends(&l[j]).0)) < 1.0e-9); if !flat { assert!(smooth(&l[i], &l[j])); } }
+        }
+        assert!(rounded(&half, &all(0.6, false, 2)).is_err());
+    }
+    #[test]
+    fn an_outline_goes_inward_until_there_is_no_room() {
+        assert!((area(&inset(&square(2.0), 0.25).unwrap()) - 2.25).abs() < 1.0e-9);
+        assert!((area(&inset(&square(2.0), -0.25).unwrap()) - 6.25).abs() < 1.0e-9);
+        assert!(inset(&square(2.0), 1.0).is_none() && inset(&square(2.0), 1.5).is_none());
+        // Arcs that are as wide as that go to one place, and wider ones stay.
+        let (l, _) = rounded(&square(2.0), &all(0.5, false, 4)).unwrap();
+        let m = inset(&l, 0.5).unwrap();
+        assert!(m.len() == 8 && (area(&m) - 1.0).abs() < 1.0e-9);
+        assert!(inset(&l, 0.51).is_none());
+        let half = vec![Side::Line { from: [-1.0, 0.0], to: [1.0, 0.0] }, Side::Arc { middle: [0.0; 2], radius: 1.0, from: [1.0, 0.0], to: [-1.0, 0.0], left: true }];
+        for (d, there) in [(0.1, true), (0.45, true), (0.51, false), (0.9, false)].iter() { assert_eq!(inset(&half, *d).is_some(), *there, "{}", d); }
+        let c = [Side::Arc { middle: [0.0; 2], radius: 1.0, from: [1.0, 0.0], to: [1.0, 0.0], left: false }];
+        assert!((area(&inset(&c, 0.5).unwrap()) + std::f64::consts::PI * 2.25).abs() < 1.0e-4);
+    }
+}

@@ -37,18 +37,20 @@ pub static MODIFIERS: &[Sorted] = &[
         number("thickness", "Thickness", -1000.0, 1000.0, 0.1, 0.005, "in metres, before the object's own scale"), number("side", "Side", -1.0, 1.0, -1.0, 0.01, "-1: all of it inward, 1: outward, 0: both"),
         flag("even", "Even thickness", true, "keeps the thickness at corners too")] },
     Sorted { name: "Subdivision", object: false, about: "Rounds it, by cutting each face in four again and again.", params: &[
-        whole("levels", "Levels", 0.0, 6.0, 1.0, "how many times"), flag("simple", "Simple", false, "only cuts, and rounds nothing")] },
+        whole("levels", "Levels", 0.0, 6.0, 1.0, "how many times"), flag("simple", "Simple", false, "only cuts, and rounds nothing"), flag("creases", "Use creases", true, "edges with a crease stay sharp, as far as it says")] },
     Sorted { name: "Bevel", object: false, about: "Cuts off sharp edges, in a slant or rounded.", params: &[
         number("width", "Width", 0.0, 1000.0, 0.1, 0.005, "in metres, before the object's own scale"), whole("segments", "Segments", 1.0, 64.0, 1.0, "faces across; more is rounder"),
         number("angle", "Angle", 0.0, 180.0, 30.0, 0.5, "only edges sharper than this, in degrees")] },
     Sorted { name: "Boolean", object: true, about: "Takes another object away from it, joins it, or leaves what they share. Both should be closed.", params: &[
         Param { name: "how", label: "Operation", sort: Sort::OneOf(&["Difference", "Union", "Intersect"]), low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away" }] },
-    Sorted { name: "Decimate", object: false, about: "Leaves fewer faces for about the same shape. They become triangles.", params: &[
+    Sorted { name: "Decimate", object: false, about: "Leaves fewer faces for about the same shape. They become triangles, and sharp edges and creases go.", params: &[
         number("ratio", "Ratio", 0.0, 1.0, 0.5, 0.005, "how much of the triangles is left")] },
-    Sorted { name: "Remesh", object: false, about: "Makes a new surface of even squares around it, closed and in one piece.", params: &[
+    Sorted { name: "Remesh", object: false, about: "Makes a new surface of even squares around it, closed and in one piece. Sharp edges and creases go.", params: &[
         number("size", "Size", 0.0001, 1000.0, 0.1, 0.002, "of the squares, in metres, before the object's own scale"), flag("sharp", "Sharp", true, "keeps edges and corners")] },
     Sorted { name: "Skeleton", object: true, about: "Bends it with bones: select it, then a bone, and choose Bind to bones.", params: &[
         flag("soft", "Keep joints full", true, "between two bones it turns half as far, so an elbow keeps its width")] },
+    Sorted { name: "Smooth by angle", object: false, about: "Makes edges sharp where the surface bends much, on an object that is shaded smooth.", params: &[
+        number("angle", "Angle", 0.0, 180.0, 30.0, 0.5, "edges that bend more than this are sharp, in degrees")] },
 ];
 fn held(v: &[f32]) -> Option<Mat4> {
     if v.len() < 12 || !v[..12].iter().all(|v| v.abs() <= 1.0e9) { return None; }
@@ -65,6 +67,12 @@ const MOST: usize = 24_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Modifier { /** Its place in `MODIFIERS`. */ pub kind: usize, pub on: bool, pub values: [f32; ROOM], pub object: Option<ObjectId>, /** Of a Skeleton: from the space of its top bone to that of the mesh, as it was when they were bound. Where the mesh is since then makes no difference. */ pub held: Option<Mat4> }
+/// Puts one at the end, but before a "Smooth by angle" there: that is about how the whole looks. Says where it is.
+pub fn put_in(l: &mut Vec<Modifier>, m: Modifier) -> usize {
+    let at = match l.last() { Some(e) if e.name() == "Smooth by angle" => l.len() - 1, _ => l.len() };
+    l.insert(at, m);
+    at
+}
 impl Modifier {
     pub fn new(name: &str) -> Option<Modifier> {
         let kind = MODIFIERS.iter().position(|k| k.name == name)?;
@@ -131,11 +139,12 @@ impl Modifier {
     pub fn run_before(&self, m: &Mesh, other: Option<&(Mesh, Mat4, Vec3)>, bent: bool) -> Result<Mesh, String> {
         if m.count() == 0 { return Ok(m.clone()); }
         if self.grows(m.faces().corners.len()) > MOST { return Err("the result would be too large".to_string()); }
+        let (mut flat, mut edges): (Option<Vec<bool>>, Option<(Vec<crate::marks::Marked>, Vec<[u32; 2]>)>) = (None, None);
         let r = match self.name() {
             "Mirror" => { let mut r = m.clone(); for i in 0..3 { if self.values[i] >= 0.5 { r = mirror(&r, i, self.get("merge"), bent && self.get("sides") < 1.5); } } r }
             "Array" => array(m, self.get("count") as usize, self.three("relative"), self.three("offset"), self.get("merge")),
             "Solidify" => solidify(m, self.get("thickness"), self.get("side"), self.is("even"))?,
-            "Subdivision" => subdivide(m, self.get("levels") as usize, self.is("simple")),
+            "Subdivision" => subdivide(m, self.get("levels") as usize, self.is("simple"), self.is("creases")),
             "Bevel" => sharp(m, self.get("width"), self.get("segments") as usize, self.get("angle"))?,
             "Boolean" => {
                 let (o, t, off) = match other { Some(o) => o, None => return Err(if self.object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" }.to_string()) };
@@ -151,14 +160,25 @@ impl Modifier {
                 for k in 0..3 { let row = Vec3::new(x(0).get(k), x(1).get(k), x(2).get(k)); loose[k] = (row.length() * far + origin.get(k).abs()) as f64; }
                 let (r, from) = boolean_loose(m, &o, match self.get("how") as usize { 0 => Boolean::Difference, 1 => Boolean::Union, _ => Boolean::Intersection }, loose, [off.x as f64, off.y as f64, off.z as f64])?;
                 // What the other one leaves is of the slot with the same number, as in Blender.
-                if m.parts().is_none() && o.parts().is_none() { r } else { let n = m.count(); r.with_parts(Some(from.iter().map(|f| if (*f as usize) < n { m.part(*f as usize) } else { o.part(*f as usize - n) }).collect())) }
+                let n = m.count();
+                if m.flat().is_some() || o.flat().is_some() { flat = Some(from.iter().map(|f| if (*f as usize) < n { m.is_flat(*f as usize) } else { o.is_flat(*f as usize - n) }).collect()); }
+                if m.marks().len() + o.marks().len() + m.seams().len() + o.seams().len() > 0 {
+                    let far = m.points().iter().chain(o.points().iter()).map(|p| p.length()).fold(0.0f32, |a, b| a.max(b)) * 1.0e-5;
+                    let (mut l, mut s) = crate::marks::along(m, &r, &|f| Some(from[f] as usize), far);
+                    let (k, t) = crate::marks::along(&o, &r, &|f| (from[f] as usize).checked_sub(n), far);
+                    l.extend(k);
+                    s.extend(t);
+                    edges = Some((l, s));
+                }
+                if m.parts().is_none() && o.parts().is_none() { r } else { r.with_parts(Some(from.iter().map(|f| if (*f as usize) < n { m.part(*f as usize) } else { o.part(*f as usize - n) }).collect())) }
             }
+            "Smooth by angle" => return Ok(m.sharpened(self.get("angle"))),
             "Decimate" => decimate(m, self.get("ratio")),
             "Remesh" => remesh(m, self.get("size"), self.is("sharp"))?,
             _ => return Err("this version can't do that".to_string()),
         };
         if r.points().iter().any(|p| !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT)) { return Err("the result would be too far away".to_string()); }
-        Ok(match self.name() { "Decimate" | "Remesh" => r.pulled_as(m), _ => r.mapped_as(m) })
+        Ok(match self.name() { "Decimate" | "Remesh" => r.pulled_as(m), _ => { let r = r.mapped_as(m); let r = if flat.is_some() { r.with_flat(flat) } else { r }; match edges { Some((l, s)) => r.with_marks(l).with_seams(s), None => r } } })
     }
 }
 
@@ -185,12 +205,19 @@ fn unpaired(made: Made) -> (Mesh, Vec<u32>) {
     if any { out.done() } else { (m, same) }
 }
 
-/// With the seams between these points, if they still have an edge between them. `to`: their new numbers.
-fn sewn((new, to): (Mesh, Vec<u32>), seams: Vec<[u32; 2]>) -> Mesh {
-    if seams.is_empty() { return new; }
+/// With the seams and marks of `old`, as often as it was copied, on edges that are still there. `copies`: which point each of the old ones
+/// became in each copy. `to`: the new numbers of those.
+fn sewn((new, to): (Mesh, Vec<u32>), old: &Mesh, copies: &[Vec<u32>]) -> Mesh {
+    if old.seams().is_empty() && old.marks().is_empty() { return new; }
     let t = Topo::of(&new);
-    let left = seams.into_iter().map(|s| [to[s[0] as usize], to[s[1] as usize]]).filter(|s| s[0] != u32::MAX && s[1] != u32::MAX && !t.between(s[0], s[1]).is_none()).collect();
-    new.with_seams(left)
+    let now = |c: &Vec<u32>, e: [u32; 2]| { let s = [to[c[e[0] as usize] as usize], to[c[e[1] as usize] as usize]]; if s[0] != u32::MAX && s[1] != u32::MAX && !t.between(s[0], s[1]).is_none() { Some(s) } else { None } };
+    let (mut seams, mut marks) = (Vec::new(), Vec::new());
+    for c in copies.iter() {
+        for s in old.seams().iter() { if let Some(e) = now(c, *s) { seams.push(e); } }
+        for m in old.marks().iter() { if let Some(e) = now(c, m.ends) { marks.push(crate::marks::Marked { ends: e, ..*m }); } }
+    }
+    let new = if old.seams().is_empty() { new } else { new.with_seams(seams) };
+    if marks.is_empty() { new } else { new.with_marks(marks) }
 }
 /// With what bones pull on as `old` had it. `from`: which point of that each was made of, before they got new numbers.
 fn told((new, to): (Mesh, Vec<u32>), old: &Mesh, from: &[(u32, u32)]) -> (Mesh, Vec<u32>) {
@@ -221,8 +248,7 @@ fn mirror(m: &Mesh, axis: usize, merge: f32, bent: bool) -> Mesh {
         made.like(m, f);
         made.face(&back);
     }
-    let seams = m.seams().iter().flat_map(|s| [*s, [to[s[0] as usize], to[s[1] as usize]]].into_iter()).collect();
-    let made = sewn(told(made.done(), m, &from), seams);
+    let made = sewn(told(made.done(), m, &from), m, &[(0..m.points().len() as u32).collect(), to]);
     if !flat.iter().any(|f| *f) { let map = crate::lay::repeated(m, &made, true); return made.with_map(map); }
     made
 }
@@ -254,20 +280,20 @@ fn array(m: &Mesh, count: usize, relative: Vec3, offset: Vec3, merge: f32) -> Me
     }
     let mut made = Made::of(m);
     for f in 0..m.count() { made.like(m, f); made.face(m.face(f)); }
-    let mut seams = m.seams().to_vec();
     let mut last: Vec<u32> = (0..n as u32).collect();
     let mut from: Vec<(u32, u32)> = last.iter().map(|i| (*i, 0)).collect();
+    let mut copies: Vec<Vec<u32>> = vec![last.clone()];
     let mut c: Vec<u32> = Vec::new();
     for k in 1..count {
         let far = by.times(k as f32);
         let next: Vec<u32> = (0..n).map(|i| match on[i] { Some(q) => last[q as usize], None => { from.push((i as u32, 0)); made.point(m.points()[i].plus(far)) } }).collect();
         for f in 0..m.count() { c.clear(); for i in m.face(f).iter() { c.push(next[*i as usize]); } made.like(m, f); made.face(&c); }
-        for s in m.seams().iter() { seams.push([next[s[0] as usize], next[s[1] as usize]]); }
+        if !m.seams().is_empty() || !m.marks().is_empty() { copies.push(next.clone()); }
         last = next;
     }
-    if merge > 0.0 { return sewn(told(unpaired(made), m, &from), seams); }
+    if merge > 0.0 { return sewn(told(unpaired(made), m, &from), m, &copies); }
     let same = (0..made.points.len() as u32).collect();
-    let made = sewn(told((made.whole(), same), m, &from), seams);
+    let made = sewn(told((made.whole(), same), m, &from), m, &copies);
     let map = crate::lay::repeated(m, &made, false);
     made.with_map(map)
 }
@@ -379,51 +405,82 @@ fn solidify(m: &Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, Str
         made.like(m, t.face[t.uses(e)[0] as usize] as usize);
         made.face(&[b, a, a + n as u32, b + n as u32]);
     }
-    let seams = m.seams().iter().flat_map(|s| [*s, [s[0] + n as u32, s[1] + n as u32]].into_iter()).collect();
     let from: Vec<(u32, u32)> = (0..2 * n as u32).map(|i| (i % n as u32, 0)).collect();
-    Ok(sewn(told(made.done(), m, &from), seams))
+    Ok(sewn(told(made.done(), m, &from), m, &[(0..n as u32).collect(), (n as u32..2 * n as u32).collect()]))
 }
 
 /// Catmull and Clark's, and at the end each point goes to where it would be after cutting for ever.
-fn subdivide(m: &Mesh, levels: usize, simple: bool) -> Mesh {
-    let mut now = m.clone();
-    for _ in 0..levels { now = cut_in_four(&now, simple); }
-    if levels > 0 && !simple { settle(&mut now); }
+fn subdivide(m: &Mesh, levels: usize, simple: bool, creases: bool) -> Mesh {
+    let mut now = if creases || m.marks().iter().all(|k| k.crease == 0.0) { m.clone() } else { m.clone().with_marks(m.marks().iter().map(|k| crate::marks::Marked { crease: 0.0, ..*k }).collect()) };
+    for k in 0..levels { now = cut_in_four(&now, simple, k >= DEEP); }
+    if levels > 0 && !simple { settle(&mut now, DEEP.saturating_sub(levels)); }
     now
 }
-/// Each point's edges at a border: two, if a line passes through it.
-fn borders(t: &Topo, n: usize) -> Vec<(u8, [u32; 2])> {
-    let mut out = vec![(0u8, [0u32; 2]); n];
+/// How many cuts deep creases are looked at, as in Blender.
+const DEEP: usize = 3;
+/// How hard each edge is: 0 not at all, and one that ends the surface for ever. It is one less after each cut.
+fn hard(m: &Mesh, t: &Topo, soft: bool) -> Vec<f32> {
+    let mut out: Vec<f32> = (0..t.edges.len() as u32).map(|e| match t.uses(e) { [a, b] if m.faces().corners[*a as usize] != m.faces().corners[*b as usize] => 0.0, _ => f32::INFINITY }).collect();
+    for k in m.marks().iter() { if k.crease > 0.0 && !(soft && k.crease < 1.0) { if let Some(e) = t.between(k.ends[0], k.ends[1]) { let h = &mut out[e as usize]; *h = h.max(if k.crease >= 1.0 { f32::INFINITY } else { crate::marks::hardness(k.crease) }); } } }
+    out
+}
+/// Of each point, by the hard edges at it (DeRose, Kass and Truong): their number and the ends of the first two, now and after the next cut,
+/// and how much of what is now counts.
+fn points_by(t: &Topo, hard: &[f32], n: usize) -> Vec<[(u8, [u32; 2]); 2]> {
+    let mut out = vec![[(0u8, [0u32; 2]); 2]; n];
     for e in 0..t.edges.len() {
-        if t.uses(e as u32).len() == 2 { continue; }
+        if !(hard[e] > 0.0) { continue; }
         let [a, b] = t.edges[e];
-        for (p, q) in [(a, b), (b, a)].iter() { let o = &mut out[*p as usize]; if o.0 < 2 { o.1[o.0 as usize] = *q; } o.0 = o.0.saturating_add(1); }
+        for (p, q) in [(a, b), (b, a)].iter() { for k in 0..2 { if k == 1 && !(hard[e] > 1.0) { continue; } let o = &mut out[*p as usize][k]; if o.0 < 2 { o.1[o.0 as usize] = *q; } o.0 = o.0.saturating_add(1); } }
     }
     out
 }
-fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
+/// Of a point with one face: how hard it is itself, as the softer of its two edges. Nothing for others.
+fn lone(m: &Mesh, t: &Topo) -> Vec<Option<f32>> {
+    let mut count = vec![0u32; m.points().len()];
+    for c in m.faces().corners.iter() { count[*c as usize] += 1; }
+    let mut out: Vec<Option<f32>> = count.iter().map(|k| if *k == 1 { Some(0.0) } else { None }).collect();
+    let mut had: Vec<(u8, f32)> = vec![(0, f32::INFINITY); if m.marks().is_empty() { 0 } else { out.len() }];
+    for k in m.marks().iter() { if k.crease > 0.0 && !t.between(k.ends[0], k.ends[1]).is_none() { for p in k.ends.iter() { let h = &mut had[*p as usize]; h.0 = h.0.saturating_add(1); h.1 = h.1.min(if k.crease >= 1.0 { f32::INFINITY } else { crate::marks::hardness(k.crease) }); } } }
+    for (o, h) in out.iter_mut().zip(had.iter()) { if o.is_some() && h.0 == 2 { *o = Some(h.1); } }
+    // Nor does one move where more than two faces meet, or where one is inside out beside another.
+    let c = &m.faces().corners;
+    for e in 0..t.edges.len() { let u = t.uses(e as u32); if u.len() > 2 || u.len() == 2 && c[u[0] as usize] == c[u[1] as usize] { for p in t.edges[e].iter() { out[*p as usize] = Some(f32::INFINITY); } } }
+    out
+}
+/// `soft`: only what is hard for ever still is.
+fn cut_in_four(m: &Mesh, simple: bool, soft: bool) -> Mesh {
     let t = Topo::of(m);
     let (n, e) = (m.points().len(), t.edges.len());
     let mut points: Vec<Vec3> = Vec::with_capacity(n + e + m.count());
+    let hardness = if simple { Vec::new() } else { hard(m, &t, soft) };
     let faces: Vec<Vec3> = (0..m.count()).map(|f| { let c = m.face(f); let mut s = Vec3::zero(); for p in c.iter() { s = s.plus(m.points()[*p as usize]); } s.times(1.0 / c.len() as f32) }).collect();
     let mids: Vec<Vec3> = t.edges.iter().map(|e| m.points()[e[0] as usize].plus(m.points()[e[1] as usize]).times(0.5)).collect();
     if simple { points.extend_from_slice(m.points()); } else {
-        let edge = borders(&t, n);
+        let by = points_by(&t, &hardness, n);
+        let lone = lone(m, &t);
+        // How much of what is now counts, where an edge stops being hard with this cut.
+        let mut part = vec![(0.0f32, 0u32); n];
+        for (e, h) in hardness.iter().enumerate() { if *h > 0.0 && *h <= 1.0 { for p in t.edges[e].iter() { let s = &mut part[*p as usize]; s.0 += *h; s.1 += 1; } } }
         let mut sum = vec![(Vec3::zero(), Vec3::zero(), 0u32); n];
         for f in 0..m.count() { for p in m.face(f).iter() { let s = &mut sum[*p as usize]; s.0 = s.0.plus(faces[f]); s.2 += 1; } }
         for (i, e) in t.edges.iter().enumerate() { for p in e.iter() { let s = &mut sum[*p as usize]; s.1 = s.1.plus(mids[i]); } }
         for i in 0..n {
             let (p, (f, r, k)) = (m.points()[i], sum[i]);
-            points.push(match edge[i] {
-                (0, _) if k > 0 => { let k = k as f32; f.times(1.0 / k).plus(r.times(2.0 / k)).plus(p.times(k - 3.0)).times(1.0 / k) }
+            let rule = |of: (u8, [u32; 2])| match of {
+                (0 | 1, _) if k > 0 => { let k = k as f32; f.times(1.0 / k).plus(r.times(2.0 / k)).plus(p.times(k - 3.0)).times(1.0 / k) }
                 (2, [a, b]) => p.times(0.75).plus(m.points()[a as usize].plus(m.points()[b as usize]).times(0.125)),
                 _ => p,
-            });
+            };
+            let [now, then] = by[i];
+            if let Some(h) = lone[i] { let h = h.min(1.0); points.push(p.times(h).plus(rule(now).times(1.0 - h))); continue; }
+            points.push(if part[i].1 == 0 { rule(now) } else { let w = part[i].0 / part[i].1 as f32; rule(now).times(w).plus(rule(then).times(1.0 - w)) });
         }
     }
     for i in 0..e {
         let u = t.uses(i as u32);
-        points.push(if simple || u.len() != 2 { mids[i] } else { mids[i].times(0.5).plus(faces[t.face[u[0] as usize] as usize].plus(faces[t.face[u[1] as usize] as usize]).times(0.25)) });
+        let h = if simple { 1.0 } else { hardness[i].min(1.0) };
+        points.push(if h >= 1.0 || u.len() != 2 { mids[i] } else { let round = mids[i].times(0.5).plus(faces[t.face[u[0] as usize] as usize].plus(faces[t.face[u[1] as usize] as usize]).times(0.25)); if h > 0.0 { mids[i].times(h).plus(round.times(1.0 - h)) } else { round } });
     }
     points.extend_from_slice(&faces);
     let corners = m.faces().corners.len();
@@ -435,7 +492,11 @@ fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
         c.push(n as u32 + t.of[t.last(k) as usize]);
     }
     let sewn: Vec<[u32; 2]> = m.seams().iter().filter_map(|s| t.between(s[0], s[1]).map(|e| (s, n as u32 + e))).flat_map(|(s, e)| [[s[0], e], [s[1], e]]).collect();
-    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize).pulled_between(m, &t.edges)).map(|new| if sewn.is_empty() { new } else { new.with_seams(sewn) }) {
+    let told: Vec<crate::marks::Marked> = m.marks().iter().filter_map(|k| t.between(k.ends[0], k.ends[1]).map(|e| (k, n as u32 + e))).flat_map(|(k, e)| {
+        let crease = if k.crease >= 1.0 || simple { k.crease } else if soft { 0.0 } else { crate::marks::softness(crate::marks::hardness(k.crease) - 1.0) };
+        [crate::marks::Marked { ends: [k.ends[0], e], sharp: k.sharp, crease }, crate::marks::Marked { ends: [k.ends[1], e], sharp: k.sharp, crease }]
+    }).collect();
+    match Mesh::from_parts(points, (0..=corners as u32).map(|i| i * 4).collect(), c).map(|new| new.parted_as(m, |f| t.face[f] as usize).pulled_between(m, &t.edges)).map(|new| if sewn.is_empty() { new } else { new.with_seams(sewn) }).map(|new| if told.is_empty() { new } else { new.with_marks(told) }) {
         Some(new) => match m.map() {
             None => new,
             Some(u) => {
@@ -455,22 +516,49 @@ fn cut_in_four(m: &Mesh, simple: bool) -> Mesh {
     }
 }
 /// Its faces have four corners each.
-fn settle(m: &mut Mesh) {
+/// `more`: how many cuts deeper it has to be looked at. Where nothing is hard, or for ever, that makes no difference.
+fn settle(m: &mut Mesh, more: usize) {
     let t = Topo::of(m);
     let n = m.points().len();
-    let edge = borders(&t, n);
+    let (hardness, left) = (hard(m, &t, more == 0), hard(m, &t, false));
+    let by = points_by(&t, &hardness, n);
+    // At a corner of one face, and where one edge that is hard for ever ends among some that still are, Blender takes what those cuts give.
+    let mut ends = vec![0u32; n];
+    let mut soon = vec![false; n];
+    for (e, h) in left.iter().enumerate() { for p in t.edges[e].iter() { if *h == f32::INFINITY { ends[*p as usize] += 1; } else if *h > 1.0e-4 { soon[*p as usize] = true; } } }
+    let stays: Vec<bool> = lone(m, &t).iter().zip(ends.iter()).zip(soon.iter()).map(|((l, k), s)| l.is_some() || *k == 1 && *s).collect();
+    let deep: Vec<u32> = if more == 0 { Vec::new() } else { (0..n as u32).filter(|i| soon[*i as usize] || stays[*i as usize] || ends[*i as usize] == 1).collect() };
+    let deeper = if deep.is_empty() { Vec::new() } else { deeper(m, &deep, more) };
+    let mut part = vec![(0.0f32, 0u32); n];
+    for (e, h) in hardness.iter().enumerate() { if *h > 0.0 && *h <= 1.0 { for p in t.edges[e].iter() { let s = &mut part[*p as usize]; s.0 += *h; s.1 += 1; } } }
     let mut sum = vec![(Vec3::zero(), 0u32); n];
     for e in t.edges.iter() { let (a, b) = (e[0] as usize, e[1] as usize); sum[a].0 = sum[a].0.plus(m.points()[b].times(4.0)); sum[b].0 = sum[b].0.plus(m.points()[a].times(4.0)); }
     for f in 0..m.count() { let c = m.face(f); if c.len() == 4 { for i in 0..4 { let s = &mut sum[c[i] as usize]; s.0 = s.0.plus(m.points()[c[(i + 2) % 4] as usize]); s.1 += 1; } } }
     let points: Vec<Vec3> = (0..n).map(|i| {
         let (p, (s, k)) = (m.points()[i], sum[i]);
-        match edge[i] {
-            (0, _) if k > 0 => { let k = k as f32; p.times(k * k).plus(s).times(1.0 / (k * (k + 5.0))) }
+        if stays[i] { return p; }
+        let rule = |of: (u8, [u32; 2])| match of {
+            (0 | 1, _) if k > 0 => { let k = k as f32; p.times(k * k).plus(s).times(1.0 / (k * (k + 5.0))) }
             (2, [a, b]) => p.times(4.0).plus(m.points()[a as usize]).plus(m.points()[b as usize]).times(1.0 / 6.0),
             _ => p,
-        }
+        };
+        let [now, then] = by[i];
+        if part[i].1 == 0 { rule(now) } else { let w = part[i].0 / part[i].1 as f32; rule(now).times(w).plus(rule(then).times(1.0 - w)) }
     }).collect();
+    let mut points: Vec<Vec3> = points;
+    for (i, p) in deep.iter().zip(deeper.iter()) { points[*i as usize] = *p; }
     *m.points_mut() = points;
+}
+/// Where these points go with more cuts. Only the faces around them count for that, each time.
+fn deeper(m: &Mesh, points: &[u32], more: usize) -> Vec<Vec3> {
+    let (mut now, mut ids) = (m.clone(), points.to_vec());
+    for k in 0..more + 1 {
+        let (patch, used) = match now.patch(&now.faces_at(&ids)) { Some(p) => p, None => break };
+        for i in ids.iter_mut() { *i = used.partition_point(|p| *p < *i) as u32; }
+        now = if k < more { cut_in_four(&patch, false, false) } else { patch };
+    }
+    settle(&mut now, 0);
+    ids.iter().map(|i| now.points()[*i as usize]).collect()
 }
 
 /// Edges sharper than `angle` are bevelled.
@@ -485,7 +573,8 @@ fn sharp(m: &Mesh, width: f32, segments: usize, angle: f32) -> Result<Mesh, Stri
     let seams = if m.seams().is_empty() { Vec::new() } else { crate::seam::carried(m, &r.mesh) };
     // Those beside a face that was there already: the lines within what is rounded would make slivers.
     let seams = if seams.is_empty() { seams } else { let t = Topo::of(&r.mesh); seams.into_iter().filter(|s| t.between(s[0], s[1]).map(|e| t.uses(e).iter().any(|c| (t.face[*c as usize] as usize) < m.count())) == Some(true)).collect() };
-    let mut out = r.mesh.with_seams(seams);
+    let marks = if m.marks().is_empty() { Vec::new() } else { let l = crate::marks::carried(m, &r.mesh); let t = Topo::of(&r.mesh); l.into_iter().filter(|s| t.between(s.ends[0], s.ends[1]).map(|e| t.uses(e).iter().any(|c| (t.face[*c as usize] as usize) < m.count())) == Some(true)).collect() };
+    let mut out = r.mesh.with_seams(seams).with_marks(marks);
     let points = out.points_mut();
     for s in r.slid.iter() { if let Some(p) = points.get_mut(s.point as usize) { *p = s.from.plus(s.along.times(width.min(s.most))); } }
     Ok(out.bare())
@@ -547,7 +636,7 @@ impl Work {
 }
 
 #[cfg(test)]
-pub(crate) fn plainly_cut(m: &Mesh, levels: usize) -> Mesh { subdivide(m, levels, true) }
+pub(crate) fn plainly_cut(m: &Mesh, levels: usize) -> Mesh { subdivide(m, levels, true, true) }
 #[cfg(test)]
 pub(crate) fn twice(m: &Mesh, by: Vec3) -> Mesh { array(m, 2, Vec3::zero(), by, 0.0) }
 #[cfg(test)]
@@ -604,7 +693,7 @@ mod tests {
         assert!(m.is_closed() && m.count() == 6);
         close(m.volume(), 2.0);
         // Thicker than there is room for: solid, and not an inner wall that comes out at the other side.
-        for (name, m) in [("cube", Mesh::cube(2.0)), ("cut", cut_in_four(&cut_in_four(&Mesh::cube(2.0), true), true)), ("ball", Mesh::uv_sphere(1.0, 32, 16)), ("ring", Mesh::torus(1.0, 0.3, 24, 12)), ("can", Mesh::cylinder(12, 1.0))].iter() {
+        for (name, m) in [("cube", Mesh::cube(2.0)), ("cut", cut_in_four(&cut_in_four(&Mesh::cube(2.0), true, false), true, false)), ("ball", Mesh::uv_sphere(1.0, 32, 16)), ("ring", Mesh::torus(1.0, 0.3, 24, 12)), ("can", Mesh::cylinder(12, 1.0))].iter() {
             let s = does("Solidify", &[("thickness", 1.2)], m);
             assert!(s.is_closed() && s.count() == m.count(), "{}", name);
             close(s.volume(), m.volume());
@@ -640,7 +729,7 @@ mod tests {
         // A flat one stays flat, and its border a line through its own corners' middle.
         let m = does("Subdivision", &[("levels", 3.0)], &Mesh::plane(2.0));
         assert!(m.count() == 64 && m.points().iter().all(|p| p.z == 0.0));
-        close(m.points()[0].x.abs(), 2.0 / 3.0);
+        close(m.points()[0].x.abs(), 0.671875); // As Blender: 2/3 is where it would go in the end.
         assert_eq!(does("Subdivision", &[("levels", 0.0)], &Mesh::cube(2.0)), Mesh::cube(2.0));
     }
     #[test]

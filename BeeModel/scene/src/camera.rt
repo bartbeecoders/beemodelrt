@@ -17,6 +17,8 @@ pub struct Camera {
     pub fov: f32,
     /// Without perspective.
     pub flat: bool,
+    /// What is nearer to the eye than this isn't seen. 0: as it comes, and without perspective also what is behind the eye.
+    pub near: f32,
 }
 
 /// From a point of the view into the scene; `dir` is one long.
@@ -25,7 +27,7 @@ pub struct Ray { pub from: Vec3, pub dir: Vec3 }
 impl Ray { pub fn at(&self, t: f32) -> Vec3 { self.from.plus(self.dir.times(t)) } }
 
 impl Camera {
-    pub fn new() -> Camera { Camera { target: Vec3::zero(), distance: 9.0, yaw: -58.0, pitch: 26.0, roll: 0.0, fov: 40.0, flat: false } }
+    pub fn new() -> Camera { Camera { target: Vec3::zero(), distance: 9.0, yaw: -58.0, pitch: 26.0, roll: 0.0, fov: 40.0, flat: false, near: 0.0 } }
     /// Right, up, and back (from what is seen to the eye).
     pub fn axes(&self) -> (Vec3, Vec3, Vec3) {
         let rad = 0.017453292f32;
@@ -40,23 +42,29 @@ impl Camera {
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
         let (right, up, back) = self.axes();
         if self.flat {
-            return Mat4::parallel(self.half(), aspect.max(0.01), self.reach()).times(&Mat4::look(self.eye(), right, up, back));
+            let mut p = Mat4::parallel(self.half(), aspect.max(0.01), self.reach());
+            // The nearest that is seen is 1 deep.
+            if self.near > 0.0 { p.m[14] = 1.0 + self.near * p.m[10]; }
+            return p.times(&Mat4::look(self.eye(), right, up, back));
         }
         Mat4::perspective(self.fov * 0.017453292, aspect.max(0.01), self.depth_scale()).times(&Mat4::look(self.eye(), right, up, back))
     }
     /// Half the height that is seen at the target.
     fn half(&self) -> f32 { self.distance * (self.fov * 0.5 * 0.017453292).tan() }
     /// What turns the depth that is drawn back into a distance: the reach if it is flat, or else what is nearest.
-    pub fn depth_scale(&self) -> f32 { if self.flat { self.reach() } else { (self.distance * 0.01).max(0.001) } }
+    pub fn depth_scale(&self) -> f32 { if self.flat { self.reach() } else if self.near > 0.0 { self.near.max(0.001) } else { (self.distance * 0.01).max(0.001) } }
     fn reach(&self) -> f32 { (self.distance * 20.0).max(1000.0) }
     /// Under the pixel `x`, `y` of a view of `w` by `h`.
     pub fn ray(&self, x: f32, y: f32, w: f32, h: f32) -> Ray {
         let (right, up, back) = self.axes();
         let k = self.half() * 2.0 / h.max(1.0);
         let on = self.target.plus(right.times((x - w * 0.5) * k)).plus(up.times((h * 0.5 - y) * k));
-        if self.flat { return Ray { from: on.plus(back.times(self.reach())), dir: back.times(-1.0) }; }
+        if self.flat { return Ray { from: on.plus(back.times(if self.near > 0.0 { self.distance - self.near } else { self.reach() })), dir: back.times(-1.0) }; }
         let from = self.eye();
-        Ray { from, dir: on.minus(from).unit() }
+        let dir = on.minus(from).unit();
+        // Nothing is picked that isn't seen.
+        let k = -dir.dot(back);
+        Ray { from: if self.near > 0.0 && k > 1.0e-3 { from.plus(dir.times(self.near / k)) } else { from }, dir }
     }
     /// The pixel that shows `p`; `None` if it is behind the eye.
     pub fn pixel(&self, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
@@ -118,6 +126,18 @@ mod tests {
             let q = c.view_projection(1.5).point(p);
             assert!((q.x - (200.0 / 450.0 - 1.0)).abs() < 1.0e-3 && (q.y - (1.0 - 340.0 / 300.0)).abs() < 1.0e-3);
             assert!(q.z > 0.0 && q.z < 1.0);
+        }
+    }
+    #[test]
+    fn what_is_too_near_is_not_seen_nor_picked() {
+        for flat in [false, true].iter() {
+            let mut c = Camera::new();
+            c.flat = *flat;
+            c.near = 2.0;
+            let back = c.axes().2;
+            let deep = |far: f32| c.view_projection(1.5).point(c.eye().minus(back.times(far))).z;
+            assert!(deep(1.9) > 1.0 && (deep(2.0) - 1.0).abs() < 1.0e-4 && deep(2.1) < 1.0 && deep(300.0) > 0.0, "{}", flat);
+            assert!(c.eye().minus(c.ray(100.0, 50.0, 900.0, 600.0).from).dot(back) > 1.999);
         }
     }
     #[test]
