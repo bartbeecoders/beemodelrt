@@ -12,8 +12,21 @@ pub enum Bend { Circle, Ellipse, Free(Vec<[f64; 3]>) }
 /// has below, some with no radius; and what is between each wall and the one before it. `None`: that outline keeps its edge.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rim { pub size: f64, pub flat: bool, pub loops: Vec<Option<(Vec<Wall>, Vec<Bend>)>> }
+/// A surface in space, each with its axis `z`. A cone opens from its tip `at`, by an angle to each side; `reach`: how far along it has a radius.
+/// A ring is a circle, `big` from the axis and `small` itself, that goes around it; `arc`: the part of it that is meant, if it reaches the axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Skin { Plane { at: [f64; 3], z: [f64; 3] }, Cylinder { at: [f64; 3], z: [f64; 3], r: f64 }, Cone { at: [f64; 3], z: [f64; 3], half: f64, reach: f64 }, Ball { at: [f64; 3], z: [f64; 3], r: f64 }, Ring { at: [f64; 3], z: [f64; 3], big: f64, small: f64, arc: [f64; 2] } }
+/// An edge in space. Circles and ellipses go counterclockwise around `z`; `x` is where an ellipse is longest. A free one has three places for
+/// each part after its first, and where each part begins and ends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Line { Straight, Circle { at: [f64; 3], z: [f64; 3], r: f64 }, Ellipse { at: [f64; 3], z: [f64; 3], x: [f64; 3], a: f64, b: f64 }, Free(Vec<[f64; 3]>, Vec<f64>) }
+/// `out`: its surface looks outward by itself. What goes around it, and then around its holes: edges, and whether each is gone along as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sheet { pub skin: Skin, pub out: bool, pub loops: Vec<Vec<(u32, bool)>> }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Solid {
+    /// What was cut from solids: its corners, its edges from corner to corner, and its faces.
+    Sewn { points: Vec<[f64; 3]>, edges: Vec<(u32, u32, Line)>, sheets: Vec<Sheet> },
     /// An outline that goes up from `low` to `high`: around it counterclockwise first, and then around its holes clockwise. `at`: where its
     /// middle is, and then its three axes, which are at right angles and one long. `under` and `over`: how its edges there are rounded.
     Up { at: [[f64; 3]; 4], loops: Vec<Vec<Wall>>, low: f64, high: f64, under: Option<Rim>, over: Option<Rim> },
@@ -383,6 +396,66 @@ fn flat(o: &mut Out, points: &[[f64; 3]], faces: &[Vec<u32>]) -> Vec<u32> {
     out
 }
 
+fn past(a: [f64; 3], z: [f64; 3], k: f64) -> [f64; 3] { let ([a, b, c], [x, y, z]) = (a, z); [a + x * k, b + y * k, c + z * k] }
+/// Faces on surfaces of any kind, with the edges between them.
+fn sewn(o: &mut Out, points: &[[f64; 3]], edges: &[(u32, u32, Line)], sheets: &[Sheet]) -> Vec<u32> {
+    let corners: Vec<(u32, [f64; 3])> = points.iter().map(|p| (o.corner(*p), *p)).collect();
+    let mut drawn: Vec<u32> = Vec::with_capacity(edges.len());
+    for (a, b, line) in edges.iter() {
+        let (a, b) = match (corners.get(*a as usize), corners.get(*b as usize)) { (Some(a), Some(b)) => (*a, *b), _ => { drawn.push(0); continue; } };
+        let e = match line {
+            Line::Straight => o.straight(a, b),
+            Line::Circle { at, z, r } => { let p = o.place(*at, *z, unit(less(a.1, *at))); let c = o.put(&format!("CIRCLE('',#{},{})", p, real(*r))); o.edge(a.0, b.0, c) }
+            Line::Ellipse { at, z, x, a: long, b: short } => { let p = o.place(*at, *z, *x); let c = o.put(&format!("ELLIPSE('',#{},{},{})", p, real(*long), real(*short))); o.edge(a.0, b.0, c) }
+            Line::Free(path, knots) => {
+                let mut all: Vec<u32> = Vec::with_capacity(path.len());
+                for p in path.iter() { all.push(o.point(*p)); }
+                let last = knots.len().saturating_sub(1);
+                let often: Vec<&str> = (0..knots.len()).map(|k| if k == 0 || k == last { "4" } else { "3" }).collect();
+                let c = o.put(&format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)", list(&all), often.join(","), knots.iter().map(|k| real(*k)).collect::<Vec<String>>().join(",")));
+                o.edge(a.0, b.0, c)
+            }
+        };
+        drawn.push(e);
+    }
+    let mut out = Vec::with_capacity(sheets.len());
+    for s in sheets.iter() {
+        // Where it begins to go around: at a corner of its own.
+        let near = s.loops.first().and_then(|l| l.first()).and_then(|e| edges.get(e.0 as usize)).and_then(|e| points.get(e.0 as usize)).copied().unwrap_or([0.0; 3]);
+        let side = |at: [f64; 3], z: [f64; 3]| {
+            let v = cross(cross(z, less(near, at)), z);
+            let ([x, y, w], [a, _, _]) = (v, z);
+            if x * x + y * y + w * w > 1.0e-12 { unit(v) } else { unit(cross(z, if a.abs() < 0.7 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) }
+        };
+        let surface = match s.skin {
+            Skin::Plane { at, z } => { let [x, y, w] = z; let z = if s.out { z } else { [0.0 - x, 0.0 - y, 0.0 - w] }; o.plane(at, z, side(at, z)) }
+            Skin::Cylinder { at, z, r } => { let p = o.place(at, z, side(at, z)); o.put(&format!("CYLINDRICAL_SURFACE('',#{},{})", p, real(r))) }
+            Skin::Cone { at, z, half, reach } => { let p = o.place(past(at, z, reach), z, side(at, z)); o.put(&format!("CONICAL_SURFACE('',#{},{},{})", p, real(reach * half.tan()), real(half))) }
+            Skin::Ball { at, z, r } => { let p = o.place(at, z, side(at, z)); o.put(&format!("SPHERICAL_SURFACE('',#{},{})", p, real(r))) }
+            Skin::Ring { at, z, big, small, .. } if big > small * (1.0 + 1.0e-6) => { let p = o.place(at, z, side(at, z)); o.put(&format!("TOROIDAL_SURFACE('',#{},{},{})", p, real(big), real(small))) }
+            Skin::Ring { at, z, big, small, arc: [from, to] } => {
+                // It would go through itself: as what turns, and only the arc of it.
+                let x = side(at, z);
+                let p = o.place(past(at, x, big), cross(x, z), past(past([0.0; 3], x, from.cos()), z, from.sin()));
+                let c = o.put(&format!("CIRCLE('',#{},{})", p, real(small)));
+                let c = o.put(&format!("TRIMMED_CURVE('',#{},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", c, real(to - from)));
+                let (m, z) = (o.point(at), o.way(z));
+                let z = o.put(&format!("AXIS1_PLACEMENT('',#{},#{})", m, z));
+                o.put(&format!("SURFACE_OF_REVOLUTION('',#{},#{})", c, z))
+            }
+        };
+        let same = s.out || match s.skin { Skin::Plane { .. } => true, _ => false };
+        let mut bounds = Vec::with_capacity(s.loops.len());
+        for l in s.loops.iter() {
+            let path: Vec<(u32, bool)> = l.iter().filter_map(|(e, on)| drawn.get(*e as usize).map(|e| (*e, *on))).collect();
+            let first = bounds.is_empty();
+            bounds.push(o.bound(&path, first));
+        }
+        out.push(o.face(&bounds, surface, same));
+    }
+    out
+}
+
 /// The whole file. `name`: what it is called; `when`: as in 2026-12-25T08:00:00.
 pub fn write_step(name: &str, when: &str, bodies: &[Body]) -> Vec<u8> {
     let mut o = Out { text: format!("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('BeeModel'),'2;1');\nFILE_NAME('{}','{}',(''),(''),'BeeModel','BeeModel','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n", text(name), text(when)), n: 0 };
@@ -404,6 +477,7 @@ pub fn write_step(name: &str, when: &str, bodies: &[Body]) -> Vec<u8> {
             let (mut shells, mut closed) = (Vec::new(), true);
             for s in s.iter() { match s {
                 Solid::Up { at, loops, low, high, under, over } => shells.push(up(&mut o, at, loops, (*low, *high), (under, over))),
+                Solid::Sewn { points, edges, sheets } => shells.push(sewn(&mut o, points, edges, sheets)),
                 Solid::Turn { at, loops, angle } => shells.extend(turn(&mut o, at, loops, *angle)),
                 Solid::Flat { points, faces, closed: c } => { shells.push(flat(&mut o, points, faces)); closed = closed && *c; }
             } }

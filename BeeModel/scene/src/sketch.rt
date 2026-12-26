@@ -477,7 +477,7 @@ impl Sketch {
     /// From where to where it goes up.
     pub fn span(&self) -> (f64, f64) { let b = &self.body; if b.both { (-b.depth.abs() * 0.5, b.depth.abs() * 0.5) } else { (b.depth.min(0.0), b.depth.max(0.0)) } }
     /// A part of the plane as it is where the edge of its solid is rounded by so much inward.
-    fn within(&self, r: &Region, d: f64) -> Option<Region> { Some(Region { outer: inset(&r.outer, d)?, holes: r.holes.iter().map(|h| if self.body.holes { inset(h, d) } else { Some(h.clone()) }).collect::<Option<Vec<Vec<Side>>>>()? }) }
+    pub(crate) fn within(&self, r: &Region, d: f64) -> Option<Region> { Some(Region { outer: inset(&r.outer, d)?, holes: r.holes.iter().map(|h| if self.body.holes { inset(h, d) } else { Some(h.clone()) }).collect::<Option<Vec<Vec<Side>>>>()? }) }
     /// The same for the face that is left at the end, if there is room for it: nothing crosses or grows past something else.
     fn shrunk(&self, r: &Region, d: f64, steps: u32) -> Option<Region> {
         let n = self.within(r, d)?;
@@ -528,6 +528,8 @@ impl Sketch {
         if b.top + b.bottom > deep { if b.top >= b.bottom { b.top = (deep - b.bottom).max(0.0); } else { b.bottom = (deep - b.top).max(0.0); } }
         Some(b)
     }
+    /// An arc that turns around its own middle.
+    pub(crate) fn is_ball(&self, s: &Side) -> bool { match *s { Side::Arc { middle, .. } => self.body.make == Make::Turn && (if self.body.around_x { middle[1] } else { middle[0] }).abs() <= self.extent() * 1.0e-6, _ => false } }
     /// The heights at which a solid with rounded edges has corners, from below, with how far its outline is inward there.
     fn floors(&self, corners: usize, curved: bool) -> Result<Vec<(f64, f64)>, String> {
         let ((low, high), (b, t)) = (self.span(), self.rims());
@@ -574,10 +576,14 @@ impl Sketch {
         Ok(out)
     }
     /// The solid, or the flat shape.
-    pub fn mesh(&self) -> Result<Mesh, String> {
-        let regions = self.regions()?;
+    pub fn mesh(&self) -> Result<Mesh, String> { Ok(self.built(false)?.mesh) }
+    /// The same, with what each face is a part of. `halves`: an arc of more than half a circle is two sides.
+    pub(crate) fn built(&self, halves: bool) -> Result<Built, String> {
+        let mut regions = self.regions()?;
+        if halves { for r in regions.iter_mut() { for l in std::iter::once(&mut r.outer).chain(r.holes.iter_mut()) { *l = l.iter().flat_map(|s| halved(s, self.is_ball(s))).collect(); } } }
         let b = &self.body;
-        let mut m = Pile { points: Vec::new(), starts: vec![0], corners: Vec::new() };
+        let mut m = Pile { points: Vec::new(), starts: vec![0], corners: Vec::new(), of: Vec::new(), now: [0; 4] };
+        let mut around = (0usize, false);
         let floors = if b.make == Make::Extrude { let curved = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(r.holes.iter())).any(|l| (0..l.len()).any(|i| { let (p, q) = (&l[(i + l.len() - 1) % l.len()], &l[i]); let line = |s: &Side| matches!(s, Side::Line { .. }); !(line(p) && line(q)) && !smooth(p, q) && l.len() > 1 })); self.floors(regions.iter().map(|r| ring(&r.outer, b.steps).len() + r.holes.iter().map(|h| ring(h, b.steps).len()).sum::<usize>()).sum(), curved)? } else { Vec::new() };
         // How far a place is from the axis, and to which side.
         let off = |p: Spot| if b.around_x { p[1] } else { p[0] };
@@ -587,7 +593,7 @@ impl Sketch {
             let all: Vec<f64> = regions.iter().flat_map(|r| ring(&r.outer, b.steps.max(ROUND))).map(|p| off(p)).collect();
             if all.iter().any(|v| *v > edge) && all.iter().any(|v| *v < -edge) { return Err(format!("the outline has to stay on one side of the {} axis to turn around it", if b.around_x { "X" } else { "Y" })); }
         }
-        for r in regions.iter() {
+        for (region, r) in regions.iter().enumerate() {
             let rings: Vec<Vec<Spot>> = std::iter::once(&r.outer).chain(r.holes.iter()).map(|l| ring(l, b.steps)).collect();
             // Each height has the same corners, also where they have come to one place.
             let (bottom, top) = self.rims();
@@ -604,6 +610,7 @@ impl Sketch {
             // The layers of points, from the first to the last: they go towards +Z.
             let (count, closed) = match b.make { Make::Flat => (1, false), Make::Extrude => (heights.len(), false), Make::Turn => if b.angle >= 360.0 { (b.steps as usize, true) } else { ((b.steps as f64 * b.angle / 360.0).ceil() as usize + 1, false) } };
             let count = if b.make == Make::Turn { count.max(if closed { 3 } else { 2 }) } else { count };
+            around = (count, closed);
             let mut layers: Vec<Vec<u32>> = Vec::with_capacity(count);
             for k in 0..count {
                 let mut layer: Vec<u32> = Vec::with_capacity(all.len());
@@ -623,7 +630,7 @@ impl Sketch {
                         Make::Turn => {
                             // On the axis it stays where it is.
                             if off(*p).abs() <= edge { if let Some(l) = layers.first() { layer.push(l[i]); continue; } m.points.push(if b.around_x { [p[0], 0.0, 0.0] } else { [0.0, p[1], 0.0] }); layer.push(m.points.len() as u32 - 1); continue; }
-                            let a = (b.angle * k as f64 / if closed { count } else { count - 1 } as f64).to_radians();
+                            let a = (b.angle * k as f64 / if closed { count } else { count - 1 } as f64).to_radians() + if halves && closed { ASKEW } else { 0.0 };
                             if b.around_x { [p[0], p[1] * a.cos(), p[1].abs() * a.sin()] } else { [p[0] * a.cos(), p[1], p[0].abs() * a.sin()] }
                         }
                     };
@@ -635,18 +642,29 @@ impl Sketch {
             for k in 0..if closed { count } else { count - 1 } {
                 let (l, h) = (&layers[k], &layers[(k + 1) % count]);
                 let mut from = 0;
-                for r in rings.iter() { for i in 0..r.len() { let (a, b) = (from + i, from + (i + 1) % r.len()); m.face(&[l[a], l[b], h[b], h[a]]); } from += r.len(); }
+                for (n, r) in rings.iter().enumerate() {
+                    let mut side = (0usize, 0usize);
+                    for i in 0..r.len() {
+                        while i >= side.1 + counts[n][side.0] { side = (side.0 + 1, side.1 + counts[n][side.0]); }
+                        let (a, b) = (from + i, from + (i + 1) % r.len());
+                        m.now = [region as u32, n as u32, side.0 as u32, k as u32];
+                        m.face(&[l[a], l[b], h[b], h[a]]);
+                    }
+                    from += r.len();
+                }
             }
+            m.now = [region as u32, CAP, 0, 0];
             if b.make == Make::Flat { for f in caps.iter() { m.face(&f.iter().map(|i| layers[0][*i as usize]).collect::<Vec<u32>>()); } }
             else if !closed {
                 // Where the edge is rounded the face at the end is a smaller one.
                 for (k, d) in [(0, bottom), (count - 1, top)].iter() {
+                    m.now = [region as u32, CAP, if *k == 0 { 0 } else { 1 }, *k as u32];
                     let (own, to) = match heights.get(*k) { Some((_, rings)) if *d > 0.0 => { let (r, to) = apart(rings); (tiled(&r), to) } _ => (caps.clone(), (0..all.len()).collect()) };
                     for f in own.iter() { let mut c: Vec<u32> = f.iter().map(|i| layers[*k][to[*i as usize]]).collect(); if *k == 0 { c.reverse(); } m.face(&c); }
                 }
             }
         }
-        match Mesh::from_parts(m.points.iter().map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect(), m.starts, m.corners) { Some(m) if m.count() > 0 => Ok(m), _ => Err("nothing comes of it".to_string()) }
+        match Mesh::from_parts(m.points.iter().map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect(), m.starts, m.corners) { Some(mesh) if mesh.count() > 0 => Ok(Built { mesh, of: m.of, regions, layers: around, wall: floors.iter().position(|f| f.1 == 0.0).unwrap_or(0) }), _ => Err("nothing comes of it".to_string()) }
     }
 
     // ---- in a file
@@ -684,14 +702,36 @@ impl Sketch {
 }
 
 /// A mesh as it is put together.
-struct Pile { points: Vec<[f64; 3]>, starts: Vec<u32>, corners: Vec<u32> }
+struct Pile { points: Vec<[f64; 3]>, starts: Vec<u32>, corners: Vec<u32>, /** See `Built`. */ of: Vec<[u32; 4]>, now: [u32; 4] }
+/// Instead of an outline: the face at an end.
+pub(crate) const CAP: u32 = u32::MAX;
+/// What a sketch has become. `of`: for each face its region, which outline of that, which side of it, and in which layer; or CAP, and 0 or 1
+/// for the first or the last end. `layers`: how many of those, and whether the last goes on into the first.
+/// `wall`: in which layer it goes straight up; what is before it is the edge below.
+pub(crate) struct Built { pub mesh: Mesh, pub of: Vec<[u32; 4]>, pub regions: Vec<Region>, pub layers: (usize, bool), pub wall: usize }
+/// Where the seams of whole circles are, in radians: not where one would cut them.
+pub(crate) const ASKEW: f64 = 0.2973;
+/// Two sides for an arc that is more than half a circle; or a quarter, if it becomes a ball.
+fn halved(s: &Side, ball: bool) -> Vec<Side> {
+    match *s {
+        Side::Arc { middle, radius, from, to, left } if sweep(middle, from, to, left) > std::f64::consts::PI * if ball { 0.51 } else { 1.0 } + 1.0e-9 => {
+            let a = less(from, middle);
+            let t = a[1].atan2(a[0]) + sweep(middle, from, to, left) * if left { 0.5 } else { -0.5 };
+            let at = |t: f64| [middle[0] + radius * t.cos(), middle[1] + radius * t.sin()];
+            if from == to { let (p, q) = (at(ASKEW), at(ASKEW + std::f64::consts::PI)); return vec![Side::Arc { middle, radius, from: p, to: q, left }, Side::Arc { middle, radius, from: q, to: p, left }]; }
+            let half = at(t);
+            vec![Side::Arc { middle, radius, from, to: half, left }, Side::Arc { middle, radius, from: half, to, left }]
+        }
+        s => vec![s],
+    }
+}
 impl Pile {
     /// Without corners that are one; and nothing if that leaves no face.
     fn face(&mut self, c: &[u32]) {
         let from = self.corners.len();
         for i in c.iter() { if self.corners.len() == from || self.corners[self.corners.len() - 1] != *i { self.corners.push(*i); } }
         while self.corners.len() > from + 1 && self.corners[self.corners.len() - 1] == self.corners[from] { self.corners.pop(); }
-        if self.corners.len() < from + 3 { self.corners.truncate(from); } else { self.starts.push(self.corners.len() as u32); }
+        if self.corners.len() < from + 3 { self.corners.truncate(from); } else { self.starts.push(self.corners.len() as u32); self.of.push(self.now); }
     }
 }
 /// The same outline the other way around.

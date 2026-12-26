@@ -1,15 +1,15 @@
-//! What goes into a STEP file: the solid of a sketch exactly as it was drawn, everything else with the flat faces that it has.
+//! What goes into a STEP file: the solids of sketches exactly as they were drawn, also when they are cut from each other, everything else with the flat faces that it has.
 use crate::document::Snapshot;
 use crate::exchange::How;
-use bee_exchange::{write_step, Bend, Rim, Solid, StepBody, Wall};
-use bee_scene::{corner, ring, smooth, Make, Mesh, ObjectId, Region, Side, Sketch, Spot, Vec3};
+use bee_exchange::{write_step, Bend, Line, Rim, Sheet, Skin, Solid, StepBody, Wall};
+use bee_scene::{Curve, Exact, Surface, corner, ring, smooth, Make, Mesh, ObjectId, Region, Side, Sketch, Spot, Vec3};
 
 /// More of them would make a file that no CAD program opens.
 const MOST: usize = 200_000;
 
 impl Snapshot {
-    /// `flat`: how many of them have flat faces there, as they aren't the solid of a sketch. `open`: how many are only a surface.
-    pub(crate) fn step(&self, ids: &[ObjectId], how: &How, name: &str, flat: &mut usize, open: &mut usize) -> Result<Vec<u8>, String> {
+    /// `flat`: how many of them have flat faces there, as they aren't made of sketches, or it isn't sure how their true sides meet. `open`: how many are only a surface.
+    pub(crate) fn step(&self, ids: &[ObjectId], how: &How, name: &str, flat: &mut usize, open: &mut usize, stop: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
         let s = &self.scene;
         let mut bodies = Vec::with_capacity(ids.len());
         let mut faces = 0;
@@ -17,6 +17,7 @@ impl Snapshot {
         let k = 1000.0 * how.scale as f64;
         let put = |v: Vec3, k: f64| -> [f64; 3] { if how.y_up { [v.x as f64 * k, v.z as f64 * k, -v.y as f64 * k] } else { [v.x as f64 * k, v.y as f64 * k, v.z as f64 * k] } };
         for id in ids.iter() {
+            if stop() { return Err("it was stopped".to_string()); }
             let o = match s.get(*id) { Some(o) => o, None => continue };
             let to = s.place(o);
             let axes = [to.direction(Vec3::axis(0)), to.direction(Vec3::axis(1)), to.direction(Vec3::axis(2))];
@@ -26,7 +27,17 @@ impl Snapshot {
             // In a mirror image it goes up to where its own Z doesn't look.
             let turned = axes[0].cross(axes[1]).dot(axes[2]) < 0.0;
             let mut solids = Vec::new();
-            if let (Some(sketch), true, true) = (o.sketch(), even, o.modifiers.is_empty()) { if sketch.body.make != Make::Flat {
+            let whole = o.modifiers.iter().all(|m| !m.on);
+            // One that was cut: with its true sides, if those of all that it was cut with are known.
+            if even && !whole { if let Some((all, coarse)) = s.exact(*id, stop) {
+                if coarse { *flat += 1; }
+                let size = if (a - 1.0).abs() < 1.0e-5 { 1.0 } else { a as f64 } * k;
+                let x = unit(put(axes[0], 1.0));
+                let z = unit(cross(x, unit(put(axes[1], 1.0))));
+                let at = Placed { at: [put(to.point(Vec3::zero()), k), x, cross(z, x), z], size, mirror: turned };
+                solids = all.iter().map(|s| s.iter().map(|e| at.sewn(e)).collect()).collect();
+            } }
+            if let (Some(sketch), true, true) = (o.sketch(), even, whole) { if sketch.body.make != Make::Flat {
                 // Whole numbers of what a length is worth: 1 stays 1.
                 let size = if (a - 1.0).abs() < 1.0e-5 { 1.0 } else { a as f64 } * k;
                 let x = unit(put(axes[0], 1.0));
@@ -44,7 +55,37 @@ impl Snapshot {
             }
             bodies.push(StepBody { name: o.name.clone(), color: o.color, solids });
         }
+        if stop() { return Err("it was stopped".to_string()); }
         Ok(write_step(name, &now(), &bodies))
+    }
+}
+/// Where a solid goes in the file.
+struct Placed { at: [[f64; 3]; 4], size: f64, mirror: bool }
+impl Placed {
+    fn way(&self, v: [f64; 3]) -> [f64; 3] { let [_, x, y, z] = self.at; let w = if self.mirror { -v[2] } else { v[2] }; [0, 1, 2].map(|i| x[i] * v[0] + y[i] * v[1] + z[i] * w) }
+    fn spot(&self, p: [f64; 3]) -> [f64; 3] { let v = self.way(p); [0, 1, 2].map(|i| self.at[0][i] + v[i] * self.size) }
+    /// What goes counterclockwise around it still does.
+    fn around(&self, z: [f64; 3]) -> [f64; 3] { let v = self.way(z); if self.mirror { v.map(|v| -v) } else { v } }
+    fn sewn(&self, e: &Exact) -> Solid {
+        let k = self.size;
+        let edges = e.edges.iter().map(|d| (d.from, d.to, match &d.curve {
+            Curve::Line => Line::Straight,
+            Curve::Circle { at, z, r } => Line::Circle { at: self.spot(*at), z: self.around(*z), r: r * k },
+            Curve::Ellipse { at, z, x, a, b } => Line::Ellipse { at: self.spot(*at), z: self.around(*z), x: self.way(*x), a: a * k, b: b * k },
+            Curve::Free(path, knots) => Line::Free(path.iter().map(|p| self.spot(*p)).collect(), knots.iter().map(|t| t * k).collect()),
+        })).collect();
+        let sheets = e.faces.iter().map(|f| {
+            let skin = match f.surface {
+                Surface::Plane { at, z } => Skin::Plane { at: self.spot(at), z: self.way(z) },
+                Surface::Cylinder { at, z, r } => Skin::Cylinder { at: self.spot(at), z: self.way(z), r: r * k },
+                Surface::Cone { at, z, half } => { let reach = f.loops.iter().flat_map(|l| l.iter()).map(|(d, _)| dot(less(e.points[e.edges[*d as usize].from as usize], at), z)).fold(0.0f64, |a, b| a.max(b)); Skin::Cone { at: self.spot(at), z: self.way(z), half, reach: reach * k } }
+                Surface::Ball { at, z, r } => Skin::Ball { at: self.spot(at), z: self.way(z), r: r * k },
+                Surface::Ring { at, z, big, small, arc } => Skin::Ring { at: self.spot(at), z: self.way(z), big: big * k, small: small * k, arc },
+            };
+            let loops = f.loops.iter().map(|l| if self.mirror { l.iter().rev().map(|(e, on)| (*e, !on)).collect() } else { l.clone() }).collect();
+            Sheet { skin, out: f.out, loops }
+        }).collect();
+        Solid::Sewn { points: e.points.iter().map(|p| self.spot(*p)).collect(), edges, sheets }
     }
 }
 fn exact(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<Vec<Solid>>, String> {
