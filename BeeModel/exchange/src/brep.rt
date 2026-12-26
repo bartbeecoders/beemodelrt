@@ -1,0 +1,827 @@
+//! STEP in (ISO 10303-21; AP203, AP214 and AP242): solids and surfaces with their exact sides, as meshes; assemblies as folders. Z is up, in metres.
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::cover::cover;
+use crate::curves::{cross, dot, far, fits, long, minus, plus, sound, unit, Axes, Curve, Grain, Spline, V};
+use crate::part21::{part, File, Value};
+use crate::skins::{net, simpler, Sheet, Skin};
+use crate::world::{miss, moved, times, unbent, Folder, Kind, Losses, Shape, Stuff, Thing, World, ONE};
+
+/// What one file can have at most, in all.
+const MOST: usize = 200_000;
+const DEEP: usize = 64;
+const GONE: &str = "faces that couldn't be made: there are holes instead";
+
+fn ids(v: &Value) -> Vec<u64> { v.list().iter().filter_map(|v| v.id()).collect() }
+/// A table by numbers, which can be asked once it is sorted.
+struct Table<T> { all: Vec<(u64, T)> }
+impl<T> Table<T> {
+    fn sorted(mut all: Vec<(u64, T)>) -> Table<T> { all.sort_by(|a, b| a.0.cmp(&b.0)); Table { all } }
+    fn get(&self, id: u64) -> &[(u64, T)] { let (a, b) = (self.all.partition_point(|x| x.0 < id), self.all.partition_point(|x| x.0 <= id)); self.all.get(a..b).unwrap_or(&[]) }
+}
+/// Numbers by three others, which can be asked while it grows: each has its slot, or the next free one.
+struct Known { keys: Vec<([u64; 3], usize)>, slots: Vec<u32> }
+const FREE: u32 = u32::MAX;
+impl Known {
+    fn new() -> Known { Known { keys: Vec::new(), slots: vec![FREE; 64] } }
+    /// Where it is, or where it could be.
+    fn slot(slots: &[u32], keys: &[([u64; 3], usize)], key: &[u64; 3]) -> (usize, Option<usize>) {
+        let mut h = 0x9e37_79b9_7f4a_7c15u64;
+        for v in key.iter() { h = (h ^ *v).wrapping_mul(0xff51_afd7_ed55_8ccd); h ^= h >> 32; }
+        let n = slots.len();
+        let mut at = (h as usize).checked_rem(n).unwrap_or(0);
+        for _ in 0..n {
+            match slots.get(at) { Some(s) if *s != FREE => if let Some((k, v)) = keys.get(*s as usize) { if k == key { return (at, Some(*v)); } }, _ => return (at, None) }
+            at = at.saturating_add(1);
+            if at >= n { at = 0; }
+        }
+        (at, None)
+    }
+    fn get(&self, key: [u64; 3]) -> Option<usize> { Known::slot(&self.slots, &self.keys, &key).1 }
+    /// For one that isn't there yet.
+    fn put(&mut self, key: [u64; 3], v: usize) {
+        if self.keys.len() >= self.slots.len() / 2 {
+            let mut slots: Vec<u32> = vec![FREE; self.slots.len().saturating_mul(4)];
+            for (i, (k, _)) in self.keys.iter().enumerate() { let (at, _) = Known::slot(&slots, &self.keys, k); if let Some(s) = slots.get_mut(at) { *s = i as u32; } }
+            self.slots = slots;
+        }
+        let (at, _) = Known::slot(&self.slots, &self.keys, &key);
+        if let Some(s) = self.slots.get_mut(at) { *s = self.keys.len() as u32; }
+        self.keys.push((key, v));
+    }
+}
+fn by(id: u64) -> [u64; 3] { [id, 0, 0] }
+
+/// How long one is there in metres, and how much an angle of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Units { long: f64, angle: f64 }
+struct Reader<'a> { f: File<'a>, usual: Units }
+
+impl<'a> Reader<'a> {
+    fn three(&self, id: Option<u64>) -> Option<V> {
+        let r = self.f.one(id?)?;
+        let n: Vec<f64> = r.at(1).list().iter().map(|v| v.number().unwrap_or(f64::NAN)).collect();
+        let p = match n.as_slice() { [x, y, z] => [*x, *y, *z], [x, y] => [*x, *y, 0.0], _ => return None };
+        if sound(p) { Some(p) } else { None }
+    }
+    fn point(&self, id: Option<u64>, k: f64) -> Option<V> { if self.f.name(id?) != b"CARTESIAN_POINT" { return None; } let [x, y, z] = self.three(id)?; Some([x * k, y * k, z * k]) }
+    fn axes(&self, id: Option<u64>, k: f64) -> Option<Axes> {
+        let r = self.f.one(id?)?;
+        match r.name { b"AXIS2_PLACEMENT_3D" => Some(Axes::new(self.point(r.id(1), k)?, self.three(r.id(2)).unwrap_or([0.0, 0.0, 1.0]), self.three(r.id(3)).unwrap_or([0.0; 3]))), b"AXIS1_PLACEMENT" => Some(Axes::new(self.point(r.id(1), k)?, self.three(r.id(2)).unwrap_or([0.0, 0.0, 1.0]), [0.0; 3])), _ => None }
+    }
+    /// The number of one thing in a unit that is said in others.
+    fn unit(&self, id: u64, deep: usize) -> Option<f64> {
+        if deep == 0 { return None; }
+        let all = self.f.get(id);
+        if let Some(c) = part(&all, b"CONVERSION_BASED_UNIT") {
+            // The last value: so many of another unit.
+            let m = self.f.get(c.values.last()?.id()?);
+            let m = m.iter().find(|r| r.values.len() >= 2 && r.id(1).is_some())?;
+            return Some(m.number(0)? * self.unit(m.id(1)?, deep.saturating_sub(1))?);
+        }
+        let s = part(&all, b"SI_UNIT")?;
+        let k = s.values.len().saturating_sub(2);
+        Some(match s.at(k) { Value::Word(w) => match *w { b"EXA" => 1.0e18, b"PETA" => 1.0e15, b"TERA" => 1.0e12, b"GIGA" => 1.0e9, b"MEGA" => 1.0e6, b"KILO" => 1.0e3, b"HECTO" => 100.0, b"DECA" => 10.0, b"DECI" => 0.1, b"CENTI" => 0.01, b"MILLI" => 0.001, b"MICRO" => 1.0e-6, b"NANO" => 1.0e-9, _ => 1.0 }, _ => 1.0 })
+    }
+    /// What a representation is measured in, by its context.
+    fn units(&self, context: Option<u64>) -> Option<Units> {
+        let all = self.f.get(context?);
+        let mut u = Units { long: 0.0, angle: 1.0 };
+        for id in ids(part(&all, b"GLOBAL_UNIT_ASSIGNED_CONTEXT")?.at(0)).into_iter() {
+            let of = self.f.get(id);
+            let v = match self.unit(id, 8) { Some(v) if v > 0.0 && v.is_finite() => v, _ => continue };
+            if part(&of, b"LENGTH_UNIT").is_some() { u.long = v; } else if part(&of, b"PLANE_ANGLE_UNIT").is_some() { u.angle = v; }
+        }
+        if u.long > 0.0 { Some(u) } else { None }
+    }
+    /// Points with their weights, and knots, of a spline. `many`: how often each knot is there.
+    fn knots(many: &Value, at: &Value) -> Vec<f64> {
+        let mut out = Vec::new();
+        for (m, k) in many.list().iter().zip(at.list().iter()) { let k = k.number().unwrap_or(f64::NAN); let n = m.number().unwrap_or(0.0).max(0.0).min(100.0) as usize; for _ in 0..n { out.push(k); } }
+        out
+    }
+    /// Those of one that doesn't say them. `bezier`: in pieces that each end at a point.
+    fn usual_knots(name: &[u8], degree: usize, n: usize) -> Vec<f64> {
+        let m = n.saturating_add(degree).saturating_add(1);
+        (0..m).map(|i| match name {
+            b"BEZIER_CURVE" | b"BEZIER_SURFACE" => i.saturating_sub(1).min(n.saturating_sub(1)).checked_div(degree).unwrap_or(0) as f64,
+            b"UNIFORM_CURVE" | b"UNIFORM_SURFACE" => i as f64,
+            _ => i.max(degree).min(n) as f64,
+        }).collect()
+    }
+    fn weighed(&self, p: Option<u64>, w: f64, k: f64) -> Option<[f64; 4]> { let [x, y, z] = self.point(p, k)?; Some([x * w, y * w, z * w, w]) }
+    fn curve(&self, id: u64, u: Units, deep: usize) -> Option<Curve> {
+        if deep == 0 { return None; }
+        let all = self.f.get(id);
+        let deep = deep.saturating_sub(1);
+        if let Some(r) = all.first() { if all.len() == 1 { match r.name {
+            b"LINE" => { let v = self.f.one(r.id(2)?)?; let d = unit(self.three(v.id(1))?)?; let l = v.number(2).unwrap_or(1.0) * u.long; return Some(Curve::Line(self.point(r.id(1), u.long)?, plus([0.0; 3], d, if l != 0.0 { l } else { u.long }))); }
+            b"CIRCLE" => { let a = r.number(2)? * u.long; return if a > 0.0 { Some(Curve::Round(self.axes(r.id(1), u.long)?, a, a)) } else { None }; }
+            b"ELLIPSE" => { let (a, b) = (r.number(2)? * u.long, r.number(3)? * u.long); return if a > 0.0 && b > 0.0 { Some(Curve::Round(self.axes(r.id(1), u.long)?, a, b)) } else { None }; }
+            b"HYPERBOLA" => return Some(Curve::Hyper(self.axes(r.id(1), u.long)?, r.number(2)? * u.long, r.number(3)? * u.long)),
+            b"PARABOLA" => return Some(Curve::Para(self.axes(r.id(1), u.long)?, r.number(2)? * u.long)),
+            b"SURFACE_CURVE" | b"SEAM_CURVE" | b"INTERSECTION_CURVE" | b"TRIMMED_CURVE" => return self.curve(r.id(1)?, u, deep),
+            b"POLYLINE" => {
+                let mut points = Vec::new();
+                for p in ids(r.at(1)).into_iter() { points.push(self.weighed(Some(p), 1.0, u.long)?); }
+                points.dedup();
+                // As fast everywhere: then none of its parts is overlooked.
+                let mut knots = vec![0.0f64];
+                let mut t = 0.0;
+                for (a, b) in points.iter().zip(points.iter().skip(1)) { knots.push(t); t += far(crate::curves::flat(*a), crate::curves::flat(*b)); }
+                knots.push(t); knots.push(t);
+                return if fits(&knots, 1, points.len()) { Some(Curve::Free(Spline { degree: 1, points, knots })) } else { None };
+            }
+            _ => {}
+        } } }
+        // In one part all values stand after the name; in several each has its own.
+        let body = |name: &[u8]| -> Option<(Vec<Value<'a>>, bool)> { if let [r] = all.as_slice() { if r.name == name { return Some((r.values.iter().skip(1).cloned().collect(), true)); } } part(&all, name).map(|r| (r.values.clone(), false)) };
+        let kinds: [&[u8]; 5] = [b"B_SPLINE_CURVE_WITH_KNOTS", b"BEZIER_CURVE", b"QUASI_UNIFORM_CURVE", b"UNIFORM_CURVE", b"B_SPLINE_CURVE"];
+        let (kind, (own, whole)) = kinds.iter().find_map(|k| body(k).map(|b| (*k, b)))?;
+        let base = if whole { own.clone() } else { part(&all, b"B_SPLINE_CURVE")?.values.clone() };
+        let degree = base.first()?.number()? as usize;
+        let points = ids(base.get(1)?);
+        let weights: Vec<f64> = match part(&all, b"RATIONAL_B_SPLINE_CURVE") { Some(r) => r.at(0).list().iter().map(|v| v.number().unwrap_or(0.0)).collect(), None => vec![1.0; points.len()] };
+        if weights.len() != points.len() || weights.iter().any(|w| !(*w > 0.0)) { return None; }
+        let at = if whole { 5usize } else { 0 };
+        let knots = if kind == b"B_SPLINE_CURVE_WITH_KNOTS" { Reader::knots(own.get(at)?, own.get(at.saturating_add(1))?) } else { Reader::usual_knots(kind, degree, points.len()) };
+        if !fits(&knots, degree, points.len()) { return None; }
+        let mut out = Vec::with_capacity(points.len());
+        for (p, w) in points.iter().zip(weights.iter()) { out.push(self.weighed(Some(*p), *w, u.long)?); }
+        Some(Curve::Free(Spline { degree, points: out, knots }))
+    }
+    fn skin(&self, id: u64, u: Units, deep: usize) -> Option<Skin> {
+        if deep == 0 { return None; }
+        let all = self.f.get(id);
+        let deep = deep.saturating_sub(1);
+        if let [r] = all.as_slice() {
+            let size = |i: usize| r.number(i).map(|v| v * u.long).filter(|v| *v > 0.0);
+            match r.name {
+                b"PLANE" => return Some(Skin::Plane(self.axes(r.id(1), u.long)?)),
+                b"CYLINDRICAL_SURFACE" => return Some(Skin::Cylinder(self.axes(r.id(1), u.long)?, size(2)?)),
+                b"CONICAL_SURFACE" => { let k = (r.number(3)? * u.angle).tan(); return if k.is_finite() { Some(if k == 0.0 { Skin::Cylinder(self.axes(r.id(1), u.long)?, size(2)?) } else { Skin::Cone(self.axes(r.id(1), u.long)?, r.number(2)? * u.long, k) }) } else { None }; }
+                b"SPHERICAL_SURFACE" => return Some(Skin::Ball(self.axes(r.id(1), u.long)?, size(2)?)),
+                b"TOROIDAL_SURFACE" | b"DEGENERATE_TOROIDAL_SURFACE" => { let (big, small) = (r.number(2)? * u.long, size(3)?); return if big >= 0.0 { Some(Skin::Ring { f: self.axes(r.id(1), u.long)?, big, small, inner: r.name == b"DEGENERATE_TOROIDAL_SURFACE" && !r.at(4).yes() }) } else { None }; }
+                b"SURFACE_OF_LINEAR_EXTRUSION" => { let v = self.f.one(r.id(2)?)?; let d = unit(self.three(v.id(1))?)?; return Some(Skin::Along(self.curve(r.id(1)?, u, 8)?, plus([0.0; 3], d, v.number(2).filter(|l| *l != 0.0).unwrap_or(1.0) * u.long))); }
+                b"SURFACE_OF_REVOLUTION" => return Some(Skin::Spun(self.curve(r.id(1)?, u, 8)?, self.axes(r.id(2), u.long)?)),
+                b"RECTANGULAR_TRIMMED_SURFACE" | b"CURVE_BOUNDED_SURFACE" => return self.skin(r.id(1)?, u, deep),
+                b"OFFSET_SURFACE" => return Some(Skin::Off(Box::new(self.skin(r.id(1)?, u, deep)?), r.number(2)? * u.long)),
+                _ => {}
+            }
+        }
+        let body = |name: &[u8]| -> Option<(Vec<Value<'a>>, bool)> { if let [r] = all.as_slice() { if r.name == name { return Some((r.values.iter().skip(1).cloned().collect(), true)); } } part(&all, name).map(|r| (r.values.clone(), false)) };
+        let kinds: [&[u8]; 5] = [b"B_SPLINE_SURFACE_WITH_KNOTS", b"BEZIER_SURFACE", b"QUASI_UNIFORM_SURFACE", b"UNIFORM_SURFACE", b"B_SPLINE_SURFACE"];
+        let (kind, (own, whole)) = kinds.iter().find_map(|k| body(k).map(|b| (*k, b)))?;
+        let base = if whole { own.clone() } else { part(&all, b"B_SPLINE_SURFACE")?.values.clone() };
+        let (p, q) = (base.first()?.number()? as usize, base.get(1)?.number()? as usize);
+        let rows = base.get(2)?.list().to_vec();
+        let m = rows.len();
+        let n = rows.first()?.list().len();
+        let weights: Vec<Vec<f64>> = match part(&all, b"RATIONAL_B_SPLINE_SURFACE") { Some(r) => r.at(0).list().iter().map(|l| l.list().iter().map(|v| v.number().unwrap_or(0.0)).collect()).collect(), None => vec![vec![1.0; n]; m] };
+        if weights.len() != m { return None; }
+        let mut points = Vec::with_capacity(m.saturating_mul(n));
+        for (r, w) in rows.iter().zip(weights.iter()) {
+            let r = ids(r);
+            if r.len() != n || w.len() != n { return None; }
+            for (p, w) in r.iter().zip(w.iter()) { points.push(self.weighed(Some(*p), *w, u.long)?); }
+        }
+        let at = if whole { 7usize } else { 0 };
+        let knots = if kind == b"B_SPLINE_SURFACE_WITH_KNOTS" { [Reader::knots(own.get(at)?, own.get(at.saturating_add(2))?), Reader::knots(own.get(at.saturating_add(1))?, own.get(at.saturating_add(3))?)] } else { [Reader::usual_knots(kind, p, m), Reader::usual_knots(kind, q, n)] };
+        Some(Skin::Free(net([p, q], [m, n], points, knots)?))
+    }
+}
+
+/// An edge between two corners, as it is drawn.
+struct Edge { ends: (u32, u32), curve: Option<Curve>, on: bool, /** How often it has to be drawn finer. */ finer: u32, path: Vec<u32> }
+struct Face { id: u64, /** What it lies on, in the file and among the sheets. */ on: Option<u64>, skin: Option<usize>, /** The surface looks the way that the face does. */ same: bool, /** The solid has it the other way around. */ flip: bool, /** Its edges go around the wrong way, by those beside it. */ doubt: bool, /** Its edges, and whether each is gone along as it is. */ loops: Vec<Vec<(usize, bool)>>, shell: usize }
+/// One solid as it is put together.
+struct Maker<'b, 'a> { r: &'b Reader<'a>, u: Units, corners: Vec<V>, vertices: Known, places: Known, edges: Vec<Edge>, numbers: Known, /** By their corners, in lists: edges can be there twice in the file. */ twins: Known, lists: Vec<Vec<usize>>, faces: Vec<Face>, sheets: Vec<(Sheet, bool)>, lost: bool, odd: bool }
+
+impl<'b, 'a> Maker<'b, 'a> {
+    fn corner(&mut self, p: V) -> u32 {
+        let [x, y, z] = p;
+        // As 0 and -0 are one.
+        let key = [(x + 0.0).to_bits(), (y + 0.0).to_bits(), (z + 0.0).to_bits()];
+        if let Some(i) = self.places.get(key) { return i as u32; }
+        let i = self.corners.len() as u32;
+        self.corners.push(p);
+        self.places.put(key, i as usize);
+        i
+    }
+    fn vertex(&mut self, id: u64) -> Option<u32> {
+        if let Some(i) = self.vertices.get(by(id)) { return Some(i as u32); }
+        let r = self.r.f.one(id)?;
+        let p = self.r.point(if r.name == b"VERTEX_POINT" { r.id(1) } else { return None }, self.u.long)?;
+        let i = self.corner(p);
+        self.vertices.put(by(id), i as usize);
+        Some(i)
+    }
+    /// Its number, and whether it is the other way around than the one that has that number.
+    fn edge(&mut self, id: u64) -> Option<(usize, bool)> {
+        if let Some(i) = self.numbers.get(by(id)) { return Some((i >> 1, i & 1 == 1)); }
+        let r = self.r.f.one(id)?;
+        if r.name != b"EDGE_CURVE" { return None; }
+        let ends = (self.vertex(r.id(1)?)?, self.vertex(r.id(2)?)?);
+        let curve = self.r.curve(r.id(3)?, self.u, 8);
+        if curve.is_none() { self.odd = true; }
+        let on = r.at(4).yes();
+        // Some programs write each edge for each face.
+        let key = [ends.0.min(ends.1) as u64, ends.0.max(ends.1) as u64, 0];
+        let at = |i: u32| self.corners.get(i as usize).copied().unwrap_or([0.0; 3]);
+        let half = |e: (u32, u32), c: &Option<Curve>, on: bool| -> V { match c { Some(c) => c.middle(at(e.0), at(e.1), on), None => plus(plus([0.0; 3], at(e.0), 0.5), at(e.1), 0.5) } };
+        if let Some(l) = self.twins.get(key).and_then(|l| self.lists.get(l)) {
+            let mine = half(ends, &curve, on);
+            for i in l.iter() { if let Some(e) = self.edges.get(*i) {
+                let size = far(self.corners.get(ends.0 as usize).copied().unwrap_or([0.0; 3]), mine);
+                if far(half(e.ends, &e.curve, e.on), mine) <= size * 1.0e-6 {
+                    // Those that go all around are told apart by which way they set out.
+                    let back = if ends.0 != ends.1 { e.ends != ends } else { match (&curve, &e.curve) { (Some(c), Some(d)) => { let (a, b) = (at(ends.0), at(e.ends.0)); let mine = c.part(a, a, on, 0.25); far(d.part(b, b, e.on, 0.75), mine) < far(d.part(b, b, e.on, 0.25), mine) } _ => false } };
+                    let i = *i;
+                    self.numbers.put(by(id), i.wrapping_shl(1) | back as usize);
+                    return Some((i, back));
+                }
+            } }
+        }
+        let i = self.edges.len();
+        self.edges.push(Edge { ends, curve, on, finer: 0, path: Vec::new() });
+        self.list(key, i);
+        self.numbers.put(by(id), i.wrapping_shl(1));
+        Some((i, false))
+    }
+    fn list(&mut self, key: [u64; 3], i: usize) { match self.twins.get(key) { Some(l) => if let Some(l) = self.lists.get_mut(l) { l.push(i); }, None => { self.twins.put(key, self.lists.len()); self.lists.push(vec![i]); } } }
+    fn face(&mut self, id: u64, flip: bool, shell: usize, deep: usize) {
+        let r = match self.r.f.one(id) { Some(r) => r, None => { self.lost = true; return; } };
+        if r.name == b"ORIENTED_FACE" { if let (Some(i), true) = (r.values.iter().filter_map(|v| v.id()).fold(None, |_, i| Some(i)), deep > 0) { let on = match r.values.last() { Some(v) => v.yes(), None => true }; self.face(i, flip != !on, shell, deep.saturating_sub(1)); } return; }
+        let mut loops: Vec<Vec<(usize, bool)>> = Vec::new();
+        let mut bad = false;
+        for b in ids(r.at(1)).into_iter() {
+            let (l, on) = match self.r.f.one(b) { Some(b) => (b.id(1).and_then(|l| self.r.f.one(l)), b.at(2).yes()), None => (None, true) };
+            let l = match l { Some(l) => l, None => { bad = true; continue; } };
+            let mut along: Vec<(usize, bool)> = Vec::new();
+            match l.name {
+                b"EDGE_LOOP" => for i in ids(l.at(1)).into_iter() {
+                    let o = match self.r.f.one(i) { Some(o) => o, None => { bad = true; continue; } };
+                    let (e, same) = if o.name == b"ORIENTED_EDGE" { (o.id(3), o.at(4).yes()) } else { (Some(i), true) };
+                    match e.and_then(|e| self.edge(e)) { Some((i, back)) => along.push((i, same != back)), None => bad = true }
+                },
+                b"POLY_LOOP" => {
+                    let mut c: Vec<u32> = Vec::new();
+                    for p in ids(l.at(1)).into_iter() { match self.r.point(Some(p), self.u.long) { Some(p) => { let i = self.corner(p); if c.last() != Some(&i) { c.push(i); } } None => bad = true } }
+                    if c.len() > 1 && c.first() == c.last() { c.pop(); }
+                    for (a, b) in c.iter().zip(c.iter().skip(1).chain(c.first())) {
+                        let key = [(*a).min(*b) as u64, (*a).max(*b) as u64, 0];
+                        let had = self.twins.get(key).and_then(|l| self.lists.get(l)).and_then(|l| l.iter().copied().find(|i| self.edges.get(*i).map(|e| e.curve.is_none()) == Some(true)));
+                        let i = match had { Some(i) => i, None => { let i = self.edges.len(); self.edges.push(Edge { ends: (*a, *b), curve: None, on: true, finer: 0, path: Vec::new() }); self.list(key, i); i } };
+                        along.push((i, self.edges.get(i).map(|e| e.ends == (*a, *b)) == Some(true)));
+                    }
+                }
+                // One place, which is on the surface but no edge of it.
+                b"VERTEX_LOOP" => continue,
+                _ => { bad = true; continue; }
+            }
+            if !on { along.reverse(); for e in along.iter_mut() { e.1 = !e.1; } }
+            loops.push(along);
+        }
+        if bad { self.lost = true; }
+        self.faces.push(Face { id, on: r.id(2), skin: None, same: r.id(2).is_none() || r.at(3).yes(), flip, doubt: false, loops, shell });
+    }
+    /// What each face lies on, once all corners are there. Many can lie on one surface.
+    fn dress(&mut self, closed: bool, stop: &AtomicBool) {
+        let mut size = self.corners.iter().fold(0.0f64, |m, p| m.max(long(*p)));
+        for p in self.between().iter() { size = size.max(long(*p)); }
+        let mut known = Known::new();
+        let mut faces = std::mem::take(&mut self.faces);
+        for f in faces.iter_mut() {
+            if stop.load(Ordering::Relaxed) { break; }
+            let had = f.on.and_then(|i| known.get(by(i)));
+            let i = match had { Some(i) => i, None => {
+                let (s, shared) = match self.sheet(f.on, &f.loops, size) { Some(s) => s, None => { self.lost = true; continue; } };
+                let i = self.sheets.len();
+                self.sheets.push(s);
+                if let (Some(k), true) = (f.on, shared) { known.put(by(k), i); }
+                i
+            } };
+            f.skin = Some(i);
+            if let Some((_, true)) = self.sheets.get(i) { f.same = !f.same; }
+        }
+        self.faces = faces;
+        if closed { self.doubts(); }
+    }
+    /// Places along the edges that are bent: a circle has one corner, and goes far from there.
+    fn between(&self) -> Vec<V> {
+        let mut out = Vec::new();
+        for e in self.edges.iter() { if let (Some(c), Some(a), Some(b)) = (&e.curve, self.corners.get(e.ends.0 as usize), self.corners.get(e.ends.1 as usize)) { if let Curve::Line(..) = c { continue; } for k in [0.25, 0.5, 0.75].iter() { let p = c.part(*a, *b, e.on, *k); if sound(p) { out.push(p); } } } }
+        out
+    }
+    /// Two faces go along the edge between them in opposite ways. Some programs write a ring the wrong way around: that one is at odds with all beside it.
+    fn doubts(&mut self) {
+        let mut uses: Vec<(usize, usize, bool)> = Vec::new();
+        for (n, f) in self.faces.iter().enumerate() { for (e, on) in f.loops.iter().flatten() { uses.push((*e, n, *on != f.flip)); } }
+        uses.sort_unstable();
+        let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut i = 0usize;
+        while let Some(a) = uses.get(i) {
+            let many = uses.iter().skip(i).take_while(|b| b.0 == a.0).count();
+            if let (2, Some(b)) = (many, uses.get(i.saturating_add(1))) { if a.1 != b.1 { pairs.push((a.1, b.1, a.2 == b.2)); } }
+            i = i.saturating_add(many.max(1));
+        }
+        if !pairs.iter().any(|p| p.2) { return; }
+        // The one that is most at odds is turned first.
+        for _ in 0..100 {
+            let mut odds: Vec<i64> = vec![0; self.faces.len()];
+            for (a, b, bad) in pairs.iter() { for f in [a, b].iter() { if let Some(o) = odds.get_mut(**f) { *o = o.saturating_add(if *bad { 1 } else { -1 }); } } }
+            let bent = |f: usize| match self.faces.get(f).and_then(|f| self.on(f)) { Some(s) => !s.is_flat(), None => false };
+            let worst = odds.iter().enumerate().fold((0i64, 0usize), |m, (f, o)| if *o > m.0 && bent(f) { (*o, f) } else { m });
+            if worst.0 <= 0 { return; }
+            if let Some(f) = self.faces.get_mut(worst.1) { f.doubt = !f.doubt; }
+            for p in pairs.iter_mut() { if p.0 == worst.1 || p.1 == worst.1 { p.2 = !p.2; } }
+        }
+    }
+    /// And whether that looks the other way than the file's; and whether it is as good for another face.
+    fn sheet(&self, on: Option<u64>, loops: &[Vec<(usize, bool)>], size: f64) -> Option<((Sheet, bool), bool)> {
+        match on { Some(s) => self.r.skin(s, self.u, 8).map(|s| {
+            let (mut s, turned) = simpler(s, size);
+            let mut shared = true;
+            if let Skin::Ring { f, big, small, inner } = &mut s { if *big < *small {
+                shared = false;
+                // It goes through itself: the corners say which part of it is meant.
+                let (mut out, mut back) = (0.0, 0.0);
+                for e in loops.iter().flatten().filter_map(|e| self.edges.get(e.0)) { for i in [e.ends.0, e.ends.1].iter() { if let Some(p) = self.corners.get(*i as usize) {
+                    let [x, y, z] = f.of(*p);
+                    let l = (x * x + y * y).sqrt();
+                    let miss = |d: f64| ((d * d + z * z).sqrt() - *small).abs();
+                    out += miss(l - *big); back += miss(l + *big);
+                } } }
+                if (out - back).abs() > *small * 1.0e-9 { *inner = back < out; }
+            } }
+            // How large it is itself counts, if it has no corners.
+            let bare = self.corners.len() < 3;
+            let own = match &s { Skin::Free(n) if bare => n.reach(), Skin::Spun(c, f) if bare => long(f.o) + match c.range() { Some((a, b)) => (0..=16u32).fold(0.0f64, |m, i| m.max(far(f.o, c.at(a + (b - a) * i as f64 / 16.0)))), None => 0.0 }, Skin::Ball(f, r) => long(f.o) + r, Skin::Ring { f, big, small, .. } => long(f.o) + big + small, _ => 0.0 };
+            ((Sheet::new(s, size.max(own)), turned), shared)
+        }), None => {
+            // Its corners say how it lies.
+            let l: Vec<V> = loops.first().map(|l| l.iter().filter_map(|(e, on)| { let e = self.edges.get(*e)?; self.corners.get(if *on { e.ends.0 } else { e.ends.1 } as usize).copied() }).collect()).unwrap_or(Vec::new());
+            let o = l.first().copied().unwrap_or([0.0; 3]);
+            let mut n = [0.0; 3];
+            for (a, b) in l.iter().zip(l.iter().skip(1)) { n = plus(n, cross(minus(*a, o), minus(*b, o)), 1.0); }
+            unit(n).map(|n| ((Sheet::new(Skin::Plane(Axes::new(o, n, [0.0; 3])), size), false), false))
+        } }
+    }
+    fn on(&self, f: &Face) -> Option<&Sheet> { f.skin.and_then(|i| self.sheets.get(i)).map(|s| &s.0) }
+    fn shell(&mut self, id: u64, flip: bool, number: usize, deep: usize) {
+        let r = match self.r.f.one(id) { Some(r) => r, None => { self.lost = true; return; } };
+        if deep == 0 { return; }
+        match r.name {
+            b"ORIENTED_CLOSED_SHELL" | b"ORIENTED_OPEN_SHELL" => if let Some(i) = r.id(2) { self.shell(i, flip != !r.at(3).yes(), number, deep.saturating_sub(1)); },
+            b"CLOSED_SHELL" | b"OPEN_SHELL" | b"CONNECTED_FACE_SET" => for f in ids(r.at(1)).into_iter() { self.face(f, flip, number, 4); },
+            b"ADVANCED_FACE" | b"FACE_SURFACE" | b"ORIENTED_FACE" => self.face(id, flip, number, 4),
+            _ => self.lost = true,
+        }
+    }
+    /// Whether it has no width: two edges with nothing between them.
+    fn is_sliver(&self, f: &Face, size: f64) -> bool {
+        let l = match f.loops.as_slice() { [l] => l, _ => return false };
+        let mut all: Vec<V> = Vec::new();
+        for (e, _) in l.iter() { if let Some(e) = self.edges.get(*e) { let (a, b) = match (self.corners.get(e.ends.0 as usize), self.corners.get(e.ends.1 as usize)) { (Some(a), Some(b)) => (*a, *b), _ => return false }; all.push(a); all.push(match &e.curve { Some(c) => c.middle(a, b, e.on), None => plus(plus([0.0; 3], a, 0.5), b, 0.5) }); } }
+        // All on one line.
+        let a = match all.first() { Some(a) => *a, None => return true };
+        let b = all.iter().fold(a, |b, p| if far(*p, a) > far(b, a) { *p } else { b });
+        match unit(minus(b, a)) { Some(d) => all.iter().all(|p| long(cross(minus(*p, a), d)) <= size * 1.0e-5), None => true }
+    }
+    /// The mesh, in metres, about its middle, and where that is. `round`: into how many parts a whole circle goes. `slots`: the colour of each face.
+    fn mesh(&mut self, round: f64, slots: &Table<u16>, stop: &AtomicBool) -> Option<(Shape, V)> {
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut grow = |p: V| { for ((l, h), v) in low.iter_mut().zip(high.iter_mut()).zip(p.iter()) { *l = l.min(*v); *h = h.max(*v); } };
+        for p in self.corners.iter() { grow(*p); }
+        for f in self.faces.iter() { if let Some(s) = self.on(f) { if f.loops.iter().all(|l| l.is_empty()) { for (_, p) in s.seeds.iter() { grow(*p); } } if let Skin::Ball(f, r) | Skin::Ring { f, big: r, .. } = &s.skin { if self.corners.len() < 3 { grow(plus(f.o, [1.0; 3], *r)); grow(plus(f.o, [1.0; 3], 0.0 - r)); } } } }
+        for p in self.between().iter() { grow(*p); }
+        // What is closed by itself has no edges that say how far it goes.
+        if self.corners.len() < 3 { for f in self.faces.iter() { if let Some(s) = self.on(f) { let all = |w: usize| match (s.range.get(w), s.period.get(w)) { (Some(Some(r)), _) => Some(*r), (_, Some(Some(p))) => Some((0.0, *p)), _ => None }; if let (Some((a, b)), Some((c, d))) = (all(0), all(1)) { for i in 0..=64u32 { let p = s.at(a + (b - a) * (i & 7) as f64 / 8.0, c + (d - c) * (i >> 3) as f64 / 8.0); if sound(p) { grow(p); } } } } } }
+        let size = far(low, high);
+        if !size.is_finite() || !(size > 0.0) { return None; }
+        let grain = Grain { angle: crate::curves::TAU / round.max(8.0), off: size * 0.02 / round.max(8.0) };
+        let finer = |n: u32| { let k = (1u32.wrapping_shl(n.min(5))) as f64; Grain { angle: grain.angle / k, off: grain.off / (k * k) } };
+        let mut points = self.corners.clone();
+        let mut done: Vec<Option<Vec<Vec<(u32, V)>>>> = vec![None; self.faces.len()];
+        for turn in 0..6u32 {
+            for e in self.edges.iter_mut() {
+                if !e.path.is_empty() { continue; }
+                let at = |i: u32| self.corners.get(i as usize).copied().unwrap_or([0.0; 3]);
+                let l = match &e.curve { Some(c) => c.path(at(e.ends.0), at(e.ends.1), e.on, &finer(e.finer)), None => Vec::new() };
+                e.path.push(e.ends.0);
+                for p in l.iter().skip(1).take(l.len().saturating_sub(2)) { if sound(*p) { e.path.push(points.len() as u32); points.push(*p); } }
+                e.path.push(e.ends.1);
+            }
+            let mut again: Vec<usize> = Vec::new();
+            for (f, d) in self.faces.iter().zip(done.iter_mut()) {
+                if d.is_some() { continue; }
+                if stop.load(Ordering::Relaxed) { return None; }
+                let s = match f.skin.and_then(|i| self.sheets.get(i)).map(|s| &s.0) { Some(s) => s, None => continue };
+                let mut loops: Vec<Vec<u32>> = Vec::with_capacity(f.loops.len());
+                for l in f.loops.iter() {
+                    let mut c: Vec<u32> = Vec::new();
+                    for (e, on) in l.iter() { if let Some(e) = self.edges.get(*e) {
+                        let n = e.path.len().saturating_sub(1);
+                        // An edge of no length is one place.
+                        if n == 1 && e.ends.0 == e.ends.1 { continue; }
+                        if *on { c.extend(e.path.iter().take(n)); } else { c.extend(e.path.iter().rev().take(n)); }
+                    } }
+                    c.dedup();
+                    if !f.same { c.reverse(); }
+                    if c.len() > 1 { loops.push(c); }
+                }
+                // Finer edges help where some cross; finer in between doesn't.
+                let deepest = f.loops.iter().flatten().filter_map(|e| self.edges.get(e.0)).map(|e| e.finer).fold(0, |a, b| a.max(b));
+                match cover(s, &loops, f.doubt, &mut points, &finer(deepest.min(1))) {
+                    Some(c) => *d = Some(c.faces.into_iter().map(|f1| if f.same != f.flip { f1 } else { f1.into_iter().rev().map(|(i, [x, y, z])| (i, [0.0 - x, 0.0 - y, 0.0 - z])).collect() }).collect()),
+                    None => for l in f.loops.iter() { for (e, _) in l.iter() { again.push(*e); } },
+                }
+            }
+            if again.is_empty() || turn == 5 { break; }
+            // Drawn finer, edges that crossed may not any more. All that have them are made again.
+            again.sort_unstable();
+            again.dedup();
+            let mut any = false;
+            for i in again.iter() { if let Some(e) = self.edges.get_mut(*i) { if match &e.curve { Some(Curve::Line(..)) | None => false, _ => true } { e.finer = e.finer.saturating_add(1); e.path.clear(); any = true; } } }
+            if !any { break; }
+            for (f, d) in self.faces.iter().zip(done.iter_mut()) { if f.loops.iter().flatten().any(|e| match self.edges.get(e.0) { Some(e) => e.path.is_empty(), None => false }) { *d = None; } }
+        }
+        // A closed shell that is inside out: the first is the outside, others are hollows.
+        let shells = self.faces.iter().map(|f| f.shell).fold(0, |a, b| a.max(b)).saturating_add(1);
+        let mut turned: Vec<bool> = vec![false; shells];
+        let middle = plus(plus([0.0; 3], low, 0.5), high, 0.5);
+        let place = |i: u32| minus(points.get(i as usize).copied().unwrap_or(middle), middle);
+        for (n, t) in turned.iter_mut().enumerate() {
+            let mut volume = 0.0;
+            let mut sides: Vec<(u32, u32, bool)> = Vec::new();
+            for (f, d) in self.faces.iter().zip(done.iter()) { if f.shell != n { continue; } for c in d.iter().flatten() {
+                let a = place(c.first().map(|c| c.0).unwrap_or(0));
+                for (p, q) in c.iter().zip(c.iter().skip(1).chain(c.first())) { volume += dot(a, cross(place(p.0), place(q.0))); sides.push((p.0.min(q.0), p.0.max(q.0), p.0 < q.0)); }
+            } }
+            sides.sort_unstable();
+            let whole = !sides.is_empty() && sides.len() & 1 == 0 && sides.chunks_exact(2).all(|t| if let [a, b] = t { (a.0, a.1) == (b.0, b.1) && a.2 != b.2 } else { false });
+            *t = whole && (volume < 0.0) == (n == 0);
+        }
+        let mut s = Shape { points: Vec::new(), starts: vec![0], corners: Vec::new(), uv: Vec::new(), others: Vec::new(), slots: Vec::new(), seams: Vec::new(), smooth: true, flat: Vec::new(), marks: Vec::new(), looks: Vec::new(), shares: (Vec::new(), Vec::new()) };
+        // Only the points that a face has.
+        let mut number: Vec<u32> = vec![u32::MAX; points.len()];
+        let mut bent = false;
+        for (f, d) in self.faces.iter().zip(done.iter()) {
+            let k = slots.get(f.id).first().map(|k| k.1).unwrap_or(0);
+            if d.is_none() && !self.is_sliver(f, size) { self.lost = true; }
+            let turn = turned.get(f.shell) == Some(&true);
+            if let Some(k) = self.on(f) { if !k.is_flat() { bent = true; } }
+            for c in d.iter().flatten() {
+                let one = |(i, l): &(u32, V), s: &mut Shape, number: &mut Vec<u32>| {
+                    if let Some(to) = number.get_mut(*i as usize) {
+                        if *to == u32::MAX { *to = s.points.len() as u32; let [x, y, z] = place(*i); s.points.push([x as f32, y as f32, z as f32]); }
+                        s.corners.push(*to);
+                        let [x, y, z] = *l;
+                        let k = if turn { -1.0 } else { 1.0 };
+                        s.looks.push([(x * k) as f32, (y * k) as f32, (z * k) as f32]);
+                    }
+                };
+                if turn { for c in c.iter().rev() { one(c, &mut s, &mut number); } } else { for c in c.iter() { one(c, &mut s, &mut number); } }
+                s.starts.push(s.corners.len() as u32);
+                s.slots.push(k);
+            }
+        }
+        if s.corners.is_empty() { return None; }
+        if !bent { s.smooth = false; s.looks = Vec::new(); } else { s.marks = sharp(&s); }
+        if s.slots.iter().all(|k| Some(k) == s.slots.first()) && s.slots.first() == Some(&0) { s.slots = Vec::new(); }
+        Some((s, middle))
+    }
+}
+/// The edges at which two faces look elsewhere.
+fn sharp(s: &Shape) -> Vec<([u32; 2], bool, f32)> {
+    let mut all: Vec<([u32; 2], u32, u32)> = Vec::with_capacity(s.corners.len());
+    let mut from = 0u32;
+    for to in s.starts.iter().skip(1) {
+        for i in from..*to {
+            let j = if i.saturating_add(1) == *to { from } else { i.saturating_add(1) };
+            if let (Some(a), Some(b)) = (s.corners.get(i as usize), s.corners.get(j as usize)) { all.push(if a < b { ([*a, *b], i, j) } else { ([*b, *a], j, i) }); }
+        }
+        from = *to;
+    }
+    all.sort_unstable();
+    let look = |i: u32| match s.looks.get(i as usize) { Some([x, y, z]) => [*x as f64, *y as f64, *z as f64], None => [0.0; 3] };
+    let mut out = Vec::new();
+    for (a, b) in all.iter().zip(all.iter().skip(1)) { if a.0 == b.0 && (dot(look(a.1), look(b.1)) < 0.985 || dot(look(a.2), look(b.2)) < 0.985) { out.push((a.0, true, 0.0)); } }
+    out.dedup();
+    out
+}
+
+/// One part of a product: a solid, or a surface, and where it lies there.
+#[derive(Clone, Debug)]
+struct Piece { id: u64, /** A surface without an inside. */ loose: bool, /** Others beside it, which are one with it. */ more: Vec<u64>, name: String, at: [f64; 16], u: Units, /** The colour of this use of it. */ paint: Option<usize> }
+/// Loose surfaces that lie the same way are one thing.
+fn together(all: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::with_capacity(all.len());
+    for p in all.into_iter() { if p.loose { if let Some(o) = out.iter_mut().find(|o| o.loose && o.at == p.at && o.u == p.u && o.paint == p.paint) { if o.id != p.id { o.more.push(p.id); } continue; } } out.push(p); }
+    out
+}
+struct Tree<'b, 'a> {
+    r: &'b Reader<'a>,
+    /// Of each product (by its definition) the representations with its shape, and of each of those the products; and those that are the same as another.
+    shapes: Table<u64>, owners: Table<u64>, same: Table<u64>,
+    /// Of each product those in it: which use of it that is, and which product.
+    inside: Table<(u64, u64)>,
+    /// How each use of one lies: what says so.
+    lies: Table<(u64, u64, u64)>,
+    worn: &'b Worn,
+}
+impl<'b, 'a> Tree<'b, 'a> {
+    fn units(&self, rep: u64) -> Units {
+        let mut c = None;
+        for r in self.r.f.get(rep).iter() { for v in r.values.iter() { if v.id().is_some() { c = v.id(); } } if c.is_some() { break; } }
+        self.r.units(c).unwrap_or(self.r.usual)
+    }
+    /// All representations of a product.
+    fn reps(&self, product: u64) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        for (_, r) in self.shapes.get(product).iter() { if !out.contains(r) { out.push(*r); } }
+        let mut i = 0usize;
+        while let Some(r) = out.get(i).copied() { for (_, o) in self.same.get(r).iter() { let of = self.owners.get(*o); if !out.contains(o) && out.len() < 1000 && (of.is_empty() || of.iter().any(|x| x.1 == product)) { out.push(*o); } } i = i.saturating_add(1); }
+        out
+    }
+    /// The solids of a representation, also those that it has from others.
+    /// `left`: so many more may be looked at.
+    fn pieces(&self, rep: u64, at: [f64; 16], paint: Option<usize>, out: &mut Vec<Piece>, deep: usize, left: &mut usize) {
+        if deep == 0 || *left == 0 { return; }
+        let u = self.units(rep);
+        let items = match self.r.f.get(rep).iter().find_map(|r| r.values.iter().find(|v| !v.list().is_empty()).map(|v| ids(v))) { Some(i) => i, None => return };
+        for i in items.into_iter() {
+            *left = left.saturating_sub(1);
+            if *left == 0 { return; }
+            let kind = self.r.f.name(i);
+            match kind {
+                b"MANIFOLD_SOLID_BREP" | b"BREP_WITH_VOIDS" | b"FACETED_BREP" | b"SHELL_BASED_SURFACE_MODEL" | b"FACE_BASED_SURFACE_MODEL" => {
+                    let loose = kind.ends_with(b"MODEL");
+                    out.push(Piece { id: i, loose, more: Vec::new(), name: match self.r.f.one(i) { Some(r) => r.at(0).text(), None => String::new() }, at, u, paint });
+                }
+                b"MAPPED_ITEM" => if let Some(m) = self.r.f.one(i) {
+                    let map = m.id(1).and_then(|m| self.r.f.one(m));
+                    if let Some((from, rep)) = map.and_then(|m| Some((m.id(0)?, m.id(1)?))) {
+                        let inner = self.units(rep);
+                        let to = m.id(2).and_then(|t| self.place(t, u.long));
+                        if let (Some(a), Some(b)) = (self.place(from, inner.long), to) { self.pieces(rep, times(&at, &times(&b, &back(&a))), paint.or(self.worn.by(i)), out, deep.saturating_sub(1), left); }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    /// Where a placement is; or what an operation does, which may also make it larger.
+    fn place(&self, id: u64, k: f64) -> Option<[f64; 16]> {
+        if let Some(a) = self.r.axes(Some(id), k) { return Some(a.matrix()); }
+        let all = self.r.f.get(id);
+        let r = all.iter().find(|r| r.name.starts_with(b"CARTESIAN_TRANSFORMATION_OPERATOR"))?;
+        // Its values go on from one part to the next: the name, the description, three axes with the place and the size among them.
+        let i = r.values.iter().position(|v| v.id().map(|i| self.r.f.name(i) == b"CARTESIAN_POINT") == Some(true))?;
+        let (x, y) = (self.r.three(r.id(i.saturating_sub(2))).unwrap_or([1.0, 0.0, 0.0]), self.r.three(r.id(i.saturating_sub(1))).unwrap_or([0.0, 1.0, 0.0]));
+        let s = r.number(i.saturating_add(1)).filter(|s| *s > 0.0).unwrap_or(1.0);
+        let z = self.r.three(all.iter().find_map(|r| r.values.iter().skip(i.saturating_add(2)).find_map(|v| v.id()))).unwrap_or(cross(x, y));
+        let a = Axes::new(self.r.point(r.id(i), k)?, z, x);
+        let turn = if dot(a.y, y) < 0.0 { -1.0 } else { 1.0 };
+        let [a0, a1, a2, _, b0, b1, b2, _, c0, c1, c2, _, x, y, z, _] = a.matrix();
+        Some([a0 * s, a1 * s, a2 * s, 0.0, b0 * s * turn, b1 * s * turn, b2 * s * turn, 0.0, c0 * s, c1 * s, c2 * s, 0.0, x, y, z, 1.0])
+    }
+    /// How a use of a product lies in the one that it is in.
+    fn lie(&self, usage: u64, child: u64) -> Option<[f64; 16]> {
+        let mine = self.reps(child);
+        for (_, (how, one, two)) in self.lies.get(usage).iter() {
+            let r = match self.r.f.one(*how) { Some(r) => r, None => continue };
+            if r.name != b"ITEM_DEFINED_TRANSFORMATION" { if let Some(m) = self.place(*how, self.r.usual.long) { return Some(m); } continue; }
+            let (a, b) = match (r.id(2), r.id(3)) { (Some(a), Some(b)) => (a, b), _ => continue };
+            // From the first to the second. Some have the outer one first.
+            let turned = !mine.contains(one) && mine.contains(two);
+            // And some name the two places the wrong way around: then the product has the other one.
+            let own = self.r.f.get(if turned { *two } else { *one });
+            let has = |i: u64| own.iter().any(|r| r.values.iter().any(|v| ids(v).contains(&i)));
+            let (its, other) = if turned { (b, a) } else { (a, b) };
+            let (a, b) = if !has(its) && has(other) { (b, a) } else { (a, b) };
+            if let (Some(p), Some(q)) = (self.place(a, self.units(*one).long), self.place(b, self.units(*two).long)) { return Some(if turned { times(&p, &back(&q)) } else { times(&q, &back(&p)) }); }
+        }
+        None
+    }
+    fn name(&self, product: u64) -> String {
+        let p = match self.r.f.one(product).and_then(|d| d.id(2)).and_then(|f| self.r.f.one(f)).and_then(|f| f.id(2)).and_then(|p| self.r.f.one(p)) { Some(p) => p, None => return String::new() };
+        let n = p.at(1).text();
+        if n.is_empty() { p.at(0).text() } else { n }
+    }
+}
+/// What undoes it, if it only turns and moves, or has one size for all ways.
+fn back(m: &[f64; 16]) -> [f64; 16] {
+    let [a, b, c, _, d, e, f, _, g, h, i, _, x, y, z, _] = *m;
+    let k = a * a + b * b + c * c;
+    let k = if k > 0.0 { 1.0 / k } else { 1.0 };
+    let t = [x, y, z];
+    [a * k, d * k, g * k, 0.0, b * k, e * k, h * k, 0.0, c * k, f * k, i * k, 0.0, 0.0 - dot([a, b, c], t) * k, 0.0 - dot([d, e, f], t) * k, 0.0 - dot([g, h, i], t) * k, 1.0]
+}
+
+/// The colour that a style leads to, as a screen has it, and how clear it is.
+/// `left`: so many records may be looked at.
+fn color(f: &File, id: u64, deep: usize, clear: &mut f64, left: &mut u32) -> Option<[f64; 3]> {
+    if deep == 0 || *left == 0 { return None; }
+    *left = left.saturating_sub(1);
+    let r = f.one(id)?;
+    match r.name {
+        b"COLOUR_RGB" => return Some([r.number(1)?, r.number(2)?, r.number(3)?]),
+        b"DRAUGHTING_PRE_DEFINED_COLOUR" | b"PRE_DEFINED_COLOUR" => return Some(match r.at(0).text().as_str() { "red" => [1.0, 0.0, 0.0], "green" => [0.0, 1.0, 0.0], "blue" => [0.0, 0.0, 1.0], "yellow" => [1.0, 1.0, 0.0], "magenta" => [1.0, 0.0, 1.0], "cyan" => [0.0, 1.0, 1.0], "black" => [0.0; 3], "white" => [1.0; 3], _ => return None }),
+        // Those of lines and points say nothing of a face.
+        b"CURVE_STYLE" | b"POINT_STYLE" | b"SURFACE_STYLE_BOUNDARY" | b"SURFACE_STYLE_PARAMETER_LINE" | b"SURFACE_STYLE_SILHOUETTE" | b"SURFACE_STYLE_SEGMENTATION_CURVE" | b"SURFACE_STYLE_CONTROL_GRID" => return None,
+        b"SURFACE_STYLE_TRANSPARENT" => { if let Some(t) = r.number(0) { *clear = t.max(0.0).min(1.0); } return None; }
+        _ => {}
+    }
+    let mut found = None;
+    for v in r.values.iter() {
+        if let Some(i) = v.id() { if let Some(c) = color(f, i, deep.saturating_sub(1), clear, left) { if found.is_none() { found = Some(c); } } }
+        for i in ids(v).into_iter() { if let Some(c) = color(f, i, deep.saturating_sub(1), clear, left) { if found.is_none() { found = Some(c); } } }
+    }
+    found
+}
+
+const STOPPED: &str = "it was stopped";
+/// Which colour each thing has, and whether that goes before others.
+struct Worn { of: Table<(bool, usize)> }
+impl Worn { fn by(&self, id: u64) -> Option<usize> { let l = self.of.get(id); l.iter().find(|x| (x.1).0).or(l.first()).map(|x| (x.1).1) } }
+/// `all`: from low to high.
+fn among(all: &[u64], id: u64) -> bool { all.get(all.partition_point(|x| *x < id)) == Some(&id) }
+/// `called`: for what has no name. `round`: into how many parts a whole circle goes. `stop`: it is not wanted any more.
+pub fn read_step(data: &[u8], called: &str, round: f32, stop: &AtomicBool) -> Result<World, &'static str> {
+    let f = File::open(data)?;
+    // What each kind of record is for, in one look at all of them.
+    let (mut contexts, mut defined, mut linked, mut uses, mut lies, mut styled, mut reps, mut solids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut loose, mut tessellated, mut hidden, mut others) = (false, false, false, false);
+    f.each(|id, name| match name {
+        b"" => contexts.push(id),
+        b"SHAPE_DEFINITION_REPRESENTATION" => defined.push(id),
+        b"SHAPE_REPRESENTATION_RELATIONSHIP" => linked.push(id),
+        b"NEXT_ASSEMBLY_USAGE_OCCURRENCE" => uses.push(id),
+        b"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" => lies.push(id),
+        b"STYLED_ITEM" | b"OVER_RIDING_STYLED_ITEM" | b"CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM" => styled.push(id),
+        b"MANIFOLD_SOLID_BREP" | b"BREP_WITH_VOIDS" | b"FACETED_BREP" | b"SHELL_BASED_SURFACE_MODEL" | b"FACE_BASED_SURFACE_MODEL" => solids.push(id),
+        b"GEOMETRIC_CURVE_SET" | b"GEOMETRIC_SET" => loose = true,
+        b"TESSELLATED_SOLID" | b"TESSELLATED_SHELL" | b"TRIANGULATED_FACE" | b"COMPLEX_TRIANGULATED_FACE" | b"TRIANGULATED_SURFACE_SET" | b"COMPLEX_TRIANGULATED_SURFACE_SET" => tessellated = true,
+        b"EXTRUDED_AREA_SOLID" | b"REVOLVED_AREA_SOLID" | b"EXTRUDED_FACE_SOLID" | b"REVOLVED_FACE_SOLID" | b"SWEPT_DISK_SOLID" | b"CSG_SOLID" => others = true,
+        b"INVISIBILITY" => hidden = true,
+        n if n.ends_with(b"SHAPE_REPRESENTATION") => reps.push(id),
+        _ => {}
+    });
+    let mut w = World::new();
+    if solids.is_empty() { return Err(if tessellated { "its shapes are there as triangles only, which can't be read yet: export it as AP214 or AP242 with solids" } else if others { "its solids are there only as how they were made, which can't be read: export it with their faces (as B-rep)" } else if loose { "it has only loose lines, points or surfaces without edges" } else { "there are no solids or surfaces in it" }); }
+    if loose { miss(&mut w.lost, "loose lines, points and surfaces without edges"); }
+    if others { miss(&mut w.lost, "solids that are there only as how they were made"); }
+    if tessellated { miss(&mut w.lost, "shapes that are there as triangles"); }
+    if hidden { miss(&mut w.lost, "that some things are hidden"); }
+    let mut r = Reader { f, usual: Units { long: 0.001, angle: 1.0 } };
+    // Of what says nothing itself: as the first that says something.
+    let first = contexts.iter().find_map(|c| r.units(Some(*c)));
+    if let Some(u) = first { r.usual = u; } else { miss(&mut w.lost, "in what it is measured (taken for millimetres)"); }
+
+    let of_shape = |r: &Reader, id: Option<u64>| -> Option<u64> { let d = r.f.one(id?)?; if d.name == b"PRODUCT_DEFINITION_SHAPE" { d.id(2) } else { None } };
+    let mut shapes = Vec::new();
+    for d in defined.iter() { if let Some(d) = r.f.one(*d) { if let (Some(p), Some(rep)) = (of_shape(&r, d.id(0)).filter(|p| r.f.name(*p).starts_with(b"PRODUCT_DEFINITION")), d.id(1)) { shapes.push((p, rep)); } } }
+    let mut same = Vec::new();
+    for l in linked.iter() { if let Some(l) = r.f.one(*l) { if let (Some(a), Some(b)) = (l.id(2), l.id(3)) { same.push((a, b)); same.push((b, a)); } } }
+    let (mut inside, mut children) = (Vec::new(), Vec::new());
+    for u in uses.iter() { if let Some(n) = r.f.one(*u) { if let (Some(a), Some(b)) = (n.id(3), n.id(4)) { inside.push((a, (*u, b))); children.push(b); } } }
+    let mut placed = Vec::new();
+    for l in lies.iter() { if let Some(l) = r.f.one(*l) {
+        let usage = match of_shape(&r, l.id(1)) { Some(u) => u, None => continue };
+        let all = match l.id(0) { Some(i) => r.f.get(i), None => continue };
+        if let (Some(h), Some(b)) = (part(&all, b"REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").and_then(|h| h.id(0)), part(&all, b"REPRESENTATION_RELATIONSHIP")) { if let (Some(x), Some(y)) = (b.id(2), b.id(3)) { placed.push((usage, (h, x, y))); } }
+    } }
+    children.sort_unstable();
+
+    // Which colour each thing has: as its number among the materials.
+    let mut paints: Vec<([f64; 3], f64)> = Vec::new();
+    let mut worn = Vec::new();
+    for (over, s) in styled.iter().map(|s| (r.f.name(*s) == b"OVER_RIDING_STYLED_ITEM", s)) { if let Some(s) = r.f.one(*s) {
+        let (mut clear, mut left) = (0.0, 500u32);
+        let c = ids(s.at(1)).into_iter().find_map(|i| color(&r.f, i, 10, &mut clear, &mut left));
+        if let (Some(c), Some(i)) = (c, s.id(2)) {
+            let n = match paints.iter().position(|p| p.0 == c && p.1 == clear) { Some(n) => n, None => { paints.push((c, clear)); paints.len().saturating_sub(1) } };
+            // One that counts only for one use of a part names that use.
+            if s.name == b"CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM" {
+                let uses: Vec<u64> = ids(s.at(4)).into_iter().filter_map(|c| match r.f.one(c) { Some(c) if c.name == b"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" => of_shape(&r, c.id(1)), Some(c) if c.name == b"NEXT_ASSEMBLY_USAGE_OCCURRENCE" => Some(0), _ => None }).collect();
+                if let ([u], true) = (uses.as_slice(), among(&solids, i)) { worn.push((*u, (true, n))); } else { miss(&mut w.lost, "colours of some uses of a part"); }
+                continue;
+            }
+            worn.push((i, (over, n)));
+        }
+    } }
+    let worn = Worn { of: Table::sorted(worn) };
+    for (n, (c, clear)) in paints.iter().enumerate() {
+        let mut s = Stuff::new(format!("Color {}", n.saturating_add(1)));
+        let [x, y, z] = *c;
+        s.color = [unbent(x.max(0.0).min(1.0) as f32), unbent(y.max(0.0).min(1.0) as f32), unbent(z.max(0.0).min(1.0) as f32)];
+        s.alpha = 1.0 - *clear as f32;
+        w.stuffs.push(s);
+    }
+
+    let owners = shapes.iter().map(|(p, r)| (*r, *p)).collect();
+    let tree = Tree { r: &r, shapes: Table::sorted(shapes), owners: Table::sorted(owners), same: Table::sorted(same), inside: Table::sorted(inside), lies: Table::sorted(placed), worn: &worn };
+    // The products from the top down: which, where, in which folder, through how many, and in which colour.
+    let mut roots: Vec<u64> = Vec::new();
+    for l in [&tree.inside.all.iter().map(|x| x.0).collect::<Vec<u64>>(), &tree.shapes.all.iter().map(|x| x.0).collect::<Vec<u64>>()].into_iter() { for p in l.iter() { if !among(&children, *p) && roots.last() != Some(p) && !roots.contains(p) { roots.push(*p); } } }
+    let mut todo: Vec<(u64, [f64; 16], Option<usize>, usize, Option<usize>)> = roots.iter().rev().map(|p| (*p, ONE, None, 0, None)).collect();
+    // What was found out of each product and each use, as those can be there often.
+    let (mut seen, mut all, mut ways, mut lay) = (Known::new(), Vec::<(String, Vec<Piece>)>::new(), Known::new(), Vec::<[f64; 16]>::new());
+    let mut left = MOST.saturating_mul(10);
+    let mut found: Vec<(Piece, Option<usize>, String, String)> = Vec::new();
+    let mut groups = 0usize;
+    let mut visited = 0usize;
+    let mut take = |pieces: Vec<Piece>, folder: Option<usize>, name: &str, found: &mut Vec<(Piece, Option<usize>, String, String)>| {
+        // Several of one product belong together.
+        let several = pieces.len() > 1;
+        if several { groups = groups.saturating_add(1); }
+        let base = if name.is_empty() { called } else { name };
+        let group = if several { format!("{}{}", base, if groups > 1 { format!(" ({})", groups) } else { String::new() }) } else { String::new() };
+        for p in pieces.into_iter() { let n = if several && !p.name.is_empty() || name.is_empty() && !p.name.is_empty() { p.name.clone() } else { base.to_string() }; found.push((p, folder, n, group.clone())); }
+    };
+    while let Some((p, at, folder, deep, paint)) = todo.pop() {
+        if stop.load(Ordering::Relaxed) { return Err(STOPPED); }
+        visited = visited.saturating_add(1);
+        if deep > DEEP { return Err("some of its parts are inside themselves"); }
+        if visited > MOST || found.len() > MOST { return Err("it has more than 200000 parts"); }
+        let i = match seen.get(by(p)) { Some(i) => i, None => {
+            let mut pieces = Vec::new();
+            for r in tree.reps(p).into_iter() { tree.pieces(r, ONE, None, &mut pieces, 16, &mut left); }
+            if left == 0 { return Err("it has more parts in parts than can be read"); }
+            let i = all.len();
+            all.push((tree.name(p), together(pieces)));
+            seen.put(by(p), i);
+            i
+        } };
+        let (name, pieces) = match all.get(i) { Some((n, l)) => (n.clone(), l.iter().map(|q| Piece { at: times(&at, &q.at), paint: paint.or(q.paint), ..q.clone() }).collect::<Vec<Piece>>()), None => (String::new(), Vec::new()) };
+        let parts = tree.inside.get(p);
+        let folder = if parts.is_empty() { folder } else { w.folders.push(Folder { name: if name.is_empty() { called.to_string() } else { name.clone() }, color: 0, inside: folder }); Some(w.folders.len().saturating_sub(1)) };
+        take(pieces, folder, &name, &mut found);
+        for (_, (usage, child)) in parts.iter().rev() {
+            let i = match ways.get(by(*usage)) { Some(i) => i, None => {
+                let i = lay.len();
+                lay.push(match tree.lie(*usage, *child) { Some(m) => m, None => { w.lost.now = tree.name(*child); miss(&mut w.lost, "where it lies (it is at the middle of what it is in)"); w.lost.now = String::new(); ONE } });
+                ways.put(by(*usage), i);
+                i
+            } };
+            todo.push((*child, times(&at, lay.get(i).unwrap_or(&ONE)), folder, deep.saturating_add(1), paint.or(tree.worn.by(*usage))));
+        }
+    }
+    // Those that no product has.
+    let mut had = Known::new();
+    for (p, ..) in found.iter() { for i in p.more.iter().chain([p.id].iter()) { if had.get(by(*i)).is_none() { had.put(by(*i), 0); } } }
+    let none = found.is_empty();
+    if none { let mut all = Vec::new(); for r in reps.iter() { let mut pieces = Vec::new(); tree.pieces(*r, ONE, None, &mut pieces, 16, &mut left); if left == 0 { return Err("it has more parts in parts than can be read"); } pieces.retain(|p| had.get(by(p.id)).is_none()); for p in pieces.iter() { if had.get(by(p.id)).is_none() { had.put(by(p.id), 0); } } all.extend(pieces.into_iter()); } take(together(all), None, "", &mut found); }
+    let rest: Vec<Piece> = solids.iter().filter(|s| had.get(by(**s)).is_none()).map(|s| Piece { id: *s, loose: false, more: Vec::new(), name: r.f.one(*s).map(|r| r.at(0).text()).unwrap_or(String::new()), at: ONE, u: r.usual, paint: None }).collect();
+    let unread = none && (!uses.is_empty() || contexts.iter().any(|c| part(&r.f.get(*c), b"REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").is_some()));
+    if (unread || !none) && !rest.is_empty() { miss(&mut w.lost, "where some solids lie, as no part has them (they are at the origin)"); }
+    take(rest, None, "", &mut found);
+
+    // Each solid once, however often it is there.
+    let mut known = Known::new();
+    let mut made: Vec<Option<(usize, V, Vec<(Option<usize>, bool)>)>> = Vec::new();
+    for (p, folder, name, group) in found.into_iter() {
+        if stop.load(Ordering::Relaxed) { return Err(STOPPED); }
+        w.lost.now = name.clone();
+        let have = match known.get(by(p.id)) { Some(h) => made.get(h).cloned().flatten(), None => {
+            let h = solid(&r, &p, round as f64, &worn, &mut w.shapes, &mut w.lost, stop);
+            known.put(by(p.id), made.len());
+            made.push(h.clone());
+            h
+        } };
+        let (shape, middle, stuffs) = match have { Some(h) => h, None => continue };
+        let stuffs = stuffs.into_iter().map(|(c, own)| if own { p.paint.or(c) } else { c }).collect();
+        w.things.push(Thing { name, group, folder, locked: false, kind: Kind::Shape(shape), matrix: times(&p.at, &moved(middle)), stuffs, shown: true, unseen: false, shadowless: false, kept_from: 0, changes: Vec::new(), pullers: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new(), falls: None, joint: None });
+    }
+    w.lost.now = String::new();
+    if stop.load(Ordering::Relaxed) { return Err(STOPPED); }
+    if w.things.is_empty() { return Err("none of its solids can be read"); }
+    Ok(w)
+}
+/// Its shape among all, where its middle is, and its materials: also whether each is that of the whole, which one use of it can have otherwise.
+fn solid(r: &Reader, p: &Piece, round: f64, worn: &Worn, shapes: &mut Vec<Shape>, lost: &mut Losses, stop: &AtomicBool) -> Option<(usize, V, Vec<(Option<usize>, bool)>)> {
+    let s = r.f.one(p.id)?;
+    let mut m = Maker { r, u: p.u, corners: Vec::new(), vertices: Known::new(), places: Known::new(), edges: Vec::new(), numbers: Known::new(), twins: Known::new(), lists: Vec::new(), faces: Vec::new(), sheets: Vec::new(), lost: false, odd: false };
+    let own = worn.by(p.id);
+    let mut of: Vec<(u64, (Option<usize>, bool))> = Vec::new();
+    let shells: Vec<u64> = match s.name { b"MANIFOLD_SOLID_BREP" | b"FACETED_BREP" => s.id(1).into_iter().collect(), b"BREP_WITH_VOIDS" => s.id(1).into_iter().chain(ids(s.at(2)).into_iter()).collect(), _ => { let mut l = ids(s.at(1)); for m in p.more.iter() { if let Some(s) = r.f.one(*m) { l.extend(ids(s.at(1)).into_iter()); } } l } };
+    let open = match s.name { b"SHELL_BASED_SURFACE_MODEL" | b"FACE_BASED_SURFACE_MODEL" => true, _ => false };
+    for (n, i) in shells.iter().enumerate() {
+        let from = m.faces.len();
+        // Those of a surface are each an outside.
+        m.shell(*i, false, if open { 0 } else { n }, 6);
+        let c = worn.by(*i).or(p.more.iter().copied().find(|m| r.f.one(*m).map(|s| ids(s.at(1)).contains(i)) == Some(true)).and_then(|m| worn.by(m)));
+        for f in m.faces.iter().skip(from) { let c = worn.by(f.id).or(c); of.push((f.id, if c.is_some() { (c, false) } else { (own, true) })); }
+    }
+    m.dress(!open, stop);
+    let mut stuffs: Vec<(Option<usize>, bool)> = Vec::new();
+    let mut slots = Vec::with_capacity(of.len());
+    for (f, c) in of.iter() { let i = match stuffs.iter().position(|s| s == c) { Some(i) => i, None => { stuffs.push(*c); stuffs.len().saturating_sub(1) } }; slots.push((*f, i.min(u16::MAX as usize) as u16)); }
+    let made = m.mesh(round, &Table::sorted(slots), stop);
+    if stop.load(Ordering::Relaxed) { return None; }
+    if m.lost { miss(lost, GONE); }
+    if m.odd { miss(lost, "edges of an unknown kind (they are straight here)"); }
+    let (shape, middle) = match made { Some(m) => m, None => { let size = m.corners.iter().fold(0.0f64, |m, p| m.max(long(*p))); if !p.loose || !m.faces.iter().all(|f| m.is_sliver(f, size)) { miss(lost, "solids that can't be read"); } return None; } };
+    shapes.push(shape);
+    Some((shapes.len().saturating_sub(1), middle, stuffs))
+}

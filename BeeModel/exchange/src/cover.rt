@@ -1,0 +1,495 @@
+//! Makes one face of a CAD solid into flat ones: a part of a surface, with the corners along its edges given, so that the face beside it has the same.
+use crate::curves::{cross, dot, minus, unit, Grain, V};
+use crate::skins::{Sheet, Skin, Uv};
+use crate::tiles::{side, tile, Spot};
+
+#[derive(Clone, Copy, Debug)]
+struct Dot { uv: Uv, v: u32 }
+/// Flat faces with their corners, and where the surface looks at each.
+pub struct Cover { pub faces: Vec<Vec<(u32, V)>> }
+
+fn of(p: Uv, way: usize) -> f64 { let [u, v] = p; if way == 0 { u } else { v } }
+fn with(p: Uv, way: usize, x: f64) -> Uv { let [u, v] = p; if way == 0 { [x, v] } else { [u, x] } }
+fn there(points: &[V], i: u32) -> V { match points.get(i as usize) { Some(p) => *p, None => [0.0; 3] } }
+/// `x`, as near to `to` as going around lets it be.
+fn beside(x: f64, to: f64, period: Option<f64>) -> f64 { match period { Some(p) => x + ((to - x) / p).round() * p, None => x } }
+fn pairs(l: &[Dot]) -> impl Iterator<Item = (&Dot, &Dot)> { l.iter().zip(l.iter().skip(1).chain(l.first())) }
+fn area(l: &[Dot]) -> f64 {
+    let [x, y] = match l.first() { Some(d) => d.uv, None => return 0.0 };
+    pairs(l).map(|(a, b)| { let ([p, q], [r, s]) = (a.uv, b.uv); (p - x) * (s - y) - (r - x) * (q - y) }).fold(0.0, |a, b| a + b) * 0.5
+}
+fn inside(l: &[Dot], p: Uv) -> bool {
+    let [x, y] = p;
+    let mut n = false;
+    for (a, b) in pairs(l) { let ([p, q], [r, s]) = (a.uv, b.uv); if (q > y) != (s > y) && x < p + (y - q) / (s - q) * (r - p) { n = !n; } }
+    n
+}
+fn bounds(l: &[Dot], way: usize) -> (f64, f64) { l.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), d| { let x = of(d.uv, way); (a.min(x), b.max(x)) }) }
+
+/// An edge around the face in the numbers of its surface, going on past where that closes, and how often it goes around both ways.
+fn unrolled(s: &Sheet, l: &[u32], points: &[V], g: &Grain) -> Option<(Vec<Dot>, [i64; 2])> {
+    let n = l.len();
+    let poles: Vec<Option<(usize, f64, bool)>> = if s.poles.is_empty() { vec![None; n] } else { l.iter().map(|i| s.pole(there(points, *i))).collect() };
+    let start = poles.iter().position(|p| p.is_none())?;
+    let mut out: Vec<Dot> = Vec::with_capacity(n);
+    let first = s.of(there(points, *l.get(start)?), None);
+    out.push(Dot { uv: first, v: *l.get(start)? });
+    let mut last = first;
+    let mut pole: Option<((usize, f64, bool), u32)> = None;
+    for k in 1..=n {
+        let i = start.saturating_add(k).checked_rem(n)?;
+        let v = *l.get(i)?;
+        if let Some(Some(p)) = poles.get(i) { pole = Some((*p, v)); continue; }
+        let [u, w] = s.of(there(points, v), Some(last));
+        let mut now = [beside(u, last[0], s.period[0]), beside(w, last[1], s.period[1])];
+        if let Some(((way, at, up), v)) = pole.take() {
+            // At a pole it goes on along the whole of that edge, which is one place: the way that has the face on its left.
+            let run = 1usize.saturating_sub(way);
+            let (a, mut b) = (of(last, run), of(now, run));
+            if let Some(p) = if run == 0 { s.period[0] } else { s.period[1] } {
+                let ahead = (way == 1) != up;
+                let d = b - a;
+                let d = d - (d / p).floor() * p;
+                // From 0 to all around.
+                let d = if d <= p * 1.0e-9 { p } else { d };
+                b = if ahead { a + d } else if d >= p * (1.0 - 1.0e-9) { a - p } else { a + d - p };
+                now = with(now, run, b);
+            }
+            let other = (at.min(of(now, way)), at.max(of(now, way)));
+            let mut steps = s.lines(run, a.min(b), a.max(b), other, g);
+            if (a - b).abs() <= 0.0 { steps = vec![a]; }
+            if a > b { steps.reverse(); }
+            for x in steps.iter() { out.push(Dot { uv: with(with(now, way, at), run, *x), v }); }
+        }
+        last = now;
+        if k < n { out.push(Dot { uv: now, v }); }
+    }
+    let round = |way: usize| match if way == 0 { s.period[0] } else { s.period[1] } { Some(p) => ((of(last, way) - of(first, way)) / p).round() as i64, None => 0 };
+    Some((out, [round(0), round(1)]))
+}
+
+/// Works out what the edges leave of a surface that closes in itself. `turned`: with its two numbers changed for each other, so that what goes
+/// around it goes the first way: then (u, v) stands for (-v, u).
+struct Maker<'a> { s: &'a Sheet, g: &'a Grain, points: &'a mut Vec<V>, turned: bool }
+impl<'a> Maker<'a> {
+    fn real(&self, p: Uv) -> Uv { let [u, v] = p; if self.turned { [0.0 - v, u] } else { p } }
+    fn new(&mut self, p: Uv) -> u32 { let [u, v] = self.real(p); let i = self.points.len() as u32; let q = self.s.at(u, v); self.points.push(q); i }
+    fn period(&self, way: usize) -> Option<f64> { if (way == 0) != self.turned { self.s.period[0] } else { self.s.period[1] } }
+    /// The end above or below that is one place, and that place.
+    fn pole(&self, above: bool) -> Option<(f64, V)> {
+        self.s.poles.iter().find_map(|(way, at, up, p)| if self.turned { if *way == 0 && *up != above { Some((0.0 - at, *p)) } else { None } } else if *way == 1 && *up == above { Some((*at, *p)) } else { None })
+    }
+    fn lines(&self, way: usize, low: f64, high: f64, other: (f64, f64)) -> Vec<f64> {
+        let (a, b) = other;
+        if !self.turned { return self.s.lines(way, low, high, other, self.g); }
+        if way == 0 { return self.s.lines(1, low, high, (0.0 - b, 0.0 - a), self.g); }
+        let mut l: Vec<f64> = self.s.lines(0, 0.0 - high, 0.0 - low, other, self.g).iter().map(|x| 0.0 - x).collect();
+        l.reverse();
+        l
+    }
+    /// Two that go around, the lower one to the right and the upper one back, each with its first place again at its end: what is between them,
+    /// cut open where they begin.
+    fn join(&mut self, lower: &[Dot], upper: &[Dot]) -> Option<Vec<Dot>> {
+        let (a, b) = (*lower.last()?, *upper.first()?);
+        let (e, f) = (*upper.last()?, *lower.first()?);
+        let ([ax, ay], [bx, by]) = (a.uv, b.uv);
+        let (low, high) = (ay.min(by), ay.max(by));
+        let n = self.lines(1, low, high, (ax.min(bx), ax.max(bx) + 1.0e-9)).len().saturating_sub(1).max(1);
+        let mut seam: Vec<(f64, u32)> = Vec::with_capacity(n);
+        for i in 1..n { let t = i as f64 / n as f64; let v = self.new([ax + (bx - ax) * t, ay + (by - ay) * t]); seam.push((t, v)); }
+        let mut out = lower.to_vec();
+        for (t, v) in seam.iter() { out.push(Dot { uv: [ax + (bx - ax) * t, ay + (by - ay) * t], v: *v }); }
+        out.extend_from_slice(upper);
+        let ([ex, ey], [fx, fy]) = (e.uv, f.uv);
+        for (t, v) in seam.iter().rev() { out.push(Dot { uv: [fx + (ex - fx) * t, fy + (ey - fy) * t], v: *v }); }
+        Some(out)
+    }
+    /// The line at a pole, from `from` to `to`.
+    fn tip(&mut self, at: f64, p: V, from: f64, to: f64, other: f64) -> Vec<Dot> {
+        let v = self.points.len() as u32;
+        self.points.push(p);
+        let mut l = self.lines(0, from.min(to), from.max(to), (at.min(other), at.max(other)));
+        if from > to { l.reverse(); }
+        l.iter().map(|x| Dot { uv: [*x, at], v }).collect()
+    }
+    /// One that goes around, from its place `i` on, with that again at its end.
+    fn from(l: &[Dot], i: usize, by: f64) -> Vec<Dot> {
+        let mut out: Vec<Dot> = l.iter().skip(i).copied().collect();
+        for d in l.iter().take(i.saturating_add(1)) { let [u, v] = d.uv; out.push(Dot { uv: [u + by, v], v: d.v }); }
+        out
+    }
+    /// All that is between those that go around. `holes`: the others.
+    fn strips(&mut self, mut around: Vec<(bool, Vec<Dot>)>, holes: &[Vec<Dot>]) -> Option<Vec<Vec<Dot>>> {
+        let p = self.period(0)?;
+        let middle = |l: &[Dot]| l.iter().fold(0.0, |a, d| a + d.uv[1]) / l.len().max(1) as f64;
+        if let Some(q) = self.period(1) {
+            // Also closed the other way: each that has the face above it, with the next above that.
+            let (ups, downs): (Vec<_>, Vec<_>) = around.into_iter().partition(|a| a.0);
+            if ups.len() != downs.len() { return None; }
+            let mut out = Vec::new();
+            for (_, a) in ups.iter() {
+                let m = middle(a);
+                let above = |l: &[Dot]| { let d = middle(l) - m; let d = d - (d / q).floor() * q; if d <= q * 1.0e-9 { q } else { d } };
+                let (_, b) = downs.iter().min_by(|x, y| above(&x.1).total_cmp(&above(&y.1)))?;
+                let by = m + above(b) - middle(b);
+                let b: Vec<Dot> = b.iter().map(|d| { let [u, v] = d.uv; Dot { uv: [u, v + by], v: d.v } }).collect();
+                out.push(self.strip(a, &b, p, holes)?);
+            }
+            return Some(out);
+        }
+        around.sort_by(|a, b| middle(&a.1).total_cmp(&middle(&b.1)));
+        let mut out = Vec::new();
+        let mut below: Option<Vec<Dot>> = None;
+        for (up, l) in around.into_iter() {
+            if up { if below.is_some() { return None; } below = Some(l); continue; }
+            match below.take() {
+                Some(a) => out.push(self.strip(&a, &l, p, holes)?),
+                None => {
+                    if !out.is_empty() { return None; }
+                    let (at, tip) = self.pole(false)?;
+                    let i = self.clear(&l, at, p, holes);
+                    let upper = Maker::from(&l, i, 0.0 - p);
+                    let [u, v] = upper.first()?.uv;
+                    let lower = self.tip(at, tip, u - p, u, v);
+                    out.push(self.join(&lower, &upper)?);
+                }
+            }
+        }
+        if let Some(l) = below {
+            let (at, tip) = self.pole(true)?;
+            let i = self.clear(&l, at, p, holes);
+            let lower = Maker::from(&l, i, p);
+            let [u, v] = lower.first()?.uv;
+            let upper = self.tip(at, tip, u + p, u, v);
+            out.push(self.join(&lower, &upper)?);
+        }
+        Some(out)
+    }
+    /// From which place a straight way up or down to `at` meets nothing.
+    fn clear(&self, l: &[Dot], at: f64, p: f64, holes: &[Vec<Dot>]) -> usize {
+        let step = l.len().checked_div(48).unwrap_or(1).max(1);
+        for (i, d) in l.iter().enumerate().step_by(step) { let [u, _] = d.uv; if self.free(d.uv, [u, at], p, holes, &[l]) { return i; } }
+        0
+    }
+    fn free(&self, a: Uv, b: Uv, p: f64, holes: &[Vec<Dot>], own: &[&[Dot]]) -> bool {
+        let turn = |a: Uv, b: Uv, c: Uv| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let hits = |c: Uv, d: Uv| -> bool {
+            // At the nearest of all its places.
+            let by = (((a[0] + b[0]) * 0.5 - (c[0] + d[0]) * 0.5) / p).round() * p;
+            let (c, d) = ([c[0] + by, c[1]], [d[0] + by, d[1]]);
+            let (q, r, s, t) = (turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b));
+            ((q > 0.0) != (r > 0.0) || q == 0.0 || r == 0.0) && ((s > 0.0) != (t > 0.0) || s == 0.0 || t == 0.0) && c != a && d != a && c != b && d != b
+        };
+        !holes.iter().any(|h| pairs(h).any(|(c, d)| hits(c.uv, d.uv))) && !own.iter().any(|l| l.iter().zip(l.iter().skip(1)).any(|(c, d)| { let near = |x: Uv, y: Uv| (beside(x[0], y[0], Some(p)) - y[0]).abs() < p * 1.0e-9 && x[1] == y[1]; !near(c.uv, a) && !near(d.uv, a) && !near(c.uv, b) && !near(d.uv, b) && hits(c.uv, d.uv) }))
+    }
+    fn strip(&mut self, a: &[Dot], b: &[Dot], p: f64, holes: &[Vec<Dot>]) -> Option<Vec<Dot>> {
+        let step = a.len().checked_div(48).unwrap_or(1).max(1);
+        let mut best: Option<(bool, f64, usize, usize, f64)> = None;
+        for (i, d) in a.iter().enumerate().step_by(step) {
+            let [u, _] = d.uv;
+            let (mut j, mut off, mut by) = (0usize, f64::INFINITY, 0.0);
+            for (k, e) in b.iter().enumerate() { let x = beside(e.uv[0], u, Some(p)); if (x - u).abs() < off { off = (x - u).abs(); j = k; by = x - e.uv[0]; } }
+            let to = match b.get(j) { Some(e) => [e.uv[0] + by, e.uv[1]], None => continue };
+            let free = self.free(d.uv, to, p, holes, &[a, b]);
+            if match best { Some((f, o, ..)) => free && !f || free == f && off < o - 1.0e-9, None => true } { best = Some((free, off, i, j, by)); }
+        }
+        let (_, _, i, j, by) = best?;
+        let lower = Maker::from(a, i, p);
+        let upper: Vec<Dot> = Maker::from(b, j, 0.0 - p).iter().map(|d| { let [u, v] = d.uv; Dot { uv: [u + by + p, v], v: d.v } }).collect();
+        self.join(&lower, &upper)
+    }
+    /// All of a surface that has no end, cut open where no hole is.
+    fn whole(&mut self, holes: &[Vec<Dot>]) -> Option<Vec<Dot>> {
+        let s = self.s;
+        let end = |way: usize| -> Option<(f64, f64, bool)> {
+            let period = if way == 0 { s.period[0] } else { s.period[1] };
+            if let Some(p) = period {
+                // In the middle of the largest room between them.
+                let mut l: Vec<(f64, f64)> = holes.iter().map(|h| { let (a, b) = bounds(h, way); let a0 = a - (a / p).floor() * p; (a0, a0 + b - a) }).collect();
+                l.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let start = match if way == 0 { s.range[0] } else { s.range[1] } { Some(r) => r.0, None => 0.0 };
+                let (mut c, mut room) = (start, -1.0);
+                let first = match l.first() { Some(f) => f.0 + p, None => return Some((start, start + p, true)) };
+                let mut far = f64::NEG_INFINITY;
+                for (i, (_, b)) in l.iter().enumerate() { far = far.max(*b); let next = match l.get(i.saturating_add(1)) { Some(n) => n.0, None => first }; if next - far > room { room = next - far; c = far + room * 0.5; } }
+                return Some((c, c + p, true));
+            }
+            let at = |up: bool| s.poles.iter().find(|q| q.0 == way && q.2 == up).map(|q| q.1);
+            Some((at(false)?, at(true)?, false))
+        };
+        let ((a, b, ru), (c, d, rv)) = (end(0)?, end(1)?);
+        let (us, vs) = (s.lines(0, a, b, (c, d), self.g), s.lines(1, c, d, (a, b), self.g));
+        let mut row = |l: &[f64], way: usize, at: f64, round: bool, one: bool, me: &mut Maker| -> Vec<Dot> {
+            let mut out: Vec<Dot> = Vec::with_capacity(l.len());
+            for x in l.iter() { let uv = if way == 0 { [*x, at] } else { [at, *x] }; let v = match out.first() { Some(f) if one => f.v, _ => me.new(uv) }; out.push(Dot { uv, v }); }
+            if round { if let (Some(f), Some(l)) = (out.first().copied(), out.last_mut()) { l.v = f.v; } }
+            out
+        };
+        // Each side, from its lower end up.
+        let bottom = row(&us, 0, c, ru, !rv, self);
+        let top: Vec<Dot> = if rv { bottom.iter().map(|x| Dot { uv: [x.uv[0], d], v: x.v }).collect() } else { row(&us, 0, d, ru, true, self) };
+        let mut left = row(&vs, 1, a, rv, !ru, self);
+        let mut right: Vec<Dot> = if ru { left.iter().map(|x| Dot { uv: [b, x.uv[1]], v: x.v }).collect() } else { row(&vs, 1, b, rv, true, self) };
+        // The corners belong to two of them.
+        for (l, from) in [(&mut left, false), (&mut right, true)].into_iter() {
+            let (p, q) = if from { (bottom.last()?.v, top.last()?.v) } else { (bottom.first()?.v, top.first()?.v) };
+            if let Some(x) = l.first_mut() { x.v = p; }
+            if let Some(x) = l.last_mut() { x.v = q; }
+        }
+        let mut out = bottom;
+        out.pop();
+        out.extend_from_slice(&right);
+        out.pop();
+        out.extend(top.iter().rev().copied());
+        out.pop();
+        out.extend(left.iter().rev().copied());
+        out.pop();
+        Some(out)
+    }
+}
+/// Puts each hole where it is inside one of the others.
+fn placed(outer: Vec<Vec<Dot>>, holes: Vec<Vec<Dot>>, period: [Option<f64>; 2]) -> Vec<Vec<Dot>> {
+    let mut out = outer;
+    let n = out.len();
+    for h in holes.into_iter() {
+        let at = match h.first() { Some(d) => d.uv, None => continue };
+        let mut by = [0.0, 0.0];
+        'all: for o in out.iter().take(n) {
+            let tries = |way: usize| -> Vec<f64> { let (a, b) = bounds(o, way); match if way == 0 { period[0] } else { period[1] } { Some(p) => { let x = of(at, way); let k = ((a - x) / p).ceil(); let mut l = Vec::new(); let mut i = 0.0; while x + (k + i) * p <= b && l.len() < 4 { l.push((k + i) * p); i += 1.0; } l } None => vec![0.0] } };
+            let vs = tries(1);
+            for x in tries(0).iter() { for y in vs.iter() { if inside(o, [at[0] + x, at[1] + y]) { by = [*x, *y]; break 'all; } } }
+        }
+        out.push(h.iter().map(|d| Dot { uv: [d.uv[0] + by[0], d.uv[1] + by[1]], v: d.v }).collect());
+    }
+    out
+}
+
+fn out_of(l: &mut Vec<Vec<Dot>>, i: usize) -> Option<Vec<Dot>> { if i < l.len() { Some(l.remove(i)) } else { None } }
+/// `loops`: what goes around the face, with the face on the left as its surface looks. More points are added where they are needed.
+/// `None`: the edges don't fit the surface, or cross each other when they are drawn this coarsely.
+pub fn cover(s: &Sheet, loops: &[Vec<u32>], doubt: bool, points: &mut Vec<V>, g: &Grain) -> Option<Cover> {
+    let had = points.len();
+    let r = covered(s, loops, doubt, points, g);
+    if r.is_none() { points.truncate(had); }
+    r
+}
+fn covered(s: &Sheet, loops: &[Vec<u32>], doubt: bool, points: &mut Vec<V>, g: &Grain) -> Option<Cover> {
+    let mut flat: Vec<Vec<Dot>> = Vec::new();
+    let (mut u, mut v): (Vec<(bool, Vec<Dot>)>, Vec<(bool, Vec<Dot>)>) = (Vec::new(), Vec::new());
+    for l in loops.iter() {
+        if l.len() < 2 { continue; }
+        let (d, w) = unrolled(s, l, points, g)?;
+        if d.iter().any(|d| !d.uv[0].is_finite() || !d.uv[1].is_finite()) { return None; }
+        match w { [0, 0] => if d.len() >= 3 { flat.push(d); }, [1, 0] => u.push((true, d)), [-1, 0] => u.push((false, d)), [0, 1] => v.push((true, d)), [0, -1] => v.push((false, d)), _ => return None }
+    }
+    // Around the wrong way, by the faces beside it, or as it goes all around itself, which no hole does; unless it is plain what is inside.
+    let around = flat.iter().any(|l| (0..2usize).any(|w| match s.period.get(w) { Some(Some(p)) => { let (a, b) = bounds(l, w); b - a >= p * 0.999_999 } _ => false }));
+    if (doubt || around) && !flat.iter().any(|l| area(l) > 0.0) && (flat.len() > 0 || s.period[0].is_some() && s.period[1].is_some()) {
+        for l in flat.iter_mut() { l.reverse(); }
+        for (on, l) in u.iter_mut().chain(v.iter_mut()) { *on = !*on; l.reverse(); }
+    }
+    let mut m = Maker { s, g, points, turned: false };
+    let all = if !u.is_empty() && !v.is_empty() { return None; }
+    else if !u.is_empty() { let o = m.strips(u, &flat)?; placed(o, flat, s.period) }
+    else if !v.is_empty() {
+        m.turned = true;
+        let turn = |l: &[Dot]| -> Vec<Dot> { l.iter().map(|d| { let [u, v] = d.uv; Dot { uv: [v, 0.0 - u], v: d.v } }).collect() };
+        let holes: Vec<Vec<Dot>> = flat.iter().map(|h| turn(h)).collect();
+        let o = m.strips(v.iter().map(|(b, l)| (*b, turn(l))).collect(), &holes)?;
+        placed(o.iter().map(|l| l.iter().map(|d| { let [u, v] = d.uv; Dot { uv: [0.0 - v, u], v: d.v } }).collect()).collect(), flat, s.period)
+    } else {
+        let largest = flat.iter().enumerate().map(|(i, l)| (area(l), i)).fold((0.0f64, usize::MAX), |a, b| if b.0.abs() > a.0.abs() { b } else { a });
+        if largest.0 > 0.0 { let o = out_of(&mut flat, largest.1)?; placed(vec![o], flat, s.period) }
+        else if let Some(o) = m.whole(&flat) { placed(vec![o], flat, s.period) }
+        else if flat.is_empty() { return None; }
+        // It goes around the wrong way: it can only be the inside that is meant.
+        else { for l in flat.iter_mut() { l.reverse(); } let o = out_of(&mut flat, largest.1)?; placed(vec![o], flat, s.period) }
+    };
+    fill(s, &all, points, g)
+}
+
+/// Where a number is among these, which go up: 1.5 is halfway from the second to the third.
+fn rank(l: &[f64], x: f64) -> f64 {
+    let n = l.len();
+    let i = l.partition_point(|v| *v <= x).saturating_sub(1).min(n.saturating_sub(2));
+    match (l.get(i), l.get(i.saturating_add(1))) { (Some(a), Some(b)) if b > a => i as f64 + (x - a) / (b - a), _ => i as f64 }
+}
+/// Places one after another that are as good as the same one way become the same: else three along a straight edge could be a face that stands on it.
+fn level(all: &mut [Uv], way: usize, near: f64) {
+    let mut last: Option<f64> = None;
+    for p in all.iter_mut() {
+        let x = of(*p, way);
+        let same = match last { Some(l) if (x - l).abs() <= near => l, _ => if (x - x.round()).abs() <= near { x.round() } else { x } };
+        *p = with(*p, way, same);
+        last = Some(same);
+    }
+}
+fn split(l: &[f64], k: u32) -> Vec<f64> {
+    let mut out: Vec<f64> = l.first().copied().into_iter().collect();
+    for (a, b) in l.iter().zip(l.iter().skip(1)) { for i in 1..k { out.push(a + (b - a) * i as f64 / k as f64); } out.push(*b); }
+    out
+}
+/// Into how many each part has to be divided both ways, so that its two diagonals nearly meet.
+fn twist(s: &Sheet, us: &[f64], vs: &[f64], g: &Grain) -> u32 {
+    match &s.skin { Skin::Free(_) | Skin::Off(..) | Skin::Along(..) | Skin::Spun(..) => {} _ => return 1 }
+    let mut most = 1.0f64;
+    let (by, on) = (us.len() / 24, vs.len() / 24);
+    for (a, b) in us.iter().zip(us.iter().skip(1)).step_by(by.saturating_add(1)) { for (c, d) in vs.iter().zip(vs.iter().skip(1)).step_by(on.saturating_add(1)) {
+        let (p, q, r, t) = (s.at(*a, *c), s.at(*b, *c), s.at(*b, *d), s.at(*a, *d));
+        // Only what stands out of it: towards a pole they get narrower, which is no twist.
+        let off = (dot(minus(crate::curves::plus(p, r, 1.0), crate::curves::plus(q, t, 1.0)), s.normal((a + b) * 0.5, (c + d) * 0.5)) * 0.25).abs();
+        if off > g.off { most = most.max((off / g.off).sqrt()); }
+        if off > g.off * 0.1 {
+            let (m, n) = (s.normal(*a, *c), s.normal(*b, *d));
+            let turn = dot(m, n).max(-1.0).min(1.0).acos();
+            most = most.max((turn / (g.angle * 1.5)).min(16.0));
+        }
+    } }
+    most.min(24.0).ceil() as u32
+}
+fn fill(s: &Sheet, all: &[Vec<Dot>], points: &mut Vec<V>, g: &Grain) -> Option<Cover> {
+    let far = |way: usize| all.iter().map(|l| bounds(l, way)).fold((f64::INFINITY, f64::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+    let ((a, b), (c, d)) = (far(0), far(1));
+    if !(b > a) || !(d > c) { return None; }
+    let plane = s.is_flat();
+    let wide = (b - a).max(d - c);
+    let (mut us, mut vs) = if plane { (vec![a, a + wide], vec![c, c + wide]) } else { (s.lines(0, a, b, (c, d), g), s.lines(1, c, d, (a, b), g)) };
+    // So many that nobody could use them.
+    while us.len().saturating_mul(vs.len()) > 400_000 { let l = if us.len() > vs.len() { &mut us } else { &mut vs }; let n = l.len().saturating_sub(1); *l = l.iter().enumerate().filter(|(i, _)| i & 1 == 0 || *i == n).map(|(_, v)| *v).collect(); }
+    // One that is twisted can go on straight both ways, and still not be flat.
+    if !plane && us.len().saturating_mul(vs.len()) < 40_000 { let k = twist(s, &us, &vs, g); let most = (10_000usize.checked_div(us.len().saturating_mul(vs.len())).unwrap_or(1)).max(1) as f64; let k = k.min(most.sqrt() as u32); if k > 1 { us = split(&us, k); vs = split(&vs, k); } }
+    let at = |p: Uv| -> Uv { let [u, v] = p; [rank(&us, u), rank(&vs, v)] };
+    let mut dots: Vec<Dot> = Vec::new();
+    let mut spots: Vec<Uv> = Vec::new();
+    let mut loops: Vec<Vec<u32>> = Vec::with_capacity(all.len());
+    for l in all.iter() {
+        let from = spots.len();
+        let mut k = Vec::with_capacity(l.len()); for d in l.iter() { k.push(dots.len() as u32); dots.push(*d); spots.push(at(d.uv)); } 
+        if !plane { if let Some(p) = spots.get_mut(from..) { level(p, 0, 1.0e-6); level(p, 1, 1.0e-6); } }
+        loops.push(k);
+    }
+    let (m, n) = (us.len(), vs.len());
+    if !plane && m > 2 && n > 2 {
+        // Where the lines cross inside, but not close to an edge.
+        let mut close: Vec<bool> = vec![false; m.saturating_mul(n)];
+        let mut meets: Vec<Vec<f64>> = vec![Vec::new(); n];
+        for l in loops.iter() { for (i, j) in l.iter().zip(l.iter().skip(1).chain(l.first())) {
+            let (p, q) = match (spots.get(*i as usize), spots.get(*j as usize)) { (Some(p), Some(q)) => (*p, *q), _ => continue };
+            let ([px, py], [qx, qy]) = (p, q);
+            const ROOM: f64 = 0.45;
+            let whole = |x: f64, most: usize| x.max(0.0).min(most.saturating_sub(1) as f64) as usize;
+            let (dx, dy) = (qx - px, qy - py);
+            let w = dx * dx + dy * dy;
+            for y in whole((py.min(qy) - ROOM).ceil(), n)..=whole((py.max(qy) + ROOM).floor(), n) {
+                // Only near to it on that line, also if it goes far.
+                let (mut x0, mut x1) = (px.min(qx), px.max(qx));
+                if dy.abs() > 1.0e-9 { let (s, t) = ((y as f64 - ROOM * 2.0 - py) / dy, (y as f64 + ROOM * 2.0 - py) / dy); let (s, t) = (s.min(t).max(0.0).min(1.0), s.max(t).max(0.0).min(1.0)); let (e, f) = (px + dx * s, px + dx * t); x0 = e.min(f); x1 = e.max(f); }
+                for x in whole((x0 - ROOM).ceil(), m)..=whole((x1 + ROOM).floor(), m) {
+                    let (ex, ey) = (x as f64 - px, y as f64 - py);
+                    let t = if w > 0.0 { ((ex * dx + ey * dy) / w).max(0.0).min(1.0) } else { 0.0 };
+                    let (ox, oy) = (ex - dx * t, ey - dy * t);
+                    if ox * ox + oy * oy < ROOM * ROOM { if let Some(c) = close.get_mut(y.saturating_mul(m).saturating_add(x)) { *c = true; } }
+                }
+                let y0 = y as f64;
+                if (py > y0) != (qy > y0) { if let Some(r) = meets.get_mut(y) { r.push(px + dx * (y0 - py) / dy); } }
+            }
+        } }
+        for (y, r) in meets.iter_mut().enumerate() {
+            r.sort_by(|a, b| a.total_cmp(b));
+            for two in r.chunks_exact(2) { if let [from, to] = two {
+                let mut x = from.max(0.0).ceil() as usize;
+                while x < m && x as f64 <= *to {
+                    if close.get(y.saturating_mul(m).saturating_add(x)) == Some(&false) { if let (Some(u), Some(v)) = (us.get(x), vs.get(y)) {
+                        dots.push(Dot { uv: [*u, *v], v: points.len() as u32 });
+                        points.push(s.at(*u, *v));
+                        spots.push([x as f64, y as f64]);
+                    } }
+                    x = x.saturating_add(1);
+                }
+            } }
+        }
+    }
+    let most = (m.max(n).saturating_sub(1)).max(1) as f64 * 1.001;
+    let k = (1u64 << 29) as f64 / most;
+    let whole: Vec<Spot> = spots.iter().map(|p| { let [x, y] = *p; [((x - 0.0) * k).round() as i64, (y * k).round() as i64] }).collect();
+    let t = tile(&whole, &loops)?;
+    if t.all.is_empty() { return None; }
+    let dot_of = |i: u32| dots.get(i as usize).copied().unwrap_or(Dot { uv: [0.0; 2], v: 0 });
+    // A flat one without holes is what goes around it.
+    if plane { if let [l] = loops.as_slice() { let n = s.normal(a, c); return Some(Cover { faces: vec![l.iter().map(|i| (dot_of(*i).v, n)).collect()] }); } }
+    let faces = merged(&t.all, &t.next, &whole, &dots.iter().map(|d| (d.v, there(points, d.v))).collect::<Vec<(u32, V)>>(), plane);
+    Some(Cover { faces: faces.into_iter().filter_map(|f| {
+        let mut out: Vec<(u32, V)> = Vec::with_capacity(f.len());
+        for i in f.iter() { let d = dot_of(*i); if out.last().map(|l| l.0 == d.v) == Some(true) { continue; } out.push((d.v, s.normal(d.uv[0], d.uv[1]))); }
+        while out.len() > 1 && out.first().map(|f| f.0) == out.last().map(|l| l.0) { out.pop(); }
+        if out.len() >= 3 { Some(out) } else { None }
+    }).collect() })
+}
+/// Triangles that go on flat into each other become one face: four corners at most where it is bent.
+fn merged(all: &[[u32; 3]], next: &[[u32; 3]], at: &[Spot], places: &[(u32, V)], plane: bool) -> Vec<Vec<u32>> {
+    const NO: usize = usize::MAX;
+    let n = all.len().saturating_mul(3);
+    // Of each side: where it begins, the next and the last of its face, and the same side of the face beside it.
+    let mut from: Vec<u32> = Vec::with_capacity(n);
+    let (mut on, mut back, mut twin): (Vec<usize>, Vec<usize>, Vec<usize>) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let corner = |t: &[u32; 3], k: usize| match k { 0 => t[0], 1 => t[1], _ => t[2] };
+    for (i, (t, b)) in all.iter().zip(next.iter()).enumerate() {
+        let f = i.saturating_mul(3);
+        for k in 0..3usize {
+            from.push(corner(t, k));
+            on.push(f.saturating_add(k.saturating_add(1) % 3));
+            back.push(f.saturating_add(k.saturating_add(2) % 3));
+            // The side from k to the one after it is across from the third.
+            let o = corner(b, k.saturating_add(2) % 3);
+            let to = corner(t, k.saturating_add(1) % 3);
+            twin.push(match all.get(o as usize) { Some(w) if o != u32::MAX => match (0..3usize).find(|j| corner(w, *j) == to) { Some(j) => (o as usize).saturating_mul(3).saturating_add(j), None => NO }, _ => NO });
+        }
+    }
+    let get = |l: &[usize], i: usize| match l.get(i) { Some(v) => *v, None => NO };
+    let place = |i: u32| match places.get(i as usize) { Some(p) => *p, None => (0, [0.0; 3]) };
+    let start = |i: usize| match from.get(i) { Some(v) => *v, None => 0 };
+    let spot = |i: u32| match at.get(i as usize) { Some(p) => *p, None => [0, 0] };
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    for h in 0..n {
+        let g = get(&twin, h);
+        if g == NO || g < h { continue; }
+        let ([a, b], [c, d]) = (spot(start(h)), spot(start(g)));
+        let (x, y) = ((c.wrapping_sub(a)) as f64, (d.wrapping_sub(b)) as f64);
+        // Longest first; those of the same length one after another as they come.
+        order.push((u64::MAX.wrapping_sub(((x * x + y * y).sqrt() * 0.001) as u64), h));
+    }
+    order.sort_unstable();
+    let mut many: Vec<u8> = vec![3; n];
+    let mut gone: Vec<bool> = vec![false; n];
+    for (_, h) in order.iter() {
+        let (h, g) = (*h, get(&twin, *h));
+        let (ph, nh, pg, ng) = (get(&back, h), get(&on, h), get(&back, g), get(&on, g));
+        let (a, b) = (start(h), start(g));
+        let (x, y, z, w) = (start(ph), start(get(&on, ng)), start(pg), start(get(&on, nh)));
+        if x == y || z == w || side(spot(x), spot(a), spot(y)) < 0 || side(spot(z), spot(b), spot(w)) < 0 { continue; }
+        if !plane {
+            if many.get(h) != Some(&3) || many.get(g) != Some(&3) { continue; }
+            // Four different places, and flat enough.
+            let ((ia, pa), (ib, pb), (iw, pw), (iy, py)) = (place(a), place(b), place(w), place(y));
+            let folds = |p: V, q: V, r: V| unit(cross(minus(q, p), minus(r, p)));
+            let one = ia == ib || ia == iw || ia == iy || ib == iw || ib == iy || iw == iy;
+            let level = match (folds(pa, pb, pw), folds(pb, pa, py)) { (Some(m), Some(n)) => dot(m, n) > 0.9985, _ => false };
+            if one || !level { continue; }
+            for s in [nh, ph, ng, pg].iter() { if let Some(m) = many.get_mut(*s) { *m = 4; } }
+        }
+        if let Some(v) = on.get_mut(ph) { *v = ng; }
+        if let Some(v) = back.get_mut(ng) { *v = ph; }
+        if let Some(v) = on.get_mut(pg) { *v = nh; }
+        if let Some(v) = back.get_mut(nh) { *v = pg; }
+        for s in [h, g].iter() { if let Some(v) = gone.get_mut(*s) { *v = true; } }
+    }
+    let mut out = Vec::new();
+    for h in 0..n {
+        if gone.get(h) != Some(&false) { continue; }
+        let mut f = Vec::new();
+        let mut i = h;
+        while gone.get(i) == Some(&false) { if let Some(v) = gone.get_mut(i) { *v = true; } f.push(start(i)); i = get(&on, i); }
+        out.push(f);
+    }
+    out
+}

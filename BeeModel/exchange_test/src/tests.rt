@@ -380,3 +380,172 @@ fn normals_set_by_hand_are_where_blender_has_them() {
     }
     harmed(unzstd(&bytes(crate::leaning::NEW), 100_000_000).unwrap());
 }
+
+/// Whether each edge has a face on both sides, the volume, and the middle of that.
+fn solid(s: &Shape) -> (bool, f64, [f64; 3]) {
+    let mut sides: std::collections::HashMap<(u32, u32), i32> = std::collections::HashMap::new();
+    let (mut volume, mut middle) = (0.0, [0.0f64; 3]);
+    for w in s.starts.windows(2) {
+        let c = &s.corners[w[0] as usize..w[1] as usize];
+        for (i, a) in c.iter().enumerate() { let b = c[(i + 1) % c.len()]; *sides.entry(((*a).min(b), (*a).max(b))).or_insert(0) += if *a < b { 1 } else { -1 }; }
+        for i in 1..c.len() - 1 {
+            let [p, q, r] = [c[0], c[i], c[i + 1]].map(|k| s.points[k as usize].map(|v| v as f64));
+            let v = (p[0] * (q[1] * r[2] - q[2] * r[1]) + p[1] * (q[2] * r[0] - q[0] * r[2]) + p[2] * (q[0] * r[1] - q[1] * r[0])) / 6.0;
+            volume += v;
+            for k in 0..3 { middle[k] += v * (p[k] + q[k] + r[k]) / 4.0; }
+        }
+    }
+    (sides.values().all(|n| *n == 0), volume, middle.map(|m| m / volume))
+}
+
+fn step(d: &[u8], called: &str, round: f32) -> Result<World, &'static str> { read_step(d, called, round, &std::sync::atomic::AtomicBool::new(false)) }
+
+#[test]
+fn a_step_file_is_read() {
+    let d = unzstd(&bytes(crate::stepping::ALL), 100_000_000).unwrap();
+    // More faces come closer to what it is.
+    for (round, most) in [(16.0, 0.035), (32.0, 0.015), (64.0, 0.005)].iter() {
+        let w = step(&d, "file", *round).unwrap();
+        assert!(w.lost.list.is_empty(), "{:?}", w.lost);
+        // The plate is there twice, with one shape.
+        assert_eq!((w.things.len(), w.shapes.len(), w.stuffs.len()), (8, 7, 7));
+        assert_eq!(w.folders.iter().map(|f| (f.name.as_str(), f.inside)).collect::<Vec<_>>(), [("All", None), ("Round things", Some(0))]);
+        for (i, (name, volume, middle)) in crate::stepping::TRUTH.iter().enumerate() {
+            let all: Vec<&Thing> = w.things.iter().filter(|t| t.name.split('.').next() == Some(*name)).collect();
+            assert_eq!(all.len(), if i == 0 { 2 } else { 1 }, "{}", name);
+            assert_eq!(all[0].folder, Some(if i == 1 || i == 2 { 1 } else { 0 }));
+            for t in all.iter() {
+                let s = match t.kind { bee_exchange::Kind::Shape(i) => &w.shapes[i], _ => panic!("{}", name) };
+                let (closed, v, m) = solid(s);
+                assert!(closed, "{}", name);
+                assert!((v * 1.0e9 / volume - 1.0).abs() < *most, "{} {}: {} {}", name, round, v * 1.0e9, volume);
+                // Its place, in metres, and at which side of it all is.
+                let x = t.matrix;
+                let at = |k: usize| x[k] * m[0] + x[4 + k] * m[1] + x[8 + k] * m[2] + x[12 + k];
+                let ([a, b, c], turn) = (*middle, if *name == "Cone" { 0.5f64 } else if i == 0 && (at(0) + 0.06).abs() < 0.001 { std::f64::consts::FRAC_PI_2 } else { 0.0 });
+                let along = if i == 0 && turn > 0.0 { -60.0 } else { 40.0 * i as f64 };
+                let should = [a + along, b * turn.cos() - c * turn.sin(), b * turn.sin() + c * turn.cos()];
+                for k in 0..3 { assert!((at(k) * 1000.0 - should[k]).abs() < 0.3 * 16.0 / *round as f64, "{} {}: {} {:?}", name, k, at(k) * 1000.0, should); }
+                assert_eq!(s.looks.len(), s.corners.len());
+            }
+        }
+        // What is round is smooth, and its corners look where the surface does.
+        let ball = w.things.iter().find(|t| t.name == "Ball").unwrap();
+        let s = match ball.kind { bee_exchange::Kind::Shape(i) => &w.shapes[i], _ => panic!() };
+        let (_, _, m) = solid(s);
+        for (c, n) in s.corners.iter().zip(s.looks.iter()) { for k in 0..3 { assert!((((s.points[*c as usize][k] as f64 - m[k]) / 0.007) - n[k] as f64).abs() < 1.0e-3); } }
+        let c = w.stuffs[ball.stuffs[0].unwrap()].color;
+        for (a, b) in c.iter().zip([0.1f32, 0.5, 0.9].iter()) { let light = if *b <= 0.04045 { b / 12.92 } else { ((b + 0.055) / 1.055).powf(2.4) }; assert!((a - light).abs() < 0.002, "{:?}", c); }
+    }
+}
+
+#[test]
+fn a_damaged_step_file_does_no_harm() {
+    let d = unzstd(&bytes(crate::stepping::ALL), 100_000_000).unwrap();
+    for n in [0, 1, 20, d.len() / 3].iter() { let _ = step(&d[..*n], "file", 8.0); }
+    assert!(step(b"", "x", 32.0).is_err() && step(b"ISO-10303-21;", "x", 32.0).is_err() && step(b"solid x", "x", 32.0).is_err());
+    let mut seed = 5u32;
+    let mut any = |n: usize| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as usize % n };
+    let mut read = 0;
+    for i in 0..40 {
+        let mut e = d.clone();
+        for _ in 0..1 + any(60) { let (a, b) = (any(d.len() - 9), any(d.len() - 9)); match i % 3 { 0 => e[a] = any(256) as u8, 1 => for k in 0..8 { e[a + k] = e[b + k]; }, _ => if e[a].is_ascii_digit() { e[a] = b'0' + any(10) as u8; } } }
+        // No number makes it take for ever, or stand still.
+        for r in [8.0, 0.0, f32::NAN].iter().take(if i == 0 { 3 } else { 1 }) { if step(&e, "file", *r).is_ok() { read += 1; } }
+    }
+    assert!(read > 5, "{}", read);
+    // Assemblies in themselves.
+    let t = String::from_utf8_lossy(&d).into_owned();
+    let links: Vec<&str> = t.match_indices("NEXT_ASSEMBLY_USAGE_OCCURRENCE").map(|(i, _)| &t[i..i + t[i..].find(';').unwrap()]).collect();
+    assert!(links.len() > 5);
+    let mut turned = t.clone();
+    for l in links.iter() { let c: Vec<&str> = l.split(',').collect(); if c.len() > 4 { let mut m = c.clone(); m.swap(3, 4); turned = turned.replace(*l, &m.join(",")); } }
+    let _ = step(turned.as_bytes(), "file", 8.0);
+}
+
+/// A block of 10 mm, whose solid is #300, and how it lies in an assembly.
+fn block(more: &str) -> String {
+    let mut t = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#2=(PLANE_ANGLE_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.));\n#3=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2))REPRESENTATION_CONTEXT('',''));\n#4=CARTESIAN_POINT('',(0.,0.,0.));\n#5=AXIS2_PLACEMENT_3D('',#4,$,$);\n#6=CARTESIAN_POINT('',(100.,0.,0.));\n#7=AXIS2_PLACEMENT_3D('',#6,$,$);\n");
+    for i in 0..8 { t += &format!("#{}=CARTESIAN_POINT('',({}.,{}.,{}.));\n", 10 + i, (i & 1) * 10, (i >> 1 & 1) * 10, (i >> 2) * 10); }
+    for (i, f) in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]].iter().enumerate() {
+        let k = 100 + i * 10;
+        t += &format!("#{}=POLY_LOOP('',({}));\n#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=FACE('',(#{}));\n", k, f.iter().map(|c| format!("#{}", 10 + c)).collect::<Vec<_>>().join(","), k + 1, k, k + 2, k + 1);
+    }
+    // Its faces lie on nothing that is named: then their corners say it.
+    t = t.replace("=FACE(", "=FACE_SURFACE(").replace("));\n#110", "),$,.T.);\n#110");
+    t += "#299=CLOSED_SHELL('',(#102,#112,#122,#132,#142,#152));\n#300=MANIFOLD_SOLID_BREP('Block',#299);\n#301=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#5,#300),#3);\n#302=SHAPE_REPRESENTATION('',(#5,#7),#3);\n";
+    t += "#310=PRODUCT('p','Part','',());\n#311=PRODUCT_DEFINITION_FORMATION('','',#310);\n#312=PRODUCT_DEFINITION('','',#311,$);\n#313=PRODUCT_DEFINITION_SHAPE('','',#312);\n#314=SHAPE_DEFINITION_REPRESENTATION(#313,#301);\n#320=PRODUCT('a','Whole','',());\n#321=PRODUCT_DEFINITION_FORMATION('','',#320);\n#322=PRODUCT_DEFINITION('','',#321,$);\n#323=PRODUCT_DEFINITION_SHAPE('','',#322);\n#324=SHAPE_DEFINITION_REPRESENTATION(#323,#302);\n#330=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#322,#312,$);\n#331=PRODUCT_DEFINITION_SHAPE('','',#330);\n";
+    t + more + "ENDSEC;\nEND-ISO-10303-21;\n"
+}
+const LIES: &str = "#340=ITEM_DEFINED_TRANSFORMATION('','',#5,#7);\n#341=(REPRESENTATION_RELATIONSHIP('','',#301,#302)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#340)SHAPE_REPRESENTATION_RELATIONSHIP());\n#342=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#341,#331);\n";
+const RED: &str = "#400=COLOUR_RGB('',1.,0.,0.);\n#401=FILL_AREA_STYLE_COLOUR('',#400);\n#402=FILL_AREA_STYLE('',(#401));\n#403=SURFACE_STYLE_FILL_AREA(#402);\n#404=SURFACE_SIDE_STYLE('',(#403));\n#405=SURFACE_STYLE_USAGE(.BOTH.,#404);\n#406=PRESENTATION_STYLE_ASSIGNMENT((#405));\n";
+
+#[test]
+fn other_ways_to_say_the_same_in_step() {
+    let x = |w: &World| w.things.iter().map(|t| (t.matrix[12] * 1000.0).round()).collect::<Vec<f64>>();
+    let one = |t: &str| step(t.as_bytes(), "f", 32.0).unwrap_or_else(|e| panic!("{}", e));
+    let w = one(&block(LIES));
+    assert!(x(&w) == [105.0] && w.lost.list.is_empty() && w.folders.len() == 1, "{:?} {:?}", x(&w), w.lost);
+    // The outer one first; the two places the wrong way around; and a shape of the use itself.
+    assert_eq!(x(&one(&block(&LIES.replace("#301,#302", "#302,#301").replace("#5,#7", "#7,#5")))), [105.0]);
+    let t = block(&LIES.replace("#5,#7", "#7,#5")).replace("(#5,#7),#3", "(#8,#7),#3").replace("#10=", "#8=AXIS2_PLACEMENT_3D('',#4,$,$);\n#10=");
+    assert_eq!(x(&one(&t)), [105.0]);
+    assert_eq!(x(&one(&block(&format!("{}#350=SHAPE_DEFINITION_REPRESENTATION(#331,#301);\n", LIES)))), [105.0]);
+    // Two products whose shapes are linked don't get each other's.
+    assert_eq!(x(&one(&block(&format!("{}#350=SHAPE_REPRESENTATION_RELATIONSHIP('','',#302,#301);\n", LIES)))), [105.0]);
+    // Without a place it says so.
+    let w = one(&block(""));
+    assert!(x(&w) == [5.0] && w.lost.list.len() == 1, "{:?}", w.lost);
+    // The colour of one use, and of a part that is mapped.
+    let own = "#407=STYLED_ITEM('',(#406),#300);\n";
+    let w = one(&block(&format!("{}{}{}", LIES, RED, own)));
+    assert_eq!(w.stuffs[w.things[0].stuffs[0].unwrap()].color, [1.0, 0.0, 0.0]);
+    let w = one(&block(&format!("{}{}{}{}", LIES, RED, own, "#410=COLOUR_RGB('',0.,1.,0.);\n#411=FILL_AREA_STYLE_COLOUR('',#410);\n#412=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#411),#300,#407,(#342));\n")));
+    assert_eq!(w.stuffs[w.things[0].stuffs[0].unwrap()].color, [0.0, 1.0, 0.0]);
+    let w = one(&block(&format!("{}{}", RED, "#420=REPRESENTATION_MAP(#5,#301);\n#421=MAPPED_ITEM('',#420,#7);\n#422=MAPPED_ITEM('',#420,#5);\n#407=STYLED_ITEM('',(#406),#421);\n")).replace("(#5,#7),#3", "(#421,#422),#3").replace("#330=NEXT", "#330=NO_NEXT"));
+    let red: Vec<bool> = w.things.iter().filter(|t| t.matrix[12] > 0.05).map(|t| t.stuffs[0].is_some()).collect();
+    assert!(red == [true] && w.shapes.len() == 1 && w.things.iter().filter(|t| t.stuffs[0].is_none()).count() == w.things.len() - 1, "{:?}", w.things);
+}
+
+#[test]
+fn small_step_files_do_not_take_for_ever() {
+    // Styles that lead to each other, and parts in parts with nothing in the last.
+    let mut t = String::from(RED);
+    for i in 0..9 { t += &format!("#{}=SURFACE_SIDE_STYLE('',({}));\n", 500 + i, vec![format!("#{}", 501 + i); 30].join(",")); }
+    t += "#407=STYLED_ITEM('',(#500),#300);\n";
+    assert!(step(block(&t).as_bytes(), "f", 32.0).is_ok());
+    let mut t = String::new();
+    for i in 0..12 { t += &format!("#{}=REPRESENTATION_MAP(#5,#{});\n#{}=MAPPED_ITEM('',#{},#7);\n#{}=SHAPE_REPRESENTATION('',({}),#3);\n", 600 + i, 640 + i + 1, 620 + i, 600 + i, 640 + i, vec![format!("#{}", 620 + i); 10].join(",")); }
+    t += "#652=SHAPE_REPRESENTATION('',(#5),#3);\n#660=SHAPE_REPRESENTATION_RELATIONSHIP('','',#301,#640);\n";
+    assert!(step(block(&t).as_bytes(), "f", 32.0).is_err());
+    // And it stops if it is told to.
+    assert!(read_step(block(LIES).as_bytes(), "f", 32.0, &std::sync::atomic::AtomicBool::new(true)).is_err());
+}
+
+#[test]
+fn odd_solids_in_step_are_whole() {
+    let d = unzstd(&bytes(crate::stepping::ODD), 100_000_000).unwrap();
+    let all = String::from_utf8(d).unwrap();
+    let files: Vec<&str> = all.split("END-ISO-10303-21;").filter(|f| f.contains("DATA;")).collect();
+    assert_eq!(files.len(), crate::stepping::ODD_TRUTH.len());
+    for (f, (name, closed, volume, area)) in files.iter().zip(crate::stepping::ODD_TRUTH.iter()) {
+        let w = step(f.trim_start().as_bytes(), "file", 64.0).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        assert!(w.lost.list.is_empty() && w.things.len() == 1, "{} {:?}", name, w.lost);
+        let s = &w.shapes[0];
+        let (c, v, _) = solid(s);
+        assert_eq!(c, *closed, "{}", name);
+        if *closed { assert!((v * 1.0e9 / volume - 1.0).abs() < 0.005, "{}: {} {}", name, v * 1.0e9, volume); }
+        // Each face looks the way that its corners do.
+        let mut sum = 0.0f64;
+        for w in s.starts.windows(2) {
+            let (a, b) = (w[0] as usize, w[1] as usize);
+            let p = |i: usize| s.points[s.corners[i] as usize].map(|v| v as f64);
+            let mut n = [0.0f64; 3];
+            for i in a + 1..b - 1 { let (o, q, r) = (p(a), p(i), p(i + 1)); for k in 0..3 { let (x, y) = ((k + 1) % 3, (k + 2) % 3); n[k] += (q[x] - o[x]) * (r[y] - o[y]) - (q[y] - o[y]) * (r[x] - o[x]); } }
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            sum += l * 0.5;
+            if !s.looks.is_empty() { for i in a..b { let q = s.looks[i]; assert!((0..3).map(|k| n[k] * q[k] as f64).sum::<f64>() > l * 0.5, "{}", name); } }
+        }
+        assert!((sum * 1.0e6 / area - 1.0).abs() < 0.007, "{}: {} {}", name, sum * 1.0e6, area);
+    }
+}

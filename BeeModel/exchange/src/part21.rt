@@ -1,0 +1,206 @@
+//! The text of a STEP file (ISO 10303-21): numbered records, each with a name and values. A record is read when it is asked for.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value<'a> { /** `$` and `*`. */ Nothing, Ref(u64), Number(f64), Text(&'a [u8]), /** Between points, as in `.T.`. */ Word(&'a [u8]), List(Vec<Value<'a>>) }
+impl<'a> Value<'a> {
+    pub fn id(&self) -> Option<u64> { match self { Value::Ref(i) => Some(*i), _ => None } }
+    pub fn number(&self) -> Option<f64> { match self { Value::Number(v) if v.is_finite() => Some(*v), Value::List(l) => match l.as_slice() { [Value::Number(v)] if v.is_finite() => Some(*v), _ => None }, _ => None } }
+    pub fn list(&self) -> &[Value<'a>] { match self { Value::List(l) => l.as_slice(), _ => &[] } }
+    pub fn yes(&self) -> bool { match self { Value::Word(w) => *w == b"T", _ => false } }
+    pub fn text(&self) -> String { match self { Value::Text(t) => letters(t), _ => String::new() } }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record<'a> { pub name: &'a [u8], pub values: Vec<Value<'a>> }
+impl<'a> Record<'a> {
+    pub fn at(&self, i: usize) -> &Value<'a> { match self.values.get(i) { Some(v) => v, None => &Value::Nothing } }
+    pub fn id(&self, i: usize) -> Option<u64> { self.at(i).id() }
+    pub fn number(&self, i: usize) -> Option<f64> { self.at(i).number() }
+}
+pub struct File<'a> { data: &'a [u8], /** By their numbers: where what is after the `=` begins. */ all: Vec<(u64, usize)> }
+
+fn is_blank(b: u8) -> bool { b <= b' ' }
+/// Past spaces and remarks.
+fn skip(d: &[u8], mut i: usize) -> usize {
+    loop {
+        match d.get(i) {
+            Some(b) if is_blank(*b) => i = i.saturating_add(1),
+            Some(b'/') if d.get(i.saturating_add(1)) == Some(&b'*') => {
+                i = i.saturating_add(2);
+                while let Some(b) = d.get(i) { if *b == b'*' && d.get(i.saturating_add(1)) == Some(&b'/') { i = i.saturating_add(1); break; } i = i.saturating_add(1); }
+                i = i.saturating_add(1);
+            }
+            _ => return i,
+        }
+    }
+}
+/// `i`: after the first quote. Gives where the last one is.
+fn quote_end(d: &[u8], mut i: usize) -> usize {
+    loop { match d.get(i) { None => return i, Some(b'\'') => if d.get(i.saturating_add(1)) == Some(&b'\'') { i = i.saturating_add(2); } else { return i; }, _ => i = i.saturating_add(1) } }
+}
+fn number_of(d: &[u8], mut i: usize) -> (u64, usize) {
+    let mut v = 0u64;
+    while let Some(b) = d.get(i) { if *b < b'0' || *b > b'9' { break; } v = v.saturating_mul(10).saturating_add(b.wrapping_sub(b'0') as u64); i = i.saturating_add(1); }
+    (v, i)
+}
+fn word_end(d: &[u8], mut i: usize) -> usize { while let Some(b) = d.get(i) { if !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'!') { break; } i = i.saturating_add(1); } i }
+/// As exact as an f64 can be for up to 15 digits and powers of ten up to 22; else to the last bit or two.
+fn real(d: &[u8]) -> f64 {
+    let (minus, mut d) = match d { [b'-', r @ ..] => (true, r), [b'+', r @ ..] => (false, r), _ => (false, d) };
+    let (mut m, mut e, mut after, mut any) = (0u64, 0i32, false, false);
+    while let [b, r @ ..] = d {
+        if *b >= b'0' && *b <= b'9' {
+            any = true;
+            if m < 1_000_000_000_000_000_000 { m = m.wrapping_mul(10).wrapping_add(b.wrapping_sub(b'0') as u64); if after { e = e.saturating_sub(1); } } else if !after { e = e.saturating_add(1); }
+        } else if *b == b'.' && !after { after = true; } else { break; }
+        d = r;
+    }
+    if !any { return f64::NAN; }
+    // Zeros at its end would only make it less exact.
+    while m != 0 && e < 0 && m % 10 == 0 { m /= 10; e = e.saturating_add(1); }
+    if let [b'e' | b'E' | b'd' | b'D', r @ ..] = d {
+        let (back, r) = match r { [b'-', r @ ..] => (true, r), [b'+', r @ ..] => (false, r), _ => (false, r) };
+        let (x, _) = number_of(r, 0);
+        let x = x.min(100_000) as i32;
+        e = if back { e.saturating_sub(x) } else { e.saturating_add(x) };
+    }
+    let mut v = m as f64;
+    let mut left = e.clamp(-700, 700);
+    while left > 22 { v *= 1.0e22; left = left.wrapping_sub(22); }
+    while left < -22 { v /= 1.0e22; left = left.wrapping_add(22); }
+    let mut p = 1.0f64;
+    for _ in 0..left.unsigned_abs() { p *= 10.0; }
+    let v = if left < 0 { v / p } else { v * p };
+    if minus { -v } else { v }
+}
+/// What is in a list up to its end. `i`: after the first bracket. Gives where it goes on.
+fn values<'a>(d: &'a [u8], mut i: usize, deep: usize) -> (Vec<Value<'a>>, usize) {
+    let mut out = Vec::new();
+    loop {
+        i = skip(d, i);
+        let b = match d.get(i) { Some(b) => *b, None => return (out, i) };
+        let next = i.saturating_add(1);
+        match b {
+            b')' => return (out, next),
+            b';' => return (out, i),
+            b',' => i = next,
+            b'$' | b'*' => { out.push(Value::Nothing); i = next; }
+            b'#' => { let (v, e) = number_of(d, next); out.push(Value::Ref(v)); i = e; }
+            b'\'' => { let e = quote_end(d, next); out.push(Value::Text(d.get(next..e).unwrap_or(&[]))); i = e.saturating_add(1); }
+            b'"' => { let mut e = next; while let Some(b) = d.get(e) { if *b == b'"' { break; } e = e.saturating_add(1); } out.push(Value::Nothing); i = e.saturating_add(1); }
+            b'.' if match d.get(next) { Some(b) => *b < b'0' || *b > b'9', None => true } => {
+                let e = word_end(d, next);
+                out.push(Value::Word(d.get(next..e).unwrap_or(&[])));
+                i = if d.get(e) == Some(&b'.') { e.saturating_add(1) } else { e.max(next) };
+            }
+            b'(' => { if deep == 0 { return (out, d.len()); } let (l, e) = values(d, next, deep.saturating_sub(1)); out.push(Value::List(l)); i = e; }
+            b'+' | b'-' | b'.' | b'0'..=b'9' => {
+                let mut e = next;
+                while let Some(b) = d.get(e) { if !(b.is_ascii_digit() || *b == b'.' || *b == b'+' || *b == b'-' || b.is_ascii_alphabetic()) { break; } e = e.saturating_add(1); }
+                out.push(Value::Number(real(d.get(i..e).unwrap_or(&[]))));
+                i = e;
+            }
+            // A value that says of what kind it is: its brackets follow, and are taken as a list.
+            b if b.is_ascii_alphabetic() || b == b'!' => i = word_end(d, next),
+            _ => i = next,
+        }
+    }
+}
+const DEEP: usize = 24;
+
+impl<'a> File<'a> {
+    pub fn open(data: &'a [u8]) -> Result<File<'a>, &'static str> {
+        let start = skip(crate::words::unmarked(data), 0);
+        if match crate::words::unmarked(data).get(start..) { Some(d) => !d.starts_with(b"ISO-10303-21"), None => true } { return Err("it isn't a STEP file"); }
+        let mut all: Vec<(u64, usize)> = Vec::new();
+        let mut i = 0usize;
+        // One statement after another, each up to its semicolon.
+        while i < data.len() {
+            i = skip(data, i);
+            if data.get(i) == Some(&b'#') {
+                let (id, e) = number_of(data, i.saturating_add(1));
+                let e = skip(data, e);
+                if data.get(e) == Some(&b'=') { all.push((id, skip(data, e.saturating_add(1)))); }
+                i = e;
+            }
+            loop { match data.get(i) {
+                None => break,
+                Some(b';') => { i = i.saturating_add(1); break; }
+                Some(b'\'') => i = quote_end(data, i.saturating_add(1)).saturating_add(1),
+                Some(b'/') if data.get(i.saturating_add(1)) == Some(&b'*') => i = skip(data, i),
+                _ => i = i.saturating_add(1),
+            } }
+        }
+        if all.is_empty() { return Err("there is nothing in it"); }
+        if all.iter().zip(all.iter().skip(1)).any(|(a, b)| a.0 > b.0) { all.sort_unstable(); }
+        Ok(File { data, all })
+    }
+    fn place(&self, id: u64) -> Option<usize> { let k = self.all.partition_point(|a| a.0 < id); match self.all.get(k) { Some(a) if a.0 == id => Some(a.1), _ => None } }
+    /// Each number with its name, which is empty for one of several parts.
+    pub fn each(&self, mut f: impl FnMut(u64, &'a [u8])) {
+        for (id, at) in self.all.iter() { let e = word_end(self.data, *at); f(*id, self.data.get(*at..e).unwrap_or(&[])); }
+    }
+    /// The name of one, or nothing for one of several parts.
+    pub fn name(&self, id: u64) -> &'a [u8] { match self.place(id) { Some(at) => self.data.get(at..word_end(self.data, at)).unwrap_or(&[]), None => &[] } }
+    /// Its parts: one, or several in brackets.
+    pub fn get(&self, id: u64) -> Vec<Record<'a>> {
+        let mut out = Vec::new();
+        let mut i = match self.place(id) { Some(i) => i, None => return out };
+        let several = self.data.get(i) == Some(&b'(');
+        if several { i = i.saturating_add(1); }
+        loop {
+            i = skip(self.data, i);
+            let e = word_end(self.data, i);
+            if e == i { return out; }
+            let name = self.data.get(i..e).unwrap_or(&[]);
+            i = skip(self.data, e);
+            if self.data.get(i) != Some(&b'(') { return out; }
+            let (values, e) = values(self.data, i.saturating_add(1), DEEP);
+            out.push(Record { name, values });
+            i = e;
+            if !several { return out; }
+        }
+    }
+    /// One that has one part.
+    pub fn one(&self, id: u64) -> Option<Record<'a>> { let mut all = self.get(id); if all.len() == 1 { all.pop() } else { None } }
+}
+/// The part with this name.
+pub fn part<'b, 'a>(all: &'b [Record<'a>], name: &[u8]) -> Option<&'b Record<'a>> { all.iter().find(|r| r.name == name) }
+
+fn hex(d: &[u8]) -> Option<u32> { let mut v = 0u32; for b in d.iter() { let k = match *b { b'0'..=b'9' => b.wrapping_sub(b'0'), b'A'..=b'F' => b.wrapping_sub(b'A').wrapping_add(10), b'a'..=b'f' => b.wrapping_sub(b'a').wrapping_add(10), _ => return None }; v = v.wrapping_mul(16).wrapping_add(k as u32); } Some(v) }
+/// A text as it is meant: letters beyond ASCII are there by their numbers. Many programs write UTF-8 as it is.
+fn letters(d: &[u8]) -> String {
+    let mut plain: Vec<u8> = Vec::new();
+    let mut d = d;
+    let mut out = String::new();
+    // What is written as it is, up to something else.
+    let flush = |p: &mut Vec<u8>, out: &mut String| { for c in String::from_utf8_lossy(p).chars() { if c >= ' ' && c != '\u{7f}' { out.push(c); } } p.clear(); };
+    let mut last_high = 0u32;
+    while let [b, rest @ ..] = d {
+        if let [b'\\', b'X', b'2', b'\\', r @ ..] | [b'\\', b'X', b'4', b'\\', r @ ..] = d {
+            let wide = if d.get(2) == Some(&b'4') { 8usize } else { 4 };
+            flush(&mut plain, &mut out);
+            let mut r = r;
+            while let Some(v) = r.get(..wide).and_then(|h| hex(h)) {
+                r = r.get(wide..).unwrap_or(&[]);
+                if v >= 0xd800 && v < 0xdc00 { last_high = v; continue; }
+                let v = if v >= 0xdc00 && v < 0xe000 && last_high != 0 { 0x1_0000u32.wrapping_add((last_high & 0x3ff).wrapping_shl(10)).wrapping_add(v & 0x3ff) } else { v };
+                last_high = 0;
+                if let Some(c) = char::from_u32(v) { if c >= ' ' { out.push(c); } }
+            }
+            d = match r { [b'\\', b'X', b'0', b'\\', r @ ..] => r, _ => r };
+        } else if let [b'\\', b'X', b'\\', x, y, r @ ..] = d {
+            flush(&mut plain, &mut out);
+            if let Some(c) = hex(&[*x, *y]).and_then(|v| char::from_u32(v)) { if c >= ' ' { out.push(c); } }
+            d = r;
+        } else if let [b'\\', b'S', b'\\', x, r @ ..] = d {
+            flush(&mut plain, &mut out);
+            if let Some(c) = char::from_u32((*x as u32).wrapping_add(128)) { out.push(c); }
+            d = r;
+        } else if let [b'\\', b'P', _, b'\\', r @ ..] = d { d = r; }
+        else if let [b'\\', b'\\', r @ ..] = d { plain.push(b'\\'); d = r; }
+        else if let [b'\'', b'\'', r @ ..] = d { plain.push(b'\''); d = r; }
+        else { plain.push(*b); d = rest; }
+    }
+    flush(&mut plain, &mut out);
+    out.trim().chars().take(200).collect()
+}

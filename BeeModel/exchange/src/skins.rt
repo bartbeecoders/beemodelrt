@@ -1,0 +1,379 @@
+//! Surfaces as CAD programs have them: a place for each two numbers, and the numbers for a place.
+use crate::curves::{blend, cross, dot, far, flat, long, minus, plus, sound, span, steps, unit, Axes, Curve, Grain, MOST, TAU, V};
+
+const HALF: f64 = std::f64::consts::FRAC_PI_2;
+pub type Uv = [f64; 2];
+/// B-splines both ways; the points go on along V first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Net { pub degrees: [usize; 2], pub counts: [usize; 2], pub points: Vec<[f64; 4]>, pub knots: [Vec<f64>; 2] }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Skin {
+    Plane(Axes), Cylinder(Axes, f64), /** Its radius at 0, and how much more that is for each step along its axis. */ Cone(Axes, f64, f64), Ball(Axes, f64),
+    /** `inner`: of one that goes through its axis, the part on the far side of that. */ Ring { f: Axes, big: f64, small: f64, inner: bool },
+    Free(Net), Along(Curve, V), /** What turns around Z. */ Spun(Curve, Axes), /** As far from another. */ Off(Box<Skin>, f64),
+}
+/// What is worked out once for a surface.
+#[derive(Clone, Debug)]
+pub struct Sheet { pub skin: Skin, /** After how much it is where it was, both ways. */ pub period: [Option<f64>; 2], pub range: [Option<(f64, f64)>; 2], /** Numbers at which all of it is one place: which of the two, the number, whether it is the upper end, and the place. */ pub poles: Vec<(usize, f64, bool, V)>, /** Places on it to begin a search from. */ pub seeds: Vec<(Uv, V)>, size: f64 }
+
+impl Net {
+    /// How far its points are from the middle of all.
+    pub fn reach(&self) -> f64 { self.points.iter().fold(0.0f64, |m, p| m.max(long(flat(*p)))) }
+    fn range(&self, way: usize) -> (f64, f64) { let (k, d, n) = if way == 0 { (&self.knots[0], self.degrees[0], self.counts[0]) } else { (&self.knots[1], self.degrees[1], self.counts[1]) }; match (k.get(d), k.get(n)) { (Some(a), Some(b)) => (*a, *b), _ => (0.0, 1.0) } }
+    fn at(&self, u: f64, v: f64) -> V {
+        let ([p, q], [m, n]) = (self.degrees, self.counts);
+        let ((a, b), (c, d)) = (self.range(0), self.range(1));
+        let (u, v) = (u.max(a).min(b), v.max(c).min(d));
+        let (i, j) = (span(&self.knots[0], p, m, u), span(&self.knots[1], q, n, v));
+        let mut rows = [[0.0f64; 4]; MOST + 1];
+        for (r, to) in rows.iter_mut().enumerate().take(p.saturating_add(1)) {
+            let first = i.saturating_sub(p).saturating_add(r).saturating_mul(n).saturating_add(j.saturating_sub(q));
+            let mut row = [[0.0f64; 4]; MOST + 1];
+            for (to, from) in row.iter_mut().zip(self.points.iter().skip(first)).take(q.saturating_add(1)) { *to = *from; }
+            *to = blend(&mut row, &self.knots[1], q, j, v);
+        }
+        flat(blend(&mut rows, &self.knots[0], p, i, u))
+    }
+}
+impl Skin {
+    pub fn at(&self, u: f64, v: f64) -> V {
+        match self {
+            Skin::Plane(f) => f.at(u, v, 0.0),
+            Skin::Cylinder(f, r) => f.at(r * u.cos(), r * u.sin(), v),
+            Skin::Cone(f, r, k) => { let r = r + k * v; f.at(r * u.cos(), r * u.sin(), v) }
+            Skin::Ball(f, r) => { let c = r * v.cos(); f.at(c * u.cos(), c * u.sin(), r * v.sin()) }
+            Skin::Ring { f, big, small, .. } => { let c = big + small * v.cos(); f.at(c * u.cos(), c * u.sin(), small * v.sin()) }
+            Skin::Free(n) => n.at(u, v),
+            Skin::Along(c, d) => plus(c.at(u), *d, v),
+            Skin::Spun(c, f) => { let [x, y, z] = f.of(c.at(v)); let (s, k) = (u.sin(), u.cos()); f.at(x * k - y * s, x * s + y * k, z) }
+            Skin::Off(b, d) => plus(b.at(u, v), b.normal(u, v, [None, None]), *d),
+        }
+    }
+    /// Where it looks, by itself. `range`: where it ends.
+    pub fn normal(&self, u: f64, v: f64, range: [Option<(f64, f64)>; 2]) -> V {
+        let around = |f: &Axes, x: f64, z: f64| -> V { let n = plus(plus([0.0; 3], f.x, u.cos() * x), f.y, u.sin() * x); plus(n, f.z, z) };
+        match self {
+            Skin::Plane(f) => return f.z,
+            Skin::Cylinder(f, _) => return around(f, 1.0, 0.0),
+            Skin::Cone(f, r, k) => { let l = (1.0 + k * k).sqrt(); let side = if r + k * v < -1.0e-9 * (r.abs() + (k * v).abs()) { -1.0 } else { 1.0 }; return around(f, side / l, 0.0 - side * k / l); }
+            Skin::Ball(f, _) => return around(f, v.cos(), v.sin()),
+            Skin::Ring { f, big, small, .. } => { let side = if big + small * v.cos() < 0.0 { -1.0 } else { 1.0 }; return around(f, side * v.cos(), side * v.sin()); }
+            _ => {}
+        }
+        let own = self.ends();
+        let end = |way: usize| -> Option<(f64, f64)> { let (o, r) = if way == 0 { (own[0], range[0]) } else { (own[1], range[1]) }; match o { Some(o) => Some(o), None => r } };
+        let (a, b) = (end(0), end(1));
+        let wide = |r: Option<(f64, f64)>| match r { Some((a, b)) if b > a => b - a, _ => 1.0 };
+        // By a small step both ways, inside where it is.
+        let slope = |u: f64, v: f64, h: f64| -> Option<V> {
+            let pair = |x: f64, r: Option<(f64, f64)>, h: f64| { let (p, q) = (x - h, x + h); match r { Some((a, b)) => (p.max(a).min(b), q.max(a).min(b)), None => (p, q) } };
+            let ((u0, u1), (v0, v1)) = (pair(u, a, h * wide(a)), pair(v, b, h * wide(b)));
+            let (du, dv) = (minus(self.at(u1, v), self.at(u0, v)), minus(self.at(u, v1), self.at(u, v0)));
+            let n = cross(du, dv);
+            if long(n) > long(du) * long(dv) * 1.0e-6 && long(du) > 1.0e-13 && long(dv) > 1.0e-13 { unit(n) } else { None }
+        };
+        if let Some(n) = slope(u, v, 1.0e-5) { return n; }
+        // All of it is one place here: a little further in, then.
+        let into = |x: f64, r: Option<(f64, f64)>, k: f64| match r { Some((a, b)) => x + ((a + b) * 0.5 - x) * k, None => x };
+        for k in [1.0e-4, 1.0e-3, 1.0e-2, 0.1].iter() { if let Some(n) = slope(into(u, a, *k), into(v, b, *k), 1.0e-5) { return n; } }
+        [0.0, 0.0, 1.0]
+    }
+    fn ends(&self) -> [Option<(f64, f64)>; 2] {
+        match self {
+            Skin::Free(n) => [Some(n.range(0)), Some(n.range(1))],
+            Skin::Along(c, _) => [match c { Curve::Free(_) => c.range(), _ => None }, None],
+            Skin::Spun(c, _) => [None, match c { Curve::Free(_) => c.range(), _ => None }],
+            Skin::Off(b, _) => b.ends(),
+            _ => [None, None],
+        }
+    }
+}
+
+/// The one that all points lie in, and `along` too.
+fn plane(points: &[[f64; 4]], along: Option<V>, size: f64) -> Option<Axes> {
+    let o = flat(*points.first()?);
+    let farthest = |x: Option<V>| points.iter().map(|p| minus(flat(*p), o)).fold(([0.0; 3], 0.0f64), |m, p| { let l = long(match x { Some(x) => cross(p, x), None => p }); if l > m.1 { (p, l) } else { m } }).0;
+    let x = match along { Some(d) => unit(d)?, None => unit(farthest(None))? };
+    let n = unit(farthest(Some(x)))?;
+    let n = unit(cross(x, n))?;
+    if points.iter().all(|p| dot(minus(flat(*p), o), n).abs() <= size * 1.0e-9) { Some(Axes::new(o, n, x)) } else { None }
+}
+/// The same as something simpler, if it is that, and whether that looks the other way by itself: a circle that turns can be a ball or a ring, a line
+/// a cylinder, a cone or a plane.
+pub fn simpler(s: Skin, size: f64) -> (Skin, bool) {
+    let near = size * 1.0e-9;
+    let same = |a: V, b: V| cross(a, b).iter().all(|v| v.abs() < 1.0e-9);
+    let new = match &s {
+        Skin::Spun(Curve::Round(c, a, b), f) if (a - b).abs() <= near => {
+            let [x, y, z] = f.of(c.o);
+            let l = (x * x + y * y).sqrt();
+            let g = Axes { o: f.at(0.0, 0.0, z), x: f.x, y: f.y, z: f.z };
+            if dot(c.z, f.z).abs() > 1.0e-9 { return (s, false); }
+            // It has to lie in a plane with the axis.
+            if l <= near { Skin::Ball(g, *a) } else if dot(c.z, minus(c.o, g.o)).abs() <= l * 1.0e-9 { Skin::Ring { f: g, big: l, small: *a, inner: false } } else { return (s, false); }
+        }
+        Skin::Spun(Curve::Line(o, d), f) => {
+            let ([x, y, z], [i, j, k]) = (f.of(*o), f.of(plus(f.o, *d, 1.0)));
+            let (l, w) = ((x * x + y * y).sqrt(), (i * i + j * j).sqrt());
+            let g = Axes { o: f.at(0.0, 0.0, z), x: f.x, y: f.y, z: f.z };
+            if w <= long(*d) * 1.0e-9 { if l > near { Skin::Cylinder(g, l) } else { return (s, false); } }
+            else if (x * j - y * i).abs() > w * near.max(l * 1.0e-9) { return (s, false); }
+            else if k.abs() <= long(*d) * 1.0e-9 { Skin::Plane(g) }
+            else { let r = if l > 0.0 { (x * i + y * j) / l } else { w }; Skin::Cone(g, l, r / k) }
+        }
+        Skin::Along(Curve::Round(c, a, b), d) if (a - b).abs() <= near && unit(*d).map(|d| same(d, c.z)) == Some(true) => Skin::Cylinder(*c, *a),
+        Skin::Along(Curve::Line(o, e), d) => match unit(cross(*e, *d)) { Some(n) => Skin::Plane(Axes::new(*o, n, *e)), None => return (s, false) },
+        // What goes along its own plane is flat, and so can a spline be.
+        Skin::Along(Curve::Free(c), d) => match plane(&c.points, Some(*d), size) { Some(f) => Skin::Plane(f), None => return (s, false) },
+        Skin::Free(n) => match plane(&n.points, None, size) { Some(f) => Skin::Plane(f), None => return (s, false) },
+        _ => return (s, false),
+    };
+    // A flat one looks where most of it does: it can fold over itself.
+    if let (Skin::Plane(f), Some((a, b)), Some((c, d))) = (&new, match &s { Skin::Free(n) => Some(n.range(0)), Skin::Along(c, _) => c.range(), _ => None }, match &s { Skin::Free(n) => Some(n.range(1)), _ => Some((0.0, 1.0)) }) {
+        let at = |i: u32, j: u32| s.at(a + (b - a) * i as f64 / 16.0, c + (d - c) * j as f64 / 16.0);
+        let sum = (0..256u32).fold(0.0, |m, k| { let (i, j) = (k & 15, k >> 4); let (p, q) = (i.saturating_add(1), j.saturating_add(1)); m + dot(cross(minus(at(p, q), at(i, j)), minus(at(i, q), at(p, j))), f.z) });
+        return (new, sum < 0.0);
+    }
+    // Where both look at one place that isn't on the axis.
+    let sheet = Sheet::new(new.clone(), size);
+    for (u, v) in [(0.3, 0.37), (1.1, 1.3), (0.7, 2.9)].iter() {
+        let v = v * match &s { Skin::Spun(Curve::Line(_, d), _) | Skin::Along(_, d) => size / long(*d).max(1.0e-300), _ => 1.0 };
+        let p = s.at(*u, v);
+        let [a, b] = sheet.of(p, None);
+        if far(sheet.at(a, b), p) > size * 1.0e-7 { continue; }
+        let k = dot(s.normal(*u, v, [None, None]), sheet.normal(a, b));
+        if k.abs() > 0.9 { return (new, k < 0.0); }
+    }
+    (s, false)
+}
+impl Sheet {
+    pub fn new(skin: Skin, size: f64) -> Sheet {
+        let round = Some(TAU);
+        let curve = |c: &Curve| match c { Curve::Round(..) => Some(TAU), _ => c.period() };
+        let range = skin.ends();
+        let (mut period, mut poles) = ([None, None], Vec::new());
+        match &skin {
+            Skin::Cylinder(..) => period = [round, None],
+            Skin::Cone(f, r, k) => { period = [round, None]; if *k != 0.0 { let v = 0.0 - r / k; poles.push((1, v, *k < 0.0, f.at(0.0, 0.0, v))); } }
+            Skin::Ball(f, r) => { period = [round, None]; poles.push((1, HALF, true, f.at(0.0, 0.0, *r))); poles.push((1, 0.0 - HALF, false, f.at(0.0, 0.0, 0.0 - r))); }
+            Skin::Ring { f, big, small, inner } => {
+                period = [round, round];
+                if big <= small && *small > 0.0 {
+                    let v = (0.0 - big / small).acos();
+                    let (low, high) = if *inner { (v, TAU - v) } else { (0.0 - v, v) };
+                    poles.push((1, high, true, f.at(0.0, 0.0, small * high.sin())));
+                    poles.push((1, low, false, f.at(0.0, 0.0, small * low.sin())));
+                    period = [round, None];
+                }
+            }
+            Skin::Along(c, _) => period = [curve(c), None],
+            Skin::Spun(c, f) => {
+                period = [round, curve(c)];
+                let ends = match c.range() { Some((a, b)) => { match c { Curve::Free(_) => vec![(a, false), (b, true)], Curve::Round(..) => {
+                    // Where the circle meets the axis: the part of it that is meant lies between.
+                    let mut l: Vec<(f64, bool)> = Vec::new();
+                    let off = |t: f64| { let [x, y, _] = f.of(c.at(t)); (x * x + y * y).sqrt() };
+                    for i in 0..720u32 { let t = TAU * i as f64 / 720.0; let h = TAU / 720.0; let (a, b, c) = (off(t - h), off(t), off(t + h)); if b <= a && b < c {
+                        let (mut t, mut s) = (t, h);
+                        for _ in 0..60 { if off(t - s) < off(t) { t -= s; } else if off(t + s) < off(t) { t += s; } else { s *= 0.5; } }
+                        if off(t) <= size * 1.0e-7 { l.push((t, false)); }
+                    } }
+                    l
+                } _ => Vec::new() } }, None => Vec::new() };
+                for (t, up) in ends.into_iter() { let p = c.at(t); let [x, y, z] = f.of(p); if (x * x + y * y).sqrt() <= size * 1.0e-7 { poles.push((1, t, up, f.at(0.0, 0.0, z))); } }
+                if let Curve::Line(p, d) = c {
+                    // It is a cone, or a plane, with its tip where the line meets the axis.
+                    let ([x, y, _], [i, j, _]) = (f.of(*p), f.of(plus(f.o, *d, 1.0)));
+                    let w = i * i + j * j;
+                    if w > 0.0 { let t = 0.0 - (x * i + y * j) / w; let q = f.of(plus(*p, *d, t)); let [a, b, h] = q; if (a * a + b * b).sqrt() <= size * 1.0e-7 { poles.push((1, t, t > 0.0, f.at(0.0, 0.0, h))); } }
+                }
+            }
+            Skin::Free(_) | Skin::Off(..) => if let [Some((a, b)), Some((c, d))] = range {
+                                let (u0, u1) = (few(|t| skin.at(a, c + (d - c) * t)), few(|t| skin.at(b, c + (d - c) * t)));
+                let (v0, v1) = (few(|t| skin.at(a + (b - a) * t, c)), few(|t| skin.at(a + (b - a) * t, d)));
+                let near = size * 1.0e-6;
+                let one = |l: &[V]| match l.first() { Some(p) => l.iter().all(|q| far(*p, *q) <= near), None => false };
+                let same = |a: &[V], b: &[V]| a.iter().zip(b.iter()).all(|(p, q)| far(*p, *q) <= near);
+                if same(&u0, &u1) && !one(&u0) { period[0] = Some(b - a); }
+                if same(&v0, &v1) && !one(&v0) { period[1] = Some(d - c); }
+                for (l, way, at, up) in [(&u0, 0usize, a, false), (&u1, 0, b, true), (&v0, 1, c, false), (&v1, 1, d, true)].into_iter() { if one(l) { if let Some(p) = l.first() { poles.push((way, at, up, *p)); } } }
+            },
+            Skin::Plane(_) => {}
+        }
+        let mut s = Sheet { skin, period, range, poles, seeds: Vec::new(), size };
+        if let Skin::Free(n) = &s.skin { let l = s.seeded(n.counts[0].saturating_mul(2).max(8).min(80), n.counts[1].saturating_mul(2).max(8).min(80)); s.seeds = l; }
+        else if let Skin::Off(..) = &s.skin { if let [Some(_), Some(_)] = s.range { let l = s.seeded(40, 40); s.seeds = l; } }
+        s
+    }
+    fn seeded(&self, m: usize, n: usize) -> Vec<(Uv, V)> {
+        let mut out = Vec::new();
+        if let [Some((a, b)), Some((c, d))] = self.range { for i in 0..=m { for j in 0..=n { let (u, v) = (a + (b - a) * i as f64 / m as f64, c + (d - c) * j as f64 / n as f64); out.push(([u, v], self.skin.at(u, v))); } } }
+        out
+    }
+    /// With numbers that go on past where it closes.
+    fn wrapped(&self, u: f64, v: f64) -> (f64, f64) {
+        let one = |x: f64, p: Option<f64>, r: Option<(f64, f64)>| match (p, r) { (Some(p), Some((a, _))) => { let k = x - ((x - a) / p).floor() * p; k } _ => x };
+        (one(u, self.period[0], self.range[0]), one(v, self.period[1], self.range[1]))
+    }
+    pub fn at(&self, u: f64, v: f64) -> V { let (u, v) = self.wrapped(u, v); self.skin.at(u, v) }
+    pub fn normal(&self, u: f64, v: f64) -> V { let (u, v) = self.wrapped(u, v); self.skin.normal(u, v, self.range) }
+    /// The pole that this place is at.
+    pub fn pole(&self, p: V) -> Option<(usize, f64, bool)> { self.poles.iter().find(|q| far(q.3, p) <= self.size * 1.0e-6).map(|q| (q.0, q.1, q.2)) }
+    /// The two numbers of a place on it. `near`: those of a place beside it.
+    pub fn of(&self, p: V, near: Option<Uv>) -> Uv {
+        let turn = |x: f64, y: f64| if x == 0.0 && y == 0.0 { match near { Some([u, _]) => u, None => 0.0 } } else { y.atan2(x) };
+        match &self.skin {
+            Skin::Plane(f) => { let [x, y, _] = f.of(p); [x, y] }
+            Skin::Cylinder(f, _) => { let [x, y, z] = f.of(p); [turn(x, y), z] }
+            Skin::Cone(f, r, k) => {
+                let [x, y, z] = f.of(p);
+                // Past its tip it is on the other side.
+                let back = r + k * z < -1.0e-9 * (r.abs() + (k * z).abs());
+                [if back { turn(0.0 - x, 0.0 - y) } else { turn(x, y) }, z]
+            }
+            Skin::Ball(f, _) => { let [x, y, z] = f.of(p); [turn(x, y), z.atan2((x * x + y * y).sqrt())] }
+            Skin::Ring { f, big, inner, .. } => { let [x, y, z] = f.of(p); let l = (x * x + y * y).sqrt(); if *inner { [turn(0.0 - x, 0.0 - y), z.atan2(0.0 - l - big)] } else { [turn(x, y), z.atan2(l - big)] } }
+            Skin::Along(c, d) => match (c, unit(*d)) {
+                (Curve::Line(o, e), Some(_)) => { let [u, v] = pair(minus(p, *o), *e, *d); [u, v] }
+                _ => { let start = match near { Some(n) => n, None => { let u = self.along(c, *d, p); [u, self.up(c.at(u), *d, p)] } }; let best = self.closer(p, start); if near.is_some() && far(self.at_uv(best), p) > self.size * 1.0e-6 { let u = self.along(c, *d, p); self.closer(p, [u, self.up(c.at(u), *d, p)]) } else { best } }
+            },
+            Skin::Spun(c, f) => {
+                // As if it were turned back onto what turns.
+                let [x, y, z] = f.of(p);
+                let r = (x * x + y * y).sqrt();
+                let miss = |t: f64| { let [a, b, h] = f.of(c.at(t)); let d = (a * a + b * b).sqrt() - r; (d * d + (h - z) * (h - z)).sqrt() };
+                let v = match c {
+                    Curve::Line(o, d) => {
+                        let ([a, b, h], [i, j, k]) = (f.of(*o), f.of(plus(f.o, *d, 1.0)));
+                        if k.abs() > long(*d) * 1.0e-9 { (z - h) / k } else {
+                            // Across the axis: by how far from it.
+                            let (w, m) = (i * i + j * j, a * i + b * j);
+                            let q = (m * m - w * (a * a + b * b - r * r)).max(0.0).sqrt();
+                            if w > 0.0 { let (s, t) = ((0.0 - m + q) / w, (0.0 - m - q) / w); match near { Some([_, v]) if (t - v).abs() < (s - v).abs() => t, None if t.abs() < s.abs() => t, _ => s } } else { 0.0 }
+                        }
+                    }
+                    _ => { let (a, b) = c.range().unwrap_or((-10.0, 10.0)); least(miss, a, b, near.map(|n| n[1]), self.size) }
+                };
+                let [a, b, _] = f.of(c.at(v));
+                let u = if r <= self.size * 1.0e-9 || (a == 0.0 && b == 0.0) { match near { Some([u, _]) => u, None => 0.0 } } else { y.atan2(x) - b.atan2(a) };
+                [u, v]
+            }
+            Skin::Free(_) | Skin::Off(..) => {
+                if let Some(n) = near { let (u, v) = self.wrapped(n[0], n[1]); let g = self.closer(p, [u, v]); if far(self.at_uv(g), p) <= self.size * 1.0e-6 { return g; } }
+                let (mut best, mut off) = ([0.0, 0.0], f64::INFINITY);
+                if self.seeds.is_empty() { if let Skin::Off(b, _) = &self.skin { let s = Sheet::new((**b).clone(), self.size); best = s.of(p, near); return self.closer(p, best); } }
+                // From the nearest few, as the nearest one can lie across a fold.
+                let mut order: Vec<(f64, Uv)> = Vec::new();
+                for (uv, q) in self.seeds.iter() { let d = far(*q, p); if order.len() < 4 || order.last().map(|l| d < l.0) == Some(true) { let i = order.partition_point(|o| o.0 <= d); order.insert(i.min(order.len()), (d, *uv)); order.truncate(4); } }
+                for (_, uv) in order.iter() { let g = self.closer(p, *uv); let d = far(self.at_uv(g), p); if d < off { off = d; best = g; } if off <= self.size * 1.0e-8 { break; } }
+                best
+            }
+        }
+    }
+    fn at_uv(&self, p: Uv) -> V { let [u, v] = p; self.at(u, v) }
+    fn up(&self, from: V, d: V, p: V) -> f64 { let l = dot(d, d); if l > 0.0 { dot(minus(p, from), d) / l } else { 0.0 } }
+    /// Where on a curve that is swept along `d` the place comes from.
+    fn along(&self, c: &Curve, d: V, p: V) -> f64 {
+        let d = match unit(d) { Some(d) => d, None => return 0.0 };
+        let miss = |t: f64| { let e = minus(p, c.at(t)); long(plus(e, d, 0.0 - dot(e, d))) };
+        let (a, b) = c.range().unwrap_or((-10.0, 10.0));
+        least(miss, a, b, None, self.size)
+    }
+    /// Step by step to the nearest place on it, as Gauss and Newton did.
+    fn closer(&self, p: V, from: Uv) -> Uv {
+        let hold = |x: f64, way: usize| { let (r, t) = if way == 0 { (self.range[0], self.period[0]) } else { (self.range[1], self.period[1]) }; match (r, t) { (Some((a, b)), None) => x.max(a).min(b), _ => x } };
+        let wide = |r: Option<(f64, f64)>| match r { Some((a, b)) if b > a => b - a, _ => 1.0 };
+        let (hu, hv) = (wide(self.range[0]) * 1.0e-6, wide(self.range[1]) * 1.0e-6);
+        let [mut u, mut v] = from;
+        let mut now = far(self.at(u, v), p);
+        for _ in 0..40 {
+            if now <= self.size * 1.0e-12 { break; }
+            let side = |x: f64, h: f64, way: usize| if hold(x + h, way) >= x + h * 0.5 { h } else { 0.0 - h };
+            let (a, b) = (side(u, hu, 0), side(v, hv, 1));
+            let q = self.at(u, v);
+            let (du, dv, e) = (minus(self.at(u + a, v), q), minus(self.at(u, v + b), q), minus(p, q));
+            let [x, y] = pair(e, du, dv);
+            let (mut su, mut sv) = (x * a, y * b);
+            let mut better = false;
+            for _ in 0..12 {
+                let (g, h) = (hold(u + su, 0), hold(v + sv, 1));
+                let d = far(self.at(g, h), p);
+                if d < now { better = now - d > now * 1.0e-9; u = g; v = h; now = d; break; }
+                su *= 0.5; sv *= 0.5;
+            }
+            if !better { break; }
+        }
+        [u, v]
+    }
+    /// The lines that it is divided by, one way, from `low` to `high`. `other`: how far it goes the other way.
+    pub fn lines(&self, way: usize, low: f64, high: f64, other: (f64, f64), g: &Grain) -> Vec<f64> {
+        if !(high > low) { return vec![low, low + 1.0]; }
+        let even = |n: usize| -> Vec<f64> { let n = n.max(1); (0..=n).map(|i| low + (high - low) * i as f64 / n as f64).collect() };
+        let (a, b) = other;
+        match (&self.skin, way) {
+            (Skin::Plane(_), _) => return vec![low, high],
+            (Skin::Cylinder(..) | Skin::Cone(..), 1) | (Skin::Along(..), 1) => return vec![low, high],
+            (Skin::Cylinder(_, r), _) => return even(g.parts(high - low, *r)),
+            (Skin::Cone(_, r, k), _) => return even(g.parts(high - low, (r + k * a).abs().max((r + k * b).abs()))),
+            (Skin::Ball(_, r), _) => return even(g.parts(high - low, *r)),
+            (Skin::Ring { big, small, .. }, 0) => return even(g.parts(high - low, big + small)),
+            (Skin::Ring { small, .. }, _) => return even(g.parts(high - low, *small)),
+            (Skin::Spun(c, f), 0) => { let r = [a, b, (a + b) * 0.5].iter().map(|t| { let [x, y, _] = f.of(c.at(*t)); (x * x + y * y).sqrt() }).fold(0.0f64, |m, r| m.max(r)); return even(g.parts(high - low, r)); }
+            _ => {}
+        }
+        // What it goes along, on five places the other way.
+        let s = |i: u32, t: f64| { let k = match i { 0 => 0.02, 1 => 0.25, 2 => 0.5, 3 => 0.75, _ => 0.98 }; if way == 0 { self.at(t, a + (b - a) * k) } else { self.at(a + (b - a) * k, t) } };
+        let breaks: &[f64] = match (&self.skin, way) { (Skin::Free(n), 0) => n.knots[0].as_slice(), (Skin::Free(n), _) => n.knots[1].as_slice(), (Skin::Along(c, _), _) | (Skin::Spun(c, _), _) => c.breaks(), (Skin::Off(b, _), w) => match &**b { Skin::Free(n) => if w == 0 { n.knots[0].as_slice() } else { n.knots[1].as_slice() }, _ => &[] }, _ => &[] };
+        let mut stops: Vec<f64> = breaks.to_vec();
+        if let Some(p) = if way == 0 { self.period[0] } else { self.period[1] } {
+            let mut all: Vec<f64> = Vec::new();
+            for k in [-2.0, -1.0, 0.0, 1.0, 2.0].iter() { for s in breaks.iter() { all.push(s + p * k); } }
+            stops = all;
+        }
+        let mut l = steps(s, 5, low, high, &stops, g);
+        // More than this help nobody.
+        while l.len() > 1200 { let n = l.len().saturating_sub(1); l = l.iter().enumerate().filter(|(i, _)| i & 1 == 0 || *i == n).map(|(_, v)| *v).collect(); }
+        l
+    }
+    pub fn is_flat(&self) -> bool { match self.skin { Skin::Plane(_) => true, _ => false } }
+}
+fn few(f: impl Fn(f64) -> V) -> Vec<V> { (0..=16u32).map(|i| f(i as f64 / 16.0)).collect() }
+/// `e` as so much of `a` and so much of `b`, as well as it can be.
+fn pair(e: V, a: V, b: V) -> Uv {
+    let (aa, ab, bb, ae, be) = (dot(a, a), dot(a, b), dot(b, b), dot(a, e), dot(b, e));
+    let k = aa * bb - ab * ab;
+    if k > aa * bb * 1.0e-14 { return [(ae * bb - be * ab) / k, (be * aa - ae * ab) / k]; }
+    if aa >= bb && aa > 0.0 { [ae / aa, 0.0] } else if bb > 0.0 { [0.0, be / bb] } else { [0.0, 0.0] }
+}
+/// Where `f` is least from `a` to `b`. `near`: about where that was a little before.
+fn least(f: impl Fn(f64) -> f64, a: f64, b: f64, near: Option<f64>, size: f64) -> f64 {
+    let fine = |at: f64, step: f64| -> (f64, f64) {
+        // Past an end it would still be at that end, but look another way.
+        let within = |t: f64| t.max(a).min(b);
+        let (mut t, mut s) = (within(at), step);
+        let mut now = f(t);
+        for _ in 0..200 {
+            if s <= (b - a).abs() * 1.0e-13 { break; }
+            let (l, h) = (within(t - s), within(t + s));
+            let (x, y) = (f(l), f(h));
+            if x < now { t = l; now = x; } else if y < now { t = h; now = y; } else {
+                // By a parabola through the three, and then closer.
+                let w = x - 2.0 * now + y;
+                if w > 0.0 { let q = within(t + 0.5 * s * (x - y) / w); let v = f(q); if v < now { t = q; now = v; } }
+                s *= 0.3;
+            }
+        }
+        (t, now)
+    };
+    if let Some(n) = near { let (t, d) = fine(n, (b - a) * 0.01); if d <= size * 1.0e-6 { return t; } }
+    let (mut best, mut low) = (a, f64::INFINITY);
+    for i in 0..=200u32 { let t = a + (b - a) * i as f64 / 200.0; let v = f(t); if v < low { low = v; best = t; } }
+    let (t, _) = fine(best, (b - a) / 200.0);
+    if t.is_finite() { t } else { best }
+}
+/// A net whose numbers fit each other.
+pub fn net(degrees: [usize; 2], counts: [usize; 2], points: Vec<[f64; 4]>, knots: [Vec<f64>; 2]) -> Option<Net> {
+    let ([p, q], [m, n]) = (degrees, counts);
+    if points.len() != m.checked_mul(n)? || !crate::curves::fits(&knots[0], p, m) || !crate::curves::fits(&knots[1], q, n) || points.iter().any(|p| { let [x, y, z, w] = *p; !sound([x, y, z]) || !(w > 0.0) || !w.is_finite() }) { return None; }
+    Some(Net { degrees, counts, points, knots })
+}
