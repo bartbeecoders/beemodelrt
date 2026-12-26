@@ -1,12 +1,13 @@
 //! Whole pictures of scenes for which it is known how bright they are.
+use crate::Bath;
 use crate::film::Making;
-use bee_scene::{facing, Camera, Film, Lamp, Lens, Light, Mesh, Object, Scene, Vec3, What};
+use bee_scene::{facing, Camera, Curves, Film, Finer, Knee, Tone, Lamp, Lens, Light, Mesh, Object, Scene, Vec3, What};
 
 fn no() {}
-fn scene(w: u32, h: u32, rays: u32) -> Scene { let mut s = Scene::new(); s.edit_setup(|t| { t.width = w; t.height = h; t.samples = rays; t.film = Film::Standard; t.sky = [0.0; 3]; t.noise = 0.0; }); s }
+fn scene(w: u32, h: u32, rays: u32) -> Scene { let mut s = Scene::new(); s.edit_setup(|t| { t.width = w; t.height = h; t.samples = rays; t.tone.film = Film::Standard; t.sky = [0.0; 3]; t.noise = 0.0; }); s }
 fn put(s: &mut Scene, m: Mesh, at: Vec3, color: f32) -> bee_scene::ObjectId { let m = s.add_mesh(m); let mut o = Object::new("", m); o.at = at; o.color = [color; 3]; o.roughness = 1.0; s.add(o) }
 fn lamp(s: &mut Scene, l: Light, at: Vec3, back: Vec3) { let m = s.add_mesh(Mesh::empty()); let mut o = Object::new("", m); o.what = What::Light(l); o.at = at; o.turn = facing(back); o.color = [1.0; 3]; s.add(o); }
-fn made(s: Scene, c: Camera) -> Vec<Vec3> { let m = Making::start(s, c, false, 4, no); while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); } assert!(m.progress().done); m.film().light() }
+fn made(s: Scene, c: Camera) -> Vec<Vec3> { let m = Making::start(s, c, false, 4, Finer::new(), no); while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); } assert!(m.progress().done); m.film().light() }
 fn above() -> Camera { let mut c = Camera::new(); c.pitch = 90.0; c.yaw = -90.0; c.distance = 10.0; c.fov = 1.0; c }
 fn mean(l: &[Vec3]) -> f32 { l.iter().map(|v| v.y).sum::<f32>() / l.len() as f32 }
 
@@ -131,7 +132,7 @@ fn it_stops_when_it_is_dropped() {
     let mut s = scene(400, 300, 5000);
     s.edit_setup(|t| t.sky = bee_scene::Setup::new().sky);
     put(&mut s, Mesh::torus(1.0, 0.4, 64, 32), Vec3::zero(), 0.8);
-    let m = Making::start(s, Camera::new(), false, 2, no);
+    let m = Making::start(s, Camera::new(), false, 2, Finer::new(), no);
     while m.progress().rays < 1 { std::thread::sleep(std::time::Duration::from_millis(1)); }
     assert!(m.progress().lit && m.progress().ready);
     m.stop();
@@ -140,7 +141,7 @@ fn it_stops_when_it_is_dropped() {
     assert!(!m.progress().done && t.elapsed().as_secs_f32() < 2.0);
     let p = m.picture().unwrap();
     assert!(p.rgb.len() == 400 * 300 * 3 && p.rgb.iter().any(|b| *b > 100));
-    let _ = m.film().develop(1.0, Film::Agx, false);
+    let _ = m.film().develop(&Tone { exposure: 1.0, ..Tone::new() }, false);
 }
 #[test]
 fn calm_tiles_stop_early_and_the_picture_stays_as_bright() {
@@ -154,7 +155,7 @@ fn calm_tiles_stop_early_and_the_picture_stays_as_bright() {
         let mut c = Camera::new(); c.pitch = 40.0;
         let t = std::time::Instant::now();
         // Many threads for few tiles: they often have the same one.
-        let m = Making::start(s, c, false, 16, no);
+        let m = Making::start(s, c, false, 16, Finer::new(), no);
         while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
         assert!(m.progress().done);
         (mean(&m.film().light()), t.elapsed().as_secs_f32())
@@ -193,12 +194,86 @@ fn taking_out_the_grain_leaves_the_picture_and_brings_it_nearer() {
         lamp(&mut s, l, Vec3::new(3.0, 0.0, 6.0), Vec3::axis(2));
         s.edit_setup(|t| { t.noise = 0.0; t.bounces = 3; t.denoise = true; });
         let mut c = Camera::new(); c.pitch = 40.0;
-        let m = Making::start(s, c, false, 0, no);
+        let m = Making::start(s, c, false, 0, Finer::new(), no);
         while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
-        [m.film().develop(0.0, Film::Standard, false).rgb, m.film().develop(0.0, Film::Standard, true).rgb]
+        { let t = Tone { film: Film::Standard, ..Tone::new() }; [m.film().develop(&t, false).rgb, m.film().develop(&t, true).rgb] }
     };
     let far = |a: &[u8], b: &[u8]| { let (mut d, mut m) = (0.0f64, 0.0f64); for (x, y) in a.iter().zip(b.iter()) { let k = *x as f64 - *y as f64; d += k * k; m += k; } ((d / a.len() as f64).sqrt(), m / a.len() as f64) };
     let (true_one, few) = (go(2048), go(16));
     let (grain, clean) = (far(&few[0], &true_one[0]), far(&few[1], &true_one[0]));
     assert!(clean.0 < grain.0 * 0.7 && clean.1.abs() < 1.0, "{:?} {:?}", grain, clean);
+}
+
+/// Colours in light, and what Blender 5.3 makes of them, by its own files: film, look, and red, green and blue in hexadecimal.
+const LIGHTS: [[f32; 3]; 40] = [[0.1213, 1.531, 0.4707], [2.0794, 13.2135, 5.1217], [3.5445, 3.5907, 0.2939], [0.0136, 0.0605, 0.0022], [0.0447, 0.0491, 0.0484], [6.057, 8.0685, 2.642], [0.0025, 0.0086, 0.0011], [2.7941, 6.0239, 2.0326], [6.2108, 1.1911, 1.4734], [0.0464, 0.1271, 0.401], [0.0442, 0.0606, 0.041], [0.0222, 0.0049, 0.0917], [0.0158, 0.055, 0.0268], [0.2804, 0.1541, 0.0405], [0.1267, 0.4655, 0.1867], [0.0073, 0.459, 0.704], [22.4099, 22.834, 0.9929], [6.6346, 1.3965, 0.5248], [1.0323, 0.7246, 0.3152], [14.5044, 17.4439, 11.8404], [0.0341, 0.024, 0.0121], [0.01, 0.032, 0.0025], [0.249, 1.0835, 0.5799], [0.0102, 0.0055, 0.0012], [0.0042, 0.0074, 0.0042], [0.1647, 0.2377, 0.4465], [0.0764, 0.3613, 0.1286], [6.223, 6.9829, 10.8944], [0.6081, 0.6141, 0.975], [0.0207, 0.0863, 0.7364], [0.0039, 0.0039, 0.0039], [0.0142, 0.0142, 0.0142], [0.0513, 0.0513, 0.0513], [0.1857, 0.1857, 0.1857], [0.673, 0.673, 0.673], [2.438, 2.438, 2.438], [8.8327, 8.8327, 8.8327], [32.0, 32.0, 32.0], [1.0, 0.2, 0.05], [0.02, 0.1, 3.0]];
+const SHOWN: [(Film, usize, &str); 19] = [
+    (Film::Agx, 0, "a0d1acebfcefe8e5be1d3c01363939f1f4e4040e00e4f0ddf8d2d43b6ba43640332017511c3b278f6a3273a47b5ba6bbffffecfcd0c3c7b69bfdfffb2d2315152901a0c6b1120900070d077488a75b9866f2f4fab2b4c42968c30606061919193b3b3b777777b6b6b6dededef7f7f7ffffffd27d54799af1"),
+    (Film::Agx, 1, "bcedc8ffffffffffdf0a2500202323ffffff000100fefffafff0f11364b0212a1e08053404241296640178b9835bb9d4ffffffffede2e3cfb3ffffff150e03051200bae2cb0201000001007792b94da862ffffffcccedf0861d5000000050505252525787878d0d0d0fafafaffffffffffffef834fa8baff"),
+    (Film::Agx, 2, "b3e6c0fefffffcf9d50e2b00262929fffffa000300f8fff3ffe8e91f66af2630230e083e082a1795650874b47f57b4ceffffffffe5d9dcc8abffffff1b1306071700b1dbc3040200010201758fb54ea362ffffffc5c7d80d63d10101010909092b2b2b787878c9c9c9f3f3f3ffffffffffffea7f4999b0ff"),
+    (Film::Agx, 3, "a9ddb6f6fffaf3f0c91434002d3130fbfef0010700effbe9ffdedf2c68ab2d372a160e4911321e93671f72ac7c52adc6fffff7ffdbced3c0a2ffffff241a0c0d1f00a7d2ba090400030602748caf529e63fcfeffbcbecf1b65cc020202101010323232787878c0c0c0eaeaeaffffffffffffe07d4b85a3fc"),
+    (Film::Agx, 5, "9acca6e3f6e8e2deb52142023b3e3eebeedd071401ddead6f2cbcd3f6ca23b4438261c5820402c8e6b3772a1795aa2b7fefce4f6cabbc2b196f8faf532281a192e039ac1ab180e010c120b7387a35b9666ebedf4adafbf2e69c00a0a0a1e1e1e3f3f3f777777b1b1b1d8d8d8f0f0f0ffffffcd7c547a98eb"),
+    (Film::Agx, 6, "94c5a0dbf0e0dbd7ad264706404342e3e7d50c1a04d5e2ceecc4c5446da03f493d2c225f2645318d6c3c719d775a9eb2f8f5dbf0c3b3bcab91f1f3ee392e1f1f340894bba51e13041118107385a05d9367e4e6eea7aab9386bbc101010242424444444777777abababd0d0d0e9e9e9fafafac77b557694e5"),
+    (Film::Agx, 7, "8fbe9ad2e8d7d2cfa42c4d0f454848dbdfcc122008ccdac5e4bcbd496f9d454e423328652c4b378b6d427099765a9aacf0edd2e8bbabb5a58ce8ebe53f3426253b0f8fb49f251a09171e1672839c5f9067dbdee6a2a4b3416cb81616162a2a2a4a4a4a777777a5a5a5c8c8c8e1e1e1f3f3f3c07a577390de"),
+    (Film::Agx, 8, "81c192e0f6e6ddd9a70a25001f2222e8edd8000200d7e7d0f0c2c31c50841f281c0a05350323116e4e1750885b2b8ba3fefde2f5bfaeb49f7df8faf5160d0203120081b398020100010101546a8a3c7a49e9ecf49a9db0034fa60101010505052424245a5a5a9f9f9fd1d1d1efefefffffffba5f2f517fe5"),
+    (Film::Agx, 9, "c5c5c5f7f7f7e3e3e3323232383838f2f2f20b0b0bebebebdedede6e6e6e3c3c3c2525253333337070709797979f9f9fffffffdfdfdfb9b9b9fefefe242424212121bcbcbc0b0b0b0b0b0b898989888888f4f4f4b6b6b67878780606061919193b3b3b777777b6b6b6dededef7f7f7ffffff9b9b9bb2b2b2"),
+    (Film::Standard, 0, "62ffb7ffffffffff931f46073c3f3effffff081704ffffffffffff3d64aa3b4639290f5522422e906d3964b67815b4dafffffeffffc0ffdd98ffffff342b1d19320889ffc81a11040d150d7186b24ea264ffffffcdcefc2753df0d0d0d202020404040777777d6d6d6ffffffffffffffffffff7c3f2759ff"),
+    (Film::Filmic, 0, "6cdcaee5fef6f0f098204d08414544f8fbea091705ebf8e4f8d4db436ea7414d3e2b105f23493196783e6eae8115adc0ffffcff9d9b3cfc19bfffffe382d1d1a360990d1b81a11050e150e7b8dac57a26ff8f9fdbabacd295cc20d0d0d212121474747818181bebebee8e8e8fcfcfcffffffce85462963ed"),
+    (Film::Filmic, 1, "62eec2f3fffcf9f9a40b3601282c2cfcfdf6010600f7fcf3fde8ed2a65b928362513034e0d3117a1742465c28205c1d6ffffe4fdecc8e4d7a9fffffe1e150a081c0198e5cd0804010305037995bf43b266fdfdfed0d0e2124bd80202020b0b0b2e2e2e828282d4d4d4f5f5f5fefefeffffffe3882d1154f8"),
+    (Film::Filmic, 2, "66e9bbeffffbf7f79f123f03323635fcfdf3030b01f4fceffce2e83369b2323f2f1b0655143b209c752e69ba820ab9ceffffddfce6c0ddd0a4fffffe281d100d260395dfc50d0701060a067a92b84bac6afcfdfec8c8db1a52d0050505121212383838828282ccccccf2f2f2fefefeffffffdc8637195af5"),
+    (Film::Filmic, 3, "69e2b4eafef8f3f49b1846053a3d3dfafcef061002f0fae9fadbe13b6cac394636230a5a1b42289977366cb4820eb3c7ffffd6fadfbad6c89ffffffe302516132e0692d7be130b03090e097a8fb251a76dfafbfec0c1d42157c90808081919193f3f3f818181c5c5c5edededfcfcfcffffffd5863e205ff1"),
+    (Film::Filmic, 4, "6cdcaee5fef6f0f098204d08414544f8fbea091705ebf8e4f8d4db436ea7414d3e2b105f23493196783e6eae8115adc0ffffcff9d9b3cfc19bfffffe382d1d1a360990d1b81a11050e150e7b8dac57a26ff8f9fdbabacd295cc20d0d0d212121474747818181bebebee8e8e8fcfcfcffffffce85462963ed"),
+    (Film::Filmic, 5, "6ed5a9defef2ebeb9526520c474b4af5f9e40d1d07e6f5def5cdd44970a34752443214622a4f3793794470a9811aa8baffffc8f6d2aec8bb98fefffd3e3424203c0d8ecab2201607131b137c8ca75b9e71f5f7fcb4b4c63060bc1212122727274c4c4c818181b8b8b8e2e2e2fafafaffffffc7844b2f66e7"),
+    (Film::Filmic, 6, "70cfa5d8fdeee6e7922d57104d5050f2f6df12240ae0f2d7f2c7ce4e729e4d574a391b6631543e91794a72a48121a4b4ffffc2f3cca9c2b595fefffc453b2b2743128cc3ad271c0b1821187c8aa35f9a72f2f4fbaeafc03763b61717172e2e2e515151818181b2b2b2ddddddf8f8f8ffffffc184513669e2"),
+    (Film::Filmic, 7, "72c8a0d2fcebe2e290345b16525554eff4d9172b0edbeed1efc0c753739b525b4f3f21683758448e7a4f73a081289faeffffbbf1c5a4bbaf92fefffb4a41322e49178abda72e230f1f281f7c899e629774eff2faa9a9b93e66b01e1e1e353535565656818181adadadd7d7d7f6f6f6ffffffba83553d6bdd"),
+    (Film::Neutral, 0, "61f89adafee4fcfd9a1c45001e2323f0fed5021300d8fecdfec2c61f57a41f311a24005305391d89631a53af6b02b3d9feffe4fec6baf0cd8af9fff42a1e031530007af2b7160c00000b00637bab369a54eaeefebfc0ee0c4adc0000000404042323236b6b6bd1d1d1fbfbfbfefefeffffffef6f2f8388fc"),
+];
+const ALL_OF_IT: &str = "93f1d0f7fffafcfabc0f77004f6b3ffefef4002100fafdf1feedec52a4ca4e7733261570157216c3ae3296daa200daddffffe7fef0d4ede5bffffffe3e4500005300bdecd7011700001d00a6c3ce73d389fefdfee1e1e4228dde001200103000586d44adb8a2e4e3dbf9f6f3fffefdffffffedbb422196f5";
+fn off(b: &Bath, hex: &str) -> (f32, i32) {
+    let (mut sum, mut most) = (0, 0);
+    for (i, l) in LIGHTS.iter().enumerate() { let s = b.shown(Vec3::new(l[0], l[1], l[2])); for c in 0..3 { let want = i32::from_str_radix(&hex[i * 6 + c * 2..i * 6 + c * 2 + 2], 16).unwrap(); let d = (s[c] as i32 - want).abs(); sum += d; most = most.max(d); } }
+    (sum as f32 / (LIGHTS.len() * 3) as f32, most)
+}
+#[test]
+fn films_and_looks_are_as_in_blender() {
+    for (film, look, hex) in SHOWN.iter() {
+        let (mean, most) = off(&Bath::of(&Tone { film: *film, look: *look, ..Tone::new() }), hex);
+        println!("{:?} {} {} {}", film, look, mean, most);
+        let (a, b) = match film { Film::Agx if *look > 0 => (1.6, 32), Film::Agx => (1.6, 14), Film::Neutral => (1.0, 7), _ => (0.3, 3) };
+        assert!(mean <= a && most <= b, "{:?} {}: {} {}", film, look, mean, most);
+    }
+}
+#[test]
+fn curves_exposure_look_and_gamma_together_are_as_in_blender() {
+    let mut c = Curves::new();
+    c.lines[0].insert(1, Knee { x: 0.4, y: 0.5, straight: false });
+    c.lines[1].insert(1, Knee { x: 0.5, y: 0.42, straight: false });
+    c.lines[3][1].y = 0.8;
+    c.black = [0.01, 0.0, 0.02]; c.white = [0.9, 1.0, 1.1];
+    let t = Tone { exposure: 0.5, film: Film::Filmic, look: 2, gamma: 1.2, curves: Some(std::sync::Arc::new(c)) };
+    let (mean, most) = off(&Bath::of(&t), ALL_OF_IT);
+    println!("all {} {}", mean, most);
+    assert!(mean <= 0.6 && most <= 5, "{} {}", mean, most);
+    let n = Bath::of(&t).numbers();
+    assert_eq!(n.len(), 8 + 4 * 65 + 13 + 6 + 4 * (5 + 1025));
+    assert!(n.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn light_below_nothing_and_curves_that_stay_are_as_in_blender() {
+    // Khronos: a curve may give less than nothing, which is black; and endless light is white.
+    let mut t = Tone::new();
+    t.film = Film::Neutral;
+    let b = Bath::of(&t);
+    assert_eq!(b.shown(Vec3::new(-0.11, -1.0, -20.0)), [0, 0, 0]);
+    assert!(b.shown(Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY)).iter().all(|c| *c > 250));
+    // Straight curves that don't go on beyond their ends still cut light off at 1: Blender gives 197 for 1.5 and for 4.
+    let mut t = Tone::new();
+    let mut c = Curves::new();
+    c.on = false;
+    t.curves = Some(std::sync::Arc::new(c.clone()));
+    let b = Bath::of(&t);
+    for v in [1.5, 4.0].iter() { for c in b.shown(Vec3::new(*v, *v, *v)).iter() { assert!((*c as i32 - 197).abs() <= 2, "{}", c); } }
+    c.off = true;
+    t.curves = Some(std::sync::Arc::new(c));
+    assert!(Bath::of(&t).shown(Vec3::new(4.0, 4.0, 4.0))[0] > 220);
 }

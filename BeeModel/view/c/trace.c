@@ -48,7 +48,8 @@ typedef struct {
 } Scene;
 static Scene live, still_life; // what the views show; and what a picture is made of, which stays as it was
 static double paths_of[FRAMES];
-static Job job[JOBS], shot; static uint32_t jobs; static float exposure = 1; static uint32_t film;
+static Job job[JOBS], shot; static uint32_t jobs; static BeeBuf bath; // how light becomes a picture, as bath.rt has it in numbers
+#define BATH (8u + 4u * 65u + 13u + 6u + 4u * (5u + 1025u))
 static uint32_t rounds, done_a, done_b; // of the picture: passes over it; and samples in each of its halves
 static struct { BeeBuf b; bool asked, there; uint32_t frame, a, b_; } back; // on its way to the processor
 static double cost = 2e-5; // milliseconds for one ray and all that comes of it
@@ -129,11 +130,15 @@ int32_t bee_trace_sky(uint32_t k, const uint8_t *d, size_t dn, uint32_t w, uint3
     x->sky.grid[0] = w; x->sky.grid[1] = h; x->sky.grid[2] = (uint32_t)(pn / rn); x->sky.grid[3] = (uint32_t)rn; x->sky.light = light != 0; x->sky.there = true;
     return 1;
 }
-// What each traced view shows: from where (20 numbers), then how wide and high it is; and with which film.
-int32_t bee_trace_views(const float *v, size_t n, float exposure_, uint32_t film_, uint32_t denoise_) {
+// What each traced view shows: from where (20 numbers), then how wide and high it is; and with which film, or nothing if that is as before.
+int32_t bee_trace_views(const float *v, size_t n, const float *tone, size_t tn, uint32_t denoise_) {
     if (denoise != (denoise_ != 0)) { denoise = denoise_ != 0; for (uint32_t i = 0; i < JOBS; i++) job[i].cleaned = 0; }
-    if (n % (CAMERA + 2)) return 0;
-    exposure = exposure_; film = film_;
+    if (n % (CAMERA + 2) || (tn && tn != BATH)) return 0;
+    int32_t fine = 1;
+    if (tn && rays) {
+        BeeBuf b = {};
+        if (bee_buf_new(&b, BATH * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false)) { memcpy(b.p, tone, BATH * 4); later((Tree){}, (Room){}, bath); bath = b; } else fine = 0;
+    }
     jobs = (uint32_t)(n / (CAMERA + 2)) < JOBS ? (uint32_t)(n / (CAMERA + 2)) : JOBS;
     for (uint32_t i = 0; i < jobs; i++, v += CAMERA + 2) {
         Job *j = &job[i];
@@ -154,7 +159,7 @@ int32_t bee_trace_views(const float *v, size_t n, float exposure_, uint32_t film
         j->fresh = true; still = 0;
     }
     for (uint32_t i = jobs; i < JOBS; i++) if (job[i].room.b) { later((Tree){}, job[i].room, (BeeBuf){}); later((Tree){}, job[i].clean, (BeeBuf){}); job[i] = (Job){}; }
-    return 1;
+    return fine;
 }
 // Whether there is more to do; the least samples that a view has; and what one ray takes, in a thousandth of a nanosecond.
 void bee_trace_state(uint32_t *out, size_t n) {
@@ -420,9 +425,9 @@ void bee_trace_record(VkCommandBuffer c, unsigned f) {
     if (views) for (uint32_t i = 0; i < jobs; i++) clean(c, i);
 }
 bool bee_trace_draw(VkCommandBuffer c, uint32_t view, const float r[4]) {
-    if (!rays || view >= jobs || !job[view].shown || !job[view].room.b) return false;
+    if (!rays || view >= jobs || !job[view].shown || !job[view].room.b || !bath.b) return false;
     const Job *j = &job[view]; const bool smooth = denoise && j->cleaned == j->shown; const Level *l = &j->level[j->shown - 1];
-    const struct { uint64_t grains; float corner[2]; uint32_t wide, high, step, film; float exposure; uint32_t cleaned; } go = {smooth ? j->clean.at + (uint64_t)l->w * l->h * 8 : j->room.at + l->at, {r[0], r[1]}, l->w, l->h, l->step, film, exposure, smooth};
+    const struct { uint64_t grains; float corner[2]; uint32_t wide, high, step, cleaned; uint64_t bath; } go = {smooth ? j->clean.at + (uint64_t)l->w * l->h * 8 : j->room.at + l->at, {r[0], r[1]}, l->w, l->h, l->step, smooth, address(bath.b)};
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, show_pipe);
     vkCmdPushConstants(c, show_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof go, &go);
     vkCmdDraw(c, 3, 1, 0, 0);
@@ -480,7 +485,7 @@ void bee_trace_close(void) {
     if (!rays) return;
     for (uint32_t i = 0; i < gone_n; i++) { destroy_as(dev, gone[i].t.as, 0); room_free(&gone[i].t.room); room_free(&gone[i].r); bee_buf_free(&gone[i].b); }
     for (uint32_t i = 0; i < blas_n; i++) { destroy_as(dev, blas[i].as, 0); room_free(&blas[i].room); }
-    room_free(&scratch); room_free(&shot.room); bee_buf_free(&back.b);
+    room_free(&scratch); room_free(&shot.room); bee_buf_free(&back.b); bee_buf_free(&bath);
     for (uint32_t i = 0; i < JOBS; i++) { room_free(&job[i].room); room_free(&job[i].clean); }
     for (uint32_t k = 0; k < 2; k++) {
         Scene *x = which(k);

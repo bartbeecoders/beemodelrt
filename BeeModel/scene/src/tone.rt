@@ -1,0 +1,112 @@
+//! How light becomes a picture: by which film, how contrasty, and bent by curves, in the order in which Blender does it.
+use std::sync::Arc;
+
+/// How bright values become a picture. AgX: as film does, Blender's usual way. Standard: cut off, with colours as they were given.
+/// Filmic: Blender's way before AgX. Neutral: colours as they were given, but bright ones fade, as shops show things.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Film { Agx, Standard, Filmic, Neutral }
+pub const FILMS: &[&str] = &["AgX", "Standard", "Filmic", "Khronos PBR Neutral"];
+impl Film {
+    pub fn name(self) -> &'static str { FILMS[self as usize] }
+    pub fn at(i: usize) -> Option<Film> { [Film::Agx, Film::Standard, Film::Filmic, Film::Neutral].get(i).copied() }
+    pub fn of(name: &str) -> Option<Film> { FILMS.iter().position(|n| *n == name).and_then(|i| Film::at(i)) }
+    /// Whether that look is for it: contrasts for AgX and Filmic, and the two others for AgX.
+    pub fn takes(self, look: usize) -> bool { look == 0 || match self { Film::Agx => look != 4, Film::Filmic => look < 8, _ => false } }
+}
+/// By their place in here a file knows them.
+pub const TONES: &[&str] = &["None", "Very High Contrast", "High Contrast", "Medium High Contrast", "Medium Contrast", "Medium Low Contrast", "Low Contrast", "Very Low Contrast", "Punchy", "Greyscale"];
+
+/// A point of a curve, and whether it goes straight to the next ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knee { pub x: f32, pub y: f32, pub straight: bool }
+/// For all colours, and then for red, green and blue: how much light becomes how much.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Curves { pub lines: [Vec<Knee>; 4], /** What counts as nothing, and as full light. */ pub black: [f32; 3], pub white: [f32; 3], /** Beyond its ends it goes on as it went; or else it stays. */ pub on: bool, /** They are kept, but do nothing. */ pub off: bool }
+/// As many points as one may have, in Blender too.
+pub const KNEES: usize = 32;
+pub fn plain_line() -> Vec<Knee> { vec![Knee { x: 0.0, y: 0.0, straight: false }, Knee { x: 1.0, y: 1.0, straight: false }] }
+
+impl Curves {
+    pub fn new() -> Curves { Curves { lines: [plain_line(), plain_line(), plain_line(), plain_line()], black: [0.0; 3], white: [1.0; 3], on: true, off: false } }
+    /// Whether it changes anything.
+    pub fn is_plain(&self) -> bool { self.on && self.black == [0.0; 3] && self.white == [1.0; 3] && self.lines.iter().all(|l| l.first().map(|p| p.x) == Some(0.0) && l.last().map(|p| p.x) == Some(1.0) && l.iter().all(|p| p.x == p.y)) }
+    pub fn is_sound(&self) -> bool {
+        self.lines.iter().all(|l| l.len() >= 2 && l.len() <= KNEES && l.iter().all(|p| p.x.abs() <= 100.0 && p.y.abs() <= 100.0) && l.windows(2).all(|w| w[0].x <= w[1].x) && l[0].x < l[l.len() - 1].x)
+            && (0..3).all(|i| self.black[i].abs() <= 1000.0 && self.white[i].abs() <= 1000.0 && (self.white[i] - self.black[i]).abs() >= 1.0e-5)
+    }
+    /// In numbers for a file.
+    pub fn values(&self) -> Vec<f32> {
+        let mut v = vec![(self.on as u32 | (self.off as u32) << 1) as f32];
+        v.extend_from_slice(&self.black); v.extend_from_slice(&self.white);
+        for l in self.lines.iter() { v.push(l.len() as f32); for p in l.iter() { v.extend_from_slice(&[p.x, p.y, if p.straight { 1.0 } else { 0.0 }]); } }
+        v
+    }
+    pub fn of(v: &[f32]) -> Option<Curves> {
+        let mut c = Curves::new();
+        let head = v.get(..7)?;
+        let how = head[0] as u32;
+        c.on = how & 1 != 0;
+        c.off = how & 2 != 0;
+        for i in 0..3 { c.black[i] = head[1 + i]; c.white[i] = head[4 + i]; }
+        let mut at = 7;
+        for l in c.lines.iter_mut() {
+            let n = *v.get(at)?;
+            if !(n >= 2.0 && n <= KNEES as f32) { return None; }
+            *l = v.get(at + 1..at + 1 + n as usize * 3)?.chunks(3).map(|p| Knee { x: p[0], y: p[1], straight: p[2] == 1.0 }).collect();
+            at += 1 + n as usize * 3;
+        }
+        if c.is_sound() { Some(c) } else { None }
+    }
+    /// As a person writes one: "0,0 0.5,0.65 1,1".
+    pub fn written(l: &[Knee]) -> String { l.iter().map(|p| format!("{},{}", p.x, p.y)).collect::<Vec<String>>().join(" ") }
+    pub fn read(t: &str) -> Option<Vec<Knee>> {
+        let mut l = Vec::new();
+        for p in t.split_whitespace() { let mut v = p.split(','); let (x, y) = (v.next()?.parse::<f32>().ok()?, v.next()?.parse::<f32>().ok()?); if v.next().is_some() || !(x.abs() <= 100.0) || !(y.abs() <= 100.0) { return None; } l.push(Knee { x, y, straight: false }); }
+        l.sort_by(|a, b| a.x.total_cmp(&b.x));
+        if l.len() >= 2 && l.len() <= KNEES && l[0].x < l[l.len() - 1].x { Some(l) } else { None }
+    }
+}
+/// What a line makes of `x`, as Blender's do: it bends through its points without going past them.
+pub fn line_at(l: &[Knee], x: f32, on: bool) -> f32 {
+    let n = l.len();
+    if n < 2 { return x; }
+    let mut k = 0;
+    for i in 1..n - 1 { if x >= l[i].x { k = i; } }
+    // Where the line comes from at each point, and where it goes to.
+    let reach = |i: usize| -> ([f32; 2], [f32; 2]) {
+        let p = l[i];
+        let over = |q: Knee| Knee { x: 2.0 * p.x - q.x, y: 2.0 * p.y - q.y, straight: false };
+        let next = if i + 1 < n { l[i + 1] } else { over(l[i - 1]) };
+        let last = if i > 0 { l[i - 1] } else { over(next) };
+        let ([ax, ay], [bx, by]) = ([p.x - last.x, p.y - last.y], [next.x - p.x, next.y - p.y]);
+        if p.straight { return ([p.x - ax / 3.0, p.y - ay / 3.0], [p.x + bx / 3.0, p.y + by / 3.0]); }
+        let long = |a: f32, b: f32| { let l = (a * a + b * b).sqrt(); if l > 0.0 { l } else { 1.0 } };
+        let (la, lb) = (long(ax, ay), long(bx, by));
+        let (tx, ty) = (bx / lb + ax / la, by / lb + ay / la);
+        let l = (tx * tx + ty * ty).sqrt() * 2.5614;
+        if !(l > 0.0) { return ([p.x, p.y], [p.x, p.y]); }
+        ([p.x - tx * la / l, p.y - ty * la / l], [p.x + tx * lb / l, p.y + ty * lb / l])
+    };
+    let (p, q) = (l[k], l[k + 1]);
+    let (mut a, mut b) = (reach(k).1, reach(k + 1).0);
+    // At the ends it goes straight to where the other one reaches.
+    let aim = |from: Knee, own: [f32; 2], to: [f32; 2]| { let long = |v: [f32; 2]| ((v[0] - from.x) * (v[0] - from.x) + (v[1] - from.y) * (v[1] - from.y)).sqrt(); let (h, l) = (long(own), long(to)); if l > 1.0e-7 { [from.x + (to[0] - from.x) * h / l, from.y + (to[1] - from.y) * h / l] } else { own } };
+    if n > 2 { let (c, d) = (a, b); if k == 0 { a = aim(p, c, d); } if k + 2 == n { b = aim(q, d, c); } }
+    if x <= p.x { return if on && a[0] > p.x { p.y + (x - p.x) * (a[1] - p.y) / (a[0] - p.x) } else { p.y }; }
+    if x >= q.x { return if on && q.x > b[0] { q.y + (x - q.x) * (q.y - b[1]) / (q.x - b[0]) } else { q.y }; }
+    let (l1, l2) = ((a[0] - p.x).abs(), (q.x - b[0]).abs());
+    let f = if l1 + l2 > q.x - p.x { (q.x - p.x) / (l1 + l2) } else { 1.0 };
+    let (ax, ay, bx, by) = (p.x + (a[0] - p.x) * f, p.y + (a[1] - p.y) * f, q.x + (b[0] - q.x) * f, q.y + (b[1] - q.y) * f);
+    let at = |t: f32, a: f32, b: f32, c: f32, d: f32| { let s = 1.0 - t; s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d };
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..20 { let t = (low + high) * 0.5; if at(t, p.x, ax, bx, q.x) < x { low = t; } else { high = t; } }
+    at((low + high) * 0.5, p.y, ay, by, q.y)
+}
+
+/// All of how a picture is developed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tone { /** Each step is twice as bright. */ pub exposure: f32, pub film: Film, /** Its place in `TONES`. */ pub look: usize, /** More than 1 makes the middle brighter. */ pub gamma: f32, pub curves: Option<Arc<Curves>> }
+impl Tone {
+    pub fn new() -> Tone { Tone { exposure: 0.0, film: Film::Agx, look: 0, gamma: 1.0, curves: None } }
+    pub fn is_sound(&self) -> bool { self.exposure.abs() <= 20.0 && self.look < TONES.len() && self.gamma >= 0.01 && self.gamma <= 5.0 && self.curves.as_ref().map(|c| c.is_sound()) != Some(false) }
+}

@@ -1,0 +1,162 @@
+//! From light to a picture, as Blender does it: curves, exposure, the look and the film, gamma. All that is the same for each pixel
+//! is worked out once.
+use bee_scene::{line_at, Curves, Film, Tone, Vec3};
+
+type Three = [[f32; 3]; 3];
+fn by(m: &Three, v: [f32; 3]) -> [f32; 3] { let mut o = [0.0; 3]; for i in 0..3 { o[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]; } o }
+/// The value at `x` of what is known at 65 places from 0 to 1.
+fn on(t: &[f32; 65], x: f32) -> f32 { let k = x * 64.0; let i = (k as usize).min(63); t[i] + (t[i + 1] - t[i]) * (k - i as f32) }
+/// The other way round: where it is `y`.
+fn back(t: &[f32; 65], y: f32) -> f32 {
+    let (mut a, mut b) = (0usize, 64usize);
+    while b - a > 1 { let m = (a + b) / 2; if t[m] <= y { a = m; } else { b = m; } }
+    let wide = t[b] - t[a];
+    (a as f32 + if wide > 0.0 { ((y - t[a]) / wide).max(0.0).min(1.0) } else { 0.0 }) / 64.0
+}
+
+// AgX, by Troy Sobotka and Eary Chow. These numbers were fitted to what Blender 5.3 makes of some 5000 colours: on average it is
+// 1.5 of 255 steps off, and more only for colours far outside of what a screen has. GREY: for each of 64 parts of 16.5 stops.
+const WIDER: Three = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0113], [0.0164, 0.0880, 0.8956]];
+const NARROWER: Three = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]];
+const GREY: [f32; 65] = [0.0000, 0.0000, 0.0000, 0.0001, 0.0003, 0.0005, 0.0008, 0.0012, 0.0018, 0.0026, 0.0036, 0.0049, 0.0065, 0.0086, 0.0112, 0.0144, 0.0184, 0.0233, 0.0294, 0.0367, 0.0458, 0.0553, 0.0659, 0.0772, 0.0893, 0.1029, 0.1170, 0.1333, 0.1503, 0.1693, 0.1899, 0.2120, 0.2369, 0.2629, 0.2924, 0.3235, 0.3571, 0.3932, 0.4306, 0.4697, 0.5086, 0.5461, 0.5824, 0.6170, 0.6493, 0.6805, 0.7089, 0.7363, 0.7613, 0.7850, 0.8072, 0.8275, 0.8472, 0.8647, 0.8816, 0.8972, 0.9117, 0.9256, 0.9381, 0.9503, 0.9613, 0.9719, 0.9818, 0.9908, 0.9994];
+const IN: Three = [[0.89664, 0.05876, 0.04460], [0.08931, 0.80843, 0.10225], [0.10654, 0.07077, 0.82269]];
+const OUT: Three = [[1.07809, -0.08168, 0.00359], [-0.04057, 1.04728, -0.00671], [-0.10997, -0.08689, 1.19686]];
+const HUE: f32 = 1.136;
+/// Steps of light: 0 is 12.47393 of them below 1, and 1 is `wide` further.
+const LOW: f32 = 12.47393;
+fn steps(x: f32, wide: f32) -> f32 { ((x.max(1.0e-10).log2() + LOW) / wide).max(0.0).min(1.0) }
+fn light(x: f32, wide: f32) -> f32 { (x * wide - LOW).exp2() }
+
+// The looks of AgX, which are done before it, in 25 steps of light and between other primaries.
+const INSET: Three = [[0.856627, 0.095121, 0.048252], [0.137319, 0.761242, 0.101439], [0.111898, 0.076799, 0.811302]];
+const OUTSET: Three = [[1.197441, -0.144262, -0.053180], [-0.196475, 1.354095, -0.157621], [-0.146557, -0.108284, 1.254841]];
+/// How contrasty, and how much of the colour is left.
+const CONTRASTS: [(f32, f32); 7] = [(1.57, 0.9), (1.4, 0.95), (1.2, 1.0), (1.0, 1.0), (0.9, 1.05), (0.8, 1.1), (0.7, 1.15)];
+const PUNCHY: [f32; 65] = [0.0749, 0.0758, 0.0768, 0.0778, 0.0787, 0.0797, 0.0807, 0.0818, 0.0835, 0.0863, 0.0901, 0.0955, 0.1028, 0.1125, 0.1252, 0.1415, 0.1622, 0.1866, 0.2126, 0.2375, 0.2609, 0.2830, 0.3038, 0.3232, 0.3414, 0.3583, 0.3742, 0.3899, 0.4057, 0.4216, 0.4375, 0.4534, 0.4694, 0.4854, 0.5015, 0.5176, 0.5337, 0.5499, 0.5662, 0.5825, 0.5988, 0.6151, 0.6315, 0.6479, 0.6644, 0.6809, 0.6974, 0.7140, 0.7306, 0.7472, 0.7639, 0.7805, 0.7973, 0.8140, 0.8308, 0.8476, 0.8644, 0.8813, 0.8982, 0.9151, 0.9320, 0.9490, 0.9659, 0.9830, 1.0000];
+/// What a black and white film sees of each.
+const SEEN: [f32; 3] = [0.258924, 0.610499, 0.130578];
+
+// Filmic, by Troy Sobotka: Blender's own numbers, for each of 64 parts of 16.5 steps, from very high contrast to very low.
+const FILMIC: [[f32; 65]; 7] = [
+    [0.0000, 0.0001, 0.0001, 0.0002, 0.0003, 0.0005, 0.0006, 0.0008, 0.0011, 0.0014, 0.0018, 0.0023, 0.0029, 0.0037, 0.0046, 0.0058, 0.0072, 0.0090, 0.0112, 0.0139, 0.0172, 0.0213, 0.0263, 0.0325, 0.0400, 0.0491, 0.0602, 0.0736, 0.0896, 0.1088, 0.1315, 0.1580, 0.1887, 0.2238, 0.2633, 0.3071, 0.3546, 0.4053, 0.4580, 0.5118, 0.5653, 0.6174, 0.6670, 0.7132, 0.7555, 0.7934, 0.8270, 0.8562, 0.8813, 0.9027, 0.9207, 0.9357, 0.9483, 0.9586, 0.9672, 0.9742, 0.9799, 0.9845, 0.9883, 0.9914, 0.9939, 0.9959, 0.9976, 0.9989, 1.0000],
+    [0.0000, 0.0002, 0.0004, 0.0007, 0.0010, 0.0014, 0.0019, 0.0025, 0.0031, 0.0039, 0.0049, 0.0060, 0.0073, 0.0089, 0.0108, 0.0131, 0.0158, 0.0190, 0.0228, 0.0272, 0.0325, 0.0388, 0.0461, 0.0548, 0.0649, 0.0767, 0.0904, 0.1063, 0.1246, 0.1456, 0.1694, 0.1961, 0.2260, 0.2591, 0.2952, 0.3341, 0.3756, 0.4192, 0.4642, 0.5100, 0.5558, 0.6010, 0.6449, 0.6867, 0.7262, 0.7627, 0.7962, 0.8264, 0.8534, 0.8773, 0.8982, 0.9163, 0.9318, 0.9451, 0.9563, 0.9657, 0.9735, 0.9800, 0.9852, 0.9895, 0.9929, 0.9955, 0.9975, 0.9990, 1.0000],
+    [0.0000, 0.0004, 0.0009, 0.0015, 0.0022, 0.0030, 0.0039, 0.0049, 0.0061, 0.0076, 0.0092, 0.0111, 0.0133, 0.0159, 0.0189, 0.0224, 0.0263, 0.0309, 0.0362, 0.0424, 0.0494, 0.0574, 0.0667, 0.0772, 0.0892, 0.1028, 0.1181, 0.1354, 0.1548, 0.1763, 0.2001, 0.2263, 0.2549, 0.2857, 0.3188, 0.3540, 0.3909, 0.4293, 0.4687, 0.5087, 0.5488, 0.5885, 0.6274, 0.6651, 0.7011, 0.7353, 0.7673, 0.7969, 0.8241, 0.8489, 0.8712, 0.8911, 0.9088, 0.9243, 0.9379, 0.9497, 0.9599, 0.9686, 0.9760, 0.9822, 0.9874, 0.9916, 0.9951, 0.9978, 1.0000],
+    [0.0000, 0.0009, 0.0020, 0.0031, 0.0045, 0.0060, 0.0077, 0.0096, 0.0118, 0.0143, 0.0170, 0.0202, 0.0237, 0.0276, 0.0321, 0.0371, 0.0428, 0.0491, 0.0562, 0.0641, 0.0730, 0.0828, 0.0938, 0.1060, 0.1194, 0.1343, 0.1506, 0.1685, 0.1880, 0.2093, 0.2322, 0.2569, 0.2833, 0.3114, 0.3411, 0.3723, 0.4047, 0.4383, 0.4727, 0.5076, 0.5424, 0.5772, 0.6117, 0.6457, 0.6787, 0.7106, 0.7411, 0.7700, 0.7973, 0.8227, 0.8462, 0.8678, 0.8874, 0.9052, 0.9211, 0.9353, 0.9477, 0.9587, 0.9681, 0.9762, 0.9830, 0.9887, 0.9934, 0.9971, 1.0000],
+    [0.0000, 0.0015, 0.0032, 0.0051, 0.0072, 0.0095, 0.0120, 0.0149, 0.0180, 0.0215, 0.0253, 0.0296, 0.0343, 0.0395, 0.0453, 0.0516, 0.0586, 0.0662, 0.0747, 0.0839, 0.0940, 0.1051, 0.1171, 0.1303, 0.1445, 0.1600, 0.1766, 0.1946, 0.2139, 0.2345, 0.2565, 0.2798, 0.3044, 0.3303, 0.3574, 0.3856, 0.4148, 0.4449, 0.4756, 0.5067, 0.5374, 0.5683, 0.5991, 0.6296, 0.6596, 0.6889, 0.7173, 0.7448, 0.7710, 0.7960, 0.8196, 0.8417, 0.8624, 0.8815, 0.8991, 0.9151, 0.9297, 0.9429, 0.9546, 0.9651, 0.9743, 0.9823, 0.9892, 0.9951, 1.0000],
+    [0.0000, 0.0025, 0.0053, 0.0083, 0.0115, 0.0151, 0.0189, 0.0230, 0.0275, 0.0324, 0.0377, 0.0434, 0.0496, 0.0562, 0.0634, 0.0712, 0.0796, 0.0886, 0.0983, 0.1087, 0.1199, 0.1318, 0.1446, 0.1583, 0.1729, 0.1884, 0.2049, 0.2224, 0.2409, 0.2604, 0.2809, 0.3024, 0.3249, 0.3484, 0.3728, 0.3980, 0.4241, 0.4508, 0.4782, 0.5058, 0.5326, 0.5596, 0.5868, 0.6140, 0.6411, 0.6679, 0.6944, 0.7203, 0.7455, 0.7700, 0.7936, 0.8162, 0.8377, 0.8581, 0.8774, 0.8953, 0.9120, 0.9274, 0.9415, 0.9543, 0.9659, 0.9762, 0.9853, 0.9932, 1.0000],
+    [0.0000, 0.0040, 0.0082, 0.0126, 0.0173, 0.0224, 0.0277, 0.0334, 0.0394, 0.0457, 0.0525, 0.0596, 0.0672, 0.0752, 0.0837, 0.0926, 0.1021, 0.1121, 0.1227, 0.1339, 0.1456, 0.1580, 0.1711, 0.1848, 0.1992, 0.2144, 0.2302, 0.2469, 0.2642, 0.2824, 0.3014, 0.3211, 0.3416, 0.3629, 0.3849, 0.4077, 0.4312, 0.4554, 0.4802, 0.5050, 0.5280, 0.5515, 0.5754, 0.5995, 0.6238, 0.6482, 0.6726, 0.6969, 0.7210, 0.7449, 0.7683, 0.7912, 0.8135, 0.8351, 0.8558, 0.8756, 0.8944, 0.9120, 0.9285, 0.9438, 0.9578, 0.9704, 0.9816, 0.9915, 1.0000]];
+const USUAL: usize = 3;
+/// How much bright colours fade to white: for 32 parts of 25 steps, from the 20th on. Below, they don't.
+const FADES: [f32; 13] = [0.0000001, 0.0003, 0.00137, 0.0034, 0.00715, 0.01402, 0.02655, 0.04935, 0.09077, 0.16599, 0.30253, 0.55034, 1.0];
+fn faded(c: [f32; 3]) -> [f32; 3] {
+    let c = c.map(|x| x.max(1.0 / 5688.0).min(5898.5));
+    let most = c[0].max(c[1]).max(c[2]);
+    let k = steps(most, 25.0) * 32.0 - 20.0;
+    if k <= 0.0 { return c; }
+    let i = (k as usize).min(11);
+    let f = FADES[i] * (FADES[i + 1] / FADES[i]).powf(k - i as f32);
+    c.map(|x| x + (most - x) * f)
+}
+
+/// As a screen shows it: it takes values that are bent, for the eye.
+fn screen(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 } }
+
+/// One line of the curves, at places evenly from its first point to its last; beyond, it goes on straight.
+struct Line { low: f32, high: f32, by: f32, at: Vec<f32>, before: f32, after: f32 }
+const PLACES: usize = 1024;
+impl Line {
+    fn of(c: &Curves, i: usize) -> Line {
+        let l = &c.lines[i];
+        let (low, high) = (l[0].x, l[l.len() - 1].x);
+        let at: Vec<f32> = (0..PLACES + 1).map(|k| line_at(l, low + (high - low) * k as f32 / PLACES as f32, c.on)).collect();
+        Line { low, high, by: PLACES as f32 / (high - low), before: line_at(l, low, c.on) - line_at(l, low - 1.0, c.on), after: line_at(l, high + 1.0, c.on) - line_at(l, high, c.on), at }
+    }
+    fn on(&self, x: f32) -> f32 {
+        if x < self.low { return self.at[0] - (self.low - x) * self.before; }
+        if x >= self.high { return self.at[PLACES] + (x - self.high) * self.after; }
+        let k = (x - self.low) * self.by;
+        let i = (k as usize).min(PLACES - 1);
+        self.at[i] + (self.at[i + 1] - self.at[i]) * (k - i as f32)
+    }
+}
+struct Bent { lines: [Line; 4], black: [f32; 3], by: [f32; 3] }
+
+const NUMBERS: usize = 8 + 4 * 65 + 13 + 6 + 4 * (5 + PLACES + 1);
+/// What pictures are developed in.
+pub struct Bath { brighter: f32, film: Film, look: usize, gamma: Option<f32>, bent: Option<Bent> }
+impl Bath {
+    pub fn of(t: &Tone) -> Bath {
+        let bent = match &t.curves { Some(c) if c.is_sound() && !c.off && !c.is_plain() => Some(Bent { lines: [Line::of(c, 0), Line::of(c, 1), Line::of(c, 2), Line::of(c, 3)], black: c.black, by: [1.0 / (c.white[0] - c.black[0]), 1.0 / (c.white[1] - c.black[1]), 1.0 / (c.white[2] - c.black[2])] }), _ => None };
+        Bath { brighter: t.exposure.exp2(), film: t.film, look: if t.film.takes(t.look) { t.look } else { 0 }, gamma: if t.gamma == 1.0 { None } else { Some(1.0 / t.gamma) }, bent }
+    }
+    /// All of it in numbers, for a shader that does the same (traced.frag, which says what is where): always as many.
+    pub fn numbers(&self) -> Vec<f32> {
+        let (k, much) = if self.look > 0 && self.look < 8 { CONTRASTS[self.look - 1] } else { (1.0, 1.0) };
+        let mut v = vec![self.brighter, self.film as u32 as f32, self.look as f32, self.gamma.unwrap_or(1.0), k, much, if self.bent.is_some() { 1.0 } else { 0.0 }, 0.0];
+        for t in [&GREY, &PUNCHY, &FILMIC[USUAL], &FILMIC[if self.look > 0 && self.look < 8 { self.look - 1 } else { USUAL }]].iter() { v.extend_from_slice(&t[..]); }
+        v.extend_from_slice(&FADES);
+        match &self.bent {
+            Some(b) => { v.extend_from_slice(&b.black); v.extend_from_slice(&b.by); for l in b.lines.iter() { v.extend_from_slice(&[l.low, l.high, l.by, l.before, l.after]); v.extend_from_slice(&l.at); } }
+            None => {}
+        }
+        v.resize(NUMBERS, 0.0);
+        v
+    }
+    pub fn shown(&self, v: Vec3) -> [u8; 3] {
+        let mut c = [v.x, v.y, v.z];
+        if let Some(b) = &self.bent { for i in 0..3 { c[i] = b.lines[i + 1].on(b.lines[0].on((c[i] - b.black[i]) * b.by[i])); } }
+        for x in c.iter_mut() { *x *= self.brighter; }
+        let c = match self.film { Film::Agx => agx(if self.look > 0 { self.tinted(c) } else { c }), Film::Standard => c.map(|x| screen(x.max(0.0).min(1.0))), Film::Filmic => self.filmic(c), Film::Neutral => neutral(c) };
+        let one = |x: f32| (match self.gamma { Some(g) => x.max(0.0).min(1.0).powf(g), None => x.max(0.0).min(1.0) } * 255.0 + 0.5) as u8;
+        [one(c[0]), one(c[1]), one(c[2])]
+    }
+    fn tinted(&self, c: [f32; 3]) -> [f32; 3] {
+        let mut c = by(&INSET, by(&WIDER, c));
+        if self.look == 9 { let g = c[0].max(0.0) * SEEN[0] + c[1].max(0.0) * SEEN[1] + c[2].max(0.0) * SEEN[2]; return [g; 3]; }
+        for x in c.iter_mut() { *x = steps(*x, 25.0); }
+        if self.look == 8 { for x in c.iter_mut() { *x = on(&PUNCHY, *x); } }
+        else {
+            let (k, much) = CONTRASTS[(self.look - 1).min(6)];
+            for x in c.iter_mut() { *x = (*x - 0.4) * k + 0.4; }
+            let y = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+            for x in c.iter_mut() { *x = y + (*x - y) * much; }
+        }
+        by(&NARROWER, by(&OUTSET, c.map(|x| light(x, 25.0))))
+    }
+    fn filmic(&self, c: [f32; 3]) -> [f32; 3] {
+        let mut c = faded(c);
+        // A look is made between two fadings, as Blender does it.
+        if self.look > 0 { c = faded(c.map(|x| { let x = steps(x, 16.5); light(if self.look == USUAL + 1 { x } else { back(&FILMIC[USUAL], on(&FILMIC[(self.look - 1).min(6)], x)) }, 16.5) })); }
+        c.map(|x| on(&FILMIC[USUAL], steps(x, 16.5)))
+    }
+}
+fn agx(c: [f32; 3]) -> [f32; 3] {
+    let mut c = c;
+    c = by(&IN, by(&WIDER, c));
+    for x in c.iter_mut() { *x = ((x.max(1.0e-10).log2() + 12.47393) / 16.5).max(0.0).min(1.0); }
+    let ends = |c: &[f32; 3]| (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    let (was, before) = (ends(&c), c);
+    for x in c.iter_mut() { *x = on(&GREY, *x); }
+    // The curve alone would turn an orange yellow: which colour it is stays as it was.
+    let now = ends(&c);
+    for (x, b) in c.iter_mut().zip(before.iter()) { let kept = now.0 + (now.1 - now.0) * (b - was.0) / (was.1 - was.0).max(1.0e-6); *x = (*x + (kept - *x) * HUE).max(0.0).min(1.0).powf(2.4); }
+    c = by(&OUT, c);
+    for x in c.iter_mut() { *x = x.max(0.0); }
+    c = by(&NARROWER, c);
+    // Blender's is made for a screen that bends by 2.4 alone.
+    c.map(|x| x.max(0.0).min(1.0).powf(1.0 / 2.4))
+}
+/// By Khronos, for showing goods: https://github.com/KhronosGroup/ToneMapping.
+fn neutral(c: [f32; 3]) -> [f32; 3] {
+    let c = c.map(|x| x.max(0.0).min(1.0e10));
+    let least = c[0].min(c[1]).min(c[2]);
+    let off = if least < 0.08 { least - 6.25 * least * least } else { 0.04 };
+    let c = c.map(|x| x - off);
+    let most = c[0].max(c[1]).max(c[2]);
+    let from = 0.8 - 0.04;
+    if most < from { return c.map(|x| screen(x.max(0.0))); }
+    let left = 1.0 - from;
+    let now = 1.0 - left * left / (most + left - from);
+    let k = 1.0 - 1.0 / (0.15 * (most - now) + 1.0);
+    c.map(|x| screen((x * now / most * (1.0 - k) + now * k).max(0.0)))
+}

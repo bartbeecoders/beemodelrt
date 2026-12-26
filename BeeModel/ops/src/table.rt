@@ -17,7 +17,7 @@ use crate::node;
 use crate::uv::{self, on_map};
 use crate::whole;
 use crate::keys;
-use bee_scene::{COLORS, Paint, PAINTS, Wrap, WRAPS, Film, Lamp, Lens, Light, Setup, What, FILMS, LAMPS, Mat4, Names, Object, ObjectId, Scene, Vec3};
+use bee_scene::{COLORS, Paint, PAINTS, Wrap, WRAPS, Curves, Film, TONES, Lamp, Lens, Light, Setup, What, FILMS, LAMPS, Mat4, Names, Object, ObjectId, Scene, Vec3};
 
 const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
 const fn need(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: true, about } }
@@ -59,7 +59,7 @@ const CAMERA_ARGS: &[Arg] = &[arg("name", Kind::Text, "which one; without it, th
 pub const SIDES: &[(&str, u32)] = &[("HD", 1280), ("Full HD", 1920), ("QHD", 2560), ("4K", 3840), ("8K", 7680)];
 const SIZE_ARGS: &[Arg] = &[arg("to", Kind::OneOf(&["HD", "Full HD", "QHD", "4K", "8K"]), "the longer side becomes 1280, 1920, 2560, 3840 or 7680 pixels"), arg("percent", Kind::Number, "of what it is now: 200 is twice as wide and twice as high")];
 const RENDER_ARGS: &[Arg] = &[arg("width", Kind::Whole, "of the picture, in pixels"), arg("height", Kind::Whole, "of the picture, in pixels"), arg("samples", Kind::Whole, "rays for each pixel: more is smoother, and takes longer"), arg("bounces", Kind::Whole, "how often light is thrown on"), arg("turn", Kind::Number, "how far the picture of the sky is turned about the way up, in degrees"), arg("denoise", Kind::Flag, "whether what is left of the grain is taken out at the end"), arg("noise", Kind::Number, "where there is less grain than this no more rays are sent, 0.01 if not given; 0: everywhere as many"), arg("exposure", Kind::Number, "each step is twice as bright"),
-    arg("film", Kind::OneOf(FILMS), "AgX as film shows bright light, or Standard with colours as they are"), arg("sky", Kind::Vector, "the colour of the light from all around: red, green and blue from 0 to 1"), arg("strength", Kind::Number, "how strong that is")];
+    arg("film", Kind::OneOf(FILMS), "AgX as film shows bright light, Standard with colours as they are, Filmic as Blender had it before AgX, or Khronos PBR Neutral for showing goods"), arg("look", Kind::OneOf(TONES), "how contrasty it is; for AgX and Filmic. Punchy and Greyscale are for AgX alone"), arg("gamma", Kind::Number, "more than 1 makes what is between dark and bright brighter, from 0.01 to 5; 1 if not given"), arg("curve", Kind::Text, "how much light becomes how much, as points in light before the film, 1 is white: 0,0 0.5,0.65 1,1; or none, for all four"), arg("curve_red", Kind::Text, "the same for red alone"), arg("curve_green", Kind::Text, "for green alone"), arg("curve_blue", Kind::Text, "for blue alone"), arg("curves", Kind::Flag, "false: the curves are kept but do nothing"), arg("sky", Kind::Vector, "the colour of the light from all around: red, green and blue from 0 to 1"), arg("strength", Kind::Number, "how strong that is")];
 const LEVEL_ARGS: &[Arg] = &[need("kind", Kind::OneOf(LEVELS), "what is selected with a click")];
 const REMOVE_ARGS: &[Arg] = &[need("what", Kind::OneOf(LEVELS), "these, with every face that has one of them")];
 const TOWARD_ARGS: &[Arg] = &[need("way", Kind::Vector, "as in 0,0,1 for what faces up"), arg("within", Kind::Number, "how many degrees it may differ; 10 if not given")];
@@ -511,7 +511,7 @@ pub static NAMES: Named = &[
     ("camera.set", "Set camera", "lens focal length depth of field orthographic parallel shift"),
     ("camera.here", "Camera to view", "align camera"),
     ("render.size", "Picture size", "resolution percentage scale 4k 1080p full hd"),
-    ("render.set", "Set render", "resolution samples world background exposure"),
+    ("render.set", "Set render", "resolution samples world background exposure filmic look contrast gamma curves colour color management view transform tone mapping"),
     ("view.camera", "Look through the camera", "camera view numpad 0"),
     ("material.assign", "Assign a material", "paint shader share"),
     ("material.clear", "Give it a material of its own", "single user unlink paint"),
@@ -855,16 +855,34 @@ fn size_render(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     d.scene.edit_setup(|s| { s.width = a as u32; s.height = b as u32; });
     Ok(format!("The picture is {} by {} pixels", a, b))
 }
+/// What of it isn't as usual, as `render.set` takes it.
+fn toned(t: &bee_scene::Tone) -> String {
+    let mut o = String::new();
+    if t.look != 0 { o.push_str(&format!(" look={:?}", TONES[t.look])); }
+    if t.gamma != 1.0 { o.push_str(&format!(" gamma={}", t.gamma)); }
+    if let Some(c) = &t.curves { for (l, n) in c.lines.iter().zip(["curve", "curve_red", "curve_green", "curve_blue"].iter()) { if *l != bee_scene::plain_line() { o.push_str(&format!(" {}={:?}", n, Curves::written(l))); } } }
+    if t.curves.as_ref().map(|c| c.off) == Some(true) { o.push_str(" curves=false"); }
+    o
+}
 fn set_render(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let mut s: Setup = d.scene.setup().clone();
     for (n, to, least, most) in [("width", &mut s.width, 4, 8192), ("height", &mut s.height, 4, 8192), ("samples", &mut s.samples, 1, 65536), ("bounces", &mut s.bounces, 0, 64)] { if let Some(v) = g.whole(n) { if v < least || v > most { return Err(format!("{} is from {} to {}", n, least, most)); } *to = v as u32; } }
-    if let Some(v) = g.number("exposure") { s.exposure = v; }
+    if let Some(v) = g.number("exposure") { s.tone.exposure = v; }
     if let Some(v) = g.number("noise") { s.noise = v; }
     if let Some(v) = g.flag("denoise") { s.denoise = v; }
     if let Some(v) = g.number("strength") { s.strength = v; }
     if let Some(v) = vector(g, "sky") { s.sky = [v.x, v.y, v.z]; s.around = None; }
     if let Some(v) = g.number("turn") { s.turn = v; }
-    if let Some(f) = g.text("film").and_then(Film::of) { s.film = f; }
+    if let Some(f) = g.text("film").and_then(Film::of) { s.tone.film = f; if !f.takes(s.tone.look) { s.tone.look = 0; } }
+    if let Some(l) = g.text("look").and_then(|l| TONES.iter().position(|t| *t == l)) { if !s.tone.film.takes(l) { return Err(format!("{} has no look {}", s.tone.film.name(), TONES[l])); } s.tone.look = l; }
+    if let Some(v) = g.number("gamma") { if !(v >= 0.01 && v <= 5.0) { return Err("gamma is from 0.01 to 5".to_string()); } s.tone.gamma = v; }
+    let mut curves: Option<Curves> = s.tone.curves.as_ref().map(|c| (**c).clone());
+    for (i, n) in ["curve", "curve_red", "curve_green", "curve_blue"].iter().enumerate() { if let Some(t) = g.text(n) {
+        if t.trim() == "none" { if i == 0 { curves = None; } else if let Some(c) = &mut curves { c.lines[i] = bee_scene::plain_line(); } continue; }
+        match Curves::read(t) { Some(l) => { let c = curves.get_or_insert_with(|| Curves::new()); c.lines[i] = l; c.off = false; } None => return Err(format!("{} takes 2 to {} points from dark to bright, as in 0,0 0.5,0.65 1,1; or none", n, bee_scene::KNEES)) }
+    } }
+    if let (Some(v), Some(c)) = (g.flag("curves"), &mut curves) { c.off = !v; }
+    s.tone.curves = curves.filter(|c| !c.is_plain()).map(|c| std::sync::Arc::new(c));
     if !s.is_sound() { return Err("colours and noise go from 0 to 1, strength from 0 up, and exposure from -20 to 20".to_string()); }
     d.scene.edit_setup(|t| *t = s);
     Ok(String::new())
@@ -1073,7 +1091,7 @@ fn list(m: &Model, _: &Given) -> Result<String, String> {
         for (i, k) in o.modifiers.iter().enumerate() { out.push_str(&format!("    {}: {}{}\n", i + 1, crate::stack::told(m.scene(), k), match m.scene().said(*id).get(i) { Some(Some(w)) => format!(" ({})", w), _ => String::new() })); }
     }
     let s = m.scene().setup();
-    if *s != Setup::new() { out.push_str(&format!("picture {}x{} samples={} bounces={} noise={} denoise={} exposure={} film={} {} strength={}\n", s.width, s.height, s.samples, s.bounces, s.noise, s.denoise, s.exposure, s.film.name(), match &s.around { Some(p) => format!("sky_picture={:?} turn={}", p.name, s.turn), None => format!("sky={},{},{}", s.sky[0], s.sky[1], s.sky[2]) }, s.strength)); }
+    if *s != Setup::new() { out.push_str(&format!("picture {}x{} samples={} bounces={} noise={} denoise={} exposure={} film={}{} {} strength={}\n", s.width, s.height, s.samples, s.bounces, s.noise, s.denoise, s.tone.exposure, s.tone.film.name(), toned(&s.tone), match &s.around { Some(p) => format!("sky_picture={:?} turn={}", p.name, s.turn), None => format!("sky={},{},{}", s.sky[0], s.sky[1], s.sky[2]) }, s.strength)); }
     Ok(out.trim_end().to_string())
 }
 /// Colour, metallic and roughness of a slot, if they aren't the usual, each with a space behind it.

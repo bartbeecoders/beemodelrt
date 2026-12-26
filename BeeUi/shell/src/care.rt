@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// How an app calls its things.
 #[derive(Clone, Copy)]
@@ -35,6 +35,12 @@ pub struct Called {
 const OFTEN: f64 = 30.0;
 /// After this many seconds, whoever waits for a disk may stop waiting.
 const SLOW: f64 = 10.0;
+
+/// After how many minutes with changes a document goes to its own file by itself, as `set_autosave` takes them.
+pub const AUTOSAVES: &[&str] = &["Off", "1", "2", "5", "10", "15", "30"];
+
+/// Of so many files it is known that they were saved by itself.
+const MARKS: usize = 40;
 
 /// Which file it was when we last read or wrote it: another program may have written it since.
 type Stamp = Option<(u64, Option<SystemTime>)>;
@@ -124,10 +130,28 @@ pub struct Files<D: Document, O> {
     held: Vec<Crash>,
     copied_at: f64,
     often: f64,
+    // ---- saving by itself
+    /// After so many minutes, 0 for never: as the user said, or else as the app has it.
+    autosave: Option<u32>,
+    pub usual_autosave: u32,
+    /// Since when there are changes that aren't in the file, or when that was last tried.
+    changed_at: Option<f64>,
+    /// The work that goes on is that.
+    by_itself: bool,
+    /// The save that goes on isn't the user's own.
+    not_own: bool,
+    /// Files as they were when they were last saved by itself or by a program. As long as one is that still, what the
+    /// user last saved is the one with a 1 after its name, and that isn't replaced. Kept for the next time.
+    marks: Vec<(PathBuf, String)>,
     crashes: Vec<Crash>,
     ask_crashes: bool,
 }
 
+/// Such a mark. "": there is no telling.
+fn marked(s: &Stamp) -> String { match s { Some((n, Some(t))) => match t.duration_since(SystemTime::UNIX_EPOCH) { Ok(d) => format!("{} {}", n, d.as_nanos()), Err(_) => String::new() }, _ => String::new() } }
+fn backup(path: &Path) -> PathBuf { path.with_file_name(format!("{}1", name(path))) }
+/// Beside the file itself, if the path is a link to it.
+fn has_backup(path: &Path) -> bool { match std::fs::canonicalize(path) { Ok(p) => backup(&p).exists(), Err(_) => false } }
 fn may_replace<D: Document>(path: &Path) -> Result<(), String> {
     if let Ok(m) = std::fs::metadata(path.to_path_buf()) { if !m.is_file() { return Err("it isn't a file".to_string()); } }
     let f = match File::open(path.to_path_buf()) { Ok(f) => f, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e.to_string()) };
@@ -142,20 +166,21 @@ fn head(mut f: File, most: usize) -> std::io::Result<Vec<u8>> {
     Ok(b)
 }
 /// The one that is replaced stays beside it with a 1 after its name, as in Blender. Until the new one is whole and on the
-/// disk, neither of them changes.
-fn save<D: Document>(path: &Path, data: &[u8], stop: &AtomicBool, never: &Option<PathBuf>, keeps: bool) -> Result<Done, String> {
+/// disk, neither of them changes. `must`: if the one before can't be kept, it isn't replaced.
+fn save<D: Document>(path: &Path, data: &[u8], stop: &AtomicBool, never: &Option<PathBuf>, keeps: bool, must: bool) -> Result<Done, String> {
     // By whatever name.
     if let Some(n) = never { if let (Ok(a), Ok(b)) = (std::fs::canonicalize(n), std::fs::canonicalize(path)) { if a == b { return Err("it holds more than this program can keep: choose another name".to_string()); } } }
     may_replace::<D>(path)?;
     let new = match Ready::new(path, data, true, false) { Ok(n) => n, Err(e) => return Err(e.to_string()) };
     if stop.load(Ordering::SeqCst) { new.leave(); return Err("it was stopped".to_string()); }
     let kept = !keeps || !new.path().exists() || keep::<D>(new.path());
+    if must && !kept { new.leave(); return Err(format!("the one before it can't be kept as {}1", name(path))); }
     // The disk may have woken after we were told that nobody waits.
     if stop.load(Ordering::SeqCst) { new.leave(); return Err("it was stopped".to_string()); }
     match new.place() { Ok(_) => Ok(Done { stamp: stamp(path), kept }), Err(e) => Err(e.to_string()) }
 }
 fn keep<D: Document>(path: &Path) -> bool {
-    let old = path.with_file_name(format!("{}1", name(path)));
+    let old = backup(path);
     if may_replace::<D>(&old).is_err() { return false; }
     let tmp = path.with_file_name(format!(".{}.{}.old.part", name(path).chars().take(60).collect::<String>(), std::process::id()));
     let _ = std::fs::remove_file(&tmp);
@@ -177,13 +202,43 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
     pub fn new(called: Called) -> Files<D, O> {
         // Or else no file would be known for its own.
         assert!(called.end.len() > 1 && called.end.rfind('.') == Some(0) && called.end.to_lowercase() == called.end, "Called.end should be as in .bee");
-        Files { called, quit: false, lost: (String::new(), false), why: For::Open, path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, halts: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(), quiet: false, chosen: false, recent: Vec::new(), then: None, ended: None, came: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), ask_crashes: false }
+        Files { called, autosave: None, usual_autosave: 0, changed_at: None, by_itself: false, not_own: false, marks: Vec::new(), quit: false, lost: (String::new(), false), why: For::Open, path: None, guarded: false, was: None, stamp: None, saved: 0, work: None, doing: String::new(), saving: false, halts: false, stop: Arc::new(AtomicBool::new(false)), after: None, asks: false, asks_changed: false, born: 0, soon: false, bare: false, held: Vec::new(), agreed: None, browser: Browser::new(), quiet: false, chosen: false, recent: Vec::new(), then: None, ended: None, came: None, folder: None, mine: None, copying: None, copied: 0, copied_at: 0.0, often: OFTEN, crashes: Vec::new(), ask_crashes: false }
     }
     /// For the preferences, and one of those lines back. Lines of what was used lately begin with `LATEST`.
-    pub fn write(&self) -> String { let mut out = String::new(); for r in self.recent.iter() { if !r.contains("\n") { out.push_str(&format!("{}{}\n", LATEST, r)); } } out.push_str(&self.browser.write()); out }
+    pub fn write(&self) -> String { let mut out = String::new(); for r in self.recent.iter() { if !r.contains("\n") { out.push_str(&format!("{}{}\n", LATEST, r)); } } if let Some(n) = self.autosave { out.push_str(&format!("autosave {}\n", n)); } for (p, m) in self.marks.iter() { let p = p.to_string_lossy(); if !p.contains("\n") { out.push_str(&format!("autosaved {} {}\n", m, p)); } } out.push_str(&self.browser.write()); out }
     pub fn read(&mut self, line: &str) -> bool {
         if line.starts_with("recent /") { if self.recent.len() < 10 { self.recent.push(line[LATEST.len()..].to_string()); } return true; }
+        if let Some(n) = line.strip_prefix("autosave ") { return match n.parse::<u32>() { Ok(n) if n == 0 || AUTOSAVES.iter().any(|a| a.parse::<u32>().ok() == Some(n)) => { self.autosave = Some(n); true } _ => false }; }
+        if let Some(l) = line.strip_prefix("autosaved ") {
+            let i = match l.find(" /") { Some(i) => i, None => return false };
+            if self.marks.len() < MARKS { self.marks.push((PathBuf::from(&l[i + 1..]), l[..i].to_string())); }
+            return true;
+        }
         self.browser.read(line)
+    }
+    /// What it was when it was last saved, if that wasn't by the user.
+    fn mark_of(&self, path: &Path) -> String { match self.marks.iter().rev().find(|m| m.0.as_path() == path) { Some(m) => m.1.clone(), None => String::new() } }
+    /// After how many minutes with changes it saves by itself; 0: never.
+    pub fn autosaves(&self) -> u32 { self.autosave.unwrap_or(self.usual_autosave) }
+    /// One of `AUTOSAVES`; `false` if it isn't.
+    pub fn set_autosave(&mut self, minutes: &str) -> bool {
+        if !AUTOSAVES.iter().any(|a| *a == minutes) { return false; }
+        self.autosave = Some(minutes.parse::<u32>().unwrap_or(0));
+        true
+    }
+    /// What an app's preferences have for files.
+    pub fn preferences(&mut self, ui: &mut Ui) {
+        ui.label("Autosave, after so many minutes with changes");
+        ui.split(AUTOSAVES.len());
+        let now = self.autosaves();
+        for a in AUTOSAVES.iter() { if ui.tab(&format!("{}##autosave", a), a.parse::<u32>().unwrap_or(0) == now) { self.set_autosave(a); } }
+        let (what, end) = (self.called.what, self.called.end);
+        let mut says = if now == 0 { format!("Off: a {} goes to its file only when it is saved.", what) } else { format!("It goes to its own file. What you last saved yourself stays beside that, as {}1.", end) };
+        if now > 0 && self.path.is_none() { says.push_str(&format!(" This {} has no file yet: save it once.", what)); }
+        if now > 0 && self.path.is_some() && self.guarded { says.push_str(" Not this one: its file is a backup, or holds more than can be kept. Save it as another first."); }
+        ui.told(&says);
+        ui.told("Apart from this, what isn't saved is copied within a minute or so, and offered again after a crash.");
+        self.browser.preferences(ui);
     }
     fn used(&mut self, path: &Path) {
         let p = path.to_string_lossy().into_owned();
@@ -233,7 +288,14 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         told(doc, &r);
     }
     /// Another file can be read or written now. A disk that doesn't answer isn't waited for for ever.
-    pub fn free(&mut self, ui: &mut Ui) -> Result<(), String> {
+    /// Nobody asked for an autosave, so it is waited for: that is short, but on a slow disk.
+    pub fn free(&mut self, ui: &mut Ui, doc: &mut D) -> Result<(), String> {
+        if self.by_itself {
+            let from = Instant::now();
+            let mut d = None;
+            while let Some(j) = &self.work { d = j.take(); if d.is_some() || from.elapsed().as_secs_f32() > 2.0 { break; } std::thread::sleep(std::time::Duration::from_millis(2)); }
+            if let Some(d) = d { self.work = None; self.finished(ui, doc, d); self.by_itself = false; }
+        }
         match &self.work {
             None => { self.after = None; Ok(()) }
             Some(j) => { if j.age() > SLOW { ui.open_dialog("slow", 420.0); } Err(format!("Wait: {}", self.doing)) }
@@ -241,8 +303,9 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
     }
     /// The app ends, now or after a question or a save: then `quit` is true.
     pub fn leave(&mut self, ui: &mut Ui, doc: &mut D, discard: bool) -> Result<String, String> {
+        if self.by_itself { let _ = self.free(ui, doc); }
         if self.work.is_some() && self.saving {
-            let _ = self.free(ui);
+            if !self.by_itself { let _ = self.free(ui, doc); }
             self.after = Some(Then::Quit);
             return Ok(format!("{} closes when that is written", self.called.app));
         }
@@ -258,7 +321,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         self.quit
     }
     pub fn start_anew(&mut self, ui: &mut Ui, doc: &mut D, discard: bool) -> Result<String, String> {
-        self.free(ui)?;
+        self.free(ui, doc)?;
         if !self.may_lose(ui, doc, Then::New, discard) { return Ok(String::new()); }
         doc.fresh();
         self.became(doc, None, false, None);
@@ -270,11 +333,12 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         self.saved = doc.state();
         self.copied = self.saved;
         self.born = self.saved;
+        self.changed_at = None;
         self.drop_copy();
     }
     /// Without a path the user chooses.
     pub fn open(&mut self, ui: &mut Ui, doc: &mut D, path: Option<&str>, discard: bool) -> Result<String, String> {
-        self.free(ui)?;
+        self.free(ui, doc)?;
         if !self.may_lose(ui, doc, Then::Open(path.map(|p| p.to_string())), discard) { return Ok(String::new()); }
         match path {
             Some(p) => self.open_now(doc, &full(p)),
@@ -299,14 +363,14 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
     }
     /// `replace`: also if another program has changed the file.
     pub fn save(&mut self, ui: &mut Ui, doc: &mut D, replace: bool) -> Result<String, String> {
-        self.free(ui)?;
+        self.free(ui, doc)?;
         match self.path.clone() {
             Some(p) if !self.guarded => { self.start_save(doc, p, !replace, true, false, false); Ok(String::new()) }
             _ => self.save_as(ui, doc, None, replace),
         }
     }
     pub fn save_as(&mut self, ui: &mut Ui, doc: &mut D, path: Option<&str>, replace: bool) -> Result<String, String> {
-        self.free(ui)?;
+        self.free(ui, doc)?;
         let end = self.called.end;
         if let Some(p) = path {
             let p = full(p);
@@ -339,16 +403,45 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
         let never = if self.guarded { self.path.clone() } else { None };
+        self.not_own = quiet && !copy;
+        let mark = self.mark_of(&path);
         self.begin(doing, true, Job::start(move || {
             let now = stamp(&path);
             if careful && now != was { return Did::Changed(path, quiet); }
-            let r = save::<D>(&path, &D::write(&snap, ""), &stop, &never, keeps);
+            let keeps = keeps && !(!mark.is_empty() && marked(&now) == mark && has_backup(&path));
+            let r = save::<D>(&path, &D::write(&snap, ""), &stop, &never, keeps, false);
             if copy { Did::Copied(path, r) } else { Did::Saved(path, state, r) }
         }));
     }
+    /// To its own file, by itself: never a question, and never in place of what another program wrote or of the only
+    /// one that the user saved. Gives in how many seconds that is due.
+    fn save_tick(&mut self, ui: &mut Ui, doc: &D) -> Option<f32> {
+        let after = self.autosaves() as f64 * 60.0;
+        if after == 0.0 || !self.unsaved(doc) { self.changed_at = None; return None; }
+        let path = match &self.path { Some(p) if !self.guarded => p.clone(), _ => { self.changed_at = None; return None; } };
+        let from = match self.changed_at { Some(t) => t, None => { self.changed_at = Some(ui.now); ui.now } };
+        let rest = from + after - ui.now;
+        if rest > 0.0 { return Some(rest as f32 + 0.01); }
+        // Not while something is dragged, chosen, asked or read.
+        if self.quit || self.work.is_some() || !doc.settled() || ui.holds() || ui.has_menu() || self.browser.is_open() { return Some(1.0); }
+        // If it fails it is tried again after as long.
+        self.changed_at = Some(ui.now);
+        let ((snap, state), was, mark) = (doc.snap(), self.stamp, self.mark_of(&path));
+        self.not_own = true;
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        self.begin(format!("Autosaving {}", name(&path)), true, Job::start(move || {
+            if stamp(&path) != was { return Did::Changed(path, true); }
+            let keeps = mark.is_empty() || marked(&was) != mark || !has_backup(&path);
+            let r = save::<D>(&path, &D::write(&snap, ""), &stop, &None, keeps, true);
+            Did::Saved(path, state, r)
+        }));
+        self.by_itself = true;
+        None
+    }
     /// The question about what a crash left, if there is anything.
     pub fn recover(&mut self, ui: &mut Ui, doc: &mut D, discard: bool) -> Result<String, String> {
-        self.free(ui)?;
+        self.free(ui, doc)?;
         if self.crashes.is_empty() { self.find_crashes(); }
         if self.crashes.is_empty() { return Err("there is no copy of anything that was lost".to_string()); }
         if !self.may_lose(ui, doc, Then::Recover, discard) { return Ok(String::new()); }
@@ -386,9 +479,9 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
         if failed && self.chosen { if let Some(Err(e)) = &self.ended { let why = e.clone(); doc.say(String::new(), false); self.browser.again(ui, &why); } }
         self.chosen = false;
     }
-    fn begin(&mut self, doing: String, saving: bool, job: Job<Did<D, O>>) { self.doing = doing; self.saving = saving; self.halts = false; self.work = Some(job); }
+    fn begin(&mut self, doing: String, saving: bool, job: Job<Did<D, O>>) { self.doing = doing; self.saving = saving; self.by_itself = false; self.halts = false; self.work = Some(job); }
     // ---- what other threads did
-    fn tell(&mut self, doc: &mut D, r: Result<String, String>) { match &r { Ok(s) => doc.say(s.clone(), false), Err(e) => doc.say(e.clone(), true) } self.came = Some(r.clone()); self.ended = Some(r); }
+    fn tell(&mut self, doc: &mut D, r: Result<String, String>) { match &r { Ok(s) => doc.say(s.clone(), false), Err(e) => doc.say(e.clone(), true) } if self.by_itself { return; } self.came = Some(r.clone()); self.ended = Some(r); }
     /// Whenever the window wakes. Gives in how many seconds it wants that again, and what the app's own work gave.
     pub fn tick(&mut self, ui: &mut Ui, doc: &mut D) -> (Option<f32>, Option<O>) {
         let mut other = None;
@@ -396,13 +489,15 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
             self.work = None;
             match d {
                 Did::Other(o) => other = Some(o),
-                d => { let failed = match &d { Did::Opened(_, Err(_), _) | Did::Saved(_, _, Err(_)) => true, _ => false }; self.finished(ui, doc, d); self.page_again(ui, doc, failed); }
+                d => { let failed = match &d { Did::Opened(_, Err(_), _) | Did::Saved(_, _, Err(_)) => true, _ => false }; self.finished(ui, doc, d); if !self.by_itself { self.page_again(ui, doc, failed); } }
             }
+            self.by_itself = false;
         }
         if self.quit { self.end(); }
         // What it gave may change the document, so whether a copy is due is found out right after that.
         if other.is_some() { return (Some(0.0), other); }
-        (self.copy_tick(ui, doc), None)
+        let (copy, save) = (self.copy_tick(ui, doc), self.save_tick(ui, doc));
+        (match (copy, save) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }, None)
     }
     /// Gives in how many seconds a copy is due.
     fn copy_tick(&mut self, ui: &mut Ui, doc: &mut D) -> Option<f32> {
@@ -465,17 +560,21 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
             }
             Did::Recovered(c, Err(e), _) => { let p = short(&c.stem.with_extension(self.ext())); self.tell(doc, Err(format!("The copy can't be read: {}. It is still in {}", e, p))); }
             Did::Saved(path, state, Ok(done)) => {
-                self.used(&path);
+                if !self.by_itself { self.used(&path); }
+                self.changed_at = None;
+                self.marks.retain(|m| m.0 != path);
+                let m = marked(&done.stamp);
+                if self.not_own && !m.is_empty() { self.marks.push((path.clone(), m)); if self.marks.len() > MARKS { self.marks.remove(0); } }
                 self.stamp = done.stamp; self.saved = state; self.guarded = false; self.was = None;
                 let n = name(&path);
                 self.path = Some(path);
                 if !self.unsaved(doc) { self.drop_copy(); self.copied = state; }
-                self.tell(doc, Ok(if done.kept { format!("Saved {}", n) } else { format!("Saved {}. The one before it couldn't be kept as {}1", n, n) }));
+                self.tell(doc, Ok(if self.by_itself { format!("Autosaved {}", n) } else if done.kept { format!("Saved {}", n) } else { format!("Saved {}. The one before it couldn't be kept as {}1", n, n) }));
                 match self.after.take() { None => {} Some(Then::Quit) => self.go(ui, doc, Then::Quit), Some(t) => if self.unsaved(doc) { self.ask_first(ui, t); } else { self.go(ui, doc, t); } }
             }
-            Did::Saved(path, _, Err(e)) => { self.after = None; self.tell(doc, Err(format!("{} wasn't saved: {}", name(&path), e))); }
+            Did::Saved(path, _, Err(e)) => { let after = self.after.take(); self.tell(doc, Err(format!("{} wasn't {}: {}", name(&path), if self.by_itself { "autosaved" } else { "saved" }, e))); if self.by_itself { if let Some(t) = after { self.go(ui, doc, t); } } }
             Did::Copied(path, r) => { let (n, own) = (name(&path), match &self.path { Some(p) => name(p), None => String::new() }); if r.is_ok() { self.used(&path); } self.tell(doc, match r { Ok(_) => Ok(format!("Saved a copy as {}; the {} that is open is still {}", n, self.called.what, own)), Err(e) => Err(format!("{} wasn't saved: {}", n, e)) }); }
-            Did::Changed(path, quiet) => { self.tell(doc, Err(format!("{} wasn't saved: another program has changed or moved it", name(&path)))); if quiet { self.after = None; return; } self.asks_changed = false; ui.open_dialog("changed", 420.0); }
+            Did::Changed(path, quiet) => { self.tell(doc, Err(format!("{} wasn't {}: another program has changed or moved it", name(&path), if self.by_itself { "autosaved" } else { "saved" }))); if quiet { let after = self.after.take(); if self.by_itself { if let Some(t) = after { self.go(ui, doc, t); } } return; } self.asks_changed = false; ui.open_dialog("changed", 420.0); }
             Did::Other(_) => {}
         }
     }
@@ -574,7 +673,7 @@ impl<D: Document + 'static, O: Send + 'static> Files<D, O> {
     }
     fn bring_back(&mut self, ui: &mut Ui, doc: &mut D, i: usize) {
         if i >= self.crashes.len() { return; }
-        if let Err(e) = self.free(ui) { doc.say(e, true); return; }
+        if let Err(e) = self.free(ui, doc) { doc.say(e, true); return; }
         // Something may have been made while the question was on its way.
         if self.unsaved(doc) && self.agreed != Some(doc.state()) { self.ask_first(ui, Then::Recover); return; }
         let (c, ext) = (self.crashes.remove(i), self.ext());

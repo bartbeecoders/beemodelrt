@@ -1,0 +1,114 @@
+//! In the Render tab: by which film a picture becomes one, its look, and the curves that bend its light.
+use crate::BeeModel;
+use bee_scene::{line_at, Curves, Film, Knee, Tone, FILMS, KNEES, TONES};
+use bee_shell::{Color, Rect, Ui};
+use std::sync::Arc;
+
+const LINES: [&str; 4] = ["All colours", "Red", "Green", "Blue"];
+const NAMES: [&str; 4] = ["Curve", "Red curve", "Green curve", "Blue curve"];
+impl BeeModel {
+    /// `about`: what was changed last.
+    pub(crate) fn toner(&mut self, ui: &mut Ui, t: &mut Tone, about: &mut Option<&'static str>) {
+        if ui.number("Exposure", &mut t.exposure, 0.01, -20.0, 20.0) { *about = Some("Exposure"); }
+        ui.tip("Each step is twice as bright. The picture that is there follows");
+        if ui.named_chooser("View transform", t.film.name()) { for f in FILMS.iter() { if ui.item_if(f, "", true, *f == t.film.name()) { if let Some(f) = Film::of(f) { t.film = f; if !f.takes(t.look) { t.look = 0; } *about = Some("View transform"); } } } ui.end_menu(); }
+        ui.tip("AgX shows bright light as film does; Filmic is what Blender had before that; Standard keeps the colours that you chose; Khronos PBR Neutral does too, but bright ones fade to white");
+        if t.film.takes(1) {
+            if ui.named_chooser("Look", TONES[t.look.min(TONES.len() - 1)]) { for (i, l) in TONES.iter().enumerate() { if t.film.takes(i) && ui.item_if(l, "", true, i == t.look) { t.look = i; *about = Some("Look"); } } ui.end_menu(); }
+            ui.tip("How contrasty the picture is");
+        }
+        if ui.number("Gamma", &mut t.gamma, 0.005, 0.01, 5.0) { *about = Some("Gamma"); }
+        ui.tip("More than 1 makes what is between dark and bright brighter");
+        let mut bends = t.curves.as_ref().map(|c| !c.off) == Some(true);
+        if ui.checkbox("Curves", &mut bends) {
+            // Those that were made are kept.
+            t.curves = match &t.curves { Some(c) if bends || !c.is_plain() => { let mut c = (**c).clone(); c.off = !bends; Some(Arc::new(c)) } None if bends => Some(Arc::new(Curves::new())), _ => None };
+            *about = Some("Curves");
+        }
+        ui.tip("How much light becomes how much, before exposure and film");
+        if let Some(mut c) = t.curves.as_ref().filter(|c| !c.off).map(|c| (**c).clone()) {
+            let k = self.toned.min(3);
+            if ui.named_chooser("Of", LINES[k]) { for (i, l) in LINES.iter().enumerate() { if ui.item_if(l, "", true, i == k) { self.toned = i; } } ui.end_menu(); }
+            if graph(ui, k, &mut c, &mut self.toning) { t.curves = Some(Arc::new(c.clone())); *about = Some(NAMES[k]); }
+            let mut text = Curves::written(&c.lines[k]);
+            if ui.field("Points", &mut text, "0,0 1,1", false) {
+                match Curves::read(&text) {
+                    Some(l) => if l.iter().zip(c.lines[k].iter()).any(|(a, b)| a.x != b.x || a.y != b.y) || l.len() != c.lines[k].len() { c.lines[k] = l; t.curves = Some(Arc::new(c.clone())); *about = Some(NAMES[k]); },
+                    None => self.model.said = (format!("a curve takes 2 to {} points from dark to bright, as in 0,0 0.5,0.65 1,1", KNEES), true),
+                }
+            }
+            ui.tip("From dark to bright: how much light, a comma, and how much it becomes. 1 is white");
+            ui.number("Shown up to", &mut self.toning.far, 0.05, 1.0, 100.0);
+            ui.tip("How much light the graph has room for: 1 is white, and light goes on above it");
+            if ui.button("Straight again") { c.lines[k] = bee_scene::plain_line(); t.curves = Some(Arc::new(c)); *about = Some(NAMES[k]); }
+        }
+    }
+}
+/// How the graph is looked at, and the point that is pulled: its place, and what the graph shows meanwhile.
+pub struct Toning { far: f32, pull: Option<(usize, usize, [f32; 4])> }
+impl Toning { pub fn new() -> Toning { Toning { far: 1.0, pull: None } } }
+/// Points are pulled; pressing beside them makes one, and one with the right button takes one away.
+fn graph(ui: &mut Ui, k: usize, c: &mut Curves, how: &mut Toning) -> bool {
+    let line = [Color::hex(0xc8c8c8), Color::hex(0xe06c75), Color::hex(0x98c379), Color::hex(0x61afef)][k];
+    let row = ui.row(150.0);
+    let r = Rect::new(row.x + 7.0, row.y + 7.0, (row.w - 14.0).max(1.0), 136.0);
+    let theme = ui.theme;
+    ui.draw.rect(row, theme.radius, theme.field);
+    if !ui.input.down[0] { how.pull = None; }
+    let l = &c.lines[k];
+    // It shows 0 to 1, or as far as its points go; while one is pulled that stays as it is.
+    let [low, high, down, up] = match how.pull {
+        Some((of, _, shown)) if of == k => shown,
+        _ => { let mut s = [0.0, how.far, 0.0, how.far]; for p in l.iter() { s = [s[0].min(p.x), s[1].max(p.x), s[2].min(p.y), s[3].max(p.y)]; } s }
+    };
+    let place = |x: f32, y: f32| (r.x + (x - low) / (high - low) * r.w, r.y + r.h - (y - down) / (up - down) * r.h);
+    let value = |x: f32, y: f32| (low + (x - r.x) / r.w * (high - low), down + (r.y + r.h - y) / r.h * (up - down));
+    let faint = theme.dim.fade(0.22);
+    for i in 0..5 { let part = i as f32 / 4.0; ui.draw.rect(Rect::new(r.x + r.w * part, r.y, 1.0, r.h), 0.0, faint); ui.draw.rect(Rect::new(r.x, r.y + r.h * part, r.w, 1.0), 0.0, faint); }
+    // Where white is, if there is more.
+    let (white, strong) = (place(1.0, 1.0), theme.dim.fade(0.7));
+    if high > 1.0 { ui.draw.rect(Rect::new(white.0, r.y, 1.0, r.h), 0.0, strong); }
+    if up > 1.0 { ui.draw.rect(Rect::new(r.x, white.1, r.w, 1.0), 0.0, strong); }
+    ui.draw.push_clip(row);
+    let mut before = place(low, line_at(l, low, c.on));
+    for i in 1..65 { let x = low + (high - low) * i as f32 / 64.0; let now = place(x, line_at(l, x, c.on)); ui.draw.line(before, now, 1.5, line); before = now; }
+    ui.draw.pop_clip();
+    let mut to: Option<Vec<Knee>> = None;
+    let mut moves = false;
+    for (i, p) in l.iter().enumerate() {
+        let at = place(p.x, p.y);
+        let (hot, _) = ui.spot(Rect::new(at.0 - 7.0, at.1 - 7.0, 14.0, 14.0), &format!("Point {} of {}", i + 1, LINES[k]));
+        ui.tip("Pull it; the right button takes it away");
+        if ui.second() && l.len() > 2 { let mut n = l.clone(); n.remove(i); to = Some(n); }
+        if hot && ui.input.pressed[0] && how.pull.is_none() { how.pull = Some((k, i, [low, high, down, up])); }
+        moves = moves || ui.carries();
+        let held = match how.pull { Some((of, which, _)) => of == k && which == i, None => false };
+        let s = if hot || held { 4.5 } else { 3.5 };
+        ui.draw.rect(Rect::new(at.0 - s, at.1 - s, s * 2.0, s * 2.0), s, if hot || held { theme.bright } else { line });
+        if hot || held { let t = format!("{}, {}", p.x, p.y); let w = ui.text_width(&t); ui.text_fit(Rect::new((at.0 + 8.0).min(r.x + r.w - w - 2.0).max(r.x), if at.1 > r.y + 24.0 { at.1 - 22.0 } else { at.1 + 6.0 }, w + 2.0, 18.0), &t, theme.bright); }
+    }
+    let (over, _) = ui.spot(row, &format!("Curve of {}", LINES[k]));
+    ui.tip("Press on it for a new point, and pull it");
+    moves = moves || ui.carries();
+    if to.is_none() && over && ui.input.pressed[0] && how.pull.is_none() && l.len() < KNEES {
+        let (x, _) = value(ui.input.x, ui.input.y);
+        // On the line, so that nothing changes until it is pulled.
+        if l.iter().all(|p| (p.x - x).abs() > 0.01 * (high - low)) && x > low && x < high {
+            let (x, y) = (thousandth(x), thousandth(line_at(l, x, c.on)));
+            let mut n = l.clone();
+            let i = n.iter().position(|p| p.x > x).unwrap_or(n.len());
+            n.insert(i, Knee { x, y, straight: false });
+            how.pull = Some((k, i, [low, high, down, up]));
+            to = Some(n);
+        }
+    } else if let (Some((of, i, _)), true, None) = (how.pull, moves, &to) {
+        if of == k && i < l.len() {
+            let (x, y) = value(ui.input.x.max(r.x).min(r.x + r.w), ui.input.y.max(r.y).min(r.y + r.h));
+            let (from, until) = (if i > 0 { l[i - 1].x + 0.001 } else { low }, if i + 1 < l.len() { l[i + 1].x - 0.001 } else { high });
+            let (x, y) = (thousandth(x.min(until).max(from)), thousandth(y));
+            if (x, y) != (l[i].x, l[i].y) { let mut n = l.clone(); n[i] = Knee { x, y, straight: l[i].straight }; to = Some(n); }
+        }
+    }
+    match to { Some(n) => { c.lines[k] = n; true } None => false }
+}
+fn thousandth(v: f32) -> f32 { (v * 1000.0).round() / 1000.0 }

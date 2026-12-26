@@ -18,7 +18,7 @@ unsafe extern "C" {
     safe fn bee_trace_can() -> i32;
     safe fn bee_trace_scene(which: u32, things: &[u32], matters: &[f32], lamps: &[f32], numbers: &[f32], nets: &[u32], how: &[f32]) -> i32;
     safe fn bee_trace_sky(which: u32, dots: &[u8], w: u32, h: u32, light: i32, parts: &[f32], rows: &[f32]) -> i32;
-    safe fn bee_trace_views(views: &[f32], exposure: f32, film: u32, denoise: u32) -> i32;
+    safe fn bee_trace_views(views: &[f32], bath: &[f32], denoise: u32) -> i32;
     safe fn bee_trace_picture(camera: &[f32], w: u32, h: u32) -> i32;
     safe fn bee_trace_goes(out: &mut [u32]);
     safe fn bee_trace_ask();
@@ -49,7 +49,7 @@ const PICTURES: usize = 256;
 const SIDE: usize = 4096;
 
 /// What the GPU's tracer has.
-struct Traced { can: i32, /** What a picture needs, which stays as it is: meshes, and pictures on them. */ held: Vec<u32>, held_pictures: Vec<u32>, /** Of the scene that it follows light through; 0 for none. */ version: u64, sky: u64, desk: Desk, all: Option<Reach>, /** A view shows it. */ some: bool, samples: u32 }
+struct Traced { can: i32, /** What a picture needs, which stays as it is: meshes, and pictures on them. */ held: Vec<u32>, held_pictures: Vec<u32>, /** Of the scene that it follows light through; 0 for none. */ version: u64, sky: u64, desk: Desk, all: Option<Reach>, /** A view shows it. */ some: bool, samples: u32, /** What the views are developed with. */ tone: Option<bee_scene::Tone> }
 
 pub struct View {
     pictures: Vec<Option<Pictured>>,
@@ -122,7 +122,7 @@ impl View {
     /// `None` if the GPU can't. A window must be open.
     pub fn open() -> Option<View> {
         if bee_view_open() == 0 { return None; }
-        Some(View { worn: bee_scene::Worn::new(), pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, work: None, masked: None, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0 } })
+        Some(View { worn: bee_scene::Worn::new(), pictures: Vec::new(), slots: Vec::new(), free: Vec::new(), find: HashMap::new(), version: u64::MAX, round: 0, retries: 0, left_out: 0, bare: 0, work: None, masked: None, edit: None, tints: (Vec::new(), Vec::new()), kept: None, moved: None, wired: false, traced: Traced { can: bee_trace_can(), held: Vec::new(), held_pictures: Vec::new(), version: 0, sky: 0, desk: Desk::new(), all: None, some: false, samples: 0, tone: None } })
     }
     fn slot(&mut self, mesh: &Mesh, smooth: bool, part: Option<u16>, edges: bool) -> u32 {
         let edges = edges || self.wired;
@@ -267,6 +267,11 @@ impl View {
         for (at, p) in inside.iter() { let i = self.pictured(p); self.worn.words[*at] = i; }
         self.worn.pictures = inside;
         for (i, h) in self.pictures.iter_mut().enumerate() { if h.as_ref().map(|h| h.seen != self.round) == Some(true) && !self.traced.held_pictures.contains(&(i as u32)) { bee_view_picture_drop(i as u32); *h = None; } }
+        self.sweep();
+        if bee_view_scene(&objects, &runs, &balls, &self.worn.words) == 0 { self.version = u64::MAX; }
+    }
+    /// Meshes that nothing shows go, but for some that may be wanted again.
+    fn sweep(&mut self) {
         // What isn't shown goes, the longest unseen first, beyond what is spared; all of it if room is short.
         let mut unseen: Vec<(u64, u32)> = Vec::new();
         let mut spare = 0;
@@ -285,13 +290,12 @@ impl View {
                 }
             }
         }
-        if bee_view_scene(&objects, &runs, &balls, &self.worn.words) == 0 { self.version = u64::MAX; }
     }
     /// Views in which light is followed.
     fn trace(&mut self, scene: &Scene, views: &[Shown]) {
         let mine: Vec<&Shown> = views.iter().filter(|v| v.1[2] >= 1.0 && v.1[3] >= 1.0).take(VIEWS).filter(|v| v.2 == 3).collect();
         self.traced.some = !mine.is_empty() && self.traced.can > 0;
-        if !self.traced.some { if self.traced.version != 0 { let _ = bee_trace_views(&[], 1.0, 0, 0); self.traced.version = 0; } return; }
+        if !self.traced.some { if self.traced.version != 0 { let _ = bee_trace_views(&[], &[], 0); self.traced.version = 0; } return; }
         if self.traced.version != scene.version() || self.traced.all.is_none() {
             let p = Plan::of(scene, &Camera::new(), &mut self.traced.desk);
             let _ = self.send(0, scene, &p);
@@ -306,7 +310,8 @@ impl View {
             out.extend_from_slice(&[focus(scene, &v.0, v.3), nearest(scene, v.3), 0.0, 0.0, w, h]);
         } }
         let set = scene.setup();
-        let _ = bee_trace_views(&out, 2.0f32.powf(set.exposure), set.film as u32, set.denoise as u32);
+        let new: Vec<f32> = if self.traced.tone.as_ref() == Some(&set.tone) { Vec::new() } else { bee_render::Bath::of(&set.tone).numbers() };
+        self.traced.tone = if bee_trace_views(&out, &new, set.denoise as u32) != 0 { Some(set.tone.clone()) } else { None };
     }
     /// To the tracer: for the views (0), or for a picture (1).
     fn send(&mut self, which: u32, scene: &Scene, p: &Plan) -> bool {
@@ -319,8 +324,12 @@ impl View {
         let mut things: Vec<u32> = Vec::with_capacity(p.things.len() * bee_render::THING);
         for t in p.things.iter() {
             let mut n = t.numbers;
+            // What only a picture needs isn't seen in a view: it goes some time after it.
+            let back = if which == 1 { self.round.min(1) } else { 0 };
+            self.round -= back;
             let slot = self.slot(scene.shown(t.id), t.smooth, t.part, false);
-            if let Some(l) = &mut self.slots[slot as usize] { l.seen = self.round; if !l.fits { if which == 1 { return false; } continue; } }
+            self.round += back;
+            if let Some(l) = &mut self.slots[slot as usize] { if which == 0 { l.seen = self.round; } if !l.fits { if which == 1 { return false; } continue; } }
             n[24] = slot;
             if which == 1 && self.traced.held.last() != Some(&slot) { self.traced.held.push(slot); }
             if let Some(p) = &t.picture { let had = self.bare; let i = self.pictured(p); if which == 1 { self.bare = had; if i == 0 { return false; } } n[36] = if i > 0 { n[36] | i } else { 0 }; if which == 1 && i > 0 && !self.traced.held_pictures.contains(&(i - 1)) { self.traced.held_pictures.push(i - 1); } }
@@ -371,6 +380,8 @@ impl View {
         let _ = bee_trace_sky(1, &[], 0, 0, 0, &[], &[]);
         self.traced.held.clear();
         self.traced.held_pictures.clear();
+        // Each picture of a film may have brought meshes of its own.
+        self.sweep();
     }
     /// Light is followed in a view: how many rays each pixel has at least, and how many it will get.
     pub fn traces(&self) -> Option<(u32, u32)> { if !self.traced.some { return None; } let mut s = [0u32; 3]; bee_trace_state(&mut s); Some((s[1].min(self.traced.samples), self.traced.samples)) }

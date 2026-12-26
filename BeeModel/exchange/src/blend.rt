@@ -1,8 +1,8 @@
 //! Blender's own files: what is in them, for BeeModel. Known: 4.1 to 5.3.
 use crate::bones::{alike, boned, by_name, groups, shares, skeleton, undone};
 use crate::dna::{At, Blend};
-use crate::nodes::{first, hot, input, Nodes, Tex};
-use crate::world::{Falls, Held, miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
+use crate::nodes::{bends, first, hot, input, Nodes, Tex};
+use crate::world::{Falls, Held, miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Shows, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::moves::{curves, socket, Curve, Moves};
 use crate::zstd::{unzstd, MARK, unzstd_first};
 use crate::bones::Bony;
@@ -501,7 +501,7 @@ impl<'a> Reader<'a> {
         if let (Some(c), true) = (i.sub("colorspace_settings"), told) {
             let (c, low) = (c.text("name"), path.to_lowercase());
             // Those that hold light are linear, all others aren't.
-            let light = low.ends_with(".hdr") || low.ends_with(".exr");
+            let light = match &data { Some(d) => d.starts_with(b"#?") || d.starts_with(&[0x76, 0x2f, 0x31, 0x01]), None => low.ends_with(".hdr") || low.ends_with(".exr") };
             if !c.is_empty() && !path.is_empty() && light == (c.as_str() == "sRGB") { lose(&mut self.world.lost, "how the colours of some pictures are meant (Color Space)"); }
         }
         let name = if path.is_empty() { i.name() } else { path.rsplit('/').next().unwrap_or("").to_string() };
@@ -641,7 +641,7 @@ impl<'a> Reader<'a> {
         let mut changes = Vec::new();
         if let (Kind::Shape(_), Some(d)) = (kind, data) {
             // Bent by what it hangs on, as older files have it.
-            if o.int("partype") & 15 == 4 { if let Some(p) = o.go("parent") { if p.int("type") == 25 { self.waits.push(Waits { thing: me, change: 0, other: p, copy, by: *by }); changes.push(Change { name: "Skeleton", on: true, values: vec![("soft", [0.0; 3])], thing: None }); } } }
+            if o.int("partype") & 15 == 4 { if let Some(p) = o.go("parent") { if p.int("type") == 25 { self.waits.push(Waits { thing: me, change: 0, other: p, copy, by: *by }); changes.push(Change { name: "Skeleton", on: true, drawn: true, values: vec![("soft", [0.0; 3])], thing: None }); } } }
             let mut torn = false;
             for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m) {
                 if m.kind() == "EdgeSplitModifierData" { torn = true; } else if torn && c.name == "Subdivision" { lose(&mut self.world.lost, "Edge Split before a Subdivision (it tears the mesh open)"); } if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
@@ -994,7 +994,6 @@ impl<'a> Reader<'a> {
         let mut values: Vec<(&'static str, [f32; 3])> = Vec::new();
         let mut other = None;
         // 1 while working, 2 in pictures.
-        if matches!(base.int("mode") & 3, 1 | 2) { lose(lost, "modifiers that are on only in pictures, or only while working (as while working here)"); }
         let name = match m.kind() {
             "MirrorModifierData" => {
                 let f = m.int("flag");
@@ -1024,7 +1023,7 @@ impl<'a> Reader<'a> {
                 values.push(("even", flag(m.int("flag") & 2 != 0)));
                 "Solidify"
             }
-            "SubsurfModifierData" => { if m.int("levels") != m.int("renderLevels") { lose(lost, "another number of subdivisions in pictures (as while working here)"); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); values.push(("creases", flag(m.int("flags") & 16 != 0))); "Subdivision" }
+            "SubsurfModifierData" => { if m.int("levels") != m.int("renderLevels") { values.push(("finer", [m.int("renderLevels") as f32, 0.0, 0.0])); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); values.push(("creases", flag(m.int("flags") & 16 != 0))); "Subdivision" }
             "BevelModifierData" => {
                 let how = m.int("lim_flags");
                 if m.int("affect_type") == 0 || how & 6 != 0 { lose(lost, "bevels of vertices, or by weight or group"); return None; }
@@ -1074,7 +1073,7 @@ impl<'a> Reader<'a> {
             _ => { lose(lost, "modifiers that aren't here"); return None; }
         };
         if !m.text("defgrp_name").is_empty() { lose(lost, "groups of vertices that modifiers go by"); }
-        Some((Change { name, on: base.int("mode") & 1 != 0, values, thing: None }, other))
+        Some((Change { name, on: base.int("mode") & 1 != 0, drawn: base.int("mode") & 2 != 0, values, thing: None }, other))
     }
 }
 
@@ -1212,7 +1211,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
         if other.int("type") == 25 {
             let to = match there { Some(i) => Some(i), None => if r.world.things.len() >= MOST || other.is_elsewhere() { None } else { r.world.lost.now = other.name(); r.bring(&other, "", None, &by, false, copy) } };
             let mut name = String::new();
-            if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; } } }
+            if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; c.drawn = false; } } }
             if to.is_none() { r.world.lost.now = name; lose(&mut r.world.lost, "skeletons that can't be brought in"); }
             r.world.lost.now = String::new();
             continue;
@@ -1230,18 +1229,38 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
             None => if r.world.things.len() >= MOST || other.is_elsewhere() || other.int("type") != 1 { None } else { r.world.lost.now = other.name(); r.bring(&other, "", within, &by, false, copy) },
         };
         let mut name = String::new();
-        if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; } } }
+        if let Some(t) = r.world.things.get_mut(thing) { name = t.name.clone(); if let Some(c) = t.changes.get_mut(change) { c.thing = to; if to.is_none() { c.on = false; c.drawn = false; } } }
         if to.is_none() { r.world.lost.now = name; lose(&mut r.world.lost, "booleans with something that can't be brought in"); }
         r.world.lost.now = String::new();
     }
-    if let Some(s) = scene.sub("r") { let k = s.int("size").max(1).min(100); r.world.size = Some(((s.int("xsch").max(1).saturating_mul(k) / 100).max(1) as u32, (s.int("ysch").max(1).saturating_mul(k) / 100).max(1) as u32)); }
+    if let Some(s) = scene.sub("r") { let k = s.int("size").max(1).min(1000); r.world.size = Some(((s.int("xsch").max(1).saturating_mul(k) / 100).max(1) as u32, (s.int("ysch").max(1).saturating_mul(k) / 100).max(1) as u32)); }
+    // What is done to a picture after it was made.
+    let tree = match scene.go("compositing_node_group") { Some(t) => Some(t), None => if scene.int("use_nodes") != 0 { scene.go("nodetree") } else { None } };
+    if let (Some(t), true) = (tree, scene.sub("r").map(|s| s.int("scemode") & 0x40 != 0) == Some(true)) {
+        let mut some = false;
+        for n in t.chain("nodes").iter() { if !matches!(n.text("idname").as_str(), "CompositorNodeRLayers" | "CompositorNodeComposite" | "NodeGroupOutput" | "NodeGroupInput" | "CompositorNodeViewer" | "CompositorNodeSplitViewer" | "CompositorNodeOutputFile" | "CompositorNodeDenoise" | "NodeReroute" | "NodeFrame") { some = true; } }
+        if some { lose(&mut r.world.lost, "what its compositor does to pictures"); }
+    }
     if let Some(s) = scene.sub("view_settings") {
         let kind = s.text("view_transform");
-        if kind.as_str() != "AgX" && kind.as_str() != "Standard" { lose(&mut r.world.lost, "its way to show light (it is AgX here)"); }
-        let look = s.text("look");
-        if s.pointer("curve_mapping") != 0 && s.int("flag") & 1 != 0 || (s.float("gamma") - 1.0).abs() > 0.001 || !look.is_empty() && look.as_str() != "None" { lose(&mut r.world.lost, "looks, curves and gamma of pictures"); }
-        let film = match setting(&scene, "film_exposure") { Some(e) if e > 0.0 && e.is_finite() => e.log2(), _ => 0.0 };
-        r.world.look = Some((s.float("exposure") + film, kind.as_str() == "Standard"));
+        let film = match kind.as_str() { "Standard" => "Standard", "Filmic" => "Filmic", "Khronos PBR Neutral" => "Khronos PBR Neutral", "AgX" => "AgX", "Raw" => { lose(&mut r.world.lost, "that its pictures show light unbent (Raw: it is nearly so here, by gamma)"); "Standard" } _ => { lose(&mut r.world.lost, "its way to show light (it is AgX here)"); "AgX" } };
+        let said = s.text("look");
+        // Before the name there may be whose look it is.
+        let said = match said.split_once(" - ") { Some((_, l)) => l, None => said.as_str() };
+        let look = if said.is_empty() || said == "None" || said == "Base Contrast" { "" } else { match film {
+            "AgX" | "Filmic" => {
+                let mut found = "";
+                for l in ["Very High Contrast", "High Contrast", "Medium High Contrast", "Medium Contrast", "Medium Low Contrast", "Low Contrast", "Very Low Contrast", "Punchy", "Greyscale"].iter() { if *l == said { found = *l; } }
+                if found.is_empty() { lose(&mut r.world.lost, "the look of its pictures"); }
+                found
+            }
+            _ => { lose(&mut r.world.lost, "the look of its pictures"); "" }
+        } };
+        if s.int("flag") & 4 != 0 { lose(&mut r.world.lost, "the white balance of its pictures"); }
+        let bends = if s.int("flag") & 1 != 0 { s.go("curve_mapping").and_then(|m| bends(&m)) } else { None };
+        if s.int("flag") & 1 != 0 { if let Some(m) = s.go("curve_mapping") { if m.int("tone") != 0 { lose(&mut r.world.lost, "curves of its pictures that keep the hue as film does (they are as usual here)"); } } }
+        let more = match setting(&scene, "film_exposure") { Some(e) if e > 0.0 && e.is_finite() => e.log2(), _ => 0.0 };
+        r.world.look = Some(Shows { exposure: s.float("exposure") + more, film, look, gamma: if kind == "Raw" { s.float("gamma") / 2.2 } else { s.float("gamma") }, bends });
     }
     if let Some(u) = scene.sub("unit") { let k = u.float("scale_length"); if k > 0.0 && (k - 1.0).abs() > 1.0e-4 { lose(&mut r.world.lost, "the scale of its units (1 in Blender is 1 m here: set the scale when importing)"); } }
     if let Some(w) = scene.go("world") {
