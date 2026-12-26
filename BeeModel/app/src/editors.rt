@@ -34,9 +34,11 @@ impl BeeModel {
     pub fn properties(&mut self, ui: &mut Ui, a: &Area, stats: &Stats) {
         let b = body(a);
         let active = match self.model.scene().active() { Some(id) => match self.model.scene().get(id) { Some(o) => Some((id, o.clone())), None => None }, None => None };
-        let tabs: Vec<(Tab, Icon, &str)> = TABS.iter().filter(|t| match (&active, t.0) { (_, Tab::World) | (_, Tab::Render) | (_, Tab::View) => true, (None, _) => false, (Some(_), Tab::Object) => true, (Some((_, o)), Tab::Data) => !o.is_mesh(), (Some((_, o)), _) => o.is_mesh() }).map(|t| match &active { Some((_, o)) if t.0 == Tab::Data => if o.light().is_some() { (Tab::Data, Icon::Light, "Light tab") } else if o.bone().is_some() { (Tab::Data, Icon::Armature, "Bone tab") } else if o.is_empty() { (Tab::Data, Icon::Empty, "Empty tab") } else { (Tab::Data, Icon::Camera, "Camera tab") }, _ => *t }).collect();
+        let tabs: Vec<(Tab, Icon, &str)> = TABS.iter().filter(|t| match (&active, t.0) { (_, Tab::World) | (_, Tab::Render) | (_, Tab::View) => true, (None, _) => false, (Some(_), Tab::Object) => true, (Some((_, o)), Tab::Data) => !o.is_mesh(), (Some((_, o)), Tab::Physics) => o.is_mesh() || o.joint.is_some(), (Some((_, o)), _) => o.is_mesh() }).map(|t| match &active { Some((_, o)) if t.0 == Tab::Data => if o.light().is_some() { (Tab::Data, Icon::Light, "Light tab") } else if o.bone().is_some() { (Tab::Data, Icon::Armature, "Bone tab") } else if o.is_empty() { (Tab::Data, Icon::Empty, "Empty tab") } else { (Tab::Data, Icon::Camera, "Camera tab") }, _ => *t }).collect();
         // What was looked at last, if this object has that.
-        let wanted = self.tabs.get(&a.id).map(|t| *t).unwrap_or(Tab::Object);
+        let mut wanted = self.tabs.get(&a.id).map(|t| *t).unwrap_or(Tab::Object);
+        // Of a joint that is what it is about.
+        if let Some((id, o)) = &active { if self.about != Some(*id) { self.about = Some(*id); if o.joint.is_some() && wanted == Tab::Object { wanted = Tab::Physics; self.tabs.insert(a.id, wanted); } } }
         let mut tab = if tabs.iter().any(|t| t.0 == wanted) { wanted } else { tabs[0].0 };
         let strip = ui.theme.strip;
         ui.panel_on(&format!("tabs{}", a.id), Rect::new(b.x, b.y, STRIP, b.h), strip);
@@ -382,6 +384,7 @@ impl BeeModel {
 
     /// How it falls or is fallen on.
     fn physics(&mut self, ui: &mut Ui, id: ObjectId, o: &mut Object, changed: &mut Option<&'static str>, order: &mut Option<String>) {
+        if let Some(j) = o.joint { self.joint(ui, id, j, o, changed, order); return; }
         let mut r = match o.rigid {
             Some(r) => r,
             None => {
@@ -420,7 +423,68 @@ impl BeeModel {
             if ui.button("Bake to keys") { *order = Some("physics.bake".to_string()); }
             ui.tip("Keys in place of physics, to change them by hand, and for Blender");
         }
+        for i in self.model.scene().joints_of(id).iter() {
+            let name = self.model.scene().get(*i).map(|o| o.name.clone()).unwrap_or(String::new());
+            if ui.button(&format!("{}##joint{}", name, i.number())) { *order = Some(format!("select.object name={}", quoted(&name))); }
+            ui.tip("A joint that holds it: click to select that");
+        }
+        if ui.button("Add a joint…") { *order = Some("app.joint_menu".to_string()); }
+        ui.tip("Holds it to something else: select that last. Or to the world, if nothing else is selected");
         if ui.button("No physics") { *order = Some("physics.remove".to_string()); }
+    }
+    /// What a joint holds, and how.
+    fn joint(&mut self, ui: &mut Ui, id: ObjectId, was: bee_scene::Joint, o: &mut Object, changed: &mut Option<&'static str>, order: &mut Option<String>) {
+        use bee_scene::Joints;
+        let mut j = was;
+        if ui.named_chooser("Joint", j.kind.name()) { for n in bee_scene::JOINTS.iter() { if ui.item_if(n, "", true, *n == j.kind.name()) { if let Some(k) = Joints::of(n) { j = j.as_a(k); } } } ui.end_menu(); }
+        ui.tip(match j.kind { Joints::Fixed => "The two are as if they were one", Joints::Point => "It turns about this place, any way", Joints::Hinge => "It turns about Z of this joint, as a door or a wheel does", Joints::Slider => "It goes along X of this joint, and doesn't turn", Joints::Spring => "It is drawn to a length, from here to the middle of what is held", Joints::Rope => "No further from here than its length" });
+        let s = self.model.scene();
+        for held in [true, false].iter() {
+            let now = if *held { j.who } else { j.on };
+            let none = if *held || j.loose { "Choose…" } else { "The world" };
+            let name = now.and_then(|i| s.get(i)).map(|o| o.name.clone()).unwrap_or(none.to_string());
+            if ui.named_chooser(if *held { "Holds" } else { "To" }, &name) {
+                let mut to = None;
+                if !*held && ui.item_if("The world##none", "", true, now.is_none() && !j.loose) { to = Some(None); }
+                for i in s.rigids().iter().filter(|i| Some(**i) != if *held { j.on } else { j.who }) { if let Some(o) = s.get(*i) { if ui.item_if(&format!("{}##{}", o.name, i.number()), "", true, now == Some(*i)) { to = Some(Some(*i)); } } }
+                if let Some(t) = to { if *held { j.who = t; } else { j.on = t; j.loose = false; } }
+                ui.end_menu();
+            }
+            ui.tip(if *held { "What is held. Everything with physics is in the list" } else { "What it is held by" });
+        }
+        if j.kind.has_way() {
+            let hinge = j.kind == Joints::Hinge;
+            let (most, step) = if hinge { (180.0, 1.0) } else { (1.0e4, 0.01) };
+            ui.checkbox("It has ends", &mut j.ends);
+            ui.tip(if hinge { "How far it turns, in degrees, from how it lies at the first frame" } else { "How far it goes, in metres, from where it is at the first frame" });
+            if j.ends { let h = j.high; ui.number("From", &mut j.low, step, -most, h); let l = j.low; ui.number("To ", &mut j.high, step, l, most); }
+            let mut driven = j.force > 0.0;
+            if ui.checkbox("Motor", &mut driven) { if driven { j.force = 100.0; if j.speed == 0.0 { j.speed = if hinge { 90.0 } else { 1.0 }; } } else { j.force = 0.0; } }
+            if j.force > 0.0 {
+                ui.number("Speed", &mut j.speed, step, -1.0e5, 1.0e5);
+                ui.tip(if hinge { "Degrees a second. 0 is a brake" } else { "Metres a second. 0 is a brake" });
+                ui.number("Strength", &mut j.force, 1.0, 0.001, 1.0e9);
+                ui.tip(if hinge { "Newton metres. If it is too weak it doesn't get that fast" } else { "Newtons: to lift a kilogram takes 10" });
+            }
+        }
+        if j.kind == Joints::Spring {
+            ui.number("Stiffness", &mut j.stiff, 1.0, 0.0, 1.0e9);
+            ui.tip("Newtons for each metre: at 100, a kilogram hangs 10 cm lower");
+            ui.number("Damping", &mut j.damp, 0.05, 0.0, 1.0e9);
+            ui.tip("How soon it stops going up and down");
+        }
+        if j.kind.has_length() { let mut own = j.length > 0.0; if ui.checkbox("Its own length", &mut own) { j.length = if own { 1.0 } else { 0.0 }; } ui.tip("Off: as long as it is at the first frame"); if own { ui.number("Length", &mut j.length, 0.01, 0.001, 1.0e4); ui.tip("In metres"); } }
+        ui.number("Breaks at", &mut j.breaks, 1.0, 0.0, 1.0e9);
+        ui.tip("Newtons, or newton metres, that pull it apart. 0: it never breaks");
+        ui.checkbox("The two collide", &mut j.meet);
+        ui.tip("Whether what it joins hits each other as well");
+        if j != was && j.is_sound() { o.joint = Some(j); *changed = Some("Joint"); }
+        let others = s.selected().iter().filter(|i| **i != id && s.get(**i).map(|o| o.joint.is_some()) == Some(true)).count();
+        if others > 0 { if ui.button(&format!("Give {} more the same", others)) { *order = Some("joint.set same=true".to_string()); } ui.tip("What you change here is for the active joint. This gives the other selected ones the same values; what each holds stays"); }
+        if j.on.is_some() && s.is_led(id) { ui.label("Its keys count only for where it begins"); }
+        if let Some(why) = s.idle(&j) { ui.explain(&format!("It does nothing: {}.", why)); } else if s.is_broken(id) { ui.label("It is broken at this frame"); }
+        if ui.button(if self.model.plays() { "Stop" } else { "Let it fall" }) { *order = Some("time.play".to_string()); }
+        ui.tip("Plays the film, from the frame that is shown");
     }
     /// The slots of an object, if it has several, and what can be done with them. Gives the one that all below is about.
     fn slot_list(&mut self, ui: &mut Ui, id: ObjectId, o: &Object, order: &mut Option<String>) -> usize {

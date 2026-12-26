@@ -2,7 +2,7 @@
 use crate::bones::{alike, boned, by_name, groups, shares, skeleton, undone};
 use crate::dna::{At, Blend};
 use crate::nodes::{first, hot, input, Nodes, Tex};
-use crate::world::{Falls, miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
+use crate::world::{Falls, Held, miss as lose, moved, scaled, sort_out, spun, times, turned, Change, Folder, Kind, Losses, Photo, Shape, Stuff, Thing, World, ONE};
 use crate::moves::{curves, socket, Curve, Moves};
 use crate::zstd::{unzstd, MARK, unzstd_first};
 use crate::bones::Bony;
@@ -484,7 +484,7 @@ type Which = (usize, u64);
 type InCopy = (usize, Which);
 /// Something that another is cut with: whose change that is, and where that copy is.
 struct Waits<'a> { thing: usize, change: usize, other: At<'a>, copy: usize, by: [f64; 16] }
-struct Reader<'a> { world: World, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places<'a>, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
+struct Reader<'a> { world: World, /** The joints: whose they are. */ ties: Vec<(usize, At<'a>, usize)>, stuffs: Vec<(Which, usize)>, photos: Vec<(Which, usize)>, shapes: Vec<(Which, usize)>, things: Vec<(InCopy, usize)>, places: Places<'a>, waits: Vec<Waits<'a>>, /** What each of the things was, and in which copy. */ olds: Vec<(usize, At<'a>)>, nodes: bool, size: (f32, f32) }
 /// By where they were, sorted, their numbers here.
 fn place_of(list: &[(Which, usize)], old: Which) -> Option<usize> { match list.binary_search_by(|o| o.0.cmp(&old)) { Ok(i) => match list.get(i) { Some(o) => Some(o.1), None => None }, Err(_) => None } }
 /// `false` if it is there already.
@@ -648,13 +648,52 @@ impl<'a> Reader<'a> {
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
         let falls = if let Kind::Shape(_) = kind { self.falls(o) } else { None };
-        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new(), falls });
+        self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new(), falls, joint: None });
         self.olds.push((copy, *o));
+        if let Some(c) = o.go("rigidbody_constraint") { self.ties.push((me, c, copy)); }
         Some(me)
+    }
+    /// What holds its rigid bodies together: once all of them are here. `pace`: in how many parts it cuts a second.
+    fn tie(&mut self, pace: f32) {
+        for (me, c, copy) in std::mem::take(&mut self.ties).into_iter() {
+            self.world.lost.now = match self.world.things.get(me) { Some(t) => t.name.clone(), None => continue };
+            let flag = c.int("flag");
+            if flag & 1 == 0 { lose(&mut self.world.lost, "joints that are switched off"); continue; }
+            let (a, b) = match (c.go("ob1"), c.go("ob2")) { (Some(a), Some(b)) => (a, b), _ => { lose(&mut self.world.lost, "joints that hold only one thing (Blender leaves those out too)"); continue; } };
+            let (a, b) = match (among(&self.things, (copy, a.me())), among(&self.things, (copy, b.me()))) { (Some(a), Some(b)) if a != b => (a, b), _ => { lose(&mut self.world.lost, "joints whose two things aren't both here"); continue; } };
+            let within = |v: f32, most: f32| if v.is_finite() { v.max(-most).min(most) } else { 0.0 };
+            // It breaks by the push in each part of a second.
+            let breaks = if flag & 8 != 0 { within(c.float("breaking_threshold").max(0.0) * pace, 1.0e9) } else { 0.0 };
+            let mut h = Held { kind: "Fixed", who: a, on: b, ends: false, low: 0.0, high: 0.0, speed: 0.0, force: 0.0, breaks, meet: flag & 4 == 0 };
+            match c.int("type") {
+                8 => {}
+                0 => h.kind = "Point",
+                1 => { h.kind = "Hinge"; h.ends = flag & 0x400 != 0; h.low = within(c.float("limit_ang_z_lower").to_degrees(), 180.0); h.high = within(c.float("limit_ang_z_upper").to_degrees(), 180.0); }
+                // How far this one goes is counted for the second of the two.
+                k @ (3 | 9) => { if k == 9 { lose(&mut self.world.lost, "that a piston turns too (it only slides)"); } h.kind = "Slider"; (h.who, h.on) = (b, a); h.ends = flag & 0x20 != 0; h.low = within(c.float("limit_lin_x_lower"), 1.0e4); h.high = within(c.float("limit_lin_x_upper"), 1.0e4); }
+                11 if flag & 0x8000 != 0 => { h.kind = "Turns"; h.speed = within(c.float("motor_ang_target_velocity").to_degrees(), 1.0e5); h.force = within(c.float("motor_ang_max_impulse").max(0.0), 1.0e9); }
+                11 if flag & 0x4000 != 0 => { h.kind = "Pushes"; h.speed = within(c.float("motor_lin_target_velocity"), 1.0e5); h.force = within(c.float("motor_lin_max_impulse").max(0.0), 1.0e9); }
+                11 => continue,
+                _ => { lose(&mut self.world.lost, "joints of Blender's general kind, and its springs"); continue; }
+            }
+            // From more to less there are no ends, as there.
+            if h.low > h.high { h.ends = false; (h.low, h.high) = (h.high, h.low); }
+            // It has a place of its own here, also if it was on one of the two there.
+            let to = match self.world.things.get(me) {
+                Some(t) if matches!(t.kind, Kind::Empty(_)) => me,
+                Some(t) => {
+                    let new = Thing { name: format!("{} joint", t.name), kind: Kind::Empty(0.3), stuffs: Vec::new(), unseen: false, shadowless: false, changes: Vec::new(), parent: None, own: None, moves: Vec::new(), places: Vec::new(), falls: None, pullers: Vec::new(), ..t.clone() };
+                    if self.world.things.len() >= MOST { continue; }
+                    self.world.things.push(new); self.world.things.len().saturating_sub(1)
+                }
+                None => continue,
+            };
+            if let Some(t) = self.world.things.get_mut(to) { t.joint = Some(h); }
+        }
+        self.world.lost.now = String::new();
     }
     /// Its rigid body: ours go by nearly the same numbers.
     fn falls(&mut self, o: &At<'a>) -> Option<Falls> {
-        if o.pointer("rigidbody_constraint") != 0 { lose(&mut self.world.lost, "joints between rigid bodies"); }
         let b = o.go("rigidbody_object")?;
         let flag = b.int("flag");
         // What is led by keys, or isn't let go yet, stays or goes where it is led.
@@ -776,7 +815,7 @@ impl<'a> Reader<'a> {
         }
     }
     /// What hangs on what; and an empty that nothing hangs on is of no use here.
-    fn hang(&mut self) {
+    fn hang(&mut self, pace: f32) {
         let mut found: Vec<(Option<usize>, Option<([f64; 16], [f64; 16])>)> = Vec::new();
         for (i, (copy, o)) in self.olds.iter().enumerate() {
             let (mut up, mut to, mut direct) = (o.go("parent"), None, true);
@@ -804,10 +843,11 @@ impl<'a> Reader<'a> {
         for (t, (to, own)) in self.world.things.iter_mut().zip(found.into_iter()) { t.parent = to; t.own = own; }
         self.stir();
         self.limbs();
+        self.tie(pace);
         let all = &mut self.world.things;
-        let mut used: Vec<bool> = all.iter().map(|t| !matches!(t.kind, Kind::Empty(_))).collect();
+        let mut used: Vec<bool> = all.iter().map(|t| !matches!(t.kind, Kind::Empty(_)) || t.joint.is_some()).collect();
         for i in 0..all.len() {
-            if !matches!(all.get(i), Some(t) if !matches!(t.kind, Kind::Empty(_))) { continue; }
+            if !matches!(all.get(i), Some(t) if !matches!(t.kind, Kind::Empty(_)) || t.joint.is_some()) { continue; }
             let mut up = match all.get(i) { Some(t) => t.parent, None => None };
             while let Some(p) = up { match used.get_mut(p) { Some(u) if !*u => *u = true, _ => break } up = match all.get(p) { Some(t) => t.parent, None => None }; }
         }
@@ -820,6 +860,7 @@ impl<'a> Reader<'a> {
             t.parent = of(t.parent);
             for c in t.changes.iter_mut() { c.thing = of(c.thing); }
             for p in t.pullers.iter_mut() { *p = of(*p); }
+            t.joint = match t.joint { Some(h) => match (of(Some(h.who)), of(Some(h.on))) { (Some(who), Some(on)) => Some(Held { who, on, ..h }), _ => None }, None => None };
             all.push(t);
         }
         self.world.camera = of(self.world.camera);
@@ -884,7 +925,7 @@ impl<'a> Reader<'a> {
                 placed.push((is, Some(me)));
                 names.push((b.name.clone(), me));
                 if b.bends { bend.push((b.name.clone(), me)); }
-                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places, falls: None });
+                self.world.things.push(Thing { name: b.name.clone(), group: group.clone(), folder, locked: false, kind: Kind::Bone { long: b.long.max(1.0e-4).min(1.0e4), rest: b.rest }, matrix: times(&base, &is), stuffs: Vec::new(), shown: shown && !b.hidden, unseen: false, shadowless: false, changes: Vec::new(), pullers: Vec::new(), parent, own: Some((fix, own)), moves: turns, places, falls: None, joint: None });
             }
             // Those that don't take all from the one before them: what comes to the same, at each frame.
             let (from, to) = reach(rig.hows.iter().flat_map(|h| h.moves.iter()), film);
@@ -1068,7 +1109,7 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
     let now = match At::all(&all, 0, b"GLOB").first() { Some(g) => g.pointer("curscene"), None => 0 };
     let mut scene = match scenes.first() { Some(s) => *s, None => return Err("there is no scene in it") };
     for s in scenes.iter() { if s.old == now { scene = *s; } }
-    let mut r = Reader { world: World::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new(), moves: Vec::new(), at: None, rigs: Vec::new(), poses: Vec::new() }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
+    let mut r = Reader { world: World::new(), ties: Vec::new(), stuffs: Vec::new(), photos: Vec::new(), shapes: Vec::new(), things: Vec::new(), places: Places { which: Vec::new(), all: Vec::new(), moves: Vec::new(), at: None, rigs: Vec::new(), poses: Vec::new() }, waits: Vec::new(), olds: Vec::new(), nodes: f.version >= 500, size: (1.0, 1.0) };
     r.world.lost = lost;
     if scenes.len() > 1 { lose(&mut r.world.lost, "other scenes"); }
     if f.version > 503 { lose(&mut r.world.lost, "things that only newer versions of Blender know"); }
@@ -1213,7 +1254,8 @@ pub fn read_blend(data: &[u8], files: &[(String, Vec<u8>)]) -> Result<World, &'s
             }
         } }
     } else { r.world.sky = Some([0.0; 3]); }
-    r.hang();
+    let parts = match scene.go("rigidbody_world") { Some(w) => { /* In a frame, whatever it is called there. */ w.int("steps_per_second").max(w.int("substeps_per_frame")).max(1) as f32 * match r.world.film { Some((_, _, _, rate)) => rate, None => 24.0 } } None => 240.0 };
+    r.hang(parts);
     if r.world.things.is_empty() { return Err(nothing(&r.world.lost)); }
     Ok(r.world)
 }

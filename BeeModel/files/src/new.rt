@@ -33,6 +33,9 @@
 //!     WHOM  only with such a mesh: how many objects, and for each: its object, how many bones, and for each u32: its object + 1, or 0
 //!     BODY  only if something falls or is fallen on: how many, and for each: its object, how many values, and those f32 each: 1 if it falls, its shape (0 by itself, 1 box, 2 ball,
 //!           3 hull, 4 mesh), mass, friction, bounce, and what part of its speed and of its spin it loses in a second
+//!     JOIN  only if there are joints: how many, and for each: its object, what it holds + 1 or 0, by what that is held + 1 or 0 for the world (all ones: by something that is gone), how many values, and those f32 each: its kind (0 fixed,
+//!           1 point, 2 hinge, 3 slider, 4 spring, 5 rope), 1 if it has ends, those two, how fast and how hard it is driven, how stiff a spring is and what it loses, how long it is, when it breaks,
+//!           and 1 if the two hit each other
 //!     END   a sum of every byte before it, 8 bytes: a file that was cut off or changed isn't read
 //!
 //! A part that isn't known here is told of, and then nothing is written over the file.
@@ -63,6 +66,7 @@ const NETS: u32 = 0x5354_454e;
 const KEYS: u32 = 0x5359_454b;
 const DRAW: u32 = 0x5741_5244;
 const BODY: u32 = 0x5944_4f42;
+const JOIN: u32 = 0x4e49_4f4a;
 const END: u32 = 0x2044_4e45;
 const RECORD: u32 = 60;
 const LONG: u32 = 68;
@@ -182,6 +186,16 @@ impl Writer {
             for v in t.rigid.iter() { put(&mut b, v.to_bits()); }
         }
         self.some(BODY, n, &b);
+        let mut b: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for (i, t) in all.iter().enumerate() {
+            let (who, on, v) = match &t.joint { Some(j) => (j.0, j.1, &j.2), None => continue };
+            n = n.saturating_add(1);
+            let one = |p: Option<u32>| match p { Some(p) => p.saturating_add(1), None => 0 };
+            put(&mut b, i as u32); put(&mut b, one(who)); put(&mut b, one(on)); put(&mut b, v.len() as u32);
+            for v in v.iter() { put(&mut b, v.to_bits()); }
+        }
+        self.some(JOIN, n, &b);
     }
     /// A part with so many of something, if there are any.
     fn some(&mut self, name: u32, n: u32, b: &[u8]) {
@@ -325,6 +339,7 @@ pub fn read(d: &[u8]) -> Option<File> {
     let mut paints: Option<&[u8]> = None;
     let mut slots: Option<&[u8]> = None;
     let mut whom: Option<&[u8]> = None;
+    let mut joints: Option<&[u8]> = None;
     let mut nets: Option<&[u8]> = None;
     let mut keys: Option<&[u8]> = None;
     let mut drawn: Option<&[u8]> = None;
@@ -356,6 +371,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             MODS => modified = Some(c),
             LAMP => lamps = Some(c),
             BODY => bodies = Some(c),
+            JOIN => joints = Some(c),
             HANG => hangs = Some(c),
             PAIN => paints = Some(c),
             SLOT => slots = Some(c),
@@ -445,7 +461,7 @@ pub fn read(d: &[u8]) -> Option<File> {
         let t = Thing {
             name: name(part(c, from, long)?), shape: word(c, at)?,
             at: sound(three(c, at.checked_add(4)?)?, 0.0), turn: sound(three(c, at.checked_add(16)?)?, 0.0), scale: sound(three(c, at.checked_add(28)?)?, 1.0),
-            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(), pullers: Vec::new(), rigid: Vec::new(),
+            color: color(three(c, at.checked_add(40)?)?), surface: if record >= LONG { surface(real(c, at.checked_add(60)?)?, real(c, at.checked_add(64)?)?) } else { PLAIN }, selected: marks & 1 != 0, smooth: marks & 2 != 0, visible: marks & 4 == 0, unseen: marks & 8 != 0, shadowless: marks & 16 != 0, locked: marks & 32 != 0, absent: marks & 64 != 0, folder, group, modifiers: Vec::new(), lamp: None, parent: None, paint: None, more: Vec::new(), pullers: Vec::new(), rigid: Vec::new(), joint: None,
         };
         at = from.checked_add(long)?;
         if t.shape as usize >= f.shapes.len() { lose(&mut f.lost, "objects without a shape"); continue; }
@@ -484,6 +500,19 @@ pub fn read(d: &[u8]) -> Option<File> {
             at = next;
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "physics of objects that aren't there"); continue; } };
             if let Some(t) = f.things.get_mut(place as usize) { t.rigid = v; }
+        }
+    }
+    if let Some(m) = joints {
+        let mut at = 4usize;
+        for _ in 0..word(m, 0)? {
+            let (thing, who, on) = (word(m, at)?, word(m, at.checked_add(4)?)?, word(m, at.checked_add(8)?)?);
+            let (v, next) = values(m, at.checked_add(12)?)?;
+            at = next;
+            let one = |p: u32| match p.checked_sub(1).and_then(|p| places.get(p as usize)) { Some(p) if *p > 0 => Some(*p - 1), _ => None };
+            let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "joints that aren't there"); continue; } };
+            // Held by something that is gone is not held by the world.
+            let (who, on) = match (one(who), one(on)) { (w, None) if on != 0 => { if on != u32::MAX { lose(&mut f.lost, "what some joints hold"); } (w, Some(u32::MAX)) } p => p };
+            if let Some(t) = f.things.get_mut(place as usize) { t.joint = Some((who, on, v)); }
         }
     }
     if let Some(m) = whom {

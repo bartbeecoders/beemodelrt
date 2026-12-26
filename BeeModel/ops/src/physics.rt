@@ -2,7 +2,7 @@
 use crate::model::{Doc, Eye};
 use crate::table::{many, named, some};
 use bee_commands::{Arg, Given, Kind};
-use bee_scene::{Object, ObjectId, Rigid, Rigids, Scene, RIGIDS};
+use bee_scene::{Joint, Joints, Mesh, Names, Object, ObjectId, Rigid, Rigids, Scene, Vec3, What, JOINTS, RIGIDS};
 
 const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
 /// As Blender calls them.
@@ -45,8 +45,11 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
 pub(crate) fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.rigid.is_some()) == Some(true)).collect();
     if ids.is_empty() { return Err("it takes no part in physics".to_string()); }
+    let idle = |s: &Scene| s.holders().iter().filter(|i| s.get(**i).and_then(|o| o.joint).map(|j| s.idle(&j).is_some()) == Some(true)).count();
+    let was = idle(&d.scene);
     for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.rigid = None; } }
-    Ok(format!("{} take{} no part in physics any more", many(ids.len()), if ids.len() == 1 { "s" } else { "" }))
+    let less = match idle(&d.scene).saturating_sub(was) { 0 => String::new(), 1 => ". 1 joint does nothing now".to_string(), n => format!(". {} joints do nothing now", n) };
+    Ok(format!("{} take{} no part in physics any more{}", many(ids.len()), if ids.len() == 1 { "s" } else { "" }, less))
 }
 /// Of these, those that fall.
 fn falling(d: &Doc, g: &Given) -> Result<Vec<ObjectId>, String> {
@@ -58,8 +61,13 @@ pub(crate) fn bake(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let s = d.scene.setup();
     let (start, end) = (s.start, s.end);
     if (end - start) as i64 * ids.len() as i64 > 5_000_000 { return Err(format!("that would be too many keys: {} for {} frames", many(ids.len()), end - start + 1)); }
+    // What they hold goes on being held: by something that goes by keys.
+    let holds: Vec<ObjectId> = d.scene.holders().iter().filter_map(|i| { let s = &d.scene; let j = s.get(*i)?.joint?; if s.idle(&j).is_some() || j.loose { return None; } let on = j.on?; let falls = |i: ObjectId| s.get(i).and_then(|o| o.rigid).map(|r| r.falls) == Some(true); let who = j.who?; match (ids.contains(&who), ids.contains(&on)) { (true, false) if falls(on) => Some(who), (false, true) if falls(who) => Some(on), _ => None } }).filter(|i| d.scene.get(*i).and_then(|o| o.rigid).map(|r| r.falls) == Some(true)).collect();
+    let was: Vec<(ObjectId, Rigid)> = holds.iter().filter_map(|i| d.scene.get(*i).and_then(|o| o.rigid).map(|r| (*i, r))).collect();
     let n = d.scene.bake(&ids);
-    Ok(format!("{} move{} by keys now, from frame {} to {}", many(n), if n == 1 { "s" } else { "" }, start, end))
+    for (i, r) in was.iter() { if let Some(o) = d.scene.edit(*i) { o.rigid = Some(Rigid { falls: false, ..*r }); } }
+    let more = if was.is_empty() { "" } else { ". What holds others is Passive now, so that it goes on doing so" };
+    Ok(format!("{} move{} by keys now, from frame {} to {}{}", many(n), if n == 1 { "s" } else { "" }, start, end, more))
 }
 pub(crate) fn here(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let ids = falling(d, g)?;
@@ -81,8 +89,182 @@ pub(crate) fn world(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     d.scene.edit_setup(|s| s.gravity = v);
     Ok(String::new())
 }
+pub(crate) const JOIN_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(JOINTS), "Fixed: as if they were one. Point: turns about one place, any way. Hinge: turns about one axis, as a door or a see-saw; for a wheel say wheel=true. Slider: goes along one axis, and doesn't turn. Spring: is drawn to its length. Rope: no further away than its length. Hinge if it isn't said"),
+    arg("name", Kind::Text, "what is held; without it all that is selected but the active one, or that one if nothing else is"), arg("to", Kind::Text, "what it is held by; without it the active object, or the world if only one is selected or a name is given"),
+    arg("chain", Kind::Flag, "true: each of what is selected is held by the nearest one before it, beginning from the active one"),
+    arg("wheel", Kind::Flag, "true: a hinge at the middle of what is held, about the axis that it is round about; and what holds it falls too, unless it was said to stay"),
+    arg("at", Kind::Vector, "where they turn: for a door its edge, for a wheel its middle. A spring or a rope goes from there to the middle of what is held. Without it where the two touch or are nearest; for a spring or a rope the middle of what holds it; held by the world alone its own middle"),
+    arg("axis", Kind::Vector, "what a hinge turns about, or which way a slider goes, as 0,0,1; that is what is usual for a hinge, and 1,0,0 for a slider"),
+    ENDS, LOW, HIGH, SPEED, FORCE, STIFF, DAMP, LENGTH, BREAKS, MEET];
+pub(crate) const JOINT_ARGS: &[Arg] = &[arg("name", Kind::Text, "which joint; without it the selected ones"), arg("kind", Kind::OneOf(JOINTS), "another kind"), arg("holds", Kind::Text, "the object that is held"), arg("to", Kind::Text, "what it is held by; empty for the world"), arg("axis", Kind::Vector, "what a hinge turns about, or which way a slider goes"),
+    arg("same", Kind::Flag, "true: the selected joints get the values of the active one"), ENDS, LOW, HIGH, SPEED, FORCE, STIFF, DAMP, LENGTH, BREAKS, MEET];
+const ENDS: Arg = arg("ends", Kind::Flag, "whether a hinge or a slider stops at low and high; true if one of those is given");
+const LOW: Arg = arg("low", Kind::Number, "how far back it goes from where it begins: degrees for a hinge, metres for a slider. An end that isn't given is 45 degrees or 1 metre away");
+const HIGH: Arg = arg("high", Kind::Number, "how far forward. By the right hand: with the axis 0,1,0 what is above goes to +X, so a wheel with a positive speed drives to +X");
+const SPEED: Arg = arg("speed", Kind::Number, "a motor: so many degrees a second for a hinge, metres for a slider; 0 brakes. It needs a force");
+const FORCE: Arg = arg("force", Kind::Number, "how strong the motor is: newton metres for a hinge, newtons for a slider; 0 for no motor. To lift a kilogram takes 10 newtons");
+const STIFF: Arg = arg("stiffness", Kind::Number, "of a spring: newtons for each metre; 100 if it isn't said");
+const DAMP: Arg = arg("damping", Kind::Number, "of a spring: newtons for each metre a second, so how soon it stops bouncing; 2 if it isn't said");
+const LENGTH: Arg = arg("length", Kind::Number, "of a spring or a rope, in metres; 0 for as long as it is at the beginning");
+const BREAKS: Arg = arg("breaks", Kind::Number, "newtons (or newton metres) at which it breaks; 0 for never");
+const MEET: Arg = arg("collide", Kind::Flag, "true: the two hit each other as well");
+
+fn origin(s: &Scene, id: ObjectId) -> Vec3 { s.get(id).map(|o| s.flat(o).at).unwrap_or(Vec3::zero()) }
+fn called(s: &Scene, id: ObjectId) -> String { s.get(id).map(|o| o.name.clone()).unwrap_or(String::new()) }
+/// How something lies whose Z, or for a slider X, goes that way.
+fn along(kind: Joints, v: Vec3) -> Result<Vec3, String> {
+    if !(v.length() > 1.0e-6) || !v.length().is_finite() { return Err("an axis needs a direction, as 0,0,1".to_string()); }
+    // Of a slider Z stays as high as it can.
+    if kind == Joints::Slider { let u = v.unit(); return Ok(Vec3::new(0.0, -(u.z.max(-1.0).min(1.0)).asin().to_degrees(), if u.x.abs() + u.y.abs() > 1.0e-6 { u.y.atan2(u.x).to_degrees() } else { 0.0 })); }
+    Ok(bee_scene::facing(v))
+}
+/// The axis that it is round about: the one whose two others are as long, or else its shortest.
+fn round_about(s: &Scene, id: ObjectId) -> Vec3 {
+    let o = match s.get(id) { Some(o) => o, None => return Vec3::axis(1) };
+    let p = s.shown(id).points();
+    let (mut a, mut b) = (p.first().copied().unwrap_or(Vec3::zero()), p.first().copied().unwrap_or(Vec3::zero()));
+    for p in p.iter() { a = Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)); b = Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)); }
+    let f = s.flat(o);
+    let long = |i: usize| (b.get(i) - a.get(i)) * f.scale.get(i).abs();
+    let alike = |i: usize| { let (u, v) = (long((i + 1) % 3), long((i + 2) % 3)); (u - v).abs() < 0.03 * u.max(v) && (long(i) - u).abs() > 0.03 * u };
+    let i = match (0..3).find(|i| alike(*i)) { Some(i) => i, None => (0..3).fold(1, |k, i| if long(i) < long(k) * 0.97 { i } else { k }) };
+    let w = f.ways();
+    let v = [w.0, w.1, w.2][i];
+    // All wheels of a car the same way round.
+    let most = (0..3).fold(0, |k, i| if v.get(i).abs() > v.get(k).abs() + 1.0e-3 { i } else { k });
+    if v.get(most) < 0.0 { v.times(-1.0) } else { v }
+}
+/// Where the boxes around two of them touch, or the middle of what is between them.
+fn between(s: &Scene, a: ObjectId, b: ObjectId) -> Vec3 {
+    let of = |i: ObjectId| s.get(i).map(|o| crate::agent::reach(s, i, o)).unwrap_or((Vec3::zero(), Vec3::zero()));
+    let ((a, b), (c, d)) = (of(a), of(b));
+    let one = |i: usize| (a.get(i).max(c.get(i)) + b.get(i).min(d.get(i))) * 0.5;
+    Vec3::new(one(0), one(1), one(2))
+}
+/// What is given of its values.
+fn put(j: &mut Joint, g: &Given) -> Result<(), String> {
+    if !j.kind.has_way() && (g.flag("ends") == Some(true) || ["low", "high", "speed", "force"].iter().any(|n| g.number(n).is_some())) { return Err("only a Hinge and a Slider have ends and a motor".to_string()); }
+    if !j.kind.has_length() && g.number("length").is_some() || j.kind != Joints::Spring && ["stiffness", "damping"].iter().any(|n| g.number(n).is_some()) { return Err("only a Spring has a stiffness and a damping, and only that and a Rope a length".to_string()); }
+    if j.kind.has_way() && g.number("speed").map(|s| s != 0.0) == Some(true) && g.number("force").is_none() && j.force == 0.0 { return Err("a motor needs a force too: how strong it is".to_string()); }
+    for (n, to) in [("low", &mut j.low), ("high", &mut j.high), ("speed", &mut j.speed), ("force", &mut j.force), ("stiffness", &mut j.stiff), ("damping", &mut j.damp), ("length", &mut j.length), ("breaks", &mut j.breaks)].into_iter() { if let Some(v) = g.number(n) { *to = v; } }
+    if g.number("low").is_some() || g.number("high").is_some() { j.ends = true; }
+    if let Some(e) = g.flag("ends") { j.ends = e; }
+    if let Some(m) = g.flag("collide") { j.meet = m; }
+    if !j.is_sound() { return Err(if j.low > j.high { format!("low is more than high: {} and {}. Give both", j.low, j.high) } else if j.kind == Joints::Hinge && (j.low < -180.0 || j.high > 180.0) { "a hinge has its ends between -180 and 180 degrees".to_string() } else if j.speed.abs() > 1.0e5 { "a motor goes at most 100000".to_string() } else if !(j.length >= 0.0 && j.length <= 1.0e4) { "a length is 0 to 10000 metres".to_string() } else if j.low < -1.0e4 || j.high > 1.0e4 { "a slider has its ends at most 10000 metres away".to_string() } else { "force, stiffness, damping and breaks are 0 to 1000000000".to_string() }); }
+    Ok(())
+}
+pub(crate) fn join(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let kind = g.text("kind").and_then(Joints::of).unwrap_or(Joints::Hinge);
+    let wheel = g.flag("wheel") == Some(true);
+    if wheel && kind != Joints::Hinge { return Err("a wheel turns on a Hinge".to_string()); }
+    let shape = |i: &ObjectId| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true);
+    // Which are held by which.
+    let mut pairs: Vec<(ObjectId, Option<ObjectId>)> = Vec::new();
+    let to = match g.text("to") { Some(n) if !n.is_empty() => Some(named(&d.scene, n)?), _ => None };
+    if let Some(n) = g.text("name") { pairs.push((named(&d.scene, n)?, to)); }
+    else {
+        let ids: Vec<ObjectId> = some(&d.scene)?;
+        if let Some(i) = ids.iter().find(|i| !shape(i)) { return Err(format!("{} is no shape: only those can hold and be held. Leave it out, or select one shape for the world to hold", called(&d.scene, *i))); }
+        let first = to.or(d.scene.active().filter(|a| ids.contains(a)));
+        let mut rest: Vec<ObjectId> = ids.iter().copied().filter(|i| Some(*i) != first).collect();
+        if rest.is_empty() { match (to, ids.first()) { (Some(t), Some(i)) if t == *i => return Err("it can't hold something to itself".to_string()), (None, Some(i)) => pairs.push((*i, None)), _ => return Err("select what is to be held, and what holds it last".to_string()) } }
+        else if g.flag("chain") == Some(true) {
+            if rest.len() > 5000 { return Err("that is too much for one chain".to_string()); }
+            let mut last = match first { Some(f) => f, None => rest.remove(0) };
+            while !rest.is_empty() {
+                let p = origin(&d.scene, last);
+                let far = |i: &ObjectId| origin(&d.scene, *i).minus(p).length();
+                let k = (0..rest.len()).fold(0, |a, b| if far(&rest[b]) < far(&rest[a]) { b } else { a });
+                let next = rest.remove(k);
+                pairs.push((next, Some(last)));
+                last = next;
+            }
+        } else { let on = first.ok_or("click what holds the others last")?; pairs.extend(rest.into_iter().map(|i| (i, Some(on)))); }
+    }
+    for (a, b) in pairs.iter() {
+        for i in [Some(*a), *b].iter().flatten() { if d.scene.get(*i).map(|o| o.is_mesh()) != Some(true) { return Err(format!("{} is no shape: only those can be held", called(&d.scene, *i))); } }
+        if Some(*a) == *b { return Err("it can't hold something to itself".to_string()); }
+    }
+    if pairs.len() > 1 && g.vector("at").is_some() { return Err("at is for one joint: those of several are each halfway between the two".to_string()); }
+    // What is held falls, and what only holds stays, unless it was said otherwise before.
+    let (mut fall, mut stay): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for (a, _) in pairs.iter() { if let Some(o) = d.scene.edit(*a) { if o.rigid.is_none() { o.rigid = Some(Rigid::new(true)); fall.push(o.name.clone()); } } }
+    for (_, b) in pairs.iter() { if let Some(o) = b.and_then(|b| d.scene.edit(b)) { if o.rigid.is_none() { o.rigid = Some(Rigid::new(wheel)); if wheel { &mut fall } else { &mut stay }.push(o.name.clone()); } } }
+    let mut told: Vec<String> = Vec::new();
+    for (l, one, more) in [(&fall, "falls now", "fall now"), (&stay, "stays: make it active if it should fall", "stay")].iter() { match l.len() { 0 => {} 1 => told.push(format!("{} {}", l[0], one)), n if n <= 3 => told.push(format!("{} {}", l.join(", "), more)), n => told.push(format!("{} things {}", n, more)) } }
+    let mut names = Names::of(&d.scene);
+    let mesh = d.scene.add_mesh(Mesh::empty());
+    let mut new = Vec::new();
+    for (a, b) in pairs.iter() {
+        let mut j = Joint { who: Some(*a), on: *b, ..Joint::new(kind) };
+        put(&mut j, g)?;
+        if let Some(why) = d.scene.idle(&j) { return Err(format!("{}: {}", called(&d.scene, *a), why)); }
+        let mut o = Object::new(&names.take(&format!("{} {}", kind.name(), called(&d.scene, *a)).chars().take(200).collect::<String>()), mesh);
+        let (p, q) = (origin(&d.scene, *a), b.map(|b| origin(&d.scene, b)));
+        o.at = match (g.vector("at"), q) {
+            (Some(v), _) => Vec3::new(v[0], v[1], v[2]),
+            (None, Some(q)) if kind.has_length() => q,
+            (None, None) if kind.has_length() => p.plus(Vec3::new(0.0, 0.0, if j.length > 0.0 { j.length } else { 2.0 })),
+            _ if wheel => p,
+            (None, Some(_)) => between(&d.scene, *a, b.unwrap_or(*a)),
+            (None, None) => p,
+        };
+        if let Some(v) = g.vector("axis") { o.turn = along(kind, Vec3::new(v[0], v[1], v[2]))?; } else if wheel { o.turn = along(kind, round_about(&d.scene, *a))?; }
+        // As large as fits what it holds.
+        let ball = d.scene.ball(*a).1;
+        o.what = What::Empty((ball * 0.25).max(0.02).min(1.0));
+        o.color = [1.0, 1.0, 1.0];
+        o.joint = Some(j);
+        if !o.is_sound() { return Err("it can't be so far away".to_string()); }
+        new.push(d.scene.add(o));
+    }
+    d.scene.select_only(&new);
+    let what = if let [(a, b)] = pairs[..] { format!("{} is held by {}", called(&d.scene, a), b.map(|b| called(&d.scene, b)).unwrap_or("the world".to_string())) } else { format!("{} joints", pairs.len()) };
+    if !kind.has_length() && kind != Joints::Fixed && !wheel && g.vector("at").is_none() && pairs.len() == 1 { told.push("move the joint to where it should turn".replace("turn", if kind == Joints::Slider { "slide" } else { "turn" })); }
+    Ok(if told.is_empty() { what } else { format!("{}. {}", what, told.join("; ")) })
+}
+pub(crate) fn joint(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = match g.text("name") { Some(n) => vec![named(&d.scene, n)?], None => some(&d.scene)? };
+    let ids: Vec<ObjectId> = ids.into_iter().filter(|i| d.scene.get(*i).map(|o| o.joint.is_some()) == Some(true)).collect();
+    if ids.is_empty() { return Err("that is no joint: joint.add makes one".to_string()); }
+    let one = |n: &str| -> Result<ObjectId, String> { let i = named(&d.scene, n)?; if d.scene.get(i).map(|o| o.is_mesh()) == Some(true) { Ok(i) } else { Err(format!("{} is no shape: only those can be held", n)) } };
+    if g.flag("same") == Some(true) {
+        let from = d.scene.active().and_then(|a| d.scene.get(a)).and_then(|o| o.joint).ok_or("the active object is no joint: click the one whose values the others are to get last")?;
+        for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { if let Some(j) = o.joint { o.joint = Some(Joint { who: j.who, on: j.on, loose: j.loose, ..from }); } } }
+        return Ok(format!("{} joints are alike now", ids.len()));
+    }
+    let holds = match g.text("holds") { Some("") => return Err("a joint has to hold something; object.delete takes it away".to_string()), Some(n) => Some(one(n)?), None => None };
+    let to = match g.text("to") { Some("") => Some(None), Some(n) => Some(Some(one(n)?)), None => None };
+    let mut says = String::new();
+    for id in ids.iter() {
+        let mut j = match d.scene.get(*id).and_then(|o| o.joint) { Some(j) => j, None => continue };
+        if let Some(k) = g.text("kind").and_then(Joints::of) { j = j.as_a(k); }
+        if let Some(i) = holds { j.who = Some(i); }
+        if let Some(i) = to { j.on = i; j.loose = false; }
+        put(&mut j, g)?;
+        if let Some(why) = d.scene.idle(&j) { says = format!("{} holds nothing yet: {}", called(&d.scene, *id), why); }
+        let turn = match g.vector("axis") { Some(v) => Some(along(j.kind, Vec3::new(v[0], v[1], v[2]))?), None => None };
+        if turn.is_some() && d.scene.get(*id).and_then(|o| o.parent()).is_some() { return Err("it hangs on something: turn it with object.set".to_string()); }
+        if let Some(o) = d.scene.edit(*id) { o.joint = Some(j); if let Some(t) = turn { o.turn = t; } }
+    }
+    Ok(says)
+}
+/// What a joint is, in a few words.
+fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
+    let name = |i: Option<ObjectId>, none: &str| i.and_then(|i| s.get(i)).map(|o| format!("\"{}\"", o.name)).unwrap_or(none.to_string());
+    let mut out = format!("{} joint holds={} to={}", j.kind.name(), name(j.who, "nothing"), name(j.on, if j.loose { "nothing" } else { "the world" }));
+    if j.kind.has_way() { if j.ends { out.push_str(&format!(" low={} high={}", j.low, j.high)); } if j.force > 0.0 { out.push_str(&format!(" speed={} force={}", j.speed, j.force)); } }
+    if j.kind == Joints::Spring { out.push_str(&format!(" stiffness={} damping={}", j.stiff, j.damp)); }
+    if j.kind.has_length() { if j.length > 0.0 { out.push_str(&format!(" length={}", j.length)); } else { out.push_str(" length=as at the beginning"); } }
+    if j.breaks > 0.0 { out.push_str(&format!(" breaks={}", j.breaks)); }
+    if j.meet { out.push_str(" collide=true"); }
+    if j.on.is_some() && s.is_led(id) { out.push_str("; its keys count only for where it begins: give them to what holds it"); }
+    if let Some(why) = s.idle(j) { out.push_str(&format!("; does nothing: {}", why)); } else if s.is_broken(id) { out.push_str("; broken by now"); }
+    out
+}
 /// In a few words, or "" if it takes no part.
 pub fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
+    if let Some(j) = &o.joint { return joint_told(s, id, j); }
     let r = match o.rigid { Some(r) if o.is_mesh() => r, _ => return String::new() };
     let mut out = format!("{} shape={} mass={} friction={} bounce={}", if r.falls { "Active" } else { "Passive" }, r.shape.name(), r.mass, r.friction, r.bounce);
     if s.fallen(id).is_some() { out.push_str(&format!("; begins at {:.3},{:.3},{:.3}", o.at.x, o.at.y, o.at.z)); }

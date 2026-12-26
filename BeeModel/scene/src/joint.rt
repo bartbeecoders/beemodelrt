@@ -1,0 +1,112 @@
+//! What holds two things that fall together, or one of them to the world. It is an object of its own, an empty: where that is,
+//! is where they turn; Z of it is what a hinge turns about, and X the way a slider goes, as Blender has it.
+use crate::math::Vec3;
+use crate::scene::{Object, ObjectId, Scene};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joints { Fixed, Point, Hinge, Slider, Spring, Rope }
+pub const JOINTS: &[&str] = &["Fixed", "Point", "Hinge", "Slider", "Spring", "Rope"];
+impl Joints {
+    pub fn of(name: &str) -> Option<Joints> { match name { "Fixed" => Some(Joints::Fixed), "Point" => Some(Joints::Point), "Hinge" => Some(Joints::Hinge), "Slider" => Some(Joints::Slider), "Spring" => Some(Joints::Spring), "Rope" => Some(Joints::Rope), _ => None } }
+    pub fn name(self) -> &'static str { JOINTS[self as usize] }
+    /// It goes along an axis, or turns about one: then it has ends, and can be driven.
+    pub fn has_way(self) -> bool { self == Joints::Hinge || self == Joints::Slider }
+    /// It goes from where the joint is to the middle of what is held.
+    pub fn has_length(self) -> bool { self == Joints::Spring || self == Joints::Rope }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Joint {
+    pub kind: Joints,
+    /// What is held: `None` until it is said, and then nothing of it counts. And what holds it: `None` for the world.
+    pub who: Option<ObjectId>, pub on: Option<ObjectId>,
+    /// What held it is gone, and that is not the world.
+    pub loose: bool,
+    /// How far it goes from where it begins: degrees, or metres.
+    pub ends: bool, pub low: f32, pub high: f32,
+    /// How fast it is driven, in degrees or metres a second, and how hard at most: newton metres, or newtons. 0: it isn't.
+    pub speed: f32, pub force: f32,
+    /// Of a spring: newtons for each metre, and for each metre a second.
+    pub stiff: f32, pub damp: f32,
+    /// Of a spring or a rope; 0 for as long as it is at the beginning.
+    pub length: f32,
+    /// It breaks when it is pulled harder; 0 for never.
+    pub breaks: f32,
+    /// The two hit each other nevertheless.
+    pub meet: bool,
+}
+impl Joint {
+    pub fn new(kind: Joints) -> Joint { let (low, high) = if kind == Joints::Slider { (-1.0, 1.0) } else { (-45.0, 45.0) }; Joint { kind, who: None, on: None, loose: false, ends: false, low, high, speed: 0.0, force: 0.0, stiff: 100.0, damp: 2.0, length: 0.0, breaks: 0.0, meet: false } }
+    /// Another kind of the same: what means something else there begins as usual.
+    pub fn as_a(&self, kind: Joints) -> Joint { if kind == self.kind { return *self; } let n = Joint::new(kind); Joint { kind, ends: false, low: n.low, high: n.high, speed: 0.0, force: 0.0, ..*self } }
+    pub fn is_sound(&self) -> bool {
+        let most = if self.kind == Joints::Hinge { 180.0 } else { 1.0e4 };
+        self.low <= self.high && self.low >= -most && self.high <= most && self.speed.abs() <= 1.0e5 && [self.force, self.stiff, self.damp, self.breaks].iter().all(|v| *v >= 0.0 && *v <= 1.0e9) && self.length >= 0.0 && self.length <= 1.0e4
+    }
+    /// As a file has it, without what it holds.
+    pub fn values(&self) -> Vec<f32> { vec![self.kind as u8 as f32, self.ends as u8 as f32, self.low, self.high, self.speed, self.force, self.stiff, self.damp, self.length, self.breaks, self.meet as u8 as f32] }
+    pub fn of(v: &[f32], who: Option<ObjectId>, on: Option<ObjectId>) -> Option<Joint> {
+        let k = *v.first()?;
+        let kind = *[Joints::Fixed, Joints::Point, Joints::Hinge, Joints::Slider, Joints::Spring, Joints::Rope].iter().find(|j| **j as u8 as f32 == k)?;
+        let j = Joint { kind, who, on, loose: false, ends: *v.get(1)? != 0.0, low: *v.get(2)?, high: *v.get(3)?, speed: *v.get(4)?, force: *v.get(5)?, stiff: *v.get(6)?, damp: *v.get(7)?, length: *v.get(8)?, breaks: *v.get(9)?, meet: *v.get(10)? != 0.0 };
+        if j.is_sound() { Some(j) } else { None }
+    }
+}
+
+impl Scene {
+    pub fn holders(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.joint.is_some()) == Some(true)).copied().collect() }
+    /// Those that hold it, or that it holds.
+    pub fn joints_of(&self, id: ObjectId) -> Vec<ObjectId> { self.holders().into_iter().filter(|i| self.get(*i).and_then(|o| o.joint).map(|j| j.who == Some(id) || j.on == Some(id)) == Some(true)).collect() }
+    /// Why it holds nothing, if it doesn't.
+    pub fn idle(&self, j: &Joint) -> Option<&'static str> { self.idle_but(j, &self.left_out()) }
+    /// The same for one of many: what takes no part is known already.
+    pub(crate) fn idle_but(&self, j: &Joint, left: &[(ObjectId, &'static str)]) -> Option<&'static str> {
+        let part = |i: ObjectId| self.get(i).filter(|o| o.is_mesh()).and_then(|o| o.rigid);
+        let who = match j.who { Some(w) => w, None => return Some("choose what it holds") };
+        if j.loose { return Some("what held it is gone: choose another, or the world"); }
+        if j.on == Some(who) { return Some("it can't hold something to itself"); }
+        let a = match part(who) { Some(r) => r, None => return Some("what it holds takes no part in physics") };
+        let b = match j.on { Some(o) => match part(o) { Some(r) => Some(r), None => return Some("what it is held by takes no part in physics") }, None => None };
+        if !a.falls && b.map(|b| b.falls) != Some(true) { return Some(if j.on.is_some() { "neither of the two falls" } else { "what it holds is passive, so it stays anyway" }); }
+        if left.iter().any(|l| l.0 == who || Some(l.0) == j.on) { return Some("one of the two takes no part"); }
+        None
+    }
+    /// These are gone: what held them, or was held by them, doesn't any more. The other one of the two is still known.
+    pub(crate) fn let_loose(&mut self, gone: &dyn Fn(ObjectId) -> bool) {
+        for id in self.holders().into_iter() {
+            let j = match self.get(id).and_then(|o| o.joint) { Some(j) => j, None => continue };
+            let (w, o) = (j.who.map(|i| gone(i)) == Some(true), j.on.map(|i| gone(i)) == Some(true));
+            if gone(id) || !w && !o { continue; }
+            let new = Joint { who: if w { None } else { j.who }, on: if o { None } else { j.on }, loose: j.loose || o, ..j };
+            if let Some(o) = self.edit(id) { o.joint = Some(new); }
+        }
+    }
+    /// The lines of a joint, besides those of its empty: to what it holds, whether they are part of it; and what it is like. Of
+    /// one that is broken there is nothing left.
+    pub fn joint_lines(&self, id: ObjectId, size: f32) -> Vec<(Vec3, Vec3, bool)> {
+        let mut out = Vec::new();
+        let o = match self.get(id) { Some(o) if !self.is_broken(id) => o, _ => return out };
+        let j = match o.joint { Some(j) => j, None => return out };
+        let f = self.flat(o);
+        let (x, y, z) = f.ways();
+        let at = |a: f32, b: f32, c: f32| f.at.plus(x.times(a * size)).plus(y.times(b * size)).plus(z.times(c * size));
+        let end = |i: Option<ObjectId>| i.and_then(|i| self.get(i)).map(|o| self.flat(o).at);
+        let ring = |out: &mut Vec<(Vec3, Vec3, bool)>, r: f32| for i in 0..16 { let p = |i: usize| { let k = i as f32 * 0.3926991; at(k.cos() * r, k.sin() * r, 0.0) }; out.push((p(i), p(i + 1), true)); };
+        match j.kind {
+            Joints::Hinge => { ring(&mut out, 0.5); out.push((at(0.0, 0.0, -2.0), at(0.0, 0.0, 2.0), true)); }
+            Joints::Slider => { out.push((at(-2.0, 0.0, 0.0), at(2.0, 0.0, 0.0), true)); for s in [-1.0f32, 1.0].iter() { for t in [-0.3f32, 0.3].iter() { out.push((at(2.0 * s, 0.0, 0.0), at(1.6 * s, *t, 0.0), true)); } } }
+            Joints::Fixed => for i in 0..4 { let c = |i: usize| match i % 4 { 0 => at(-0.5, -0.5, 0.0), 1 => at(0.5, -0.5, 0.0), 2 => at(0.5, 0.5, 0.0), _ => at(-0.5, 0.5, 0.0) }; out.push((c(i), c(i + 1), true)); },
+            Joints::Point => ring(&mut out, 0.4),
+            Joints::Rope => if let Some(e) = end(j.who) { out.push((f.at, e, true)); },
+            Joints::Spring => if let Some(e) = end(j.who) {
+                // As it is drawn everywhere: to and fro.
+                let way = e.minus(f.at);
+                let aside = { let u = way.unit(); let v = if u.z.abs() < 0.9 { Vec3::axis(2) } else { Vec3::axis(0) }; u.cross(v).unit().times(size * 0.3) };
+                let p = |i: usize| { let k = way.times(i as f32 / 16.0); f.at.plus(k).plus(aside.times(if i < 2 || i > 14 { 0.0 } else if i % 2 == 0 { 1.0 } else { -1.0 })) };
+                for i in 0..16 { out.push((p(i), p(i + 1), true)); }
+            },
+        }
+        if !j.kind.has_length() { if let Some(e) = end(j.who) { out.push((f.at, e, false)); } }
+        if let Some(e) = end(j.on) { out.push((f.at, e, false)); }
+        out
+    }
+}

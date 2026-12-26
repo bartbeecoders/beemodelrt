@@ -1,0 +1,204 @@
+//! What holds two things together, or one to the world: solved in the same small steps as what touches, and as softly.
+use crate::vector::{M3, V3};
+use crate::world::{soft, Body, Soft};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hold {
+    /// As if they were one.
+    Fixed,
+    /// It turns about one place, any way.
+    Point,
+    /// It turns about Z of the joint.
+    Hinge,
+    /// It goes along X of the joint, and doesn't turn.
+    Slider,
+    /// It is drawn to its length: how hard for each metre, and what that loses for each metre a second.
+    Spring(f32, f32),
+    /// No further away than its length.
+    Rope,
+}
+/// All of it as things lie at the beginning: it has to be put in before time goes by.
+#[derive(Clone, Copy, Debug)]
+pub struct Joint {
+    pub hold: Hold,
+    /// What it is about; and what holds that, or the world.
+    pub who: usize, pub on: Option<usize>,
+    /// Where it is, on what holds; and which way.
+    pub at: V3, pub axes: M3,
+    /// Where a spring or a rope is tied to the other one; and how long that is.
+    pub to: V3, pub length: f32,
+    /// How far a hinge turns, in radians, or a slider goes.
+    pub limits: Option<(f32, f32)>,
+    /// How fast it is driven, and how hard at most.
+    pub speed: f32, pub force: f32,
+    /// It breaks when it is pulled or twisted harder than this; 0 if it never does.
+    pub breaks: f32,
+    /// The two still hit each other.
+    pub meet: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tie {
+    pub j: Joint,
+    pub a: usize, pub b: usize,
+    /// Where it is on both, seen from their middles as they lay at the beginning.
+    la: V3, lb: V3,
+    /// How hard it pushed in the last small step: holding, against turning, and along or about its axis.
+    push: V3, spin: V3, drive: f32, low: f32, high: f32,
+    /// All of that in one step.
+    load: V3, wrench: V3,
+    /// How far it has turned, all turns counted.
+    angle: f32,
+    pub broken: bool,
+    now: Now,
+}
+/// How it lies in this small step.
+#[derive(Clone, Copy, Debug)]
+struct Now { ra: V3, rb: V3, gap: V3, hold: M3, stiff: M3, lean: V3, axis: V3, u: V3, v: V3, /** Of a row along the axis. */ mass: f32, place: f32 }
+const NOW: Now = Now { ra: V3::ZERO, rb: V3::ZERO, gap: V3::ZERO, hold: M3::ZERO, stiff: M3::ZERO, lean: V3::ZERO, axis: V3::ZERO, u: V3::ZERO, v: V3::ZERO, mass: 0.0, place: 0.0 };
+
+/// How much one push at these places moves them there.
+fn eased(la: f32, ea: &M3, ra: V3, lb: f32, eb: &M3, rb: V3) -> M3 {
+    let of = |e: V3| e.times(la + lb).plus(ea.of(ra.cross(e)).cross(ra)).plus(eb.of(rb.cross(e)).cross(rb));
+    M3 { x: of(V3::new(1.0, 0.0, 0.0)), y: of(V3::new(0.0, 1.0, 0.0)), z: of(V3::new(0.0, 0.0, 1.0)) }
+}
+/// What takes away `d` in the two directions, and nothing along the third.
+fn flat(k: &M3, u: V3, v: V3, d: V3) -> V3 {
+    let (uu, uv, vv, x, y) = (u.dot(k.of(u)), u.dot(k.of(v)), v.dot(k.of(v)), u.dot(d), v.dot(d));
+    let t = uu * vv - uv * uv;
+    if !(t > 1.0e-30) { return V3::ZERO; }
+    u.times((vv * x - uv * y) / t).plus(v.times((uu * y - uv * x) / t))
+}
+/// The turn that carries one to the other, as an axis that is as long as its angle: the one from as they were at first.
+fn twisted(a: &Body, b: &Body) -> V3 { a.q.speed_to(b.q, 1.0) }
+
+fn push(bodies: &mut [Body], t: &Tie, f: V3) {
+    let (ra, rb) = (t.now.ra, t.now.rb);
+    let a = &mut bodies[t.a];
+    if a.awake { a.v = a.v.minus(f.times(a.light)); a.w = a.w.minus(a.now.of(ra.cross(f))); }
+    let b = &mut bodies[t.b];
+    if b.awake { b.v = b.v.plus(f.times(b.light)); b.w = b.w.plus(b.now.of(rb.cross(f))); }
+}
+fn turn(bodies: &mut [Body], t: &Tie, l: V3) {
+    let a = &mut bodies[t.a];
+    if a.awake { a.w = a.w.minus(a.now.of(l)); }
+    let b = &mut bodies[t.b];
+    if b.awake { b.w = b.w.plus(b.now.of(l)); }
+}
+
+impl Tie {
+    /// `a` holds, and `b` is held.
+    pub fn new(j: Joint, a: usize, b: usize, bodies: &[Body]) -> Tie {
+        let end = if matches!(j.hold, Hold::Spring(..) | Hold::Rope) { j.to } else { j.at };
+        Tie { j, a, b, la: j.at.minus(bodies[a].x), lb: end.minus(bodies[b].x), push: V3::ZERO, spin: V3::ZERO, drive: 0.0, low: 0.0, high: 0.0, load: V3::ZERO, wrench: V3::ZERO, angle: 0.0, broken: false, now: NOW }
+    }
+    pub fn drives(&self) -> bool { !self.broken && self.j.force > 0.0 && self.j.speed != 0.0 && matches!(self.j.hold, Hold::Hinge | Hold::Slider) }
+    fn sleeps(&self, bodies: &[Body]) -> bool { self.broken || !bodies[self.a].awake && !bodies[self.b].awake }
+    /// Finds how it lies now, and pushes as it did in the last small step.
+    pub fn begin(&mut self, bodies: &mut [Body]) {
+        if self.sleeps(bodies) { return; }
+        let (a, b) = (&bodies[self.a], &bodies[self.b]);
+        let ((la, ea), (lb, eb)) = (a.eased(), b.eased());
+        let (ma, mb) = (a.q.matrix(), b.q.matrix());
+        let (mut ra, rb) = (ma.of(self.la), mb.of(self.lb));
+        let gap = b.x.minus(a.x).plus(b.gone.minus(a.gone)).plus(rb.minus(ra));
+        let turns = M3 { x: ea.x.plus(eb.x), y: ea.y.plus(eb.y), z: ea.z.plus(eb.z) };
+        let mut n = Now { gap, rb, ..NOW };
+        match self.j.hold {
+            Hold::Fixed | Hold::Point => { n.hold = eased(la, &ea, ra, lb, &eb, rb).inverse(); if self.j.hold == Hold::Fixed { n.stiff = turns.inverse(); n.lean = twisted(a, b); } }
+            Hold::Hinge => {
+                n.hold = eased(la, &ea, ra, lb, &eb, rb).inverse();
+                n.axis = ma.of(self.j.axes.z);
+                n.stiff = turns;
+                n.lean = n.axis.cross(mb.of(self.j.axes.z));
+                // Upside down there is no telling which way: any will do.
+                if n.lean.length() < 1.0e-3 && n.axis.dot(mb.of(self.j.axes.z)) < 0.0 { n.lean = n.axis.aside(); }
+                let (x, y) = (ma.of(self.j.axes.x), mb.of(self.j.axes.x));
+                // Half a turn and a little is not a little less than half a turn back.
+                let raw = x.cross(y).dot(n.axis).atan2(x.dot(y));
+                self.angle = raw + ((self.angle - raw) / 6.2831853).round() * 6.2831853;
+                n.place = self.angle;
+                n.mass = 1.0 / n.axis.dot(turns.of(n.axis)).max(1.0e-30);
+            }
+            Hold::Slider => {
+                ra = ra.plus(gap);
+                n.axis = ma.of(self.j.axes.x);
+                n.hold = eased(la, &ea, ra, lb, &eb, rb);
+                n.stiff = turns.inverse(); n.lean = twisted(a, b);
+                n.place = n.axis.dot(gap);
+                n.mass = 1.0 / n.axis.dot(n.hold.of(n.axis)).max(1.0e-30);
+            }
+            Hold::Spring(..) | Hold::Rope => { n.axis = gap.unit(); n.place = gap.length(); n.mass = 1.0 / n.axis.dot(eased(la, &ea, ra, lb, &eb, rb).of(n.axis)).max(1.0e-30); }
+        }
+        n.u = n.axis.aside(); n.v = n.axis.cross(n.u);
+        n.ra = ra;
+        self.now = n;
+        // What held it across the axis still does as that turns.
+        match self.j.hold { Hold::Slider => self.push = self.push.minus(n.axis.times(n.axis.dot(self.push))), Hold::Hinge => self.spin = self.spin.minus(n.axis.times(n.axis.dot(self.spin))), _ => {} }
+        let along = n.axis.times(self.drive + self.low - self.high);
+        match self.j.hold { Hold::Hinge => { push(bodies, self, self.push); turn(bodies, self, self.spin.plus(along)); } _ => { push(bodies, self, self.push.plus(along)); turn(bodies, self, self.spin); } }
+    }
+    fn speed(&self, bodies: &[Body]) -> V3 { let (a, b) = (&bodies[self.a], &bodies[self.b]); b.v.plus(b.w.cross(self.now.rb)).minus(a.v).minus(a.w.cross(self.now.ra)) }
+    fn spin(&self, bodies: &[Body]) -> V3 { bodies[self.b].w.minus(bodies[self.a].w) }
+    /// `how`: it takes back what has given way; without that it only stops what still moves.
+    pub fn solve(&mut self, bodies: &mut [Body], h: f32, how: Option<Soft>) {
+        if self.sleeps(bodies) { return; }
+        let n = self.now;
+        let hinge = self.j.hold == Hold::Hinge;
+        let (rate, mass, keep) = match how { Some(s) => (s.rate, s.mass, s.keep), None => (0.0, 1.0, 0.0) };
+        // Along its axis, or about it.
+        let going = |t: &Tie, bodies: &[Body]| if hinge { n.axis.dot(t.spin(bodies)) } else { n.axis.dot(t.speed(bodies)) };
+        let give = |t: &Tie, bodies: &mut [Body], f: f32| if hinge { turn(bodies, t, n.axis.times(f)) } else { push(bodies, t, n.axis.times(f)) };
+        // Of a gap that may not become smaller than nothing: what the push has to be.
+        let kept = |room: f32, speed: f32, old: f32| { let (b, m, k) = if room > 0.0 { (room / h, 1.0, 0.0) } else { (rate * room, mass, keep) }; (old - n.mass * m * (speed + b) - k * old).max(0.0) };
+        match self.j.hold {
+            Hold::Hinge | Hold::Slider => {
+                if self.j.force > 0.0 {
+                    let most = self.j.force * h;
+                    // Not faster than to its end.
+                    let want = match self.j.limits { Some((low, high)) => self.j.speed.min((high - n.place).max(0.0) / h).max((low - n.place).min(0.0) / h), None => self.j.speed };
+                    let new = (self.drive - n.mass * (going(self, bodies) - want)).max(-most).min(most);
+                    give(self, bodies, new - self.drive); self.drive = new;
+                }
+                if let Some((low, high)) = self.j.limits {
+                    let new = kept(n.place - low, going(self, bodies), self.low);
+                    give(self, bodies, new - self.low); self.low = new;
+                    let new = kept(high - n.place, -going(self, bodies), self.high);
+                    give(self, bodies, self.high - new); self.high = new;
+                }
+            }
+            Hold::Rope => { let new = kept(self.j.length - n.place, -going(self, bodies), self.high); give(self, bodies, self.high - new); self.high = new; }
+            Hold::Spring(k, c) => {
+                // By how fast it will be, and not by how fast it is: so it can be as stiff as it likes. And that is all of it.
+                if how.is_none() || !(k > 0.0 || c > 0.0) { return; }
+                let g = 1.0 / (h * (c + h * k));
+                let f = -(going(self, bodies) + (n.place - self.j.length) * h * k * g + g * self.drive) / (1.0 / n.mass + g);
+                give(self, bodies, f); self.drive += f;
+            }
+            _ => {}
+        }
+        match self.j.hold {
+            Hold::Fixed | Hold::Slider => { let l = n.stiff.of(self.spin(bodies).plus(n.lean.times(rate))).times(-mass).minus(self.spin.times(keep)); turn(bodies, self, l); self.spin = self.spin.plus(l); }
+            Hold::Hinge => { let l = flat(&n.stiff, n.u, n.v, self.spin(bodies).plus(n.lean.times(rate))).times(-mass).minus(self.spin.times(keep)); turn(bodies, self, l); self.spin = self.spin.plus(l); }
+            _ => {}
+        }
+        match self.j.hold {
+            Hold::Fixed | Hold::Point | Hold::Hinge => { let f = n.hold.of(self.speed(bodies).plus(n.gap.times(rate))).times(-mass).minus(self.push.times(keep)); push(bodies, self, f); self.push = self.push.plus(f); }
+            Hold::Slider => { let f = flat(&n.hold, n.u, n.v, self.speed(bodies).plus(n.gap.times(rate))).times(-mass).minus(self.push.times(keep)); push(bodies, self, f); self.push = self.push.plus(f); }
+            _ => {}
+        }
+    }
+    /// At the end of a small step.
+    pub fn count(&mut self) {
+        let along = self.now.axis.times(self.drive + self.low - self.high);
+        self.load = self.load.plus(self.push); self.wrench = self.wrench.plus(self.spin);
+        if self.j.hold == Hold::Hinge { self.wrench = self.wrench.plus(along); } else { self.load = self.load.plus(along); }
+    }
+    /// At the end of a step: whether it broke in it.
+    pub fn tear(&mut self, dt: f32) {
+        if self.j.breaks > 0.0 && self.load.length().max(self.wrench.length()) > self.j.breaks * dt { self.broken = true; }
+        self.load = V3::ZERO; self.wrench = V3::ZERO;
+    }
+    /// How stiff they are. Twice as much, and many on one light thing shake it to pieces.
+    pub fn stiff(h: f32) -> Soft { soft(0.25 / h, h) }
+}

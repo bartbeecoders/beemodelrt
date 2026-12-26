@@ -2,7 +2,8 @@
 //! follows from that, and is kept here beside the document: nothing of it is saved, undone or written into an object.
 use crate::math::{Mat4, Vec3};
 use crate::scene::{Object, ObjectId, Scene};
-use bee_physics::{Form, Ground, Hull, Quat, Thing, World, V3};
+use crate::joint::{Joint, Joints};
+use bee_physics::{Form, Ground, Hold, Hull, Quat, Thing, World, M3, V3};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -64,9 +65,16 @@ struct Run {
     falling: Vec<(ObjectId, usize, Mat4)>,
     /// What only goes along with its keys.
     led: Vec<(ObjectId, usize, Mat4)>,
+    /// Each joint: its number in the world, where it was at the start, and by what it is held.
+    ties: Vec<(ObjectId, usize, Mat4, Along)>,
+    /// Those that broke, and at which frame.
+    broke: Vec<(ObjectId, usize)>,
     /// Where each that falls is, frame by frame.
     frames: Vec<Arc<Vec<(V3, Quat)>>>,
 }
+/// What a joint goes along with: nothing, one of those that fall, or of those that are led.
+#[derive(Clone, Copy)]
+enum Along { World, Falling(usize), Led(usize) }
 impl Run { fn is_full(&self) -> bool { self.frames.len().saturating_mul(self.falling.len()).saturating_mul(28) >= MOST } }
 #[derive(Clone)]
 pub(crate) struct Falls {
@@ -141,11 +149,11 @@ fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid) -> Option<Form> {
 
 impl Scene {
     /// Where physics has it now. `None` for what doesn't fall, and at the start.
-    pub(crate) fn ride(&self, o: &Object) -> Option<&Mat4> { if !self.falls.counts || o.rigid.is_none() || self.falls.now.is_empty() { None } else { self.falls.now.get(&o.who.0?) } }
+    pub(crate) fn ride(&self, o: &Object) -> Option<&Mat4> { if !self.falls.counts || o.rigid.is_none() && o.joint.is_none() || self.falls.now.is_empty() { None } else { self.falls.now.get(&o.who.0?) } }
     /// The same for one of them, also while a command works.
     pub fn fallen(&self, id: ObjectId) -> Option<Mat4> { self.falls.now.get(&id).cloned() }
     /// Whether it falls, or hangs on something that does.
-    pub fn falls_with(&self, id: ObjectId) -> bool { self.falls_itself(id) || self.above(id).iter().any(|i| self.falls_itself(*i)) }
+    pub fn falls_with(&self, id: ObjectId) -> bool { self.falls_itself(id) || self.falls.now.contains_key(&id) || self.above(id).iter().any(|i| self.falls_itself(*i)) }
     fn falls_itself(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid).map(|r| r.falls) == Some(true) }
     /// All that takes part.
     pub fn rigids(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.rigid.is_some() && o.is_mesh()) == Some(true)).copied().collect() }
@@ -214,13 +222,22 @@ impl Scene {
             for v in self.get(*id).and_then(|o| o.rigid).iter().flat_map(|r| r.values()) { real(v, &mut h); }
             shape(*id, &mut h, &mut to_do);
         }
+        let holders = self.holders();
+        let left = if holders.is_empty() { Vec::new() } else { self.left_out() };
+        for id in holders.iter() {
+            let j = match self.get(*id).and_then(|o| o.joint) { Some(j) if self.idle_but(&j, &left).is_none() => j, _ => continue };
+            id.hash(&mut h); j.who.hash(&mut h); j.on.hash(&mut h);
+            for v in j.values().iter() { real(*v, &mut h); }
+            lies(*id, &mut h);
+        }
         while let Some(id) = to_do.pop() { shape(id, &mut h, &mut to_do); }
         Some(h.finish())
     }
     fn begin(&self, key: u64, all: &[ObjectId]) -> Run {
         let s = self.setup();
         let g = s.gravity;
-        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), frames: Vec::new() };
+        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new() };
+        let mut bodies: HashMap<ObjectId, (usize, Mat4)> = HashMap::new();
         for id in all.iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
             let b = match o.rigid { Some(b) => b, None => continue };
@@ -230,8 +247,28 @@ impl Scene {
             let m = self.place_at(o, s.start as f32);
             let f = match form(self.shown(*id), &m, &b) { Some(f) => f, None => continue };
             let n = r.world.add(Thing { at: to(origin(&m)), form: f, still: !b.falls, mass: b.mass, friction: b.friction, bounce: b.bounce, drag: b.drag, spin_drag: b.spin_drag });
+            bodies.insert(*id, (n, m.clone()));
             if b.falls { r.falling.push((*id, n, m)); }
             else if [*id].iter().chain(above.iter()).any(|i| self.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true)) { r.led.push((*id, n, m)); }
+        }
+        let left = self.left_out();
+        for id in self.holders().iter() {
+            let o = match self.get(*id) { Some(o) => o, None => continue };
+            let j = match o.joint { Some(j) if self.idle_but(&j, &left).is_none() => j, _ => continue };
+            let (who, m) = match j.who.and_then(|w| bodies.get(&w)) { Some(b) => b.clone(), None => continue };
+            let on = match j.on { Some(o) => match bodies.get(&o) { Some(b) => Some(b.0), None => continue }, None => None };
+            let place = self.place_at(o, s.start as f32);
+            // What the world holds goes along with the keys of the joint, as on a crane.
+            let on = if j.on.is_none() && self.is_led(*id) { let n = r.world.hand(to(origin(&place))); r.led.push((*id, n, place.clone())); Some(n) } else { on };
+            let way = turn(&place);
+            let col = |i: usize| V3::new(way.m[i * 4], way.m[i * 4 + 1], way.m[i * 4 + 2]);
+            let (at, end) = (to(origin(&place)), to(origin(&m)));
+            let hinge = j.kind == Joints::Hinge;
+            let k = if hinge { 0.017453292 } else { 1.0 };
+            let hold = match j.kind { Joints::Fixed => Hold::Fixed, Joints::Point => Hold::Point, Joints::Hinge => Hold::Hinge, Joints::Slider => Hold::Slider, Joints::Spring => Hold::Spring(j.stiff, j.damp), Joints::Rope => Hold::Rope };
+            let tie = r.world.join(bee_physics::Joint { hold, who, on, at, axes: M3 { x: col(0), y: col(1), z: col(2) }, to: end, length: if j.length > 0.0 { j.length } else { end.minus(at).length() }, limits: if j.ends && j.kind.has_way() { Some((j.low * k, j.high * k)) } else { None }, speed: j.speed * k, force: j.force, breaks: j.breaks, meet: j.meet });
+            let along = match j.on { Some(o) => match (r.falling.iter().position(|f| f.0 == o), r.led.iter().position(|f| f.0 == o)) { (Some(i), _) => Along::Falling(i), (_, Some(i)) => Along::Led(i), _ => Along::World }, None => Along::World };
+            if let Some(t) = tie { r.ties.push((*id, t, place, along)); }
         }
         r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
         r
@@ -273,6 +310,7 @@ impl Scene {
             r.world.go(1.0 / rate, &led);
             let l: Vec<(V3, Quat)> = r.falling.iter().map(|f| r.world.place(f.1)).collect();
             r.frames.push(Arc::new(l));
+            for t in r.ties.iter() { if r.world.is_broken(t.1) && !r.broke.iter().any(|b| b.0 == t.0) { r.broke.push((t.0, r.frames.len() - 1)); } }
         }
         if there {
             let mut now = HashMap::new();
@@ -284,6 +322,15 @@ impl Scene {
                     let ((p, q), (p2, q2)) = (a[k], b[k]);
                     now.insert(*id, if part > 0.0 { carried(m, p.plus(p2.minus(p).times(part)), q.between(q2, part)) } else { carried(m, p, q) });
                 }
+                // A joint goes along with what holds it.
+                for (id, _, place, along) in run.ties.iter() {
+                    let (m, p, q) = match along {
+                        Along::World => continue,
+                        Along::Falling(k) => { let ((p, q), (p2, q2)) = (a[*k], b[*k]); (&run.falling[*k].2, p.plus(p2.minus(p).times(part)), if part > 0.0 { q.between(q2, part) } else { q }) }
+                        Along::Led(k) => { let (o, _, m) = &run.led[*k]; let l = match self.get(*o) { Some(o) => self.place_at(o, frame), None => continue }; (m, to(origin(&l)), twist(m, &l)) }
+                    };
+                    now.insert(*id, carried(place, p.plus(q.matrix().of(to(origin(place).minus(origin(m))))), q));
+                }
             }
             self.falls.run = Some(run);
             self.ride_as(now);
@@ -291,6 +338,10 @@ impl Scene {
         } else { self.falls.run = Some(run); }
         there
     }
+    /// Whether a joint has broken by now.
+    pub fn is_broken(&self, id: ObjectId) -> bool { self.falls.counts && self.was_broken(id) }
+    /// The same also while a command works.
+    fn was_broken(&self, id: ObjectId) -> bool { let r = match &self.falls.run { Some(r) => r, None => return false }; let i = self.frame.min(self.setup().end as f32) - r.start as f32; r.broke.iter().any(|b| b.0 == id && b.1 as f32 <= i) }
     fn ride_as(&mut self, now: HashMap<ObjectId, Mat4>) { if *self.falls.now != now { self.falls.now = Arc::new(now); self.version += 1; } }
     /// It is wholly known where everything is: how far it is, and how far it has to go.
     pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.falls_itself(*i)) }
@@ -330,11 +381,45 @@ impl Scene {
         }
         these.len()
     }
+    /// Joints of what begins elsewhere: they begin where they are then, and mean the same there. A rope is as long as it was, and a
+    /// door that has turned has so much less to go.
+    /// Gives where they are to be, for when what they hang on is where it begins.
+    fn joints_begin(&mut self, ids: &[ObjectId], then: &Scene) -> Vec<(ObjectId, Mat4)> {
+        let start = self.setup().start as f32;
+        let left = self.left_out();
+        let mut places = Vec::new();
+        for id in self.holders().iter() {
+            let o = match self.get(*id) { Some(o) => o, None => continue };
+            let j = match o.joint { Some(j) if self.idle_but(&j, &left).is_none() => j, _ => continue };
+            let goes = |i: Option<ObjectId>| i.map(|i| ids.contains(&i)) == Some(true);
+            if !goes(j.who) && !goes(j.on) { continue; }
+            // One that broke on the way holds nothing any more.
+            if then.was_broken(*id) { if let Some(o) = self.edit(*id) { o.joint = Some(Joint { loose: true, on: None, ..j }); } continue; }
+            // Where both were at the start, and where they will be.
+            let both = |i: ObjectId| self.get(i).map(|o| { let m = self.place_at(o, start); let n = if ids.contains(&i) { then.fallen(i).unwrap_or(m.clone()) } else { m.clone() }; (m, n) });
+            let place = self.place_at(o, start);
+            let (m, m2) = match j.who.and_then(|w| both(w)) { Some(b) => b, None => continue };
+            let (n, n2) = match j.on { Some(o) => match both(o) { Some(b) => b, None => continue }, None => (Mat4::identity(), Mat4::identity()) };
+            let mut new = j;
+            if j.kind.has_length() && j.length == 0.0 { new.length = origin(&m).minus(origin(&place)).length(); }
+            let (qa, qb) = (twist(&n, &n2).matrix(), twist(&m, &m2).matrix());
+            let way = turn(&place);
+            let col = |i: usize| V3::new(way.m[i * 4], way.m[i * 4 + 1], way.m[i * 4 + 2]);
+            let far = if j.kind == Joints::Hinge { let (x, y, z) = (qa.of(col(0)), qb.of(col(0)), qa.of(col(2))); x.cross(y).dot(z).atan2(x.dot(y)) * 57.29578 }
+                else { let at = to(origin(&place)); let end = |a: &Mat4, b: &Mat4, q: &M3| to(origin(b)).plus(q.of(at.minus(to(origin(a))))); end(&m, &m2, &qb).minus(end(&n, &n2, &qa)).dot(qa.of(col(0))) };
+            let most = if j.kind == Joints::Hinge { 180.0 } else { 1.0e4 };
+            if j.ends && j.kind.has_way() { new.low = (j.low - far).max(-most).min(most); new.high = (j.high - far).max(-most).min(most); }
+            if goes(j.on) { if let Some(m) = then.fallen(*id) { places.push((*id, m)); } }
+            if let Some(o) = self.edit(*id) { if new.is_sound() { o.joint = Some(new); } }
+        }
+        places
+    }
     /// They begin where they are now.
     pub fn begin_here(&mut self, ids: &[ObjectId]) -> usize { let now = self.clone(); self.begin_as(ids, &now) }
     /// The same, as `then` has them: this scene at another frame.
     pub fn begin_as(&mut self, ids: &[ObjectId], then: &Scene) -> usize {
         let mut n = 0;
+        let places = self.joints_begin(ids, then);
         // Parents first: a child's own place is seen from there.
         for id in self.from_the_top(ids).iter() {
             let (m, o) = match (then.fallen(*id), self.get(*id)) { (Some(m), Some(o)) => (m, o), _ => continue };
@@ -343,6 +428,13 @@ impl Scene {
             // Its keys said where it begins: now this does.
             if o.motion().map(|m| m.tracks.iter().any(|t| t.prop < 6)) == Some(true) { self.edit_keys(*id, |m| m.keep(|p, _| p >= 6)); }
             if let Some(o) = self.edit(*id) { o.at = at; o.turn = turn; n += 1; }
+        }
+        for (id, m) in places.iter() {
+            let o = match self.get(*id) { Some(o) => o, None => continue };
+            let m = match self.base(o).and_then(|b| b.inverse()) { Some(b) => b.times(m), None => m.clone() };
+            let (at, turn) = lying(&m, o.scale, o.turn);
+            if o.motion().map(|m| m.tracks.iter().any(|t| t.prop < 6)) == Some(true) { self.edit_keys(*id, |m| m.keep(|p, _| p >= 6)); }
+            if let Some(o) = self.edit(*id) { o.at = at; o.turn = turn; }
         }
         n
     }
@@ -470,4 +562,77 @@ mod tests {
         for r in [on, off, Rigid { shape: Rigids::Box, mass: 3.0, ..on }].iter() { assert!(Rigid::of(&r.values()) == Some(*r)); }
         assert!(Rigid::of(&[1.0, 9.0, 1.0, 1.0, 0.0, 0.0, 0.0]).is_none() && Rigid::of(&[1.0, 0.0, f32::NAN, 1.0, 0.0, 0.0, 0.0]).is_none() && Rigid::of(&[]).is_none());
     }
+    /// A door on a post that falls: the joint goes along with the post, and begins with it.
+    #[test]
+    fn joints_go_along() {
+        let (mut s, _, cube) = scene();
+        let bar = put(&mut s, "Bar", Mesh::cube(0.4), Vec3::new(1.0, 0.0, 2.5), Some(Rigid::new(true)));
+        let none = s.add_mesh(Mesh::empty());
+        let mut o = Object::new("Joint", none); o.what = crate::lamp::What::Empty(0.5); o.at = Vec3::new(0.7, 0.0, 2.5); o.turn = Vec3::new(90.0, 0.0, 0.0);
+        o.joint = Some(Joint { who: Some(bar), on: Some(cube), ends: true, low: -30.0, high: 30.0, ..Joint::new(Joints::Hinge) });
+        let id = s.add(o);
+        s.commit("");
+        let was = s.before();
+        s.set_frame(100.0);
+        // The door hangs down as far as it goes, and the joint is where it was on the post.
+        let (a, b, c) = (at(&s, cube), at(&s, bar), at(&s, id));
+        let l = b.minus(c);
+        assert!((c.minus(a).length() - 0.7).abs() < 0.01 && (l.length() - 0.3).abs() < 0.01 && s == was, "{:?} {:?} {:?}", a, b, c);
+        let deep = -l.z / l.length();
+        assert!(s.falls_with(id) && (deep.asin().to_degrees() - 30.0).abs() < 4.0, "{}", deep.asin().to_degrees());
+        // From here it is as it was, and at another frame nothing jumps.
+        assert!(s.begin_here(&[cube, bar]) == 2);
+        s.commit("");
+        s.set_frame(1.0);
+        assert!(at(&s, bar).minus(b).length() < 1.0e-3 && at(&s, id).minus(c).length() < 1.0e-3);
+        let j = s.get(id).unwrap().joint.unwrap();
+        assert!((j.high - j.low - 60.0).abs() < 1.0e-3 && j.low.abs().min(j.high.abs()) < 5.0, "{:?}", j);
+        s.set_frame(60.0);
+        assert!(at(&s, bar).minus(b).length() < 0.05, "{:?} {:?}", at(&s, bar), b);
+        // Without the post it holds nothing, and says so; the door falls. Undone, all is back.
+        s.set_frame(1.0);
+        s.remove(&[cube]);
+        let mut u = s.commit("").unwrap();
+        let j = s.get(id).unwrap().joint.unwrap();
+        assert!(j.who == Some(bar) && j.loose && s.idle(&j).is_some());
+        s.set_frame(100.0);
+        assert!(at(&s, bar).z < 0.25);
+        s.swap(&mut u);
+        assert!(s.get(id).unwrap().joint.unwrap().who == Some(bar));
+        // It breaks at once, if it holds nothing at all; and before that it is whole.
+        s.edit(id).unwrap().joint = Some(Joint { breaks: 0.01, ..j_of(&s, id) });
+        s.commit("");
+        s.set_frame(50.0);
+        assert!(s.is_broken(id) && s.joint_lines(id, 1.0).is_empty());
+        s.set_frame(1.0);
+        assert!(!s.is_broken(id) && !s.joint_lines(id, 1.0).is_empty());
+    }
+    #[test]
+    fn joints_begin_with_what_they_hang_on() {
+        let (mut s, floor, cube) = scene();
+        s.edit(floor).unwrap().at.z = -30.0;
+        let bar = put(&mut s, "Bar", Mesh::cube(0.4), Vec3::new(1.0, 0.0, 2.5), Some(Rigid::new(true)));
+        let none = s.add_mesh(Mesh::empty());
+        let mut o = Object::new("Joint", none); o.what = crate::lamp::What::Empty(0.5); o.at = Vec3::new(0.7, 0.0, 2.5);
+        o.joint = Some(Joint { who: Some(bar), on: Some(cube), ..Joint::new(Joints::Hinge) });
+        let id = s.add(o);
+        s.hang(id, cube).unwrap();
+        s.commit("");
+        s.set_frame(12.0);
+        let was = at(&s, id);
+        // As a command does it.
+        s.show_falls(false);
+        assert!(s.begin_here(&[cube, bar]) == 2 && at(&s, id).minus(was).length() < 1.0e-3, "{:?} {:?}", at(&s, id), was);
+        s.roll_back(); s.show_falls(true);
+        // One that is broken by then stays so.
+        s.set_frame(1.0);
+        s.edit(id).unwrap().joint = Some(Joint { on: None, breaks: 1.0, ..j_of(&s, id) });
+        s.commit("");
+        s.set_frame(12.0);
+        assert!(s.is_broken(id));
+        s.show_falls(false);
+        s.begin_here(&[bar]);
+        assert!(j_of(&s, id).loose && s.idle(&j_of(&s, id)).is_some());
+    }
+    fn j_of(s: &Scene, id: ObjectId) -> Joint { s.get(id).unwrap().joint.unwrap() }
 }
