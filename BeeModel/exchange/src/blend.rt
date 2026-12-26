@@ -80,10 +80,18 @@ fn first_real(p: &At, deep: usize) -> Option<f32> {
 fn is_told(p: &At, name: &str, within: bool, deep: usize) -> bool {
     inside(p).iter().any(|v| { let mine = within || v.letters("name").as_str() == name; match v.int("type") { 6 if deep < 4 => is_told(v, name, mine, deep.saturating_add(1)), 1 | 10 if mine => v.sub("data").map(|d| d.int("val") != 0) == Some(true), _ => false } })
 }
-/// Whether it has normals that were set by hand.
-fn is_bent(m: &At) -> bool {
-    if let Some(s) = m.sub("attribute_storage") { for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() { if a.letters("name").as_str() == "custom_normal" { return true; } } }
-    match m.sub("ldata") { Some(l) => l.row("layers", l.int("totlayer").max(0) as usize).iter().any(|a| a.int("type") == 41 || a.text("name").as_str() == "custom_normal"), None => false }
+/// How normals that were set by hand are kept: two small numbers for each corner; or where each point, face or corner looks.
+enum Bent { Told(Vec<[i16; 2]>), Free(Vec<[f32; 3]>, i64) }
+fn bent(m: &At) -> Option<Bent> {
+    let told = |d: &[u8]| Bent::Told(d.chunks_exact(4).map(|c| match c { [a, b, c, d] => [i16::from_le_bytes([*a, *b]), i16::from_le_bytes([*c, *d])], _ => [0; 2] }).collect());
+    if let Some(s) = m.sub("attribute_storage") { for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() {
+        if a.letters("name").as_str() != "custom_normal" || a.int("storage_type") == 1 { continue; }
+        if a.int("data_type") == 2 && a.int("domain") == 3 { return Some(told(a.go("data")?.bytes("data")?)); }
+    } }
+    for d in [3i64, 0, 2].iter() { if let Some(k) = marks(m, "custom_normal", Of::Three, match *d { 3 => "ldata", 0 => "vdata", _ => "pdata" }, *d) { if !k.single { return Some(Bent::Free(f32s(k.data).chunks_exact(3).map(|c| match c { [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() => [*x, *y, *z], _ => [0.0; 3] }).collect(), *d)); } } }
+    let l = m.sub("ldata")?;
+    for a in l.row("layers", l.int("totlayer").max(0) as usize).iter() { if a.int("type") == 41 || a.text("name").as_str() == "custom_normal" && a.int("type") != 48 { return Some(told(a.bytes("data")?)); } }
+    None
 }
 fn shape(m: &At, lost: &mut Losses) -> Shape {
     let points: Vec<[f32; 3]> = match marks(m, "position", Of::Three, "vdata", 0) { Some(p) => f32s(p.data).chunks_exact(3).map(|c| match c { [x, y, z] => [*x, *y, *z], _ => [0.0; 3] }).collect(), None => Vec::new() };
@@ -101,7 +109,6 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
     // Without it, all are smooth.
     let flat: Vec<bool> = match marks(m, "sharp_face", Of::Flag, "pdata", 2) { Some(s) if s.single => vec![s.data.first().map(|b| *b != 0) == Some(true); count], Some(s) => s.data.iter().take(count).map(|b| *b != 0).collect(), None => Vec::new() };
     let flats = flat.iter().filter(|f| **f).count();
-    if marks(m, "custom_normal", Of::Two, "ldata", 3).is_some() || is_bent(m) { lose(lost, "normals of its own"); }
     let edges = m.int("totedge").max(0) as usize;
     let mut others: Vec<(String, Vec<[f32; 2]>)> = Vec::new();
     let names = map_names(m);
@@ -125,9 +132,24 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
     }
     if marks(m, "crease_vert", Of::Real, "vdata", 0).is_some() { lose(lost, "creases of single vertices"); }
     let shares = shares(m, points.len());
-    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flats < count, flat: if flats > 0 && flats < count { flat } else { Vec::new() }, marks: told, shares };
+    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flats < count, flat: if flats > 0 && flats < count { flat } else { Vec::new() }, marks: told, looks: Vec::new(), shares };
     if s.points.iter().any(|p| { let [x, y, z] = p; !(x.is_finite() && y.is_finite() && z.is_finite()) }) { s.points.clear(); s.shares = (Vec::new(), Vec::new()); }
-    if sort_out(&mut s) { lose(lost, "damaged faces"); }
+    let harmed = sort_out(&mut s);
+    if harmed { lose(lost, "damaged faces"); }
+    if let Some(b) = bent(m) {
+        // What is left of a damaged one can't be told.
+        if harmed { lose(lost, "normals of its own"); } else {
+            s.looks = match b {
+                Bent::Told(t) => crate::normals::looks(&s, &t).unwrap_or_default(),
+                Bent::Free(l, 3) if l.len() == s.corners.len() => l,
+                Bent::Free(l, 0) => s.corners.iter().map(|c| match l.get(*c as usize) { Some(n) => *n, None => [0.0; 3] }).collect(),
+                Bent::Free(l, _) => s.starts.windows(2).zip(l.iter()).flat_map(|(w, n)| { let many = match w { [a, b] => b.saturating_sub(*a), _ => 0 }; std::iter::repeat(*n).take(many as usize) }).collect(),
+            };
+            // Flat faces have them too.
+            if s.looks.len() != s.corners.len() { s.looks = Vec::new(); }
+            if !s.looks.is_empty() && !s.smooth { s.smooth = true; s.flat = vec![true; count]; }
+        }
+    }
     if !s.corners.is_empty() {
         let mut all: Vec<u64> = Vec::with_capacity(s.corners.len());
         let mut from = 0usize;

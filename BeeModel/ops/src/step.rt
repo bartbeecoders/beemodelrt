@@ -1,15 +1,16 @@
-//! What goes into a STEP file: the solid of a sketch exactly as it was drawn, everything else with the flat faces that it has.
+//! What goes into a STEP file: the solids of sketches exactly as they were drawn, also when they are cut from each other, everything else with the flat faces that it has.
+use std::collections::HashMap;
 use crate::document::Snapshot;
 use crate::exchange::How;
-use bee_exchange::{write_step, Bend, Rim, Solid, StepBody, Wall};
-use bee_scene::{corner, ring, smooth, Make, Mesh, ObjectId, Region, Side, Sketch, Spot, Vec3};
+use bee_exchange::{write_step, Bend, Line, Rim, Sheet, Skin, Solid, StepBody, Wall};
+use bee_scene::{Curve, Exact, Surface, corner, ring, smooth, Make, Mesh, ObjectId, Region, Side, Sketch, Spot, Vec3};
 
 /// More of them would make a file that no CAD program opens.
 const MOST: usize = 200_000;
 
 impl Snapshot {
-    /// `flat`: how many of them have flat faces there, as they aren't the solid of a sketch. `open`: how many are only a surface.
-    pub(crate) fn step(&self, ids: &[ObjectId], how: &How, name: &str, flat: &mut usize, open: &mut usize) -> Result<Vec<u8>, String> {
+    /// `flat`: how many of them have flat faces there, as they aren't made of sketches, or it isn't sure how their true sides meet. `open`: how many are only a surface.
+    pub(crate) fn step(&self, ids: &[ObjectId], how: &How, name: &str, flat: &mut usize, open: &mut usize, rough: &mut usize, stop: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
         let s = &self.scene;
         let mut bodies = Vec::with_capacity(ids.len());
         let mut faces = 0;
@@ -17,6 +18,7 @@ impl Snapshot {
         let k = 1000.0 * how.scale as f64;
         let put = |v: Vec3, k: f64| -> [f64; 3] { if how.y_up { [v.x as f64 * k, v.z as f64 * k, -v.y as f64 * k] } else { [v.x as f64 * k, v.y as f64 * k, v.z as f64 * k] } };
         for id in ids.iter() {
+            if stop() { return Err("it was stopped".to_string()); }
             let o = match s.get(*id) { Some(o) => o, None => continue };
             let to = s.place(o);
             let axes = [to.direction(Vec3::axis(0)), to.direction(Vec3::axis(1)), to.direction(Vec3::axis(2))];
@@ -26,7 +28,17 @@ impl Snapshot {
             // In a mirror image it goes up to where its own Z doesn't look.
             let turned = axes[0].cross(axes[1]).dot(axes[2]) < 0.0;
             let mut solids = Vec::new();
-            if let (Some(sketch), true, true) = (o.sketch(), even, o.modifiers.is_empty()) { if sketch.body.make != Make::Flat {
+            let whole = o.modifiers.iter().all(|m| !m.on);
+            // One that was cut: with its true sides, if those of all that it was cut with are known.
+            if even && !whole { if let Some((all, coarse)) = s.exact(*id, stop) {
+                if coarse { *flat += 1; }
+                let size = if (a - 1.0).abs() < 1.0e-5 { 1.0 } else { a as f64 } * k;
+                let x = unit(put(axes[0], 1.0));
+                let z = unit(cross(x, unit(put(axes[1], 1.0))));
+                let at = Placed { at: [put(to.point(Vec3::zero()), k), x, cross(z, x), z], size, mirror: turned };
+                solids = all.iter().map(|s| s.iter().map(|e| at.sewn(e)).collect()).collect();
+            } }
+            if let (Some(sketch), true, true) = (o.sketch(), even, whole) { if sketch.body.make != Make::Flat {
                 // Whole numbers of what a length is worth: 1 stays 1.
                 let size = if (a - 1.0).abs() < 1.0e-5 { 1.0 } else { a as f64 } * k;
                 let x = unit(put(axes[0], 1.0));
@@ -37,14 +49,46 @@ impl Snapshot {
                 *flat += 1;
                 let m = s.shown(*id);
                 let points: Vec<[f64; 3]> = m.points().iter().map(|p| put(to.point(*p), k)).collect();
-                solids = pieces(m, points, turned);
+                let clean;
+                (solids, clean) = pieces(m, points, turned);
+                if !clean { *rough += 1; }
                 faces += solids.iter().flat_map(|s| s.iter()).map(|s| match s { Solid::Flat { faces, .. } => faces.len(), _ => 0 }).sum::<usize>();
                 if solids.iter().any(|s| s.iter().any(|s| matches!(s, Solid::Flat { closed: false, .. }))) { *open += 1; }
                 if faces > MOST { return Err(format!("more than {} flat faces are too much for a STEP file: export less of it, or as GLB or STL", MOST)); }
             }
             bodies.push(StepBody { name: o.name.clone(), color: o.color, solids });
         }
+        if stop() { return Err("it was stopped".to_string()); }
         Ok(write_step(name, &now(), &bodies))
+    }
+}
+/// Where a solid goes in the file.
+struct Placed { at: [[f64; 3]; 4], size: f64, mirror: bool }
+impl Placed {
+    fn way(&self, v: [f64; 3]) -> [f64; 3] { let [_, x, y, z] = self.at; let w = if self.mirror { -v[2] } else { v[2] }; [0, 1, 2].map(|i| x[i] * v[0] + y[i] * v[1] + z[i] * w) }
+    fn spot(&self, p: [f64; 3]) -> [f64; 3] { let v = self.way(p); [0, 1, 2].map(|i| self.at[0][i] + v[i] * self.size) }
+    /// What goes counterclockwise around it still does.
+    fn around(&self, z: [f64; 3]) -> [f64; 3] { let v = self.way(z); if self.mirror { v.map(|v| -v) } else { v } }
+    fn sewn(&self, e: &Exact) -> Solid {
+        let k = self.size;
+        let edges = e.edges.iter().map(|d| (d.from, d.to, match &d.curve {
+            Curve::Line => Line::Straight,
+            Curve::Circle { at, z, r } => Line::Circle { at: self.spot(*at), z: self.around(*z), r: r * k },
+            Curve::Ellipse { at, z, x, a, b } => Line::Ellipse { at: self.spot(*at), z: self.around(*z), x: self.way(*x), a: a * k, b: b * k },
+            Curve::Free(path, knots) => Line::Free(path.iter().map(|p| self.spot(*p)).collect(), knots.iter().map(|t| t * k).collect()),
+        })).collect();
+        let sheets = e.faces.iter().map(|f| {
+            let skin = match f.surface {
+                Surface::Plane { at, z } => Skin::Plane { at: self.spot(at), z: self.way(z) },
+                Surface::Cylinder { at, z, r } => Skin::Cylinder { at: self.spot(at), z: self.way(z), r: r * k },
+                Surface::Cone { at, z, half } => { let reach = f.loops.iter().flat_map(|l| l.iter()).map(|(d, _)| dot(less(e.points[e.edges[*d as usize].from as usize], at), z)).fold(0.0f64, |a, b| a.max(b)); Skin::Cone { at: self.spot(at), z: self.way(z), half, reach: reach * k } }
+                Surface::Ball { at, z, r } => Skin::Ball { at: self.spot(at), z: self.way(z), r: r * k },
+                Surface::Ring { at, z, big, small, arc } => Skin::Ring { at: self.spot(at), z: self.way(z), big: big * k, small: small * k, arc },
+            };
+            let loops = f.loops.iter().map(|l| if self.mirror { l.iter().rev().map(|(e, on)| (*e, !on)).collect() } else { l.clone() }).collect();
+            Sheet { skin, out: f.out, loops }
+        }).collect();
+        Solid::Sewn { points: e.points.iter().map(|p| self.spot(*p)).collect(), edges, sheets }
     }
 }
 fn exact(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<Vec<Solid>>, String> {
@@ -113,28 +157,38 @@ fn turned(k: &Sketch, at: [[f64; 3]; 4], size: f64, mirror: bool) -> Result<Vec<
     }).collect())
 }
 /// A solid for each part that hangs together, with the hollows that are in it. What isn't flat is cut in triangles.
-fn pieces(m: &Mesh, points: Vec<[f64; 3]>, turned: bool) -> Vec<Vec<Solid>> {
+/// And whether nothing without a width is left in it.
+fn pieces(m: &Mesh, points: Vec<[f64; 3]>, turned: bool) -> (Vec<Vec<Solid>>, bool) {
+    // Before anything is cut in triangles, which needs faces that have a width. And after that it still has to be closed: a cut can go
+    // along a side that is there already.
+    let own: Vec<Vec<u32>> = (0..m.count()).map(|f| m.face(f).to_vec()).collect();
+    let cut = |l: Vec<Vec<u32>>| -> Option<Vec<Vec<u32>>> {
+        let mut starts = vec![0u32];
+        for f in l.iter() { starts.push(starts[starts.len() - 1] + f.len() as u32); }
+        let l = in_flat(&Mesh::from_parts(m.points().to_vec(), starts, l.into_iter().flatten().collect())?, &points);
+        if is_closed(&l) { Some(l) } else { None }
+    };
+    let (all, clean) = match tidy(&points, &own, &cut) { Some((l, clean)) => (l, clean), None => (in_flat(m, &points), true) };
     let mut of: Vec<u32> = (0..points.len() as u32).collect();
     fn root(of: &mut Vec<u32>, i: u32) -> u32 { let mut i = i; while of[i as usize] != i { let up = of[of[i as usize] as usize]; of[i as usize] = up; i = up; } i }
-    for f in 0..m.count() { let c = m.face(f); let a = root(&mut of, c[0]); for i in c.iter() { let b = root(&mut of, *i); of[b as usize] = a; } }
+    for c in all.iter() { let a = root(&mut of, c[0]); for i in c.iter() { let b = root(&mut of, *i); of[b as usize] = a; } }
     let mut at = vec![usize::MAX; points.len()];
     let mut parts: Vec<Vec<Vec<u32>>> = Vec::new();
-    let mut cut = Vec::new();
-    for f in 0..m.count() {
-        let c = m.face(f);
+    for mut c in all.into_iter() {
         let r = root(&mut of, c[0]) as usize;
         if at[r] == usize::MAX { at[r] = parts.len(); parts.push(Vec::new()); }
-        let part = &mut parts[at[r]];
-        let mut n = [0.0; 3];
-        let p = |i: u32| points[i as usize];
-        let mut wide = 0.0f64;
-        for i in 1..c.len() - 1 { let w = cross(less(p(c[i]), p(c[0])), less(p(c[i + 1]), p(c[0]))); n = [n[0] + w[0], n[1] + w[1], n[2] + w[2]]; }
-        for i in c.iter() { let d = less(p(*i), p(c[0])); wide = wide.max(dot(d, d)); }
-        let n = unit(n);
-        let even = c.len() == 3 || c.iter().all(|i| dot(less(p(*i), p(c[0])), n).abs() <= wide.sqrt() * 1.0e-6);
-        let mut add = |f: Vec<u32>| { let mut f = f; if turned { f.reverse(); } part.push(f); };
-        if even { add(c.to_vec()); } else { m.cut(f, &mut cut); for t in cut.iter() { add(t.iter().map(|k| c[*k as usize]).collect()); } }
+        if turned { c.reverse(); }
+        parts[at[r]].push(c);
     }
+    // A leftover of a cut with nothing in it is no solid.
+    let empty = |l: &Vec<Vec<u32>>| {
+        let (mut v, mut area) = (0.0f64, 0.0f64);
+        for f in l.iter() { let p = |i: usize| less(points[f[i] as usize], points[l[0][0] as usize]); for i in 1..f.len() - 1 { let n = cross(less(p(i), p(0)), less(p(i + 1), p(0))); v += dot(p(0), n) / 6.0; area += dot(n, n).sqrt() * 0.5; } }
+        // By its own size: something small beside something large is no leftover.
+        let own: Vec<[f64; 3]> = l.iter().flat_map(|f| f.iter().map(|i| points[*i as usize])).collect();
+        is_closed(l) && v.abs() <= area * extent(&own) * 1.0e-6
+    };
+    if parts.iter().any(|l| !empty(l)) { parts.retain(|l| !empty(l)); }
     let mut to = vec![u32::MAX; points.len()];
     let all: Vec<(Solid, f64)> = parts.into_iter().map(|faces| {
         let mut own: Vec<[f64; 3]> = Vec::new();
@@ -164,7 +218,135 @@ fn pieces(m: &Mesh, points: Vec<[f64; 3]>, turned: bool) -> Vec<Vec<Solid>> {
             None => if let Solid::Flat { points, faces, closed } = s { out.push(vec![Solid::Flat { points: points.clone(), faces: faces.iter().map(|f| f.iter().rev().copied().collect()).collect(), closed: *closed }]); },
         }
     }
-    out
+    (out, clean)
+}
+/// Its faces, those that aren't flat in triangles. But whole where such a triangle would have a side that is there already: then it wouldn't
+/// be closed any more.
+fn in_flat(m: &Mesh, points: &[[f64; 3]]) -> Vec<Vec<u32>> {
+    let mut parts: Vec<Vec<Vec<u32>>> = Vec::with_capacity(m.count());
+    let mut cut = Vec::new();
+    for f in 0..m.count() {
+        let c = m.face(f);
+        let mut n = [0.0; 3];
+        let p = |i: u32| points[i as usize];
+        let mut wide = 0.0f64;
+        for i in 1..c.len() - 1 { let w = cross(less(p(c[i]), p(c[0])), less(p(c[i + 1]), p(c[0]))); n = [n[0] + w[0], n[1] + w[1], n[2] + w[2]]; }
+        for i in c.iter() { let d = less(p(*i), p(c[0])); wide = wide.max(dot(d, d)); }
+        let n = unit(n);
+        let even = c.len() == 3 || c.iter().all(|i| dot(less(p(*i), p(c[0])), n).abs() <= wide.sqrt() * 1.0e-6);
+        if even { parts.push(vec![c.to_vec()]); } else { m.cut(f, &mut cut); parts.push(cut.iter().map(|t| t.iter().map(|k| c[*k as usize]).collect()).collect()); }
+    }
+    let sides = |l: &[u32]| (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()])).collect::<Vec<(u32, u32)>>();
+    let mut often: HashMap<(u32, u32), u32> = HashMap::new();
+    for s in parts.iter().flat_map(|p| p.iter()).flat_map(|l| sides(l)) { *often.entry(s).or_insert(0) += 1; }
+    for (f, p) in parts.iter_mut().enumerate() {
+        if p.len() < 2 || !p.iter().flat_map(|l| sides(l)).any(|s| often.get(&s).copied().unwrap_or(0) > 1) { continue; }
+        for s in p.iter().flat_map(|l| sides(l)) { if let Some(n) = often.get_mut(&s) { *n -= 1; } }
+        for s in sides(m.face(f)) { *often.entry(s).or_insert(0) += 1; }
+        *p = vec![m.face(f).to_vec()];
+    }
+    parts.into_iter().flatten().collect()
+}
+/// Each side of a face once each way.
+fn is_closed(faces: &[Vec<u32>]) -> bool {
+    let mut sides: Vec<(u32, u32)> = faces.iter().flat_map(|f| (0..f.len()).map(|i| (f[i], f[(i + 1) % f.len()])).collect::<Vec<(u32, u32)>>()).collect();
+    sides.sort_unstable();
+    sides.windows(2).all(|w| w[0] != w[1]) && sides.iter().all(|(a, b)| a != b && sides.binary_search(&(*b, *a)).is_ok())
+}
+/// Without what a cut can leave: corners that lie on each other, and faces with no width. A CAD program may refuse all of it for one of those.
+/// `cut` makes all of it flat, if it is still closed then. `None` if there are none, or it isn't closed. And whether all of them are gone.
+fn tidy(points: &[[f64; 3]], faces: &[Vec<u32>], cut: &dyn Fn(Vec<Vec<u32>>) -> Option<Vec<Vec<u32>>>) -> Option<(Vec<Vec<u32>>, bool)> {
+    if !is_closed(faces) || !bad(points, faces, EXACT) { return None; }
+    // As little as it takes: a coarse measure can spoil what is good.
+    let size = extent(points);
+    let mut best = None;
+    for near in [EXACT * 1.5, size * 1.0e-7, size * 1.0e-6].iter() {
+        if let Some(l) = tidied(points, faces, near.max(EXACT)).and_then(|l| cut(l)) { if !bad(points, &l, EXACT) { return Some((l, true)); } if best.is_none() || !bad(points, &l, LOST) { best = Some(l); } }
+    }
+    let best = best.or_else(|| cut(faces.to_vec()))?;
+    let clean = !bad(points, &best, LOST);
+    Some((best, clean))
+}
+/// In millimetres: how exact the file says that it is, and which sides are so short or faces so narrow that they are lost when it is read.
+const EXACT: f64 = 1.0e-4;
+const LOST: f64 = 3.0e-5;
+fn extent(points: &[[f64; 3]]) -> f64 { let o = match points.first() { Some(o) => *o, None => return 0.0 }; points.iter().map(|p| { let d = less(*p, o); dot(d, d) }).fold(0.0f64, |a, b| a.max(b)).sqrt() }
+fn far(points: &[[f64; 3]], a: u32, b: u32) -> f64 { let d = less(points[a as usize], points[b as usize]); dot(d, d).sqrt() }
+/// Neither twice the same corner, nor there and back.
+fn neat(f: &mut Vec<u32>) {
+    loop {
+        let n = f.len();
+        if n < 3 { f.clear(); return; }
+        if let Some(i) = (0..n).find(|i| f[*i] == f[(*i + 1) % n]) { f.remove(i); continue; }
+        if let Some(i) = (0..n).find(|i| f[*i] == f[(*i + 2) % n]) { let (a, b) = ((i + 1) % n, (i + 2) % n); f.remove(a.max(b)); f.remove(a.min(b)); continue; }
+        return;
+    }
+}
+/// Whether a face has no width.
+fn thin(points: &[[f64; 3]], f: &[u32], near: f64) -> bool {
+    let (mut n, mut around) = ([0.0f64; 3], 0.0);
+    for i in 0..f.len() { let (a, b) = (f[i], f[(i + 1) % f.len()]); around += far(points, a, b); let c = cross(less(points[a as usize], points[f[0] as usize]), less(points[b as usize], points[f[0] as usize])); n = [n[0] + c[0], n[1] + c[1], n[2] + c[2]]; }
+    dot(n, n).sqrt() <= around * near
+}
+fn bad(points: &[[f64; 3]], l: &[Vec<u32>], near: f64) -> bool { l.iter().any(|f| thin(points, f, near) || (0..f.len()).any(|i| far(points, f[i], f[(i + 1) % f.len()]) <= near)) }
+/// `near`: less than this is nothing.
+fn tidied(points: &[[f64; 3]], faces: &[Vec<u32>], near: f64) -> Option<Vec<Vec<u32>>> {
+    let mut all = faces.to_vec();
+    for _ in 0..60 {
+        let was = all.len();
+        // Corners that lie on each other become one, unless that would close a ring of sides around something else.
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); points.len()];
+        for (n, f) in all.iter().enumerate() { for c in f.iter() { if !at[*c as usize].contains(&n) { at[*c as usize].push(n); } } }
+        for n in 0..all.len() {
+            let mut i = 0;
+            while i < all[n].len() {
+                let (a, b) = (all[n][i], all[n][(i + 1) % all[n].len()]);
+                i += 1;
+                if a == b || far(points, a, b) > near { continue; }
+                let beside = |v: u32| -> Vec<u32> { at[v as usize].iter().flat_map(|f| { let f = &all[*f]; let l = f.len(); (0..l).filter(|i| f[*i] == v).flat_map(|i| [f[(i + 1) % l], f[(i + l - 1) % l]]).collect::<Vec<u32>>() }).collect() };
+                // Of the faces with both only those may be that have them side by side; and only the third corner of such a triangle is beside both.
+                let both: Vec<usize> = at[a as usize].iter().copied().filter(|f| at[b as usize].contains(f)).collect();
+                let next = |f: &[u32]| (0..f.len()).any(|i| { let (p, q) = (f[i], f[(i + 1) % f.len()]); p == a && q == b || p == b && q == a });
+                let third: Vec<u32> = both.iter().filter(|f| all[**f].len() == 3).flat_map(|f| all[*f].iter().copied().filter(|c| *c != a && *c != b)).collect();
+                let (l, m) = (beside(a), beside(b));
+                if both.len() > 2 || both.iter().any(|f| !next(&all[*f])) || l.iter().any(|c| *c != b && m.contains(c) && !third.contains(c)) { continue; }
+                for f in std::mem::take(&mut at[b as usize]).into_iter() {
+                    for c in all[f].iter_mut() { if *c == b { *c = a; } }
+                    neat(&mut all[f]);
+                    if !at[a as usize].contains(&f) { at[a as usize].push(f); }
+                }
+                // Those that are gone, or lost a corner, are no longer at it.
+                for v in third.iter().chain([a].iter()) { let l = std::mem::take(&mut at[*v as usize]); at[*v as usize] = l.into_iter().filter(|f| all[*f].contains(v)).collect(); }
+                i = 0;
+            }
+        }
+        all.retain(|f| f.len() > 2);
+        // One without width becomes a part of what is along its longest side.
+        let mut side: HashMap<(u32, u32), usize> = HashMap::new();
+        for (n, f) in all.iter().enumerate() { for i in 0..f.len() { side.insert((f[i], f[(i + 1) % f.len()]), n); } }
+        let mut touched = vec![false; all.len()];
+        for n in 0..all.len() {
+            if touched[n] || !thin(points, &all[n], near) { continue; }
+            let f = all[n].clone();
+            let i = (0..f.len()).fold(0, |b, i| if far(points, f[i], f[(i + 1) % f.len()]) > far(points, f[b], f[(b + 1) % f.len()]) { i } else { b });
+            let (a, b) = (f[i], f[(i + 1) % f.len()]);
+            let g = match side.get(&(b, a)) { Some(g) if !touched[*g] && *g != n => *g, _ => continue };
+            let between: Vec<u32> = (2..f.len()).map(|k| f[(i + k) % f.len()]).collect();
+            let at = match all[g].iter().position(|c| *c == b) { Some(p) => p, None => continue };
+            // It may share a side before or after that as well, but no corner elsewhere.
+            let n_of = all[g].len();
+            let (before, after) = (all[g][(at + n_of - 1) % n_of], all[g][(at + 2) % n_of]);
+            if between.iter().enumerate().any(|(k, c)| all[g].contains(c) && !(k == 0 && *c == before) && !(k + 1 == between.len() && *c == after)) { continue; }
+            for (k, c) in between.iter().enumerate() { all[g].insert(at + 1 + k, *c); }
+            neat(&mut all[g]);
+            all[n].clear();
+            touched[n] = true;
+            touched[g] = true;
+        }
+        all.retain(|f| f.len() > 2);
+        if all.len() == was || !bad(points, &all, near) { break; }
+    }
+    if is_closed(&all) && all.len() > 3 { Some(all) } else { None }
 }
 /// Whether a place is in a solid with flat faces: how far around it those go, as seen from there.
 fn within(p: [f64; 3], s: &Solid) -> bool {

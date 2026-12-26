@@ -1,0 +1,596 @@
+//! Round or slanted edges where a solid was cut. A ball that touches both sides rolls along such an edge: what is between it and the edge
+//! goes, or comes where two were joined. That is done as one more cut, by a strip along the edge that knows which surfaces it has.
+use crate::boolean::Boolean;
+use crate::exact::{add, area, cross, dot, joined, less, long, mid, settle, unit, wide, Known, Patch, Place, Surface};
+use crate::math::Vec3;
+use crate::mesh::{ears, Mesh};
+
+/// `size`: the radius, or how much is cut off each side. `inward`: what is hollow is filled, instead of what sticks out cut off. `steps`: parts of a
+/// whole circle. `swell`: as of what is round elsewhere.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rim { pub size: f64, pub slant: bool, pub inward: bool, pub steps: f64, pub swell: f64 }
+/// What cuts, and gives of each face which it was.
+pub(crate) type Cutter<'a> = &'a dyn Fn(&Mesh, &Mesh, &[u32], Boolean) -> Result<(Mesh, Vec<u32>), String>;
+
+const ROOM: &str = "there is no room to round an edge that much";
+const KNOT: &str = "edges come together there in a way that can't be rounded";
+/// The surface of what has none: nothing lies on it.
+const NOWHERE: Surface = Surface::Ball { at: [0.0; 3], z: [0.0, 0.0, 1.0], r: 1.0e12 };
+/// Points on each side behind the edge, at most.
+const BACK: usize = 4;
+/// It bends less than 3 degrees: too little for another station.
+const BENT: f64 = 0.99863;
+/// In how many parts a strip goes past a corner.
+const BENDS: usize = 12;
+/// More stations than this along the edges would take too long.
+const MOST: usize = 60_000;
+
+/// One of the two sides of an edge: which way of its surface is out of the solid, and its patch.
+#[derive(Clone, Copy, PartialEq)]
+struct Side { surface: Surface, sign: f64, patch: u32, /** All that is one with it, by its place in `Joined::single`. */ whole: u32 }
+impl Side {
+    fn off(&self, p: Place) -> (f64, Place) { let (d, g) = self.surface.off(p); (d * self.sign, g.map(|v| v * self.sign)) }
+}
+#[derive(Clone, Copy)]
+struct Seg { from: u32, to: u32, left: Side, right: Side, kinds: [(u32, u32); 2], face: u32 }
+/// The strip across: first the arc from one side to the other, then back behind the edge.
+#[derive(Clone)]
+struct Ring { points: Vec<Place>, middle: Place, ahead: Place }
+struct Run { left: Side, right: Side, face: u32, spots: Vec<Place> }
+struct Tool { points: Vec<Place>, faces: Vec<(Vec<u32>, u32)>, beside: Vec<u32>, reach: [Place; 2] }
+
+/// Where three such measures are what they should be. Each gives how far off it is, and which way that grows.
+fn meet(from: Place, size: f64, f: &dyn Fn(Place) -> [(f64, Place); 3]) -> Option<Place> {
+    let mut p = from;
+    for _ in 0..60 {
+        let l = f(p);
+        let det = dot(l[0].1, cross(l[1].1, l[2].1));
+        if !(det.abs() > 1.0e-9) { return None; }
+        let (a, b, c) = (cross(l[1].1, l[2].1), cross(l[2].1, l[0].1), cross(l[0].1, l[1].1));
+        let step = add(add(a.map(|v| v * -l[0].0 / det), b, -l[1].0 / det), c, -l[2].0 / det);
+        if !(long(step) < size * 4.0) { return None; }
+        p = add(p, step, 1.0);
+        if long(step) < size * 1.0e-13 { break; }
+    }
+    if f(p).iter().all(|l| l.0.abs() < size * 1.0e-9) { Some(p) } else { None }
+}
+/// How an edge goes on: straight ahead, or around an axis.
+#[derive(Clone, Copy)]
+enum Going { Ahead(Place), Around(Place, Place) }
+impl Going {
+    fn by(&self, p: Place, l: f64, edge: Place) -> Place {
+        match *self {
+            Going::Ahead(t) => add(p, t, l),
+            Going::Around(at, z) => {
+                let r = { let q = less(edge, at); long(add(q, z, -dot(q, z))) }.max(1.0e-300);
+                let (s, c) = (l / r).sin_cos();
+                let q = less(p, at);
+                let h = dot(q, z);
+                let v = add(q, z, -h);
+                add(add(add(at, z, h), v, c), cross(z, v), s)
+            }
+        }
+    }
+}
+/// Moves each along until `f` is nothing.
+fn until(ring: &Ring, going: &Going, edge: Place, size: f64, f: &dyn Fn(Place) -> f64) -> Option<Vec<Place>> {
+    ring.points.iter().map(|p| {
+        let at = |l: f64| f(going.by(*p, l, edge));
+        let (mut a, mut b) = (0.0, size * 0.01);
+        let (mut u, mut v) = (at(a), at(b));
+        for _ in 0..80 {
+            if u.abs() < size * 1.0e-12 { break; }
+            if !((v - u).abs() > size * 1.0e-15) { return None; }
+            let c = a - u * (b - a) / (v - u);
+            b = a;
+            v = u;
+            a = c;
+            if !(a.abs() < size * 20.0) { return None; }
+            u = at(a);
+        }
+        if u.abs() < size * 1.0e-7 { Some(going.by(*p, a, edge)) } else { None }
+    }).collect()
+}
+/// The parts of the arc across, how far behind the edge it reaches, and at how many places there.
+#[derive(Clone, Copy)]
+struct Shape { rim: Rim, parts: usize, behind: f64, back: usize }
+impl Shape {
+    /// The strip across the edge at this place. `ahead`: about which way it goes.
+    fn across(&self, p: Place, left: &Side, right: &Side, ahead: Place) -> Option<Ring> {
+        let (r, e) = (self.rim.size, if self.rim.inward { 1.0 } else { -1.0 });
+        let (n, m) = (left.off(p).1, right.off(p).1);
+        let t = cross(n, m);
+        if long(t) < 1.0e-3 { return None; }
+        let t = { let t = unit(t); if dot(t, ahead) < 0.0 { t.map(|v| -v) } else { t } };
+        let open = 1.0 + dot(n, m);
+        if open < 1.0e-4 { return None; }
+        let level = |x: Place| (dot(less(x, p), t), t);
+        let middle = meet(add(add(p, n, e * r / open), m, e * r / open), r, &|x| { let (a, b) = (left.off(x), right.off(x)); [(a.0 - e * r, a.1), (b.0 - e * r, b.1), level(x)] })?;
+        let mut points = Vec::with_capacity(self.parts + self.back * 2 + 2);
+        if self.rim.slant {
+            // As far from the edge on each side.
+            let on = |s: &Side, way: Place| meet(add(p, way, r), r, &|x| { let q = less(x, p); [s.off(x), (long(q) - r, unit(q)), level(x)] });
+            points.push(on(left, cross(n, t))?);
+            points.push(on(right, cross(t, m))?);
+        } else {
+            let (a, b) = (left.off(middle).1.map(|v| v * -e), right.off(middle).1.map(|v| v * -e));
+            let turn = dot(a, b).max(-1.0).min(1.0).acos();
+            if !(turn > 1.0e-3) { return None; }
+            for i in 0..=self.parts {
+                let k = i as f64 / self.parts as f64;
+                let way = add(a.map(|v| v * ((1.0 - k) * turn).sin() / turn.sin()), b, (k * turn).sin() / turn.sin());
+                points.push(add(middle, way, r));
+            }
+        }
+        let (a, b) = (points[0], points[points.len() - 1]);
+        let behind = |s: &Side, q: Place| { let (d, g) = s.off(q); add(q, g, -d - e * self.behind) };
+        for i in 0..self.back { points.push(behind(right, add(b, less(p, b), i as f64 / self.back as f64))); }
+        let k = -e * self.behind / open.max(0.2);
+        points.push(add(add(p, n, k), m, k));
+        for i in 1..=self.back { points.push(behind(left, add(p, less(a, p), i as f64 / self.back as f64))); }
+        Some(Ring { points, middle, ahead: t })
+    }
+}
+/// What a line through `p` along `d` is, when it turns around this axis.
+fn turned(p: Place, d: Place, at: Place, z: Place) -> Surface {
+    let q = less(p, at);
+    let h = dot(q, z);
+    let out = unit(add(q, z, -h));
+    let (x, y) = (dot(d, out), dot(d, z));
+    let (r, l) = (dot(q, out), (x * x + y * y).sqrt());
+    if y.abs() <= l * 1.0e-7 { return Surface::Plane { at: add(at, z, h), z }; }
+    if x.abs() <= l * 1.0e-7 { return Surface::Cylinder { at, z, r }; }
+    Surface::Cone { at: add(at, z, h - r * y / x), z: if y / x > 0.0 { z } else { z.map(|v| -v) }, half: (x / y).abs().atan() }
+}
+/// The axis that all of these go around, if there is one.
+fn axis(l: &[Place], ahead: &[Place], size: f64) -> Option<(Place, Place)> {
+    let n = l.len();
+    if n < 3 { return None; }
+    let (a, b, c) = (l[0], l[n / 3], l[n * 2 / 3]);
+    let (u, v) = (less(b, a), less(c, a));
+    let w = cross(u, v);
+    let k = dot(w, w);
+    if !(k > dot(u, u) * dot(v, v) * 1.0e-14) { return None; }
+    let at = add(a, add(cross(v, w).map(|x| x * dot(u, u)), cross(w, u), dot(v, v)), 0.5 / k);
+    let z = unit(w);
+    let r = long(less(a, at));
+    let near = size * 1.0e-7;
+    if l.iter().zip(ahead.iter()).all(|(p, t)| { let q = less(*p, at); dot(q, z).abs() < near && (long(q) - r).abs() < near && dot(*t, z).abs() < 1.0e-5 && dot(*t, q).abs() < r * 1.0e-5 }) { Some((at, z)) } else { None }
+}
+/// What the parts of a strip are of: the arc across, the two sides, and what should never be seen. `face`: one that it is beside.
+#[derive(Clone, Copy)]
+struct Skin { arc: u32, left: u32, right: u32, out: u32, face: u32 }
+impl Tool {
+    fn mesh(&self) -> Option<Mesh> {
+        let mut starts = vec![0u32];
+        for (c, _) in self.faces.iter() { starts.push(starts[starts.len() - 1] + c.len() as u32); }
+        Mesh::from_parts(self.points.iter().map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect(), starts, self.faces.iter().flat_map(|f| f.0.iter().copied()).collect())
+    }
+    fn new(points: Vec<Place>, faces: Vec<(Vec<u32>, u32)>, beside: Vec<u32>) -> Tool {
+        let mut reach = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+        for p in points.iter() { for i in 0..3 { reach[0][i] = reach[0][i].min(p[i]); reach[1][i] = reach[1][i].max(p[i]); } }
+        Tool { points, faces, beside, reach }
+    }
+}
+/// A closed strip through these places across it. `skin`: of the part that comes to each. `ends`: which way it goes there, and what its ends are of; without,
+/// it goes around. `swell` moves the places on the arc.
+fn tube(l: &[&[Place]], skin: &dyn Fn(usize) -> Skin, ends: Option<[(Place, u32); 2]>, parts: usize, size: f64, swell: &dyn Fn(usize, usize, Place) -> Place) -> Option<Tool> {
+    let across = l[0].len();
+    let points: Vec<Place> = l.iter().enumerate().flat_map(|(i, r)| r.iter().enumerate().map(move |(c, p)| (i, c, *p))).map(|(i, c, p)| swell(i, c, p)).collect();
+    let (mut faces, mut beside) = (Vec::new(), Vec::new());
+    for at in 0..(if ends.is_some() { l.len() - 1 } else { l.len() }) {
+        let next = (at + 1) % l.len();
+        let s = skin(at + 1);
+        for c in 0..across {
+            let d = (c + 1) % across;
+            let q = [at * across + c, at * across + d, next * across + d, next * across + c].map(|v| v as u32);
+            let of = if c < parts { s.arc } else if c == parts { s.right } else if d == 0 { s.left } else { s.out };
+            let p = [l[at][c], l[at][d], l[next][d], l[next][c]];
+            let bent = dot(cross(less(p[1], p[0]), less(p[2], p[0])), less(p[3], p[0])).abs() > long(less(p[1], p[0])) * long(less(p[2], p[0])) * size * 1.0e-7;
+            if bent { faces.push((vec![q[0], q[1], q[2]], of)); faces.push((vec![q[0], q[2], q[3]], of)); beside.push(s.face); } else { faces.push((q.to_vec(), of)); }
+            beside.push(s.face);
+        }
+    }
+    if let Some(ends) = ends { for (e, (ahead, of)) in ends.iter().enumerate() {
+        let at = if e == 0 { 0 } else { l.len() - 1 };
+        // Seen along the edge.
+        let x = crate::exact::beside(*ahead);
+        let y = cross(*ahead, x);
+        let mut flat: Vec<(f64, f64)> = l[at].iter().map(|p| (dot(less(*p, l[at][0]), x), dot(less(*p, l[at][0]), y))).collect();
+        let turn: f64 = (0..across).map(|i| { let (a, b) = (flat[i], flat[(i + 1) % across]); a.0 * b.1 - a.1 * b.0 }).sum();
+        if turn < 0.0 { for f in flat.iter_mut() { f.0 = -f.0; } }
+        let mut tri: Vec<[u32; 3]> = Vec::new();
+        if !ears(&flat, &mut tri) { return None; }
+        // The strip uses each side of it the way it goes at the first end, so there it is turned around.
+        for c in tri.iter() { let c = c.map(|i| (at * across) as u32 + i); faces.push((if e == 0 { vec![c[0], c[2], c[1]] } else { c.to_vec() }, *of)); beside.push(skin(at.max(1)).face); }
+    } }
+    let c = points[0];
+    let volume: f64 = faces.iter().map(|(f, _)| (1..f.len() - 1).map(|i| dot(less(points[f[0] as usize], c), cross(less(points[f[i] as usize], c), less(points[f[i + 1] as usize], c)))).sum::<f64>()).sum();
+    if volume < 0.0 { for (f, _) in faces.iter_mut() { f.reverse(); } }
+    Some(Tool::new(points, faces, beside))
+}
+/// How a run goes, by its strips.
+fn going(l: &[Ring], spots: &[Place], size: f64) -> Option<Going> {
+    let t = l[0].ahead;
+    if l.iter().all(|r| long(less(r.ahead, t)) < 1.0e-6) { return Some(Going::Ahead(t)); }
+    let ahead: Vec<Place> = l.iter().map(|r| r.ahead).collect();
+    let (at, z) = axis(spots, &ahead, size)?;
+    // The way that it goes.
+    let z = if dot(cross(z, less(spots[0], at)), t) < 0.0 { z.map(|v| -v) } else { z };
+    Some(Going::Around(at, z))
+}
+/// Its true surface, and what it ends at on both sides.
+fn surface(l: &[Ring], going: Option<Going>, run: &Run, parts: usize, rim: &Rim) -> Option<(Surface, Vec<Surface>)> {
+    let (a, b, c) = (l[0].points[0], l[0].points[parts], l[0].middle);
+    let (n, m) = (run.left.surface.off(a).1, run.right.surface.off(b).1);
+    Some(match going? {
+        Going::Ahead(t) => {
+            let ends = vec![Surface::Plane { at: a, z: unit(cross(t, n)) }, Surface::Plane { at: b, z: unit(cross(t, m)) }];
+            (if rim.slant { Surface::Plane { at: a, z: unit(cross(t, less(b, a))) } } else { Surface::Cylinder { at: c, z: t, r: rim.size } }, ends)
+        }
+        Going::Around(at, z) => {
+            let ends = vec![turned(a, n, at, z), turned(b, m, at, z)];
+            if rim.slant { return Some((turned(a, less(b, a), at, z), ends)); }
+            let q = less(c, at);
+            let h = dot(q, z);
+            let out = add(q, z, -h);
+            let big = long(out);
+            if big < rim.size * 1.0e-6 { return Some((Surface::Ball { at: c, z, r: rim.size }, ends)); }
+            let out = unit(out);
+            let angle = |p: Place| { let d = less(p, c); dot(d, z).atan2(dot(d, out)) };
+            let (u, mut v) = (angle(a), angle(b));
+            while v - u > std::f64::consts::PI { v -= std::f64::consts::TAU; }
+            while v - u < -std::f64::consts::PI { v += std::f64::consts::TAU; }
+            (Surface::Ring { at: add(at, z, h), z, big, small: rim.size, arc: [u.min(v), u.max(v)] }, ends)
+        }
+    })
+}
+/// The corners along it that count: not too near each other, and enough where it bends.
+fn thinned(spots: &mut Vec<Place>, left: &Side, right: &Side, near: f64, size: f64) {
+    let last = spots[spots.len() - 1];
+    if left.surface.is_flat() && right.surface.is_flat() { *spots = vec![spots[0], last]; return; }
+    let mut l = vec![spots[0]];
+    let ahead = |p: Place| unit(cross(left.off(p).1, right.off(p).1));
+    for p in spots[1..spots.len() - 1].iter() {
+        let was = l[l.len() - 1];
+        if long(less(*p, was)) > near && long(less(*p, last)) > near && dot(ahead(*p), ahead(was)) < BENT { l.push(*p); }
+    }
+    l.push(last);
+    let way = unit(less(last, spots[0]));
+    let line = l.iter().all(|p| long(cross(less(*p, spots[0]), way)) < size * 1.0e-7) && { let t = |p: Place| unit(cross(left.off(p).1, right.off(p).1)); long(less(t(l[0]), t(last))) < 1.0e-6 };
+    if line { *spots = vec![spots[0], last]; return; }
+    while l.len() < 5 {
+        let mut m = Vec::with_capacity(l.len() * 2);
+        for w in l.windows(2) { m.push(w[0]); if let Some(p) = settle(mid(w[0], w[1]), &[left.surface, right.surface], size) { m.push(p); } }
+        m.push(last);
+        if m.len() == l.len() { break; }
+        l = m;
+    }
+    *spots = l;
+}
+
+/// Rounds the edges between what is of the `second` one and what isn't.
+pub(crate) fn blended(k: &mut Known, second: &[bool], rim: &Rim, cut: Cutter) -> Result<(), String> {
+    if k.mesh.count() == 0 { return Ok(()); }
+    let out = k.patches.len() as u32;
+    let (tools, slack) = tools(k, second, rim)?;
+    // All that are apart from each other go at once.
+    let mut groups: Vec<Vec<Tool>> = Vec::new();
+    for t in tools.into_iter() {
+        let apart = |o: &Tool| (0..3).any(|i| t.reach[0][i] > o.reach[1][i] + slack || o.reach[0][i] > t.reach[1][i] + slack);
+        match groups.iter().position(|g| g.iter().all(|o| apart(o))) { Some(i) => groups[i].push(t), None => groups.push(vec![t]) }
+    }
+    for g in groups.iter() {
+        let (mut points, mut starts, mut corners, mut of, mut beside) = (Vec::new(), vec![0u32], Vec::new(), Vec::new(), Vec::new());
+        for t in g.iter() {
+            let first = points.len() as u32;
+            points.extend(t.points.iter().map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)));
+            for (c, l) in t.faces.iter() { corners.extend(c.iter().map(|i| i + first)); starts.push(corners.len() as u32); of.push(*l); }
+            beside.extend(t.beside.iter().copied());
+        }
+        let tool = Mesh::from_parts(points, starts, corners).ok_or_else(|| ROOM.to_string())?;
+        let n = k.mesh.count();
+        let (r, from) = cut(&k.mesh, &tool, &beside, if rim.inward { Boolean::Union } else { Boolean::Difference })?;
+        // It reached something else than the edge.
+        for (f, i) in from.iter().enumerate() {
+            let l = match (*i as usize).checked_sub(n) { Some(i) => of[i], None => continue };
+            let c = r.face(f);
+            let p = |i: usize| wide(r.points()[c[i % c.len()] as usize]);
+            // Rounding can leave a bit that is next to nothing.
+            if area(&r, f) * 2.0 < (0..c.len()).map(|i| long(less(p(i + 1), p(i)))).sum::<f64>() * slack + slack * slack { continue; }
+            let far = if l == out { f64::INFINITY } else if k.patches[l as usize].blend { 0.0 } else { (0..c.len()).map(|i| k.patches[l as usize].surface.off(p(i)).0.abs()).fold(0.0f64, |a, b| a.max(b)) };
+            if far > slack { return Err(ROOM.to_string()); }
+        }
+        k.of = from.iter().map(|f| if (*f as usize) < n { k.of[*f as usize] } else { of[*f as usize - n] }).collect();
+        k.mesh = r;
+        let some = solid(&k.mesh, k.grain);
+        if some.iter().any(|s| !s) && some.iter().any(|s| *s) { k.of = k.of.iter().zip(some.iter()).filter(|f| *f.1).map(|f| *f.0).collect(); k.mesh = k.mesh.only(&some); }
+    }
+    Ok(())
+}
+/// Which faces belong to a part that isn't a loose crumb of the cut: one with nothing but faces of next to no width.
+fn solid(m: &Mesh, grain: f64) -> Vec<bool> {
+    let p = |i: u32| wide(m.points()[i as usize]);
+    let mut up: Vec<u32> = (0..m.points().len() as u32).collect();
+    fn root(up: &mut Vec<u32>, i: u32) -> u32 { let mut i = i; while up[i as usize] != i { let u = up[up[i as usize] as usize]; up[i as usize] = u; i = u; } i }
+    for f in 0..m.count() { let c = m.face(f); let a = root(&mut up, c[0]); for i in c.iter() { let b = root(&mut up, *i); up[b as usize] = a; } }
+    let mut some = vec![false; m.points().len()];
+    for f in 0..m.count() { let c = m.face(f); if area(m, f) * 2.0 > (0..c.len()).map(|i| long(less(p(c[(i + 1) % c.len()]), p(c[i])))).sum::<f64>() * grain { let r = root(&mut up, c[0]); some[r as usize] = true; } }
+    (0..m.count()).map(|f| { let r = root(&mut up, m.face(f)[0]); some[r as usize] }).collect()
+}
+/// Whether a place that lies on a side is within one of these faces, or no farther out than `slack`.
+fn within(m: &Mesh, faces: &[(u32, [Place; 2])], p: Place, z: Place, slack: f64) -> bool {
+    let x = crate::exact::beside(z);
+    let y = cross(z, x);
+    let flat = |q: Place| { let q = less(q, p); [dot(q, x), dot(q, y)] };
+    faces.iter().filter(|f| (0..3).all(|i| p[i] > f.1[0][i] - slack && p[i] < f.1[1][i] + slack)).any(|f| {
+        let l: Vec<[f64; 2]> = m.face(f.0 as usize).iter().map(|c| flat(wide(m.points()[*c as usize]))).collect();
+        let mut inside = false;
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            if (a[1] > 0.0) != (b[1] > 0.0) && a[0] - a[1] * (b[0] - a[0]) / (b[1] - a[1]) > 0.0 { inside = !inside; }
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let t = (-(a[0] * d[0] + a[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1.0e-300)).max(0.0).min(1.0);
+            if ((a[0] + d[0] * t).powi(2) + (a[1] + d[1] * t).powi(2)).sqrt() < slack { return true; }
+        }
+        inside
+    })
+}
+/// The strips, and how far the flat faces may be off.
+fn tools(k: &mut Known, second: &[bool], rim: &Rim) -> Result<(Vec<Tool>, f64), String> {
+    let j = joined(k).ok_or_else(|| "its sides are too thin to round its edges".to_string())?;
+    let m = &k.mesh;
+    let corners = &m.faces().corners;
+    let points: Vec<Place> = m.points().iter().map(|p| wide(*p)).collect();
+    let middle = |f: usize| { let c = m.face(f); c.iter().fold([0.0; 3], |a, i| add(a, points[*i as usize], 1.0 / c.len() as f64)) };
+    let out_of = |f: usize| { let c = m.face(f); (1..c.len() - 1).fold([0.0; 3], |n, i| add(n, cross(less(points[c[i] as usize], points[c[0] as usize]), less(points[c[i + 1] as usize], points[c[0] as usize])), 1.0)) };
+    // Which way is out, by all that hangs together: a needle says nothing about that.
+    let mut out_by = vec![0.0f64; m.count()];
+    let mut seen = vec![false; m.count()];
+    for f in 0..m.count() {
+        if seen[f] { continue; }
+        seen[f] = true;
+        let (mut l, mut at, mut sum) = (vec![f], 0, 0.0);
+        while at < l.len() {
+            let f = l[at];
+            at += 1;
+            sum += dot(j.single[j.kinds[f].0 as usize].off(middle(f)).1, out_of(f));
+            for i in m.faces().starts[f] as usize..m.faces().starts[f + 1] as usize { let g = j.face[j.twin[i] as usize] as usize; if !seen[g] && j.kinds[g] == j.kinds[f] { seen[g] = true; l.push(g); } }
+        }
+        for f in l { out_by[f] = sum; }
+    }
+    let side = |f: usize| { let kind = j.kinds[f]; let s = j.single[kind.0 as usize]; Side { surface: s, sign: if out_by[f] < 0.0 { -1.0 } else { 1.0 }, patch: j.name(kind), whole: kind.0 } };
+    // A leftover that became a part of what is beside it is of the same one as that.
+    let mut second = second.to_vec();
+    for _ in 0..4 { for i in 0..corners.len() { let (f, g) = (j.face[i] as usize, j.face[j.twin[i] as usize] as usize); if j.changed[f] && !j.changed[g] && j.kinds[f] == j.kinds[g] { second[f] = second[g]; } } }
+    let size = { let (a, b) = points.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(a, b), p| ([0, 1, 2].map(|i| a[i].min(p[i])), [0, 1, 2].map(|i| b[i].max(p[i])))); long(less(b, a)) };
+    let grain = size * 3.0 / 131072.0;
+    let many = (0..corners.len()).filter(|i| { let (f, g) = (j.face[*i] as usize, j.face[j.twin[*i] as usize] as usize); !second[f] && second[g] && j.kinds[f] != j.kinds[g] }).count();
+    if many > MOST { return Err("it has too many edges to round".to_string()); }
+    // Where each side has its faces.
+    let mut home: std::collections::HashMap<u32, Vec<(u32, [Place; 2])>> = std::collections::HashMap::new();
+    let reach = |f: usize| (f as u32, m.face(f).iter().fold([[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]], |r, c| { let p = points[*c as usize]; [[0, 1, 2].map(|i| r[0][i].min(p[i])), [0, 1, 2].map(|i| r[1][i].max(p[i]))] }));
+    for f in 0..m.count() { home.entry(j.kinds[f].0).or_insert_with(Vec::new).push(reach(f)); }
+    let mut segs: Vec<Seg> = Vec::new();
+    for i in 0..corners.len() {
+        let (f, g) = (j.face[i] as usize, j.face[j.twin[i] as usize] as usize);
+        if second[f] || !second[g] || j.kinds[f] == j.kinds[g] { continue; }
+        let (left, right) = (side(f), side(g));
+        let (from, to) = (corners[i], corners[j.next[i] as usize]);
+        let p = mid(points[from as usize], points[to as usize]);
+        let (n, o) = (left.off(p).1, right.off(p).1);
+        // A cut along what lies in one plane can leave a thorn on a side, with nothing in it.
+        let ahead = unit(less(points[to as usize], points[from as usize]));
+        let there = |f: usize, s: &Side, way: Place| { let q = add(p, way, grain * 2.0); let z = s.off(p).1; within(m, &[reach(f)], q, z, grain * 0.5) || match home.get(&s.whole) { Some(l) => within(m, l, q, z, grain * 0.5), None => false } };
+        // Too short to have a direction: it only joins what is on each end.
+        let short = long(less(points[to as usize], points[from as usize])) < grain * 0.25;
+        if !short && (!there(f, &left, cross(n, ahead)) || !there(g, &right, cross(ahead, o))) { continue; }
+        // They go on in each other there.
+        if dot(n, o) > 0.9998 { continue; }
+        if k.patches[left.patch as usize].free || k.patches[right.patch as usize].free { return Err("it can't round an edge beside a round edge that has no plain shape".to_string()); }
+        if !short && (dot(cross(n, o), less(points[to as usize], points[from as usize])) > 0.0) == rim.inward { return Err(KNOT.to_string()); }
+        segs.push(Seg { from, to, left, right, kinds: [j.kinds[f], j.kinds[g]], face: f as u32 });
+    }
+    // How far the flat faces are from the true sides.
+    let mut miss = 0.0f64;
+    for s in segs.iter() { for p in [points[s.from as usize], points[s.to as usize], mid(points[s.from as usize], points[s.to as usize])].iter() { miss = miss.max(s.left.off(*p).0.abs()).max(s.right.off(*p).0.abs()); } }
+    if rim.size < grain { return Err("the edge is too small to round, for something so large".to_string()); }
+    let slack = miss * 2.0 + grain * 2.0;
+    let most = segs.iter().map(|s| { let p = points[s.from as usize]; dot(s.left.off(p).1, s.right.off(p).1).max(-1.0).min(1.0).acos() }).fold(0.0f64, |a, b| a.max(b));
+    // How much a side bends from the edge to where the strip ends on it.
+    let bend = segs.iter().flat_map(|s| [(s.left.surface, s.from), (s.right.surface, s.from)]).map(|(s, p)| match s { Surface::Plane { .. } => 0.0, Surface::Cylinder { r, .. } | Surface::Ball { r, .. } | Surface::Ring { small: r, .. } => rim.size / r, Surface::Cone { at, half, .. } => rim.size / (long(less(points[p as usize], at)) * half.sin()).max(1.0e-9) }).fold(0.0f64, |a, b| a.max(b));
+    let shape = Shape { rim: *rim, parts: if rim.slant { 1 } else { ((most * rim.steps / std::f64::consts::TAU).ceil() as usize).max(2) }, behind: rim.size * 0.1 + slack * 2.0, back: ((bend * 2.5).sqrt().ceil() as usize).max(1).min(BACK) };
+    // From end to end, or around.
+    let mut leave: Vec<(u32, u32)> = segs.iter().enumerate().map(|(i, s)| (s.from, i as u32)).collect();
+    let mut come: Vec<(u32, u32)> = segs.iter().enumerate().map(|(i, s)| (s.to, i as u32)).collect();
+    leave.sort_unstable();
+    come.sort_unstable();
+    if leave.windows(2).any(|w| w[0].0 == w[1].0) || come.windows(2).any(|w| w[0].0 == w[1].0) { return Err(KNOT.to_string()); }
+    let find = |l: &[(u32, u32)], v: u32| l.binary_search_by(|s| s.0.cmp(&v)).ok().map(|i| l[i].1 as usize);
+    let mut used = vec![false; segs.len()];
+    let mut order: Vec<usize> = (0..segs.len()).filter(|i| find(&come, segs[*i].from).is_none()).collect();
+    order.extend(0..segs.len());
+    let out = k.patches.len() as u32;
+    let mut fresh: Vec<Patch> = Vec::new();
+    // The same order each time, also if the flat faces come in another one: what is tried twice is compared by it.
+    let rank = |s: &Seg| (s.left.patch, s.right.patch, dot(points[s.from as usize], [1.0, 0.6180339887, 0.2718281828]));
+    let before = |a: &(u32, u32, f64), b: &(u32, u32, f64)| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2));
+    let mut ranks: Vec<(u32, u32, f64)> = Vec::new();
+    let mut done: Vec<(Vec<Run>, bool, [u32; 2])> = Vec::new();
+    for s in order.iter() {
+        if used[*s] { continue; }
+        let (mut l, mut at) = (Vec::new(), *s);
+        let closed = loop {
+            used[at] = true;
+            l.push(segs[at]);
+            match find(&leave, segs[at].to) { Some(n) if n == *s => break true, Some(n) if used[n] => return Err(KNOT.to_string()), Some(n) => at = n, None => break false }
+        };
+        if l.iter().all(|s| long(less(points[s.to as usize], points[l[0].from as usize])) < grain * 0.5) { continue; }
+        // It begins where something changes.
+        if closed {
+            let turns: Vec<usize> = (0..l.len()).filter(|i| l[*i].kinds != l[(*i + l.len() - 1) % l.len()].kinds).collect();
+            let all: Vec<usize> = (0..l.len()).collect();
+            let from = if turns.is_empty() { &all } else { &turns };
+            if let Some(i) = from.iter().min_by(|a, b| before(&rank(&l[**a]), &rank(&l[**b]))) { l.rotate_left(*i); }
+        }
+        let mut runs: Vec<Run> = Vec::new();
+        let single = closed && l.iter().all(|s| s.kinds == l[0].kinds);
+        for (i, s) in l.iter().enumerate() {
+            let (a, b) = (points[s.from as usize], points[s.to as usize]);
+            // All around it is two.
+            if i == 0 || s.kinds != l[i - 1].kinds || single && i == l.len() / 2 { runs.push(Run { left: s.left, right: s.right, face: s.face, spots: vec![a] }); }
+            if let Some(r) = runs.last_mut() { r.spots.push(b); }
+        }
+        for r in runs.iter_mut() {
+            for p in r.spots.iter_mut() { *p = settle(*p, &[r.left.surface, r.right.surface], size).ok_or_else(|| KNOT.to_string())?; }
+        }
+        // Where a side ends and goes on in the next one it says so itself, better than the corner does.
+        let n = runs.len();
+        for i in 0..(if closed { n } else { n - 1 }) {
+            let o = (i + 1) % n;
+            let (p, sides) = (runs[o].spots[0], [runs[i].left, runs[i].right, runs[o].left, runs[o].right]);
+            let ahead = cross(sides[0].off(p).1, sides[1].off(p).1);
+            if dot(sides[0].off(p).1, sides[2].off(p).1).min(dot(sides[1].off(p).1, sides[3].off(p).1)) < 1.0 - 1.0e-5 { continue; }
+            let end = sides.iter().flat_map(|s| k.patches[s.patch as usize].borders.iter()).find(|b| { let (d, g) = b.off(p); d.abs() < size * 1.0e-5 && dot(g, ahead).abs() > long(ahead) * 0.99 });
+            if let Some(b) = end { if let Some(q) = settle(p, &[sides[0].surface, sides[1].surface, *b], size) { runs[o].spots[0] = q; if let Some(l) = runs[i].spots.last_mut() { *l = q; } } }
+        }
+        for r in runs.iter_mut() { thinned(&mut r.spots, &r.left, &r.right, (grain * 1.5).max(rim.size * 0.01), size); }
+        done.push((runs, closed, [l[0].from, l[l.len() - 1].to]));
+        ranks.push(rank(&l[0]));
+    }
+    let mut sorted: Vec<((u32, u32, f64), (Vec<Run>, bool, [u32; 2]))> = ranks.into_iter().zip(done.into_iter()).collect();
+    sorted.sort_by(|a, b| before(&a.0, &b.0));
+    let done: Vec<(Vec<Run>, bool, [u32; 2])> = sorted.into_iter().map(|s| s.1).collect();
+    let mut tools: Vec<Tool> = Vec::new();
+    let mut more = out + 1;
+    for (runs, closed, ends) in done.iter() {
+        let no = || ROOM.to_string();
+        let mut rings: Vec<Vec<Ring>> = Vec::with_capacity(runs.len());
+        for r in runs.iter() {
+            let n = r.spots.len();
+            let l: Option<Vec<Ring>> = (0..n).map(|i| shape.across(r.spots[i], &r.left, &r.right, less(r.spots[(i + 1).min(n - 1)], r.spots[if i > 0 { i - 1 } else { 0 }]))).collect();
+            rings.push(l.ok_or_else(no)?);
+        }
+        let goes: Vec<Option<Going>> = rings.iter().zip(runs.iter()).map(|(l, r)| going(l, &r.spots, size)).collect();
+        let true_ones: Vec<Option<(Surface, Vec<Surface>)>> = (0..runs.len()).map(|i| surface(&rings[i], goes[i], &runs[i], shape.parts, rim)).collect();
+        let go: Vec<[Going; 2]> = goes.iter().zip(rings.iter()).map(|(g, l)| match g { Some(g) => [*g, *g], None => [Going::Ahead(l[0].ahead), Going::Ahead(l[l.len() - 1].ahead)] }).collect();
+        // Where one run comes to the next they end in one strip, or each goes on past the other: what it then ends beyond.
+        let n = runs.len();
+        let mut past: Vec<[Option<Side>; 2]> = vec![[None, None]; n];
+        // Where they turn away from the side that they share, what both have past the corner has to go, or come, as well.
+        let mut nooks: Vec<[(usize, usize, Side); 2]> = Vec::new();
+        for i in 0..(if *closed { n } else { n - 1 }) {
+            let o = (i + 1) % n;
+            let (a, b) = (&runs[i], &runs[o]);
+            let p = b.spots[0];
+            let (x, y) = (rings[i].len() - 1, 0);
+            let same = [(a.left, b.left), (a.right, b.right)].map(|(s, t)| dot(s.off(p).1, t.off(p).1) > 1.0 - 1.0e-5);
+            let one = if same[0] && same[1] { rings[i][x].points.clone() } else {
+                let (s, t) = if same[0] { (a.right, b.right) } else if same[1] { (a.left, b.left) } else { return Err(KNOT.to_string()); };
+                let even = |q: Place| s.off(q).0 - t.off(q).0;
+                let (u, v) = (until(&rings[i][x], &go[i][1], p, rim.size, &even), until(&rings[o][y], &go[o][0], p, rim.size, &even));
+                match (u, v) {
+                    (Some(u), Some(v)) if u.iter().zip(v.iter()).all(|(u, v)| long(less(*u, *v)) < size * 1.0e-6) => u.iter().zip(v.iter()).map(|(u, v)| mid(*u, *v)).collect(),
+                    _ => {
+                        // If it turns towards the side that they share there is nothing past the corner that shouldn't go, or come.
+                        let turn = dot(cross(rings[i][x].ahead, rings[o][y].ahead), if same[0] { a.left.off(p).1 } else { a.right.off(p).1 });
+                        if turn.abs() < 0.05 { return Err(KNOT.to_string()); }
+                        if (turn > 0.0) != same[0] { nooks.push([(i, 1, t), (o, 0, s)]); }
+                        past[i][1] = Some(t);
+                        past[o][0] = Some(s);
+                        continue;
+                    }
+                }
+            };
+            rings[i][x].points = one.clone();
+            rings[o][y].points = one;
+        }
+        if !*closed { for (e, v) in ends.iter().enumerate() {
+            let i = if e == 0 { 0 } else { n - 1 };
+            let r = &runs[i];
+            let mut others: Vec<Side> = Vec::new();
+            for c in 0..corners.len() { if corners[c] == *v { let s = side(j.face[c] as usize); if s.patch != r.left.patch && s.patch != r.right.patch && !others.iter().any(|o| o.patch == s.patch) { others.push(s); } } }
+            if others.len() != 1 { return Err(KNOT.to_string()); }
+            past[i][e] = Some(others[0]);
+        } }
+        let mut caps = vec![[out; 2]; n];
+        for i in 0..n { for e in 0..2 {
+            let g = match past[i][e] { Some(g) => g, None => continue };
+            let at = if e == 0 { 0 } else { rings[i].len() - 1 };
+            let p = runs[i].spots[if e == 0 { 0 } else { runs[i].spots.len() - 1 }];
+            let over = dot(g.off(p).1, rings[i][at].ahead.map(|v| if e == 0 { -v } else { v }));
+            if over.abs() < 0.05 { return Err(KNOT.to_string()); }
+            // In the air, or within what is there, it goes on for a bit. Otherwise it ends as they do.
+            let to = if (over > 0.0) != rim.inward { shape.behind * if over > 0.0 { 1.0 } else { -1.0 } } else { caps[i][e] = g.patch; 0.0 };
+            rings[i][at].points = until(&rings[i][at], &go[i][e], p, rim.size, &|q| g.off(q).0 - to).ok_or_else(no)?;
+        } }
+        // Where it touches the two sides these have to be there.
+        for (i, (r, l)) in runs.iter().zip(rings.iter()).enumerate() { for (q, ring) in l.iter().enumerate() {
+            if q == 0 && past[i][0].is_some() || q + 1 == l.len() && past[i][1].is_some() { continue; }
+            for (s, p) in [(&r.left, ring.points[0]), (&r.right, ring.points[shape.parts])].iter() {
+                let there = match home.get(&s.whole) { Some(l) => l, None => return Err(no()) };
+                if !within(m, there, *p, s.off(*p).1, slack) { return Err(no()); }
+            }
+        } }
+        let across = rings[0][0].points.len();
+        if rings.iter().map(|l| l.len()).sum::<usize>() * across > MOST * 20 { return Err("it has too many edges to round".to_string()); }
+        // What each strip is.
+        let label = |i: usize| more + i as u32;
+        let mut patches: Vec<Patch> = runs.iter().zip(rings.iter()).zip(true_ones.iter()).map(|((_, l), known)| match known {
+            // Only if it is that everywhere. And where it goes on in the next one.
+            Some((s, b)) if l.iter().all(|r| r.points[..=shape.parts].iter().all(|p| s.off(*p).0.abs() < size * 1.0e-6)) => Patch { surface: *s, borders: b.iter().copied().chain([&l[0], &l[l.len() - 1]].iter().map(|r| Surface::Plane { at: r.middle, z: r.ahead })).collect(), area: 0.0, free: false, blend: true },
+            _ => Patch { surface: NOWHERE, borders: Vec::new(), area: 0.0, free: true, blend: true },
+        }).collect();
+        let swell = |p: &Patch, c: usize, q: Place| if rim.slant || p.free || rim.swell == 0.0 || c == 0 || c >= shape.parts { q } else { add(q, p.surface.off(q).1, rim.size * (1.0 - (most * 0.5 / shape.parts as f64).cos()) * 2.0 * rim.swell) };
+        // Each strip from one end to the other, or all around.
+        let first = (0..n).find(|i| past[*i][0].is_some());
+        let mut i = 0;
+        while i < n {
+            let start = first.unwrap_or(0) + i;
+            let mut l = vec![start % n];
+            while i + l.len() < n && past[(start + l.len()) % n][0].is_none() { l.push((start + l.len()) % n); }
+            i += l.len();
+            let around = first.is_none();
+            let mut strip: Vec<(usize, &[Place])> = Vec::new();
+            for i in l.iter() { for (q, r) in rings[*i].iter().enumerate() { if q > 0 || strip.is_empty() { strip.push((*i, &r.points)); } } }
+            if around { strip.pop(); }
+            for i in l.iter() { patches[*i].area = rings[*i].windows(2).map(|w| (0..shape.parts).map(|c| long(cross(less(w[1].points[c + 1], w[0].points[c]), less(w[1].points[c], w[0].points[c + 1]))) * 0.5).sum::<f64>()).sum(); }
+            let (a, b) = (l[0], l[l.len() - 1]);
+            // Each part of it is of the run that it comes to; the last one, all around, of the last.
+            let run_of = |i: usize| if i < strip.len() { strip[i].0 } else { b };
+            tools.push(tube(&strip.iter().map(|s| s.1).collect::<Vec<_>>(), &|i| { let r = run_of(i); Skin { arc: label(r), left: runs[r].left.patch, right: runs[r].right.patch, out, face: runs[r].face } }, if around { None } else { Some([(rings[a][0].ahead, caps[a][0]), (rings[b][rings[b].len() - 1].ahead, caps[b][1])]) }, shape.parts, size, &|i, c, p| { let r = run_of(i); swell(&patches[r], c, p) }).ok_or_else(no)?);
+        }
+        for nook in nooks.iter() {
+            let mut both = Vec::with_capacity(2);
+            for (i, e, g) in nook.iter() {
+                let (at, p) = if *e == 0 { (0, runs[*i].spots[0]) } else { (rings[*i].len() - 1, runs[*i].spots[runs[*i].spots.len() - 1]) };
+                let up = if dot(g.off(p).1, rings[*i][at].ahead) * if *e == 0 { -1.0 } else { 1.0 } > 0.0 { 1.0 } else { -1.0 };
+                // From the end of the strip as it is well past the corner. The other way it is within the strip, and gets smaller: two round
+                // sides that lie on each other but for a hair would leave skins.
+                let from = Ring { points: rings[*i][at].points.clone(), middle: rings[*i][at].middle, ahead: rings[*i][at].ahead };
+                let to = |far: f64| until(&from, &go[*i][*e], p, rim.size, &|q| g.off(q).0 - up * far).ok_or_else(|| KNOT.to_string());
+                let mut l: Vec<Vec<Place>> = Vec::with_capacity(BENDS + 2);
+                let mut within = to(-shape.behind * 2.0)?;
+                let tip = within[shape.parts + 1 + shape.back];
+                for q in within[..=shape.parts].iter_mut() { *q = add(*q, less(tip, *q), 0.05); }
+                l.push(within);
+                l.push(from.points.clone());
+                for q in 1..=BENDS { l.push(to((rim.size * 1.5 + shape.behind) * q as f64 / BENDS as f64)?); }
+                let skin = Skin { arc: label(*i), left: runs[*i].left.patch, right: runs[*i].right.patch, out, face: runs[*i].face };
+                let way = rings[*i][at].ahead.map(|v| if *e == 0 { -v } else { v });
+                both.push(tube(&l.iter().map(|l| &l[..]).collect::<Vec<_>>(), &|_| skin, Some([(way, out), (way, out)]), shape.parts, size, &|_, c, p| swell(&patches[*i], c, p)).ok_or_else(no)?);
+            }
+            let (a, b) = (both[0].mesh().ok_or_else(no)?, both[1].mesh().ok_or_else(no)?);
+            let (r, from) = crate::boolean::boolean_loose(&a, &b, Boolean::Intersection, [0.0; 3], [0.0; 3])?;
+            if r.count() == 0 { continue; }
+            let of = |f: usize| if f < a.count() { (both[0].faces[f].1, both[0].beside[f]) } else { let f = f - a.count(); (both[1].faces[f].1, both[1].beside[f]) };
+            tools.push(Tool::new(r.points().iter().map(|p| wide(*p)).collect(), (0..r.count()).map(|f| (r.face(f).to_vec(), of(from[f] as usize).0)).collect(), from.iter().map(|f| of(*f as usize).1).collect()));
+        }
+        more += patches.len() as u32;
+        fresh.extend(patches);
+    }
+    k.patches.push(Patch { surface: NOWHERE, borders: Vec::new(), area: f64::INFINITY, free: true, blend: false });
+    k.patches.extend(fresh);
+    k.grain = k.grain.max(grain);
+    Ok((tools, slack))
+}
