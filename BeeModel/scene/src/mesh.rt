@@ -19,6 +19,8 @@ pub struct Mesh {
     /// Which faces are flat in a smooth object; and the edges that are sharp, or stay so when it is subdivided. `None`: none.
     pub(crate) flat: Option<Arc<Vec<bool>>>,
     pub(crate) marks: Option<Arc<Vec<crate::marks::Marked>>>,
+    /// How each corner leans from where the shape has it look: `lean.rt`.
+    pub(crate) leans: Option<Arc<Vec<Vec3>>>,
     /// How much each bone pulls on each point, if that was painted; as many as there are points, or it doesn't count.
     pub(crate) pulls: Option<Arc<Vec<crate::pull::Pull>>>,
     /// The corners whose places in the picture are chosen; `None` if none ever were. It is no part of its shape either.
@@ -36,7 +38,7 @@ pub struct Faces {
 }
 impl PartialEq for Mesh {
     fn eq(&self, o: &Mesh) -> bool {
-        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map && self.parts == o.parts && self.seams() == o.seams() && self.flat == o.flat && self.marks == o.marks && self.has_pulls_of(o)
+        (Arc::ptr_eq(&self.points, &o.points) || *self.points == *o.points) && (Arc::ptr_eq(&self.faces, &o.faces) || *self.faces == *o.faces) && self.map == o.map && self.parts == o.parts && self.seams() == o.seams() && self.flat == o.flat && self.marks == o.marks && self.leans == o.leans && self.has_pulls_of(o)
     }
 }
 
@@ -48,7 +50,7 @@ impl Build {
         self.corners.extend_from_slice(corners);
         self.starts.push(self.corners.len() as u32);
     }
-    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, parts: None, seams: None, flat: None, marks: None, pulls: None, picked: None, stamp: 0, chosen: None } }
+    fn done(self) -> Mesh { Mesh { points: Arc::new(self.points), faces: Arc::new(Faces { starts: self.starts, corners: self.corners }), map: None, parts: None, seams: None, flat: None, marks: None, leans: None, pulls: None, picked: None, stamp: 0, chosen: None } }
 }
 
 /// A direction in 32 bits: folded onto a square of 65535 steps each way, so that a mirror shows no steps either (octahedral,
@@ -72,7 +74,7 @@ impl Mesh {
         for w in starts.windows(2) { if w[1] < w[0] || w[1] - w[0] < 3 { return None; } }
         let n = points.len() as u32;
         if corners.iter().any(|c| *c >= n) { return None; }
-        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, parts: None, seams: None, flat: None, marks: None, pulls: None, picked: None, stamp: 0, chosen: None })
+        Some(Mesh { points: Arc::new(points), faces: Arc::new(Faces { starts, corners }), map: None, parts: None, seams: None, flat: None, marks: None, leans: None, pulls: None, picked: None, stamp: 0, chosen: None })
     }
     pub fn stamp(&self) -> u64 { self.stamp }
     pub fn map(&self) -> Option<&[[f32; 2]]> { match &self.map { Some(m) => Some(m.as_slice()), None => None } }
@@ -90,11 +92,14 @@ impl Mesh {
     }
     fn laid_as(self, old: &Mesh) -> Mesh {
         let (lies, made) = (old.map.is_some() && self.map.is_none(), old.parts.is_some() && self.parts.is_none() || old.flat.is_some() && self.flat.is_none());
-        if !lies && !made { return self; }
+        let leans = old.leans.is_some() && self.leans.is_none();
+        if !lies && !made && !leans { return self; }
         let o = crate::lay::origins(old, &self);
         let map = if lies { crate::lay::carried(old, &self, &o) } else { None };
         let new = if made { self.parted_as(old, |f| o.from.get(f).map(|g| *g as usize).unwrap_or(0)) } else { self };
-        if lies { new.with_map(map) } else { new }
+        let new = if lies { new.with_map(map) } else { new };
+        // Last: they lean from what the flat faces and sharp edges make.
+        if leans { let l = crate::lean::carried(old, &new, &o); new.with_looks(&l) } else { new }
     }
     /// Each corner of a face is a vertex of its own for the GPU: a smooth one's points can't have the places of all.
     /// That also holds for one of several slots, each of which has points of its own.
@@ -115,7 +120,7 @@ impl Mesh {
     pub fn faces_kept(&self) -> &Arc<Faces> { &self.faces }
     /// To change them. It isn't the mesh that it was, so its stamp goes.
     pub fn points_mut(&mut self) -> &mut Vec<Vec3> { self.stamp = 0; Arc::make_mut(&mut self.points) }
-    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; self.parts = None; self.seams = None; self.flat = None; self.marks = None; self.pulls = None; self.picked = None; Arc::make_mut(&mut self.faces) }
+    pub fn faces_mut(&mut self) -> &mut Faces { self.stamp = 0; self.map = None; self.parts = None; self.seams = None; self.flat = None; self.marks = None; self.leans = None; self.pulls = None; self.picked = None; Arc::make_mut(&mut self.faces) }
     pub fn count(&self) -> usize { self.faces.starts.len().saturating_sub(1) }
     pub fn face(&self, f: usize) -> &[u32] { &self.faces.corners[self.faces.starts[f] as usize..self.faces.starts[f + 1] as usize] }
 
@@ -410,7 +415,8 @@ impl Mesh {
         let v = match (&self.pulls, o) { (Some(a), Some(Mesh { pulls: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 32, _ => 0 };
         let l = match (&self.flat, o) { (Some(a), Some(Mesh { flat: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len(), _ => 0 };
         let e = match (&self.marks, o) { (Some(a), Some(Mesh { marks: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 16, _ => 0 };
-        l + e + v + c + m + k + s + u + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
+        let n = match (&self.leans, o) { (Some(a), Some(Mesh { leans: Some(b), .. })) if Arc::ptr_eq(a, b) => 0, (Some(a), _) => a.len() * 12, _ => 0 };
+        n + l + e + v + c + m + k + s + u + (if p { 0 } else { self.points.len() * 12 }) + if f { 0 } else { (self.faces.starts.len() + self.faces.corners.len()) * 4 }
     }
 
     /// Every edge is between two faces that run along it in opposite directions.

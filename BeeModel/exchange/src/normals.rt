@@ -1,0 +1,105 @@
+//! Where the corners of faces look, if that was set by hand in Blender. It keeps two small numbers for each corner: how far that leans
+//! from what the shape says, and to which side, as parts of the angles between the edges around it.
+use crate::world::Shape;
+
+type V = [f64; 3];
+fn dot(a: V, b: V) -> f64 { let ([x, y, z], [i, j, k]) = (a, b); x * i + y * j + z * k }
+fn plus(a: V, b: V) -> V { let ([x, y, z], [i, j, k]) = (a, b); [x + i, y + j, z + k] }
+fn minus(a: V, b: V) -> V { plus(a, by(b, -1.0)) }
+fn by(a: V, k: f64) -> V { let [x, y, z] = a; [x * k, y * k, z * k] }
+fn cross(a: V, b: V) -> V { let ([x, y, z], [i, j, k]) = (a, b); [y * k - z * j, z * i - x * k, x * j - y * i] }
+fn unit(a: V) -> V { let l = dot(a, a).sqrt(); if l > 1.0e-35 { by(a, 1.0 / l) } else { [0.0; 3] } }
+fn angle(k: f64) -> f64 { k.max(-1.0).min(1.0).acos() }
+const NO: u32 = u32::MAX;
+/// An edge that is nearer to a normal than this says nothing about its sides.
+const ALONG: f64 = 1.0 - 1.0e-4;
+const ROUND: f64 = std::f64::consts::PI * 2.0;
+
+fn at(l: &[u32], i: u32) -> u32 { match l.get(i as usize) { Some(v) => *v, None => NO } }
+fn point(s: &Shape, i: u32) -> V { match s.points.get(at(&s.corners, i) as usize) { Some([x, y, z]) => [*x as f64, *y as f64, *z as f64], None => [0.0; 3] } }
+
+fn edge(p: u32, q: u32) -> u64 { (p.min(q) as u64).wrapping_shl(32) | p.max(q) as u64 }
+/// How the faces go on around their points.
+struct Around { next: Vec<u32>, last: Vec<u32>, face: Vec<u32>, /** Over the edge that begins at a corner: the corner where that edge begins in the other face; `NO` where shading stops. */ over: Vec<u32>, ups: Vec<V> }
+impl Around {
+    fn of(s: &Shape) -> Around {
+        let n = s.corners.len();
+        let mut a = Around { next: Vec::with_capacity(n), last: Vec::with_capacity(n), face: Vec::with_capacity(n), over: vec![NO; n], ups: Vec::with_capacity(s.starts.len()) };
+        let mut from = 0u32;
+        for (f, to) in s.starts.iter().skip(1).enumerate() {
+            let end = to.saturating_sub(1);
+            for i in from..*to { a.next.push(if i == end { from } else { i.saturating_add(1) }); a.last.push(if i == from { end } else { i.saturating_sub(1) }); a.face.push(f as u32); }
+            let (o, mut up) = (point(s, from), [0.0; 3]);
+            for i in from.saturating_add(2)..*to { up = plus(up, cross(minus(point(s, i.saturating_sub(1)), o), minus(point(s, i), o))); }
+            a.ups.push(unit(up));
+            from = *to;
+        }
+        let mut sharp: Vec<u64> = s.marks.iter().filter(|m| m.1).map(|m| { let [p, q] = m.0; edge(p, q) }).collect();
+        sharp.sort_unstable();
+        let mut all: Vec<(u64, u32)> = Vec::with_capacity(n);
+        for i in 0..n as u32 { all.push((edge(at(&s.corners, i), at(&s.corners, at(&a.next, i))), i)); }
+        all.sort_unstable();
+        let flat = |i: u32| !s.smooth || s.flat.get(at(&a.face, i) as usize) == Some(&true);
+        let mut rest = &all[..];
+        while let Some((e, first)) = rest.first() {
+            let many = rest.iter().take_while(|k| k.0 == *e).count().max(1);
+            let two = match rest.get(1) { Some(k) if many == 2 => k.1, _ => NO };
+            // Two faces, both smooth, and neither is inside out beside the other.
+            if two != NO && !flat(*first) && !flat(two) && at(&s.corners, *first) != at(&s.corners, two) && sharp.binary_search_by(|k| k.cmp(e)).is_err() {
+                if let Some(o) = a.over.get_mut(*first as usize) { *o = two; }
+                if let Some(o) = a.over.get_mut(two as usize) { *o = *first; }
+            }
+            rest = match rest.get(many..) { Some(r) => r, None => break };
+        }
+        a
+    }
+}
+
+/// Where each corner looks. `told`: the two numbers of each. `None` if they say nothing.
+pub(crate) fn looks(s: &Shape, told: &[[i16; 2]]) -> Option<Vec<[f32; 3]>> {
+    let n = s.corners.len();
+    if told.len() != n || told.iter().all(|t| { let [a, _] = t; *a == 0 }) { return None; }
+    let a = Around::of(s);
+    let mut out = vec![[0.0f32; 3]; n];
+    let mut done = vec![false; n];
+    for c in 0..n as u32 {
+        if done.get(c as usize) != Some(&false) { continue; }
+        // Back to where shading stops, or all the way around. The first corner has the lowest number of those then.
+        let mut first = c;
+        for _ in 0..n { let o = at(&a.over, first); if o == NO { break; } first = at(&a.next, o); if first == c { break; } }
+        let mut fan = vec![first];
+        let mut now = first;
+        for _ in 0..n { let o = at(&a.over, at(&a.last, now)); if o == NO || o == first { break; } fan.push(o); now = o; }
+        let ring = at(&a.over, first) != NO;
+        let way = |i: u32, to: u32| unit(minus(point(s, to), point(s, i)));
+        let (mut sum, mut tilt, mut side) = ([0.0; 3], 0i64, 0i64);
+        for i in fan.iter() {
+            if let Some(d) = done.get_mut(*i as usize) { *d = true; }
+            if let Some([p, q]) = told.get(*i as usize) { tilt = tilt.saturating_add(*p as i64); side = side.saturating_add(*q as i64); }
+            if let Some(u) = a.ups.get(at(&a.face, *i) as usize) { sum = plus(sum, by(*u, angle(dot(way(*i, at(&a.next, *i)), way(*i, at(&a.last, *i)))))); }
+        }
+        let many = (fan.len() as i64).max(1);
+        let (tilt, side) = (tilt.checked_div(many).unwrap_or(0) as f64 / 32767.0, side.checked_div(many).unwrap_or(0) as f64 / 32767.0);
+        let up = unit(sum);
+        let mut look = up;
+        let (one, other) = (way(first, at(&a.next, first)), way(now, at(&a.last, now)));
+        if tilt != 0.0 && dot(one, up).abs() < ALONG && dot(other, up).abs() < ALONG {
+            // How far the edges are from it, on the average: each once.
+            let mut far = if ring { 0.0 } else { angle(dot(one, up)) };
+            for i in fan.iter() { far += angle(dot(way(*i, at(&a.last, *i)), up)); }
+            far /= fan.len() as f64 + if ring { 0.0 } else { 1.0 };
+            let x = unit(plus(one, by(up, -dot(one, up))));
+            let y = unit(cross(up, x));
+            let z = unit(plus(other, by(up, -dot(other, up))));
+            let wide = if dot(x, z) < ALONG { let b = angle(dot(x, z)); if dot(y, z) < 0.0 { ROUND - b } else { b } } else { ROUND };
+            if far != 0.0 && wide != 0.0 {
+                let l = tilt * if tilt > 0.0 { far } else { ROUND - far };
+                let b = side * if side > 0.0 { wide } else { ROUND - wide };
+                look = plus(by(up, l.cos()), by(plus(by(x, b.cos()), by(y, b.sin())), l.sin()));
+            }
+        }
+        let [x, y, z] = look;
+        if x.is_finite() && y.is_finite() && z.is_finite() { for i in fan.iter() { if let Some(o) = out.get_mut(*i as usize) { *o = [x as f32, y as f32, z as f32]; } } }
+    }
+    Some(out)
+}

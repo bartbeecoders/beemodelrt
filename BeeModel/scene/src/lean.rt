@@ -1,0 +1,268 @@
+//! Normals that were set by hand: where the corners of faces look, if that isn't what their shape says. Each is kept as how it leans
+//! from the one that the shape gives, so it turns along when bones bend the mesh or its points are moved.
+use crate::lay::Origins;
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use std::sync::Arc;
+
+/// One long; 0 stays 0.
+fn way(v: Vec3) -> Vec3 { let l = v.length(); if l > 1.0e-20 && l.is_finite() { v.times(1.0 / l) } else { Vec3::zero() } }
+/// One that doesn't lean.
+const UP: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+
+impl Mesh {
+    /// For each corner of each face where it looks: along its edge to the next corner, across that, and along the normal of the shape.
+    pub fn leans(&self) -> Option<&[Vec3]> { match &self.leans { Some(l) => Some(l.as_slice()), None => None } }
+    pub fn leans_kept(&self) -> Option<&Arc<Vec<Vec3>>> { self.leans.as_ref() }
+    /// With these, one for each corner; or none.
+    pub fn with_leans(mut self, leans: Option<Vec<Vec3>>) -> Mesh {
+        self.stamp = 0;
+        let sound = |v: &Vec3| { let l = v.length(); l > 0.99 && l < 1.01 };
+        self.leans = match leans { Some(l) if l.len() == self.corners() && l.iter().all(sound) && l.iter().any(|v| *v != UP) => Some(Arc::new(l)), _ => None };
+        self
+    }
+    /// Its corners look there, one for each; those that are 0 as the shape says.
+    pub fn with_looks(self, looks: &[Vec3]) -> Mesh {
+        let m = self.with_leans(None);
+        if looks.len() != m.corners() || looks.iter().all(|n| *n == Vec3::zero()) { return m; }
+        let base = m.broken_looks();
+        let mut out = Vec::with_capacity(looks.len());
+        for f in 0..m.count() { for i in 0..m.face(f).len() {
+            let k = m.faces().starts[f] as usize + i;
+            let (n, z) = (way(looks[k]), base[k]);
+            // As near as this is the same.
+            out.push(if n == Vec3::zero() || z == Vec3::zero() || n.minus(z).length() < 1.0e-5 { UP } else { let (x, y) = m.beside(f, i, z); Vec3::new(n.dot(x), n.dot(y), n.dot(z)).unit() });
+        } }
+        m.with_leans(Some(out))
+    }
+    /// The same, for looks from before all of it was moved by `to`.
+    pub fn with_looks_by(self, looks: &[Vec3], to: &Mat4) -> Mesh {
+        let k = if to.mirrors() { -1.0 } else { 1.0 };
+        let l: Vec<Vec3> = turned(looks, to).into_iter().map(|n| n.times(k)).collect();
+        self.with_looks(&l)
+    }
+    /// Where its corners look when all of it is moved by `to`, however that stretches it.
+    pub fn looks_by(&self, to: &Mat4) -> Vec<Vec3> { turned(&self.corner_looks(true), to) }
+    /// Where its corners look that were set by hand, and 0 for the others. `None` if there are none.
+    pub fn looks_told(&self) -> Option<Vec<Vec3>> {
+        let l = self.leans.as_ref()?;
+        Some(self.corner_looks(true).into_iter().zip(l.iter()).map(|(n, l)| if *l == UP { Vec3::zero() } else { n }).collect())
+    }
+    /// Two ways at right angles to `z`, the first one along the edge from corner `i` of a face.
+    fn beside(&self, f: usize, i: usize, z: Vec3) -> (Vec3, Vec3) {
+        let c = self.face(f);
+        let p = self.points()[c[i] as usize];
+        for k in [i + 1, i + c.len() - 1].iter() {
+            let d = self.points()[c[*k % c.len()] as usize].minus(p); let d = way(d);
+            let x = d.minus(z.times(d.dot(z)));
+            if x.length() > 1.0e-3 { let x = x.unit(); return (x, z.cross(x)); }
+        }
+        let x = z.cross(if z.x.abs() < 0.7 { Vec3::axis(0) } else { Vec3::axis(1) }).unit();
+        (x, z.cross(x))
+    }
+    /// What the shape says, with how each leans from it.
+    pub(crate) fn leant(&self, base: Vec<Vec3>) -> Vec<Vec3> {
+        let l = match &self.leans { Some(l) => l.clone(), None => return base };
+        let mut out = base;
+        for f in 0..self.count() { for i in 0..self.face(f).len() {
+            let k = self.faces().starts[f] as usize + i;
+            let (v, z) = (l[k], out[k]);
+            if v == UP || z == Vec3::zero() { continue; }
+            let (x, y) = self.beside(f, i, z);
+            out[k] = x.times(v.x).plus(y.times(v.y)).plus(z.times(v.z)).unit();
+        } }
+        out
+    }
+    /// The corners at the points of these faces look as those faces do together, the larger ones more. The others stay as they are.
+    pub fn looking_as(&self, on: &[bool]) -> Mesh {
+        let mut sum = vec![Vec3::zero(); self.points().len()];
+        for f in 0..self.count() { if on.get(f) == Some(&true) { let n = self.normal(f).times(self.area(f)); for c in self.face(f).iter() { sum[*c as usize] = sum[*c as usize].plus(n); } } }
+        let mut l = self.looks_told().unwrap_or_else(|| vec![Vec3::zero(); self.corners()]);
+        for (l, c) in l.iter_mut().zip(self.faces().corners.iter()) { let n = way(sum[*c as usize]); if n != Vec3::zero() { *l = n; } }
+        self.clone().with_looks(&l)
+    }
+    /// The corners of these faces look as the shape says.
+    pub fn looking_plain(&self, on: &[bool]) -> Mesh {
+        let l = match self.leans() { Some(l) => l, None => return self.clone() };
+        let mut l = l.to_vec();
+        for f in 0..self.count() { if on.get(f) == Some(&true) { for k in self.faces().starts[f]..self.faces().starts[f + 1] { l[k as usize] = UP; } } }
+        self.clone().with_leans(Some(l))
+    }
+}
+
+/// Normals stay at right angles to what they were on. Something flat has none.
+fn turned(looks: &[Vec3], to: &Mat4) -> Vec<Vec3> {
+    let back = match to.inverse() { Some(b) => b, None => return vec![Vec3::zero(); looks.len()] };
+    let a = [back.direction(Vec3::axis(0)), back.direction(Vec3::axis(1)), back.direction(Vec3::axis(2))];
+    looks.iter().map(|n| way(Vec3::new(a[0].dot(*n), a[1].dot(*n), a[2].dot(*n)))).collect()
+}
+
+/// What a face looks like at a place in it, by its corners. Nothing outside of it.
+fn within(m: &Mesh, looks: &[Vec3], f: usize, p: Vec3) -> Option<Vec3> {
+    let (c, up, from) = (m.face(f), m.normal(f), m.faces().starts[f] as usize);
+    let s: Vec<Vec3> = c.iter().map(|i| m.points()[*i as usize].minus(p)).collect();
+    let far = s.iter().map(|v| v.length()).fold(0.0f32, |a, b| a.max(b));
+    if !(far > 0.0) || s[0].dot(up).abs() > far * 0.01 { return None; }
+    let n = c.len();
+    let (mut round, mut half) = (0.0f32, Vec::with_capacity(n));
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (a, b) = (s[i].length(), s[j].length());
+        if a <= far * 1.0e-5 { return Some(looks[from + i]); }
+        let (across, along) = (s[i].cross(s[j]).dot(up), s[i].dot(s[j]));
+        if along < 0.0 && across.abs() <= a * b * 1.0e-3 { return Some(looks[from + i].times(b).plus(looks[from + j].times(a)).unit()); }
+        round += across.atan2(along);
+        half.push(if across == 0.0 { 0.0 } else { (a * b - along) / across });
+    }
+    if round < 3.0 { return None; }
+    let mut sum = Vec3::zero();
+    for i in 0..n { sum = sum.plus(looks[from + i].times((half[i] + half[(i + n - 1) % n]) / s[i].length())); }
+    let v = way(sum);
+    if v.length() > 0.5 { Some(v) } else { None }
+}
+/// Where the corners of `new`, which was made of `old`, look: as before where they were, and in between in what was cut.
+pub(crate) fn carried(old: &Mesh, new: &Mesh, o: &Origins) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(new.corners());
+    let told = match old.looks_told() { Some(t) => t, None => return out };
+    let all = old.corner_looks(true);
+    for f in 0..new.count() {
+        let g = o.from[f] as usize;
+        let same = if g < old.count() { old.normal(g).dot(new.normal(f)) } else { 0.0 };
+        let any = same.abs() > 0.9 && told[old.faces().starts[g] as usize..old.faces().starts[g + 1] as usize].iter().any(|n| *n != Vec3::zero());
+        for c in new.face(f).iter() {
+            if !any { out.push(Vec3::zero()); continue; }
+            let p = new.points()[*c as usize];
+            out.push(match o.own(p, g as u32) {
+                Some(k) => if same > 0.0 { told[k as usize] } else { told[k as usize].times(-1.0) },
+                None if same > 0.99 => within(old, &all, g, p).unwrap_or(Vec3::zero()),
+                None => Vec3::zero(),
+            });
+        }
+    }
+    out
+}
+/// For copies of all faces but those in `left`, one after another. `back`: every second one is as in a mirror across that axis.
+pub(crate) fn repeated(old: &Mesh, new: Mesh, left: &[bool], back: Option<usize>) -> Mesh {
+    let told = match old.looks_told() { Some(t) => t, None => return new };
+    let faces: Vec<usize> = (0..old.count()).filter(|f| left.get(*f) != Some(&true)).collect();
+    if faces.is_empty() || new.count() % faces.len() != 0 { return new; }
+    let mut out = Vec::with_capacity(new.corners());
+    for f in 0..new.count() {
+        let g = faces[f % faces.len()];
+        let one = &told[old.faces().starts[g] as usize..old.faces().starts[g + 1] as usize];
+        if new.face(f).len() != one.len() { return new; }
+        match back { Some(a) if (f / faces.len()) % 2 == 1 => out.extend(one.iter().rev().map(|n| n.with(a, -n.get(a)))), _ => out.extend_from_slice(one) }
+    }
+    new.with_looks(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modify::Modifier;
+    use crate::topo::{flip, Topo};
+    fn near(a: &[Vec3], b: &[Vec3], far: f32) -> bool { a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.minus(*b).length() < far) }
+    /// A ball that looks as a cube would, in part.
+    fn bent() -> Mesh {
+        let m = Mesh::cylinder(12, 1.0);
+        let mut l = m.corner_looks(true);
+        for (i, n) in l.iter_mut().enumerate() { *n = if i % 5 == 0 { Vec3::zero() } else { n.plus(Vec3::new(0.3, -0.2, 0.4 * (i % 3) as f32)).unit() }; }
+        m.with_looks(&l)
+    }
+    fn does(name: &str, set: &[(&str, f32)], m: &Mesh) -> Mesh { let mut k = Modifier::new(name).unwrap(); for (n, v) in set.iter() { let i = k.place(n).unwrap(); k.values[i] = *v; } k.run(m, None).unwrap() }
+
+    #[test]
+    fn looks_are_kept_as_they_were_set() {
+        let m = Mesh::cylinder(12, 1.0);
+        let auto = m.corner_looks(true);
+        assert!(m.clone().with_looks(&auto).leans().is_none() && m.clone().with_looks(&auto[1..]).leans().is_none());
+        let want: Vec<Vec3> = auto.iter().enumerate().map(|(i, n)| n.plus(Vec3::new((i as f32).sin(), (i as f32 * 1.7).cos(), 0.3)).unit()).collect();
+        let b = m.clone().with_looks(&want);
+        assert!(near(&b.corner_looks(true), &want, 1.0e-4) && b.is_split(true) && b != m);
+        // A flat object is flat.
+        assert_eq!(b.corner_looks(false), m.corner_looks(false));
+        assert!(near(&b.clone().with_leans(b.leans().map(|l| l.to_vec())).corner_looks(true), &want, 1.0e-4));
+        assert!(b.looking_plain(&vec![true; b.count()]) == m);
+        // Those with nothing to say stay as the shape has them.
+        let told = bent().looks_told().unwrap();
+        for (i, n) in told.iter().enumerate() { assert!((*n == Vec3::zero()) == (i % 5 == 0), "{} {:?} {:?}", i, n, bent().leans().unwrap()[i]); }
+    }
+    #[test]
+    fn they_go_along_with_what_moves() {
+        let m = bent();
+        let was = m.corner_looks(true);
+        let turn = Mat4::turned(Vec3::new(1.0, 2.0, 0.5).unit(), 70.0);
+        let mut t = m.clone();
+        for p in t.points_mut().iter_mut() { *p = turn.point(*p); }
+        assert!(near(&t.corner_looks(true), &was.iter().map(|n| turn.direction(*n)).collect::<Vec<_>>(), 1.0e-3));
+        assert!(near(&m.moved_by(&turn).corner_looks(true), &t.corner_looks(true), 1.0e-3));
+        // Longer along X: what looked along the surface still does.
+        let mut long = Mat4::identity();
+        long.m[0] = -3.0;
+        let l = m.moved_by(&long);
+        let told = l.looks_told().unwrap();
+        for f in 0..m.count() {
+            let (a, n) = (m.faces().starts[f] as usize, m.face(f).len());
+            for i in 0..n { let (o, k) = (was[a + n - 1 - i], told[a + i]); if k != Vec3::zero() { assert!(k.minus(Vec3::new(-o.x / 3.0, o.y, o.z).unit()).length() < 1.0e-3); } }
+        }
+    }
+    #[test]
+    fn what_was_moved_is_sent_as_the_whole_would_be() {
+        let m = bent();
+        let mut n = m.clone();
+        for p in [2u32, 7].iter() { n.points_mut()[*p as usize].z += 0.3; }
+        let (mut had, all) = (m.triangles(true).0, n.triangles(true).0);
+        let (parts, words) = n.moved(&[2, 7], true);
+        let mut from = 0;
+        for p in parts.chunks_exact(2) { for k in 0..p[1] as usize { if let Some(h) = had.get_mut(p[0] as usize + k) { *h = words[from + k]; } } from += p[1] as usize; }
+        assert_eq!(had, all);
+    }
+    #[test]
+    fn they_stay_when_faces_are_cut_turned_and_taken_away() {
+        let m = bent();
+        let (t, was) = (Topo::of(&m), m.looks_told().unwrap());
+        let mut off = vec![false; m.count()];
+        off[3] = true;
+        let less = m.only(&off.iter().map(|o| !*o).collect::<Vec<bool>>());
+        let left: Vec<Vec3> = (0..m.count()).filter(|f| !off[*f]).flat_map(|f| was[m.faces().starts[f] as usize..m.faces().starts[f + 1] as usize].to_vec()).collect();
+        assert!(near(&less.looks_told().unwrap(), &left, 1.0e-3));
+        let back = flip(&flip(&m, &off), &off);
+        assert!(near(&back.looks_told().unwrap(), &was, 1.0e-3));
+        let over = flip(&m, &vec![true; m.count()]).looks_told().unwrap();
+        for f in 0..m.count() { let (a, n) = (m.faces().starts[f] as usize, m.face(f).len()); for i in 0..n { assert!(over[a + i].plus(was[a + n - 1 - i]).length() < 1.0e-3); } }
+        // Across a side, which has four corners.
+        let f = (0..m.count()).find(|f| m.face(*f).len() == 4).unwrap();
+        let (a, b) = (m.points()[m.face(f)[0] as usize], m.points()[m.face(f)[1] as usize]);
+        let e = t.between(m.face(f)[0], m.face(f)[1]).unwrap();
+        let c = crate::tools::loop_cut(&m, &t, &Mat4::identity(), e, 1).expect("a cut").mesh.mapped_as(&m);
+        let (all, new) = (m.corner_looks(true), c.corner_looks(true));
+        let s = m.faces().starts[f] as usize;
+        let (middle, want) = (a.plus(b).times(0.5), all[s].plus(all[s + 1]).unit());
+        let found = (0..c.corners()).any(|k| c.points()[c.faces().corners[k] as usize].minus(middle).length() < 1.0e-4 && new[k].minus(want).length() < 0.02);
+        assert!(found && c.count() > m.count());
+    }
+    #[test]
+    fn modifiers_and_joining_keep_them() {
+        let m = { let mut m = bent(); for p in m.points_mut().iter_mut() { p.x += 3.0; } m };
+        let was = m.looks_told().unwrap();
+        let k = does("Mirror", &[("x", 1.0)], &m);
+        let l = k.looks_told().unwrap();
+        assert!(k.corners() == 2 * m.corners() && near(&l[..was.len()], &was, 1.0e-3));
+        for f in 0..m.count() { let (a, n) = (m.faces().starts[f] as usize, m.face(f).len()); for i in 0..n { let w = was[a + n - 1 - i]; assert!(l[was.len() + a + i].minus(Vec3::new(-w.x, w.y, w.z)).length() < 1.0e-3); } }
+        let k = does("Array", &[("count", 3.0)], &m).looks_told().unwrap();
+        assert!(k.len() == 3 * was.len() && k.chunks(was.len()).all(|k| near(k, &was, 1.0e-3)));
+        assert!(does("Subdivision", &[("levels", 1.0)], &m).leans().is_none());
+        let j = Mesh::joined(&[(Mesh::cube(1.0), vec![0; 6]), (m.clone(), vec![0; m.count()])]).unwrap().looks_told().unwrap();
+        assert!(j[..24].iter().all(|n| *n == Vec3::zero()) && near(&j[24..], &was, 1.0e-3));
+    }
+    #[test]
+    fn faces_can_say_how_the_ones_around_them_look() {
+        let m = does("Bevel", &[("width", 0.2)], &Mesh::cube(2.0));
+        let big: Vec<bool> = (0..m.count()).map(|f| m.area(f) > 1.0).collect();
+        assert_eq!(big.iter().filter(|b| **b).count(), 6);
+        let n = m.looking_as(&big);
+        let l = n.corner_looks(true);
+        for f in 0..m.count() { if big[f] { for k in m.faces().starts[f]..m.faces().starts[f + 1] { assert!(l[k as usize].minus(m.normal(f)).length() < 1.0e-4); } } }
+        assert!(l.iter().all(|n| (n.x.abs().max(n.y.abs()).max(n.z.abs()) - 1.0).abs() < 1.0e-4));
+    }
+}
