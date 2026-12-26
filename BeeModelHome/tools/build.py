@@ -39,9 +39,10 @@ NO_MEDIA = '--no-media' in sys.argv
 
 # name -> where it comes from, below media/
 IMAGES = {n: 'shots/%s.png' % n for n in
-          ('modifiers', 'materials', 'nodes', 'uv', 'paint', 'sculpt', 'cad', 'animation', 'beeui')}
-IMAGES.update({n: 'renders/%s.png' % n for n in ('table', 'parts', 'chair', 'patterns')})
-VIDEOS = {'mill': os.path.join(MEDIA, 'video', 'mill.mp4')}
+          ('modifiers', 'materials', 'nodes', 'uv', 'paint', 'sculpt', 'cad', 'animation', 'beeui',
+           'bones', 'weights', 'physics', 'joints', 'looks')}
+IMAGES.update({n: 'renders/%s.png' % n for n in ('table', 'parts', 'chair', 'patterns', 'bridge', 'evening', 'rays')})
+VIDEOS = {n: os.path.join(MEDIA, 'video', n + '.mp4') for n in ('mill', 'fall')}
 
 
 # ---- the changelog --------------------------------------------------------------
