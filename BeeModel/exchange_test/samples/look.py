@@ -22,6 +22,12 @@ if '--' in sys.argv:
     o = bpy.data.objects.new('Tri', d); S.collection.objects.link(o)
     for levels, render, view, drawn in ((1, 3, True, True), (2, 2, True, True), (4, 1, True, False), (0, 2, False, True)):
         k = o.modifiers.new('S', 'SUBSURF'); k.levels, k.render_levels, k.show_viewport, k.show_render = levels, render, view, drawn
+    # One for each thing that rays can miss, and a copy of a collection that hides it too.
+    inner = bpy.data.collections.new('Inner')
+    for n, k in (('Light', 'diffuse'), ('Mirrors', 'glossy'), ('Glass', 'transmission')):
+        o = bpy.data.objects.new(n, d); S.collection.objects.link(o); setattr(o, 'visible_' + k, False)
+    o = bpy.data.objects.new('In', d); inner.objects.link(o); o.visible_glossy = False
+    o = bpy.data.objects.new('Copy', None); S.collection.objects.link(o); o.instance_type = 'COLLECTION'; o.instance_collection = inner; o.visible_diffuse = o.visible_shadow = False
     bpy.ops.wm.save_as_mainfile(filepath=a[0], compress=False)
 else:
     d = os.path.dirname(os.path.abspath(__file__))
