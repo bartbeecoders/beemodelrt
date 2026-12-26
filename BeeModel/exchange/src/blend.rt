@@ -64,6 +64,22 @@ fn setting(o: &At, name: &str) -> Option<f32> {
     None
 }
 fn inside<'a>(p: &At<'a>) -> Vec<At<'a>> { match p.sub("data") { Some(d) => d.chain("group"), None => Vec::new() } }
+/// The first number with a fraction among what somebody set, also in groups.
+fn first_real(p: &At, deep: usize) -> Option<f32> {
+    for v in inside(p).iter() {
+        let r = match v.int("type") {
+            6 if deep < 4 => first_real(v, deep.saturating_add(1)),
+            2 | 8 => { let d = v.sub("data")?; let (a, b) = (d.int("val") as i32, d.int("val2") as i32); Some(if v.int("type") == 2 { f32::from_bits(a as u32) } else { f64::from_bits((b as u32 as u64).wrapping_shl(32) | a as u32 as u64) as f32 }) }
+            _ => None,
+        };
+        if r.is_some() { return r; }
+    }
+    None
+}
+/// Whether a switch is on among what somebody set, or in the group of that name.
+fn is_told(p: &At, name: &str, within: bool, deep: usize) -> bool {
+    inside(p).iter().any(|v| { let mine = within || v.letters("name").as_str() == name; match v.int("type") { 6 if deep < 4 => is_told(v, name, mine, deep.saturating_add(1)), 1 | 10 if mine => v.sub("data").map(|d| d.int("val") != 0) == Some(true), _ => false } })
+}
 /// Whether it has normals that were set by hand.
 fn is_bent(m: &At) -> bool {
     if let Some(s) = m.sub("attribute_storage") { for a in s.row("dna_attributes", s.int("dna_attributes_num").max(0) as usize).iter() { if a.letters("name").as_str() == "custom_normal" { return true; } } }
@@ -83,7 +99,8 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
         None => Vec::new(),
     };
     // Without it, all are smooth.
-    let flat = match marks(m, "sharp_face", Of::Flag, "pdata", 2) { Some(s) if s.single => if s.data.first().map(|b| *b != 0) == Some(true) { count } else { 0 }, Some(s) => s.data.iter().filter(|b| **b != 0).count(), None => 0 };
+    let flat: Vec<bool> = match marks(m, "sharp_face", Of::Flag, "pdata", 2) { Some(s) if s.single => vec![s.data.first().map(|b| *b != 0) == Some(true); count], Some(s) => s.data.iter().take(count).map(|b| *b != 0).collect(), None => Vec::new() };
+    let flats = flat.iter().filter(|f| **f).count();
     if marks(m, "custom_normal", Of::Two, "ldata", 3).is_some() || is_bent(m) { lose(lost, "normals of its own"); }
     let edges = m.int("totedge").max(0) as usize;
     let mut others: Vec<(String, Vec<[f32; 2]>)> = Vec::new();
@@ -96,9 +113,19 @@ fn shape(m: &At, lost: &mut Losses) -> Shape {
         let all = on.single && on.data.first().map(|b| *b != 0) == Some(true);
         for (i, e) in ends.chunks_exact(2).enumerate() { if all || !on.single && on.data.get(i).map(|b| *b != 0) == Some(true) { if let [a, b] = e { if (*a as usize) < points.len() && (*b as usize) < points.len() { seams.push([*a, *b]); } } } }
     }
+    let mut told: Vec<([u32; 2], bool, f32)> = Vec::new();
+    if let Some(e) = marks(m, ".edge_verts", Of::Pair, "edata", 1) {
+        let (sharp, crease) = (marks(m, "sharp_edge", Of::Flag, "edata", 1), marks(m, "crease_edge", Of::Real, "edata", 1));
+        let hard: Vec<f32> = match &crease { Some(c) => f32s(c.data), None => Vec::new() };
+        if sharp.is_some() || crease.is_some() { for (i, e) in u32s(e.data).chunks_exact(2).enumerate() {
+            let is = match &sharp { Some(s) => s.data.get(if s.single { 0 } else { i }).map(|b| *b != 0) == Some(true), None => false };
+            let k = match &crease { Some(c) => match hard.get(if c.single { 0 } else { i }) { Some(k) if *k > 0.0 => k.min(1.0), _ => 0.0 }, None => 0.0 };
+            if let [a, b] = e { if (is || k > 0.0) && a != b && (*a as usize) < points.len() && (*b as usize) < points.len() { told.push(([*a, *b], is, k)); } }
+        } }
+    }
+    if marks(m, "crease_vert", Of::Real, "vdata", 0).is_some() { lose(lost, "creases of single vertices"); }
     let shares = shares(m, points.len());
-    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flat.saturating_mul(2) < count, shares };
-    if flat > 0 && flat < count { lose(lost, "mix of smooth and flat faces in one object"); }
+    let mut s = Shape { points, starts, corners, uv, others, slots, seams, smooth: flats < count, flat: if flats > 0 && flats < count { flat } else { Vec::new() }, marks: told, shares };
     if s.points.iter().any(|p| { let [x, y, z] = p; !(x.is_finite() && y.is_finite() && z.is_finite()) }) { s.points.clear(); s.shares = (Vec::new(), Vec::new()); }
     if sort_out(&mut s) { lose(lost, "damaged faces"); }
     if !s.corners.is_empty() {
@@ -613,10 +640,11 @@ impl<'a> Reader<'a> {
         let me = self.world.things.len();
         let mut changes = Vec::new();
         if let (Kind::Shape(_), Some(d)) = (kind, data) {
-            let creased = creased(&d);
             // Bent by what it hangs on, as older files have it.
             if o.int("partype") & 15 == 4 { if let Some(p) = o.go("parent") { if p.int("type") == 25 { self.waits.push(Waits { thing: me, change: 0, other: p, copy, by: *by }); changes.push(Change { name: "Skeleton", on: true, values: vec![("soft", [0.0; 3])], thing: None }); } } }
-            for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m, creased) { if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
+            let mut torn = false;
+            for m in o.chain("modifiers").iter() { if let Some((c, other)) = self.change(m) {
+                if m.kind() == "EdgeSplitModifierData" { torn = true; } else if torn && c.name == "Subdivision" { lose(&mut self.world.lost, "Edge Split before a Subdivision (it tears the mesh open)"); } if let Some(other) = other { self.waits.push(Waits { thing: me, change: changes.len(), other, copy, by: *by }); } changes.push(c); } }
         }
         if let Err(i) = self.things.binary_search_by(|t| t.0.cmp(&(copy, o.me()))) { if i <= self.things.len() { self.things.insert(i, ((copy, o.me()), me)); } }
         self.world.things.push(Thing { name: o.name(), group: group.to_string(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, changes, pullers: Vec::new(), parent: None, own: None, moves: turns, places: Vec::new() });
@@ -891,7 +919,7 @@ impl<'a> Reader<'a> {
         self.world.lost.now = String::new();
         self.olds = olds;
     }
-    fn change(&mut self, m: &At<'a>, creased: bool) -> Option<(Change, Option<At<'a>>)> {
+    fn change(&mut self, m: &At<'a>) -> Option<(Change, Option<At<'a>>)> {
         let base = m.sub("modifier")?;
         let lost = &mut self.world.lost;
         let flag = |b: bool| [if b { 1.0 } else { 0.0 }, 0.0, 0.0];
@@ -929,7 +957,7 @@ impl<'a> Reader<'a> {
                 values.push(("even", flag(m.int("flag") & 2 != 0)));
                 "Solidify"
             }
-            "SubsurfModifierData" => { if creased && m.int("flags") & 16 != 0 { lose(lost, "creases of edges"); } if m.int("levels") != m.int("renderLevels") { lose(lost, "another number of subdivisions in pictures (as while working here)"); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); "Subdivision" }
+            "SubsurfModifierData" => { if m.int("levels") != m.int("renderLevels") { lose(lost, "another number of subdivisions in pictures (as while working here)"); } values.push(("levels", [m.int("levels") as f32, 0.0, 0.0])); values.push(("simple", flag(m.int("subdivType") == 1))); values.push(("creases", flag(m.int("flags") & 16 != 0))); "Subdivision" }
             "BevelModifierData" => {
                 let how = m.int("lim_flags");
                 if m.int("affect_type") == 0 || how & 6 != 0 { lose(lost, "bevels of vertices, or by weight or group"); return None; }
@@ -965,9 +993,17 @@ impl<'a> Reader<'a> {
             }
             "DecimateModifierData" => { if m.int("mode") != 0 { lose(lost, "modifiers that aren't here"); return None; } values.push(("ratio", v("percent"))); "Decimate" }
             "RemeshModifierData" => { if m.int("mode") != 3 { lose(lost, "modifiers that aren't here"); return None; } values.push(("size", v("voxel_size"))); values.push(("sharp", flag(false))); "Remesh" }
-            // Edges that are sharp by their angle: the 3D view does that by itself.
-            "NodesModifierData" => { let n = match m.go("node_group") { Some(g) => g.name(), None => String::new() }; if !n.starts_with("Smooth by Angle") && !n.starts_with("Auto Smooth") { lose(lost, "geometry nodes"); } return None; }
-            "WeightedNormalModifierData" | "TriangulateModifierData" | "EdgeSplitModifierData" => return None,
+            "NodesModifierData" => {
+                let n = match m.go("node_group") { Some(g) => g.name(), None => String::new() };
+                if !n.starts_with("Smooth by Angle") && !n.starts_with("Auto Smooth") { lose(lost, "geometry nodes"); return None; }
+                // The one number that it is given is the angle.
+                let a = match m.sub("settings").and_then(|s| s.go("properties")) { Some(p) => first_real(&p, 0), None => None };
+                if m.sub("settings").and_then(|s| s.go("properties")).map(|p| is_told(&p, "Socket_1", false, 0)) == Some(true) { lose(lost, "Ignore Sharpness of Smooth by Angle"); }
+                values.push(("angle", [a.unwrap_or(0.523_598_8) * DEGREES, 0.0, 0.0]));
+                "Smooth by angle"
+            }
+            "EdgeSplitModifierData" => { if m.int("flags") & 2 == 0 { return None; } values.push(("angle", [m.float("split_angle") * DEGREES, 0.0, 0.0])); "Smooth by angle" }
+            "WeightedNormalModifierData" | "TriangulateModifierData" => return None,
             _ => { lose(lost, "modifiers that aren't here"); return None; }
         };
         if !m.text("defgrp_name").is_empty() { lose(lost, "groups of vertices that modifiers go by"); }
@@ -977,8 +1013,6 @@ impl<'a> Reader<'a> {
 
 fn hidden(o: &At) -> i64 { o.int(if o.has("visibility_flag") { "visibility_flag" } else { "restrictflag" }) }
 fn among(list: &[(InCopy, usize)], what: InCopy) -> Option<usize> { match list.binary_search_by(|t| t.0.cmp(&what)) { Ok(i) => match list.get(i) { Some(t) => Some(t.1), None => None }, Err(_) => None } }
-/// Whether some of its edges stay sharp when it is subdivided.
-fn creased(m: &At) -> bool { marks(m, "crease_edge", Of::Real, "edata", 1).is_some() }
 /// Why nothing of a file is left.
 fn nothing(l: &Losses) -> &'static str {
     let is = |w: &str| l.list.iter().any(|o| o.what == w);

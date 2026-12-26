@@ -122,14 +122,18 @@ impl Snapshot {
         let mut out = format!("# BeeModel\nmtllib {}.mtl\n", name);
         let mut paints = String::from("# BeeModel\n");
         let mut known: HashMap<Vec<u32>, usize> = HashMap::new();
-        let (mut first, mut placed) = (1u64, 1u64);
+        let (mut first, mut placed, mut looked) = (1u64, 1u64, 1u64);
         for id in ids.iter() {
             let o = match self.scene.get(*id) { Some(o) => o, None => continue };
             let (points, turned) = self.placed(*id, o, how);
             out.push_str(&format!("o {}\n", one_line(&o.name)));
             for p in points.iter() { out.push_str(&format!("v {} {} {}\n", p.x + 0.0, p.y + 0.0, p.z + 0.0)); }
             let mesh = self.scene.shown(*id);
-            out.push_str(&format!("s {}\n", if o.smooth { "1" } else { "off" }));
+            let mut round = o.smooth;
+            // Where it looks at each corner, if that isn't the same around each point: `s` alone can't say that.
+            let looks = if o.smooth && mesh.is_broken() { let mut m = (*mesh).clone(); m.points_mut().copy_from_slice(&points); m.corner_looks(true) } else { Vec::new() };
+            for n in looks.iter() { let n = if turned { n.times(-1.0) } else { *n }; out.push_str(&format!("vn {} {} {}\n", n.x + 0.0, n.y + 0.0, n.z + 0.0)); }
+            out.push_str(&format!("s {}\n", if round { "1" } else { "off" }));
             for (part, slot) in self.scene.parts(*id).into_iter() {
                 let look = o.look(slot);
                 let n = known.len() + 1;
@@ -160,14 +164,16 @@ impl Snapshot {
                 if let Some(u) = map { for f in 0..mesh.count() { if mine(f) { for u in u[mesh.faces().starts[f] as usize..mesh.faces().starts[f + 1] as usize].iter() { out.push_str(&format!("vt {} {}\n", u[0] + 0.0, u[1] + 0.0)); } } } }
                 for f in 0..mesh.count() {
                     if !mine(f) { continue; }
+                    if o.smooth && mesh.is_flat(f) == round { round = !round; out.push_str(if round { "s 1\n" } else { "s off\n" }); }
                     out.push('f');
                     let c = mesh.face(f);
-                    for i in 0..c.len() { let k = if turned { c.len() - 1 - i } else { i }; out.push(' '); out.push_str(&(first + c[k] as u64).to_string()); if map.is_some() { out.push('/'); out.push_str(&(placed + k as u64).to_string()); } }
+                    for i in 0..c.len() { let k = if turned { c.len() - 1 - i } else { i }; out.push(' '); out.push_str(&(first + c[k] as u64).to_string()); if map.is_some() { out.push('/'); out.push_str(&(placed + k as u64).to_string()); } if !looks.is_empty() { out.push_str(if map.is_some() { "/" } else { "//" }); out.push_str(&(looked + mesh.faces().starts[f] as u64 + k as u64).to_string()); } }
                     if map.is_some() { placed += c.len() as u64; }
                     out.push('\n');
                 }
             }
             first += points.len() as u64;
+            looked += looks.len() as u64;
         }
         (out.into_bytes(), paints.into_bytes())
     }
@@ -418,7 +424,7 @@ impl Glb {
     fn shape(&mut self, m: &Mesh, smooth: bool, part: Option<u16>) -> (usize, usize, usize) {
         let (_, triangles) = m.triangles(smooth);
         // Also a smooth one can have a point for each corner.
-        if part.is_some() || smooth && triangles.iter().any(|i| *i as usize >= m.points().len()) {
+        if part.is_some() || smooth && m.is_split(true) {
             let (points, normals) = corners(m, smooth, part);
             return (self.vectors(&points, true), self.vectors(&normals, false), self.turned(m, part));
         }
@@ -441,15 +447,13 @@ impl Glb {
 }
 /// The place and the normal of each corner, one face after another; of one slot, or all.
 fn corners(m: &Mesh, smooth: bool, part: Option<u16>) -> (Vec<Vec3>, Vec<Vec3>) {
-    let mut sums = vec![Vec3::zero(); if smooth { m.points().len() } else { 0 }];
-    if smooth { for f in 0..m.count() { let n = m.normal(f); for c in m.face(f).iter() { sums[*c as usize] = sums[*c as usize].plus(n); } } }
+    let looks = m.corner_looks(smooth);
     let (mut points, mut normals): (Vec<Vec3>, Vec<Vec3>) = (Vec::new(), Vec::new());
     for f in 0..m.count() {
         if part.is_some() && part != Some(m.part(f)) { continue; }
-        let n = m.normal(f);
-        for i in m.face(f).iter() {
+        for (k, i) in m.face(f).iter().enumerate() {
             points.push(to_y(m.points()[*i as usize]));
-            let n = if smooth { sums[*i as usize].unit() } else { n };
+            let n = looks[m.faces().starts[f] as usize + k];
             normals.push(if n.length() < 0.5 { Vec3::new(0.0, 1.0, 0.0) } else { to_y(n) });
         }
     }
@@ -526,6 +530,7 @@ impl Incoming {
             for v in points.iter_mut() { *v = v.minus(middle); }
             let mesh = match Mesh::from_parts(points, p.starts, p.corners) { Some(m) => if p.uv.is_empty() { m } else { m.with_map(Some(p.uv)) }, None => return Err("it is damaged".to_string()) };
             let mesh = if p.slots.is_empty() { mesh } else { mesh.with_parts(Some(p.slots)) };
+            let mesh = if p.flat.is_empty() { mesh } else { mesh.with_flat(Some(p.flat)) };
             let looks = p.materials.iter().map(|m| (match colors.get(m) { Some(c) => { let mut c = *c; c.color = [shown(c.color[0]), shown(c.color[1]), shown(c.color[2])]; Some(c) } None => None }, covers.get(m).cloned())).collect();
             out.push(Comes { looks, name: if p.name.is_empty() { called.to_string() } else { p.name }, at: middle, smooth: p.smooth, mesh });
         }

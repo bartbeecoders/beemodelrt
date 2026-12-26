@@ -19,6 +19,8 @@
 //!     SLOT  only if something is made of several materials: how many slots there are but for the first ones, and for each: its object, its material's name as in PAIN,
 //!           how many values, and those f32 each: colour (3), metallic, roughness, and then as PAIN has them. An object's own are in their order
 //!     MATS  behind the MESH that it is of, if its faces aren't all of the first slot: for each face u16 which slot, from 0
+//!     MARK  behind the MESH that it is of, if it has any: how many of its faces are flat though it is smooth u32, those u32 each; then for each
+//!           edge that is told something its two points u32 each, u32 (1 sharp), and its crease f32
 //!     SEAM  behind the MESH that it is of, if it has any: for each edge where it is cut open for a picture, its two points u32 each
 //!     SCEN  only if it isn't the usual: the camera + 1 or 0, how many values, and those f32 each: how a picture is made
 //!     PICT  for each picture that is used: its name's length u32, that in UTF-8, and its file as it was. SCEN counts them from 1
@@ -50,6 +52,7 @@ const SCEN: u32 = 0x4e45_4353;
 const MAPS: u32 = 0x5350_414d;
 const MATS: u32 = 0x5354_414d;
 const SEAM: u32 = 0x4d41_4553;
+const MARK: u32 = 0x4b52_414d;
 const PULL: u32 = 0x4c4c_5550;
 const WHOM: u32 = 0x4d4f_4857;
 const SLOT: u32 = 0x544f_4c53;
@@ -194,6 +197,14 @@ impl Writer {
         for e in seams.iter() { for p in e.iter() { put(&mut self.out, *p); } }
         self.round();
     }
+    /// What faces and edges of the shape that was written last are told about how they look.
+    pub fn marks(&mut self, flat: &[u32], marks: &[([u32; 2], u32, f32)]) {
+        self.head(MARK, (flat.len() as u64).saturating_mul(4).saturating_add((marks.len() as u64).saturating_mul(16)).saturating_add(4));
+        put(&mut self.out, flat.len() as u32);
+        for f in flat.iter() { put(&mut self.out, *f); }
+        for (e, how, crease) in marks.iter() { for p in e.iter() { put(&mut self.out, *p); } put(&mut self.out, *how); put(&mut self.out, crease.to_bits()); }
+        self.round();
+    }
     /// How much bones pull on the points of the shape that was written last.
     pub fn pulls(&mut self, pulls: &[[(u32, f32); 4]]) {
         self.head(PULL, (pulls.len() as u64).saturating_mul(24));
@@ -271,7 +282,7 @@ pub fn write(f: &File) -> Vec<u8> {
     let mut w = Writer::new();
     if !f.of.is_empty() { w.of(&f.of); }
     if let Some(v) = &f.view { w.view(v, f.active); }
-    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } if !s.pulls.is_empty() { w.pulls(&s.pulls); } }
+    for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } if !s.flat.is_empty() || !s.marks.is_empty() { w.marks(&s.flat, &s.marks); } if !s.pulls.is_empty() { w.pulls(&s.pulls); } }
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
     if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
@@ -342,6 +353,17 @@ pub fn read(d: &[u8]) -> Option<File> {
                 let mut seams: Vec<[u32; 2]> = Vec::with_capacity(c.len() / 8);
                 for w in c.chunks_exact(8) { seams.push([word(w, 0)?, word(w, 4)?]); }
                 match f.shapes.last_mut() { Some(s) if s.seams.is_empty() && seams.iter().all(|e| { let [a, b] = e; a != b && (*a as usize) < s.points.len() && (*b as usize) < s.points.len() }) => s.seams = seams, _ => lose(&mut f.lost, "seams of some shapes") }
+            }
+            MARK => {
+                let many = word(c, 0)? as usize;
+                let split = many.checked_mul(4)?.checked_add(4)?;
+                let (mut flat, mut marks): (Vec<u32>, Vec<([u32; 2], u32, f32)>) = (Vec::new(), Vec::new());
+                for w in c.get(4..split)?.chunks_exact(4) { flat.push(word(w, 0)?); }
+                for w in c.get(split..)?.chunks_exact(16) { marks.push(([word(w, 0)?, word(w, 4)?], word(w, 8)?, real(w, 12)?)); }
+                match f.shapes.last_mut() {
+                    Some(s) if s.flat.is_empty() && s.marks.is_empty() && flat.iter().all(|k| (*k as usize) < s.starts.len().saturating_sub(1)) && marks.iter().all(|m| { let ([a, b], _, k) = m; a != b && (*a as usize) < s.points.len() && (*b as usize) < s.points.len() && *k >= 0.0 && *k <= 1.0 }) => { s.flat = flat; s.marks = marks; }
+                    _ => lose(&mut f.lost, "flat faces, sharp edges and creases of some shapes"),
+                }
             }
             PULL => {
                 let mut pulls: Vec<[(u32, f32); 4]> = Vec::with_capacity(c.len() / 24);

@@ -196,7 +196,7 @@ void bee_view_grid(uint32_t on) { no_grid = !on; }
 int32_t bee_view_camera(const float *c, size_t n, float line) { line_width = line; if (n % CAMERA || n / CAMERA > VIEWS) return 0; if (n) memcpy(camera, c, n * 4); views = (uint32_t)(n / CAMERA); return 1; }
 // The mesh in edit mode, or nothing: rows of its matrix, whether single vertices are chosen (0) or whole edges, the
 // size of a pixel, and whether what is hidden shows; points of four words; pairs of points, those that are chosen
-// with the top bit of the second; three points a triangle; and dots.
+// with the top bit of the second, sharp with the next bit of the first and creased with that of the second; three points a triangle; and dots.
 int32_t bee_view_edit(const float *how, size_t hn, const uint32_t *p, size_t pn, const uint32_t *l, size_t ln, const uint32_t *t, size_t tn, const uint32_t *d, size_t dn) {
     edit.lines = edit.tints = edit.dots = 0;
     dirty_n = 0; for (int i = 0; i < FRAMES; i++) frame[i].dirt = 0;
@@ -204,7 +204,7 @@ int32_t bee_view_edit(const float *how, size_t hn, const uint32_t *p, size_t pn,
     if (hn != 15 || pn % 4 || ln % 2 || tn % 3 || pn > 1u << 28 || ln > 1u << 28 || tn > 1u << 28 || dn > 1u << 28) return 0;
     const size_t n = pn + ln + tn + dn; const uint32_t points = (uint32_t)(pn / 4);
     if (n * 4 > limits.maxStorageBufferRange) return 0;
-    for (size_t i = 0; i < ln; i++) if ((l[i] & 0x7fffffffu) >= points) return 0;
+    for (size_t i = 0; i < ln; i++) if ((l[i] & 0x3fffffffu) >= points) return 0;
     for (size_t i = 0; i < tn; i++) if (t[i] >= points) return 0;
     for (size_t i = 0; i < dn; i++) if (d[i] >= points) return 0;
     uint32_t *w = grown(edit.words, &edit.room, (uint32_t)n, 4); if (!w) return 0;

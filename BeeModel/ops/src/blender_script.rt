@@ -340,18 +340,58 @@ def mesh(d):
             u.data.foreach_set("uv", take("<f4", c * 2))
         if d["slots"]: m.polygons.foreach_set("material_index", take("<u4", f).astype(np.int32))
     m.update(calc_edges=True)
-    if d["seams"] and len(m.edges):
-        cut = np.sort(take("<u4", d["seams"] * 2).astype(np.int64).reshape(-1, 2), axis=1)
+    cut = np.sort(take("<u4", d["seams"] * 2).astype(np.int64).reshape(-1, 2), axis=1)
+    told = np.sort(take("<u4", d["marks"] * 2).astype(np.int64).reshape(-1, 2), axis=1)
+    how = take("<f4", d["marks"] * 2).reshape(-1, 2)
+    if d["flat"] and f: m.polygons.foreach_set("use_smooth", take("<u4", f) == 0)
+    if (d["seams"] or d["marks"]) and len(m.edges):
         e = np.empty(len(m.edges) * 2, dtype=np.int32)
         m.edges.foreach_get("vertices", e)
         e = np.sort(e.astype(np.int64).reshape(-1, 2), axis=1)
-        m.edges.foreach_set("use_seam", np.isin(e[:, 0] * n + e[:, 1], cut[:, 0] * n + cut[:, 1]))
+        e = e[:, 0] * n + e[:, 1]
+        if d["seams"]: m.edges.foreach_set("use_seam", np.isin(e, cut[:, 0] * n + cut[:, 1]))
+        if d["marks"]:
+            order = np.argsort(e)
+            at = order[np.minimum(np.searchsorted(e[order], told[:, 0] * n + told[:, 1]), len(e) - 1)]
+            fits = e[at] == told[:, 0] * n + told[:, 1]
+            sharp, crease = np.zeros(len(e), dtype=bool), np.zeros(len(e), dtype=np.float32)
+            sharp[at[fits]] = how[fits, 0] > 0.5
+            crease[at[fits]] = how[fits, 1]
+            if sharp.any(): m.edges.foreach_set("use_edge_sharp", sharp)
+            if crease.any(): m.attributes.new("crease_edge", "FLOAT", "EDGE").data.foreach_set("value", crease)
     m.validate()
     return m
 "#, r#"
+def by_angle():
+    # Blender's own, that comes with it.
+    if "by_angle" not in found:
+        found["by_angle"] = None
+        try:
+            import os
+            for p in ("nodes", "geometry_nodes"):
+                for n in ("geometry_nodes_essentials.blend", "smooth_by_angle.blend"):
+                    f = os.path.join(bpy.utils.system_resource("DATAFILES"), "assets", p, n)
+                    if found["by_angle"] or not os.path.exists(f): continue
+                    with bpy.data.libraries.load(f, link=True) as (has, got):
+                        if "Smooth by Angle" in has.node_groups: got.node_groups = ["Smooth by Angle"]
+                    if got.node_groups: found["by_angle"] = got.node_groups[0]
+        except Exception as e: print("by angle:", e)
+    return found["by_angle"]
+found = {}
 def change(o, d, all):
     k = d["kind"]
-    kinds = {"Mirror": "MIRROR", "Array": "ARRAY", "Solidify": "SOLIDIFY", "Subdivision": "SUBSURF", "Bevel": "BEVEL", "Boolean": "BOOLEAN", "Decimate": "DECIMATE", "Remesh": "REMESH"}
+    kinds = {"Mirror": "MIRROR", "Array": "ARRAY", "Solidify": "SOLIDIFY", "Subdivision": "SUBSURF", "Bevel": "BEVEL", "Boolean": "BOOLEAN", "Decimate": "DECIMATE", "Remesh": "REMESH", "Smooth by angle": "EDGE_SPLIT"}
+    if k == "Smooth by angle":
+        g = by_angle()
+        if g is not None:
+            m = o.modifiers.new("Smooth by Angle", "NODES")
+            m.node_group = g
+            m.show_viewport = m.show_render = d["on"]
+            key = next(i.identifier for i in g.interface.items_tree if i.item_type == "SOCKET" and i.in_out == "INPUT" and i.name == "Angle")
+            try: getattr(m.properties.inputs, key).value = math.radians(d["angle"])
+            except AttributeError: m[key] = math.radians(d["angle"])
+            m.use_pin_to_last = d is all[-1]
+            return
     m = o.modifiers.new(k, kinds[k])
     if m is None: missed.add(k); return
     m.show_viewport = m.show_render = d["on"]
@@ -374,6 +414,11 @@ def change(o, d, all):
     elif k == "Subdivision":
         m.levels = m.render_levels = int(d["levels"])
         m.subdivision_type = "SIMPLE" if d["simple"] > 0.5 else "CATMULL_CLARK"
+        m.use_creases = d["creases"] > 0.5
+    elif k == "Smooth by angle":
+        m.split_angle = math.radians(d["angle"])
+        m.use_edge_angle = True
+        m.use_edge_sharp = False
     elif k == "Bevel":
         m.width = d["width"]
         m.segments = int(d["segments"])

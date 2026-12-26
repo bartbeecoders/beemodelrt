@@ -1,0 +1,284 @@
+//! What a smooth mesh is told about how it looks: which of its faces are flat, which edges are sharp, and which stay sharp when it is
+//! subdivided. Flat faces go along with what faces are made of, and marked edges with the seams.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::topo::{Sets, Topo};
+use std::sync::Arc;
+
+/// An edge that isn't as the others. `crease`: 0 not at all, to 1 for ever.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marked { /** Its two points, the lower number first. */ pub ends: [u32; 2], pub sharp: bool, pub crease: f32 }
+
+/// How often an edge is cut before it begins to round off, as Blender has it.
+pub(crate) fn hardness(crease: f32) -> f32 { crease * crease * 10.0 }
+pub(crate) fn softness(hard: f32) -> f32 { (hard.max(0.0) * 0.1).sqrt().min(1.0) }
+
+impl Mesh {
+    pub fn marks(&self) -> &[Marked] { match &self.marks { Some(m) => m.as_slice(), None => &[] } }
+    pub fn marks_kept(&self) -> Option<&Arc<Vec<Marked>>> { self.marks.as_ref() }
+    /// With these, and no others. Of two for one edge, each counts for what it says.
+    pub fn with_marks(mut self, marks: Vec<Marked>) -> Mesh {
+        let n = self.points.len() as u32;
+        let mut l: Vec<Marked> = marks.into_iter().filter(|e| e.ends[0] != e.ends[1] && e.ends[0] < n && e.ends[1] < n)
+            .map(|e| Marked { ends: [e.ends[0].min(e.ends[1]), e.ends[0].max(e.ends[1])], sharp: e.sharp, crease: if e.crease > 0.0 { e.crease.min(1.0) } else { 0.0 } })
+            .filter(|e| e.sharp || e.crease > 0.0).collect();
+        l.sort_by(|a, b| a.ends.cmp(&b.ends));
+        let mut out: Vec<Marked> = Vec::with_capacity(l.len());
+        for e in l.into_iter() {
+            if let Some(o) = out.last_mut() { if o.ends == e.ends { o.sharp = o.sharp || e.sharp; o.crease = o.crease.max(e.crease); continue; } }
+            out.push(e);
+        }
+        self.stamp = 0;
+        self.marks = if out.is_empty() { None } else { Some(Arc::new(out)) };
+        self
+    }
+    /// What each edge is told.
+    pub fn marked_edges(&self, t: &Topo) -> Vec<(bool, f32)> {
+        let mut out = vec![(false, 0.0f32); t.edges.len()];
+        for m in self.marks().iter() { if let Some(e) = t.between(m.ends[0], m.ends[1]) { out[e as usize] = (m.sharp, m.crease); } }
+        out
+    }
+    /// Whether a face is flat although the object is smooth.
+    pub fn is_flat(&self, f: usize) -> bool { match &self.flat { Some(l) => l[f], None => false } }
+    pub fn flat(&self) -> Option<&[bool]> { match &self.flat { Some(l) => Some(l.as_slice()), None => None } }
+    pub fn flat_kept(&self) -> Option<&Arc<Vec<bool>>> { self.flat.as_ref() }
+    /// With these faces flat, one for each face; or none.
+    pub fn with_flat(mut self, flat: Option<Vec<bool>>) -> Mesh {
+        self.stamp = 0;
+        self.flat = match flat { Some(l) if l.len() == self.count() && l.iter().any(|f| *f) => Some(Arc::new(l)), _ => None };
+        self
+    }
+    /// Smooth, but not everywhere.
+    pub fn is_broken(&self) -> bool { self.flat.is_some() || self.marks().iter().any(|m| m.sharp) }
+    /// Edges are sharp where the surface bends by more than this many degrees, as well as those that are already.
+    pub fn sharpened(&self, angle: f32) -> Mesh {
+        if angle >= 180.0 { return self.clone(); }
+        let t = Topo::of(self);
+        let least = (angle.max(0.0) * 0.017453292).cos() - 1.0e-6;
+        let mut l = self.marks().to_vec();
+        for (e, b) in self.bends(&t).iter().enumerate() { if let Some((_, k)) = b { if *k < least { l.push(Marked { ends: t.edges[e], sharp: true, crease: 0.0 }); } } }
+        self.clone().with_marks(l)
+    }
+    /// Where each corner of each face looks. A smooth one goes on evenly around a point, up to sharp edges and flat faces.
+    pub fn corner_looks(&self, smooth: bool) -> Vec<Vec3> {
+        let c = &self.faces.corners;
+        let mut out: Vec<Vec3> = Vec::with_capacity(c.len());
+        if !smooth { for f in 0..self.count() { let n = self.normal(f); for _ in self.face(f).iter() { out.push(n); } } return out; }
+        if !self.is_broken() {
+            let mut sum = vec![Vec3::zero(); self.points.len()];
+            for f in 0..self.count() { let n = self.normal(f); for i in self.face(f).iter() { sum[*i as usize] = sum[*i as usize].plus(n); } }
+            for i in c.iter() { out.push(sum[*i as usize].unit()); }
+            return out;
+        }
+        self.broken_looks()
+    }
+    /// The same for the corners of these faces only, one face after the other. Right at the points that all have their faces in it.
+    pub(crate) fn looks_of(&self, faces: &[usize]) -> Vec<Vec3> {
+        match self.patch(faces) {
+            Some((m, _)) => m.broken_looks(),
+            None => { let all = self.corner_looks(true); let mut out = Vec::new(); for f in faces.iter() { out.extend_from_slice(&all[self.faces.starts[*f] as usize..self.faces.starts[*f + 1] as usize]); } out }
+        }
+    }
+    /// These faces alone, with their marks; and which points those are, in order.
+    pub(crate) fn patch(&self, faces: &[usize]) -> Option<(Mesh, Vec<u32>)> {
+        let mut used: Vec<u32> = Vec::new();
+        for f in faces.iter() { used.extend_from_slice(self.face(*f)); }
+        used.sort_unstable();
+        used.dedup();
+        let (mut starts, mut corners, mut marks) = (vec![0u32], Vec::new(), Vec::new());
+        for f in faces.iter() {
+            let c = self.face(*f);
+            for i in 0..c.len() {
+                corners.push(used.partition_point(|p| *p < c[i]) as u32);
+                let n = c[(i + 1) % c.len()];
+                let ends = [c[i].min(n), c[i].max(n)];
+                if let Ok(k) = self.marks().binary_search_by(|m| m.ends.cmp(&ends)) { let m = self.marks()[k]; marks.push(Marked { ends: [used.partition_point(|p| *p < ends[0]) as u32, used.partition_point(|p| *p < ends[1]) as u32], ..m }); }
+            }
+            starts.push(corners.len() as u32);
+        }
+        let flat = self.flat.as_ref().map(|l| faces.iter().map(|f| l[*f]).collect());
+        let m = Mesh::from_parts(used.iter().map(|p| self.points[*p as usize]).collect(), starts, corners)?;
+        Some((m.with_flat(flat).with_marks(marks), used))
+    }
+    fn broken_looks(&self) -> Vec<Vec3> {
+        let c = &self.faces.corners;
+        let mut out: Vec<Vec3> = Vec::with_capacity(c.len());
+        let t = Topo::of(self);
+        let told = self.marked_edges(&t);
+        // Corners at one point that look the same way: those of neighbours, if the edge between them isn't sharp.
+        let mut same = Sets::new(c.len());
+        for e in 0..t.edges.len() as u32 {
+            if told[e as usize].0 { continue; }
+            if let [a, b] = t.uses(e) {
+                if self.is_flat(t.face[*a as usize] as usize) || self.is_flat(t.face[*b as usize] as usize) { continue; }
+                let (p, q) = (t.next(*a), t.next(*b));
+                // One that is inside out beside the other looks another way, as in Blender.
+                if c[*a as usize] != c[*b as usize] { same.join(*a, q); same.join(p, *b); }
+            }
+        }
+        let mut sum = vec![Vec3::zero(); c.len()];
+        for f in 0..self.count() { let n = self.normal(f); for k in t.corners(f) { let s = same.of(k) as usize; sum[s] = sum[s].plus(n); } }
+        for k in 0..c.len() as u32 { let s = same.of(k) as usize; out.push(sum[s].unit()); }
+        out
+    }
+}
+
+/// What each face is made of and whether it is flat, as one number; nothing if they are all the same.
+const FLAT: u16 = 0x8000;
+pub(crate) fn makings(m: &Mesh) -> Option<Vec<u16>> { if m.parts().is_none() && m.flat().is_none() { None } else { Some((0..m.count()).map(|f| m.part(f) | if m.is_flat(f) { FLAT } else { 0 }).collect()) } }
+pub(crate) fn with_makings(m: Mesh, l: Vec<u16>) -> Mesh { let flat = l.iter().map(|k| *k & FLAT != 0).collect(); m.with_parts(Some(l.into_iter().map(|k| k & !FLAT).collect())).with_flat(Some(flat)) }
+
+/// The marks and the seams of what was cut out of `old`: an edge has those of the one that it lies on, of the face that its own face is
+/// a part of. `from` says which that is, and `far` how far off it may lie.
+pub(crate) fn along(old: &Mesh, new: &Mesh, from: &dyn Fn(usize) -> Option<usize>, far: f32) -> (Vec<Marked>, Vec<[u32; 2]>) {
+    let (mut marks, mut seams) = (Vec::new(), Vec::new());
+    for f in 0..new.count() {
+        let of = match from(f) { Some(g) if g < old.count() => old.face(g), _ => continue };
+        let c = new.face(f);
+        for i in 0..of.len() {
+            let (a, b) = (of[i], of[(i + 1) % of.len()]);
+            let ends = [a.min(b), a.max(b)];
+            let mark = old.marks().binary_search_by(|m| m.ends.cmp(&ends)).ok();
+            let seam = old.seams().binary_search(&ends).is_ok();
+            if mark.is_none() && !seam { continue; }
+            let (a, d) = (old.points()[a as usize], old.points()[b as usize].minus(old.points()[a as usize]));
+            let long = d.length();
+            if !(long > 0.0) { continue; }
+            let on = |p: u32| { let v = new.points()[p as usize].minus(a); let k = v.dot(d) / long; k > -far && k < long + far && v.minus(d.times(k / long)).length() <= far };
+            for j in 0..c.len() {
+                let e = [c[j], c[(j + 1) % c.len()]];
+                if !on(e[0]) || !on(e[1]) { continue; }
+                if let Some(k) = mark { marks.push(Marked { ends: e, ..old.marks()[k] }); }
+                if seam { seams.push(e); }
+            }
+        }
+    }
+    (marks, seams)
+}
+
+/// The marks of `new`, which was made of `old`: on the same edges, also where one has been cut in several.
+pub(crate) fn carried(old: &Mesh, new: &Mesh) -> Vec<Marked> {
+    let ends: Vec<[u32; 2]> = old.marks().iter().map(|m| m.ends).collect();
+    crate::seam::followed(old, new, &ends).into_iter().map(|(i, e)| Marked { ends: e, ..old.marks()[i] }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Mat4;
+    use crate::modify::Modifier;
+    fn does(name: &str, set: &[(&str, f32)], m: &Mesh) -> Mesh { let mut k = Modifier::new(name).unwrap(); for (n, v) in set.iter() { let i = k.place(n).unwrap(); k.values[i] = *v; } k.run(m, None).unwrap() }
+    fn near(a: Vec3, b: Vec3) -> bool { a.minus(b).length() < 1.0e-3 }
+    #[test]
+    fn a_cube_with_sharp_edges_looks_flat() {
+        let m = Mesh::cube(2.0);
+        let (flat, round) = (m.corner_looks(false), m.corner_looks(true));
+        assert!(!near(flat[0], round[0]));
+        for sharp in [m.sharpened(30.0), m.clone().with_flat(Some(vec![true; 6]))].iter() { for (a, b) in sharp.corner_looks(true).iter().zip(flat.iter()) { assert!(near(*a, *b)); } }
+        assert!(m.sharpened(91.0).marks().is_empty());
+        // One flat face: the others are as if it weren't there.
+        let mut on = vec![false; 6];
+        on[0] = true;
+        let l = m.clone().with_flat(Some(on));
+        for (k, n) in l.corner_looks(true).iter().enumerate() {
+            let at = l.points()[l.faces().corners[k] as usize];
+            if k < 4 { assert!(near(*n, l.normal(0))); } else if at.dot(l.normal(0)) > 0.0 { assert!(n.dot(l.normal(0)).abs() < 1.0e-3); } else { assert!(near(*n, at.unit())); }
+        }
+        // One sharp edge doesn't part what is joined around its ends.
+        let e = m.clone().with_marks(vec![Marked { ends: [0, 1], sharp: true, crease: 0.0 }]);
+        for (a, b) in e.corner_looks(true).iter().zip(round.iter()) { assert!(near(*a, *b)); }
+    }
+    #[test]
+    fn what_moves_is_sent_as_it_is_in_the_whole() {
+        let mut m = Mesh::cube(2.0).sharpened(30.0).with_flat(Some(vec![false, true, false, false, false, false]));
+        let (mut had, k) = m.triangles(true);
+        had.extend(k);
+        m.points_mut()[3] = Vec3::new(1.5, 1.7, -1.2);
+        let (runs, words) = m.moved(&[3], true);
+        let mut at = 0;
+        for r in runs.chunks_exact(2) { for i in 0..r[1] as usize { had[r[0] as usize + i] = words[at + i]; } at += r[1] as usize; }
+        let (mut want, k) = m.triangles(true);
+        want.extend(k);
+        assert!(had == want && at == words.len());
+    }
+    #[test]
+    fn marks_go_along() {
+        let m = Mesh::cube(2.0).with_marks(vec![Marked { ends: [1, 0], sharp: true, crease: 0.5 }]).with_flat(Some(vec![true, false, false, false, false, false]));
+        let flats = |m: &Mesh| (0..m.count()).filter(|f| m.is_flat(*f)).count();
+        for (name, set, marks, flat) in [("Mirror", vec![("merge", 0.0)], 2, 2), ("Array", vec![("count", 3.0)], 3, 3), ("Solidify", vec![], 2, 2), ("Subdivision", vec![("levels", 2.0)], 4, 16)].iter() {
+            let r = does(name, set, &m);
+            assert!(r.marks().iter().filter(|k| k.sharp).count() == *marks && flats(&r) == *flat, "{}: {:?} {}", name, r.marks(), flats(&r));
+            let t = Topo::of(&r);
+            assert!(r.marks().iter().all(|k| !t.between(k.ends[0], k.ends[1]).is_none()), "{}", name);
+        }
+        let t = Topo::of(&m);
+        let e = t.between(0, 1).unwrap();
+        let c = crate::tools::loop_cut(&m, &t, &Mat4::identity(), e, 2).expect("a cut").mesh.mapped_as(&m);
+        assert!(c.marks().len() == 3 && c.marks().iter().all(|k| k.crease == 0.5));
+        assert!(Mesh::joined(&[(m.clone(), vec![0; 6]), (m.clone(), vec![0; 6])]).unwrap().marks()[1].ends == [8, 9]);
+        let only = m.only(&[true, false, false, false, false, false]);
+        assert!(only.is_flat(0) && only.marks().len() == 1);
+        assert!(crate::topo::flip(&m, &[true; 6]).mapped_as(&m).marks() == m.marks());
+    }
+    #[test]
+    fn a_crease_stays_sharp() {
+        let t = Topo::of(&Mesh::cube(2.0));
+        let all = |crease: f32| Mesh::cube(2.0).with_marks(t.edges.iter().map(|e| Marked { ends: *e, sharp: false, crease }).collect());
+        let most = |m: &Mesh| m.points().iter().map(|p| p.length()).fold(0.0f32, |a, b| a.max(b));
+        // Sharp for ever: it stays a cube.
+        assert!((most(&does("Subdivision", &[("levels", 3.0)], &all(1.0))) - 3.0f32.sqrt()).abs() < 1.0e-4);
+        let far: Vec<f32> = [0.0, 0.2, 0.4, 0.6].iter().map(|c| most(&does("Subdivision", &[("levels", 3.0)], &all(*c)))).collect();
+        assert!(far.windows(2).all(|w| w[0] < w[1] + 1.0e-6) && far[3] > far[0] + 0.3, "{:?}", far);
+        assert!((most(&does("Subdivision", &[("levels", 3.0), ("creases", 0.0)], &all(1.0))) - far[0]).abs() < 1.0e-5);
+    }
+    #[test]
+    fn a_part_of_a_large_one_looks_as_in_the_whole() {
+        let mut m = does("Subdivision", &[("levels", 3.0)], &Mesh::cube(2.0));
+        let flat = (0..m.count()).map(|f| f % 7 == 0).collect();
+        let marks = Topo::of(&m).edges.iter().enumerate().filter(|(i, _)| i % 5 == 0).map(|(_, e)| Marked { ends: *e, sharp: true, crease: 0.0 }).collect();
+        m = m.with_flat(Some(flat)).with_marks(marks);
+        let (mut had, k) = m.triangles(true);
+        had.extend(k);
+        for p in [3u32, 60, 200].iter() { m.points_mut()[*p as usize].x += 0.1; }
+        let (runs, words) = m.moved(&[3, 60, 200], true);
+        let mut at = 0;
+        for r in runs.chunks_exact(2) { for i in 0..r[1] as usize { had[r[0] as usize + i] = words[at + i]; } at += r[1] as usize; }
+        let (mut want, k) = m.triangles(true);
+        want.extend(k);
+        assert!(had == want);
+    }
+    #[test]
+    fn what_cuts_brings_its_own() {
+        let (a, mut b) = (Mesh::cube(2.0), Mesh::cube(1.0));
+        for p in b.points_mut().iter_mut() { p.z += 1.0; }
+        let cut = |a: &Mesh, b: &Mesh| { let mut k = Modifier::new("Boolean").unwrap(); k.bound(); k.run(a, Some(&(b.clone(), Mat4::identity(), Vec3::zero()))).unwrap() };
+        let mut on = vec![false; 6];
+        on[0] = true;
+        // Only the face of the one that is cut.
+        let r = cut(&a.clone().with_flat(Some(on.clone())), &b);
+        let first = a.normal(0);
+        assert!((0..r.count()).any(|f| r.is_flat(f)) && (0..r.count()).all(|f| !r.is_flat(f) || near(r.normal(f), first)));
+        // All that the other one leaves, and nothing else; and its edges.
+        let r = cut(&a, &b.clone().with_flat(Some(vec![true; 6])).sharpened(30.0));
+        let walls = (0..r.count()).filter(|f| r.is_flat(*f)).count();
+        assert!(walls > 0 && walls < r.count() && !r.marks().is_empty());
+        for f in 0..r.count() { let inner = r.face(f).iter().all(|i| { let p = r.points()[*i as usize]; p.x.abs() < 0.6 && p.y.abs() < 0.6 }); if r.is_flat(f) { assert!(inner); } }
+    }
+    #[test]
+    fn a_smooth_by_angle_stays_last() {
+        let mut l = Vec::new();
+        for n in ["Mirror", "Smooth by angle", "Subdivision", "Bevel"].iter() { crate::modify::put_in(&mut l, Modifier::new(n).unwrap()); }
+        let names: Vec<&str> = l.iter().map(|m| m.name()).collect();
+        assert!(names == ["Mirror", "Subdivision", "Bevel", "Smooth by angle"]);
+    }
+    #[test]
+    fn flat_faces_stay_when_there_are_fewer() {
+        let m = does("Subdivision", &[("levels", 3.0), ("simple", 1.0)], &Mesh::cube(2.0));
+        for (n, set) in [("Decimate", vec![("ratio", 0.5)]), ("Remesh", vec![("size", 0.2)])].iter() {
+            let r = does(n, set, &m.clone().with_flat(Some(up_of(&m))));
+            assert!((0..r.count()).any(|f| r.is_flat(f)) && (0..r.count()).any(|f| !r.is_flat(f)), "{}", n);
+            for f in 0..r.count() { if r.normal(f).z < -0.5 { assert!(!r.is_flat(f), "{}", n); } }
+        }
+    }
+    fn up_of(m: &Mesh) -> Vec<bool> { (0..m.count()).map(|f| m.normal(f).z > 0.9).collect() }
+}
