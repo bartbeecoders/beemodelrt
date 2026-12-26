@@ -23,6 +23,7 @@
 //!           edge that is told something its two points u32 each, u32 (1 sharp), and its crease f32
 //!     SEAM  behind the MESH that it is of, if it has any: for each edge where it is cut open for a picture, its two points u32 each
 //!     SCEN  only if it isn't the usual: the camera + 1 or 0, how many values, and those f32 each: how a picture is made
+//!     TONE  only if there are any: the curves that pictures are developed with, as f32
 //!     PICT  for each picture that is used: its name's length u32, that in UTF-8, and its file as it was. SCEN counts them from 1
 //!     NETS  only if a material is a net of nodes: how many, for each how many words and those u32 each; then how many slots are of them, and for each: its
 //!           object, its slot from 0 and its net from 0
@@ -53,6 +54,7 @@ const LAMP: u32 = 0x504d_414c;
 const HANG: u32 = 0x474e_4148;
 const PAIN: u32 = 0x4e49_4150;
 const SCEN: u32 = 0x4e45_4353;
+const TONE: u32 = 0x454e_4f54;
 /// Behind the shape that it is of.
 const MAPS: u32 = 0x5350_414d;
 const MATS: u32 = 0x5354_414d;
@@ -135,7 +137,7 @@ impl Writer {
         for (i, t) in all.iter().enumerate() {
             for m in t.modifiers.iter() {
                 n = n.saturating_add(1);
-                put(&mut b, i as u32); put(&mut b, m.kind); put(&mut b, m.on as u32);
+                put(&mut b, i as u32); put(&mut b, m.kind); put(&mut b, m.on as u32 | ((m.on != m.drawn) as u32) << 1);
                 put(&mut b, match m.object { Some(o) => o.saturating_add(1), None => 0 });
                 put(&mut b, m.values.len() as u32);
                 for v in m.values.iter() { put(&mut b, v.to_bits()); }
@@ -240,6 +242,12 @@ impl Writer {
         }
         self.round();
     }
+    pub fn curves(&mut self, values: &[f32]) {
+        if values.is_empty() { return; }
+        self.head(TONE, (values.len() as u64).saturating_mul(4));
+        for v in values.iter() { put(&mut self.out, v.to_bits()); }
+        self.round();
+    }
     pub fn setup(&mut self, camera: Option<u32>, values: &[f32]) {
         self.head(SCEN, 8u64.saturating_add((values.len() as u64).saturating_mul(4)));
         put(&mut self.out, match camera { Some(c) => c.saturating_add(1), None => 0 });
@@ -312,6 +320,7 @@ pub fn write(f: &File) -> Vec<u8> {
     for s in f.shapes.iter() { w.shape(&s.points, &s.starts, &s.corners); if !s.map.is_empty() { w.map(&s.map); } if !s.slots.is_empty() { w.slots(&s.slots); } if !s.seams.is_empty() { w.seams(&s.seams); } if !s.flat.is_empty() || !s.marks.is_empty() { w.marks(&s.flat, &s.marks); } if !s.pulls.is_empty() { w.pulls(&s.pulls); } }
     w.things(&f.things, &f.groups, &f.folders);
     if let Some((c, v)) = &f.setup { w.setup(*c, v); }
+    w.curves(&f.curves);
     if !f.nets.is_empty() { w.nets(&f.nets, &f.wears); }
     w.sketches(&f.sketches);
     w.tracks(f.frame, &f.tracks);
@@ -327,7 +336,7 @@ pub(crate) fn of(d: &[u8]) -> Option<String> {
 }
 
 pub fn read(d: &[u8]) -> Option<File> {
-    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), sketches: Vec::new(), frame: 1.0, tracks: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
+    let mut f = File { shapes: Vec::new(), things: Vec::new(), groups: Vec::new(), folders: Vec::new(), active: None, view: None, setup: None, curves: Vec::new(), pictures: Vec::new(), nets: Vec::new(), wears: Vec::new(), sketches: Vec::new(), frame: 1.0, tracks: Vec::new(), of: String::new(), old: false, lost: Vec::new() };
     let mut at = 8usize;
     let (mut objects, mut active): (Option<&[u8]>, u32) = (None, 0);
     let mut grouped: Option<&[u8]> = None;
@@ -413,6 +422,8 @@ pub fn read(d: &[u8]) -> Option<File> {
             WHOM => whom = Some(c),
             PICT => { let n = word(c, 0)? as usize; let named = name(part(c, 4, n)?); f.pictures.push((named, c.get(n.checked_add(4)?..)?.to_vec())); }
             SCEN => setup = Some(c),
+            // Four lines of 32 points, and some more.
+            TONE => { if c.len() > 4096 { lose(&mut f.lost, "curves of pictures"); } else { f.curves.clear(); for v in c.chunks_exact(4) { f.curves.push(real(v, 0)?); } } }
             NETS => nets = Some(c),
             KEYS => keys = Some(c),
             DRAW => drawn = Some(c),
@@ -479,7 +490,7 @@ pub fn read(d: &[u8]) -> Option<File> {
             for _ in 0..n { values.push(real(m, at)?); at = at.checked_add(4)?; }
             let object = if other == 0 { None } else { match places.get((other - 1) as usize) { Some(p) if *p > 0 => Some(*p - 1), _ => { lose(&mut f.lost, "objects that modifiers need"); None } } };
             let place = match places.get(thing as usize) { Some(p) if *p > 0 => *p - 1, _ => { lose(&mut f.lost, "modifiers of objects that aren't there"); continue; } };
-            if let Some(t) = f.things.get_mut(place as usize) { t.modifiers.push(Modifier { kind, on: marks & 1 != 0, values, object }); }
+            if let Some(t) = f.things.get_mut(place as usize) { t.modifiers.push(Modifier { kind, on: marks & 1 != 0, drawn: (marks & 1 != 0) != (marks & 2 != 0), values, object }); }
         }
     }
     if let Some(m) = lamps {

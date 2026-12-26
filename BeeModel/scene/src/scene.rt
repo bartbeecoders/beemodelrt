@@ -3,11 +3,12 @@
 use crate::lamp::{Setup, What};
 use crate::math::{Mat4, Vec3};
 use crate::mesh::Mesh;
-use crate::modify::{From, Modifier, Shown, Work};
+use crate::modify::{fits, From, Modifier, Shown, Work};
 use crate::table::{Id, Part, Table};
 use crate::topo::Chosen;
 use std::collections::{HashMap, HashSet};
 use crate::folder::{is_within, Folder};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,6 +144,18 @@ pub struct Scene {
     /// Where physics has what falls: see `fall`. No part of the document either.
     pub(crate) falls: crate::fall::Falls,
 }
+/// Corners of all that is finer in a picture than while working.
+const PICTURED: usize = 100_000_000;
+/// What objects show in pictures, to be used again for the next one.
+#[derive(Clone, Debug)]
+pub struct Finer(HashMap<u64, Arc<Shown>>);
+impl Finer { pub fn new() -> Finer { Finer(HashMap::new()) } }
+/// Modifiers as they are in pictures, but `less` finer, though never coarser than while working; and whether they could be coarser still.
+fn coarser(l: &[Modifier], less: f32) -> (Vec<Modifier>, bool) {
+    let mut can = false;
+    let new = l.iter().map(|m| { let mut d = m.drawn(); if let Some(i) = d.place("levels") { let least = if m.on { m.values[i].min(d.values[i]) } else { 0.0 }; if d.values[i] - less > least { can = true; } d.values[i] = (d.values[i] - less).max(least); } d }).collect();
+    (new, can)
+}
 impl PartialEq for Scene {
     fn eq(&self, o: &Scene) -> bool { self.active == o.active && self.editing == o.editing && self.setup == o.setup && self.folders == o.folders && self.objects == o.objects && self.meshes == o.meshes }
 }
@@ -197,7 +210,7 @@ impl Scene {
             });
         }
         let bones = o.modifiers.iter().map(|m| if m.on && m.is_skeleton() { Some(self.joints(o, m)) } else { None }).collect();
-        Some(From { stamp: self.mesh(o).stamp, mods: o.modifiers.clone(), others, bones })
+        Some(From { stamp: self.mesh(o).stamp, mods: Arc::new(o.modifiers.iter().map(|m| m.working()).collect()), others, bones })
     }
     /// From the space of another object to this one's, and how far off that may be along each axis. `None` if this one is flat.
     pub fn beside(&self, id: ObjectId, other: ObjectId) -> Option<(Mat4, Vec3)> {
@@ -284,6 +297,48 @@ impl Scene {
         let gone: Vec<u64> = self.results.keys().filter(|k| !need.contains(*k)).map(|k| *k).collect();
         for k in gone.iter() { self.results.remove(k); }
     }
+    /// From here on this copy is for a picture: its modifiers are as they are in pictures. `known`: what was worked out for others, which may do here too.
+    /// Says of how many that are seen the modifiers are others than while working, and how many had to be less fine than they should.
+    pub fn for_pictures(&mut self, known: &Finer) -> (usize, usize) {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        // No mesh of this one is taken for another's.
+        self.stamp = 1 << 61 | (MADE.fetch_add(1, Ordering::Relaxed) & 0xff_ffff) << 36;
+        let ids: Vec<ObjectId> = self.ids.iter().copied().filter(|i| self.get(*i).map(|o| o.modifiers.iter().any(|m| m.drawn() != m.working())) == Some(true)).collect();
+        // As fine as there is room for: one less for all, until it fits.
+        let mut less = 0.0f32;
+        loop {
+            let (mut sum, mut had, mut cut) = (0usize, HashSet::new(), false);
+            for id in ids.iter() { if let Some(o) = self.get(*id) {
+                let corners = self.mesh(o).faces().corners.len();
+                let (l, c) = coarser(&o.modifiers, less);
+                cut = cut || c;
+                if had.insert((o.mesh(), l.iter().map(|m| (m.kind, m.on, m.values.iter().map(|v| v.to_bits()).collect::<Vec<u32>>())).collect::<Vec<_>>())) { sum = sum.saturating_add(l.iter().filter(|m| m.on).fold(corners, |n, m| m.grows(n))); }
+            } }
+            if sum <= PICTURED || !cut || less >= 6.0 { break; }
+            less += 1.0;
+        }
+        let (mut others, mut lowered) = (0, 0);
+        for id in ids.iter() {
+            let (corners, l) = match self.get(*id) { Some(o) => (self.mesh(o).faces().corners.len(), o.modifiers.clone()), None => continue };
+            // And each no larger than a result may be.
+            let mut k = less;
+            let new = loop { let (new, cut) = coarser(&l, k); if !cut || k >= 6.0 || fits(&new, corners) { break new; } k += 1.0; };
+            let seen = self.get(*id).map(|o| o.visible && o.is_mesh()) == Some(true);
+            if seen { others += 1; if new != coarser(&l, 0.0).0 { lowered += 1; } }
+            if let Some(o) = self.edit(*id) { *o.modify() = new; }
+        }
+        // What an earlier picture had, where it still is right; else its own again.
+        let own = self.results.clone();
+        for (k, r) in known.0.iter() { self.results.insert(*k, r.clone()); }
+        let all = self.ids.clone();
+        let old: Vec<u64> = all.iter().filter(|i| known.0.contains_key(&i.number()) && !self.is_fresh(**i)).map(|i| i.number()).collect();
+        for k in old.iter() { if let Some(r) = own.get(k) { self.results.insert(*k, r.clone()); } }
+        // Who gets a copy of this gets it so.
+        self.commit("");
+        (others, lowered)
+    }
+    /// What was worked out for a picture.
+    pub fn finer(&self) -> Finer { Finer(self.results.clone()) }
     /// Objects that others take a part away with, or are joined to: they are drawn as edges.
     pub fn cutters(&self) -> HashSet<u64> {
         let mut out = HashSet::new();
@@ -714,6 +769,76 @@ impl History {
 mod tests {
     use super::*;
     fn put(s: &mut Scene, name: &str) -> ObjectId { let m = s.add_mesh(Mesh::cube(1.0)); s.add(Object::new(name, m)) }
+    #[test]
+    fn a_picture_has_its_own_modifiers() {
+        let mut s = Scene::new();
+        let m = s.add_mesh(Mesh::cube(2.0));
+        let a = s.add(Object::new("A", m));
+        let put = |s: &mut Scene, name: &str, set: &[(&str, f32)], on: bool, drawn: bool| { let mut k = Modifier::new(name).unwrap(); for (n, v) in set.iter() { let i = k.place(n).unwrap(); k.values[i] = *v; } k.on = on; k.drawn = drawn; s.edit(a).unwrap().modify().push(k); };
+        put(&mut s, "Subdivision", &[("levels", 1.0), ("finer", 3.0)], true, true);
+        put(&mut s, "Array", &[("count", 2.0)], true, false);
+        s.commit("");
+        s.finish();
+        assert_eq!(s.shown(a).count(), 48);
+        let mut p = s.before();
+        p.for_pictures(&Finer::new());
+        assert!(!p.is_fresh(a));
+        p.finish();
+        assert_eq!((p.shown(a).count(), s.shown(a).count()), (6 * 64, 48));
+        assert!(p.shown(a).stamp() != s.shown(a).stamp() && p.shown(a).stamp() >> 61 == 1);
+        // One that is off while working is there in a copy too.
+        let mut t = Scene::new();
+        let mesh = t.add_mesh(Mesh::cube(2.0));
+        let b = t.add(Object::new("B", mesh));
+        put(&mut t, "Subdivision", &[("levels", 0.0), ("finer", 2.0)], false, true);
+        t.commit("");
+        let mut c = t.before();
+        c.for_pictures(&Finer::new());
+        c.finish();
+        assert_eq!((c.shown(b).count(), c.before().shown(b).count(), t.shown(b).count()), (96, 96, 6));
+        // What is for pictures alone changes nothing while working.
+        if let Some(o) = s.edit(a) { let i = o.modifiers[0].place("finer").unwrap(); o.modify()[0].values[i] = 2.0; o.modify()[1].drawn = true; }
+        s.commit("");
+        assert!(s.is_fresh(a) && s.work().is_empty());
+        // The next picture knows what the last one worked out, if that is still right.
+        let mut q = s.before();
+        q.for_pictures(&p.finer());
+        assert!(!q.is_fresh(a));
+        if let Some(o) = s.edit(a) { let i = o.modifiers[0].place("finer").unwrap(); o.modify()[0].values[i] = 3.0; o.modify()[1].drawn = false; }
+        s.commit("");
+        let mut q = s.before();
+        q.for_pictures(&p.finer());
+        assert!(q.is_fresh(a) && q.shown(a).count() == 6 * 64);
+        // One that is off while working may be on; and one with nothing of its own is the same mesh.
+        if let Some(o) = s.edit(a) { for m in o.modify().iter_mut() { m.on = false; m.drawn = false; } }
+        s.commit("");
+        let mut q = s.before();
+        q.for_pictures(&Finer::new());
+        assert_eq!((q.shown(a).count(), s.shown(a).count()), (6, 6));
+        // One that is cut by something finer is worked out once for all pictures, and known by the next.
+        let mut t = Scene::new();
+        let mesh = t.add_mesh(Mesh::cube(2.0));
+        let (x, y) = (t.add(Object::new("X", mesh)), t.add(Object::new("Y", mesh)));
+        if let Some(o) = t.edit(y) { o.at = Vec3::new(1.0, 0.7, 0.9); let mut k = Modifier::new("Subdivision").unwrap(); let i = k.place("finer").unwrap(); k.values[i] = 3.0; o.modify().push(k); }
+        if let Some(o) = t.edit(x) { let mut k = Modifier::new("Boolean").unwrap(); k.object = Some(y); o.modify().push(k); }
+        t.commit("");
+        t.finish();
+        let mut one = t.before();
+        assert_eq!(one.for_pictures(&Finer::new()), (1, 0));
+        one.finish();
+        let mut two = t.before();
+        two.for_pictures(&one.finer());
+        assert!(two.is_fresh(x) && two.is_fresh(y) && two.shown(x).stamp() == one.shown(x).stamp() && one.shown(x).count() != t.shown(x).count());
+        // Finer than there is room for: as fine as fits, and never coarser than while working.
+        *s.edit(a).unwrap().modify() = Vec::new();
+        put(&mut s, "Subdivision", &[("levels", 2.0), ("finer", 6.0)], true, true);
+        put(&mut s, "Subdivision", &[("levels", 2.0), ("finer", 6.0)], true, true);
+        s.commit("");
+        let mut q = s.before();
+        assert_eq!(q.for_pictures(&Finer::new()), (1, 1));
+        let l: Vec<f32> = q.get(a).unwrap().modifiers.iter().map(|m| m.values[0]).collect();
+        assert!(l[0] >= 2.0 && l[0] < 6.0 && fits(&q.get(a).unwrap().modifiers, 24), "{:?}", l);
+    }
     #[test]
     fn results_follow_what_they_are_made_from() {
         let mut s = Scene::new();

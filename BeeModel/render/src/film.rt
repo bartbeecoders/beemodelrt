@@ -1,9 +1,10 @@
 //! Making a picture: tiles that every core works at, over and over, each time with more rays; and what is seen of it so far.
+use crate::bath::Bath;
 use crate::clean::{clean, Grainy};
 use crate::dice::Dice;
 use crate::stage::{Room, Stage};
 use crate::trace::{ray, Soft};
-use bee_scene::{Camera, Film, Scene, Vec3};
+use bee_scene::{Camera, Finer, ObjectId, Scene, Shown, Tone, Vec3, Work};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,9 +25,9 @@ pub struct Picture { pub w: u32, pub h: u32, pub rgb: Vec<u8> }
 
 /// How things go.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Progress { pub rays: u32, pub of: u32, pub seconds: f32, pub done: bool, /** The grain is being taken out. */ pub cleaning: bool, pub ready: bool, /** Without a light of its own the scene got some. */ pub lit: bool, pub triangles: usize }
+pub struct Progress { pub rays: u32, pub of: u32, pub seconds: f32, pub done: bool, /** The grain is being taken out. */ pub cleaning: bool, pub ready: bool, /** Without a light of its own the scene got some. */ pub lit: bool, pub triangles: usize, /** How many objects have other modifiers than while working, and how many of them are less fine than they should be, for lack of room. */ pub others: (usize, usize) }
 
-struct Shared { film: Exposed, stop: AtomicBool, over: AtomicBool, ready: AtomicBool, lit: AtomicBool, triangles: AtomicUsize, tiles: AtomicU64, of: u32, millis: AtomicU64, how: Mutex<(f32, Film, bool)>, /** Whether the grain goes out at the end. */ denoise: bool, cleaning: AtomicBool, /** Little enough grain is left before all rays were there. */ enough: AtomicBool, /** It was stopped before all of it was there. */ short: AtomicBool, /** For a GPU: the scene, once it is ready to be taken; what that sends; and how many rays it is at. */ handed: Mutex<Handed>, fed: Mutex<Option<Fed>>, picture: Mutex<Option<Picture>>, /** How often a picture was asked for; and which asking the last one answered. */ asked: AtomicU64, answered: Mutex<u64>, noise: f32 }
+struct Shared { film: Exposed, stop: AtomicBool, over: AtomicBool, ready: AtomicBool, lit: AtomicBool, triangles: AtomicUsize, others: AtomicUsize, lowered: AtomicUsize, tiles: AtomicU64, of: u32, millis: AtomicU64, how: Mutex<(Tone, bool)>, /** See `Making::finer`. */ finer: Mutex<Option<Finer>>, /** Whether the grain goes out at the end. */ denoise: bool, cleaning: AtomicBool, /** Little enough grain is left before all rays were there. */ enough: AtomicBool, /** It was stopped before all of it was there. */ short: AtomicBool, /** For a GPU: the scene, once it is ready to be taken; what that sends; and how many rays it is at. */ handed: Mutex<Handed>, fed: Mutex<Option<Fed>>, picture: Mutex<Option<Picture>>, /** How often a picture was asked for; and which asking the last one answered. */ asked: AtomicU64, answered: Mutex<u64>, noise: f32 }
 /// Who works at it: this one's threads, or somebody else, who is asked first and may say no.
 enum Handed { No, Ready(Scene, Camera), Taken, Refused }
 /// Eight numbers a pixel for each half of the rays, as trace.glsl has them: the light of all rays, their number, and packed what is there.
@@ -102,11 +103,11 @@ impl Exposed {
         !rough.load(Ordering::Relaxed)
     }
     /// `cleaned`: without its grain, if that is there.
-    pub fn develop(&self, exposure: f32, film: Film, cleaned: bool) -> Picture {
+    pub fn develop(&self, tone: &Tone, cleaned: bool) -> Picture {
         let clean = if cleaned { self.clean.lock().ok() } else { None };
         let clean = match &clean { Some(c) => c.as_ref(), None => None };
         let mut rgb = vec![0u8; self.w * self.h * 3];
-        let k = 2.0f32.powf(exposure);
+        let bath = Bath::of(tone);
         let wide = self.w * TILE * 3;
         let next = AtomicUsize::new(0);
         let across = (self.w + TILE - 1) / TILE;
@@ -117,16 +118,16 @@ impl Exposed {
             if j >= rows.len() { break; }
             if let Ok(mut row) = rows[j].lock() { for i in j * across..(j + 1) * across {
                 let (x, _, w, h) = self.place(i);
-                if let Some(l) = clean { for r in 0..h { for c in 0..w { let v = shown(l[(j * TILE + r) * self.w + x + c].times(k), film); let at = (r * self.w + x + c) * 3; row[at..at + 3].copy_from_slice(&v); } } continue; }
-                if let Ok(t) = self.tiles[i].lock() { if t.rays == 0 { continue; } let k = k / t.rays.max(1) as f32; for r in 0..h { for c in 0..w { let v = shown(t.sum[r * w + c].times(k), film); let at = (r * self.w + x + c) * 3; row[at..at + 3].copy_from_slice(&v); } } }
+                if let Some(l) = clean { for r in 0..h { for c in 0..w { let v = bath.shown(l[(j * TILE + r) * self.w + x + c]); let at = (r * self.w + x + c) * 3; row[at..at + 3].copy_from_slice(&v); } } continue; }
+                if let Ok(t) = self.tiles[i].lock() { if t.rays == 0 { continue; } let k = 1.0 / t.rays.max(1) as f32; for r in 0..h { for c in 0..w { let v = bath.shown(t.sum[r * w + c].times(k)); let at = (r * self.w + x + c) * 3; row[at..at + 3].copy_from_slice(&v); } } }
             } }
         }); } });
         drop(rows);
         Picture { w: self.w as u32, h: self.h as u32, rgb }
     }
     /// The same, but not larger than a window needs: the mean of so many pixels each way for one.
-    fn glance(&self, exposure: f32, film: Film, cleaned: bool) -> Picture {
-        let p = self.develop(exposure, film, cleaned);
+    fn glance(&self, tone: &Tone, cleaned: bool) -> Picture {
+        let p = self.develop(tone, cleaned);
         let n = (self.w.max(self.h) + GLANCE - 1) / GLANCE;
         if n <= 1 { return p; }
         let (w, h) = ((self.w / n).max(1), (self.h / n).max(1));
@@ -141,41 +142,6 @@ impl Exposed {
     }
 }
 
-type Three = [[f32; 3]; 3];
-fn by(m: &Three, v: [f32; 3]) -> [f32; 3] { let mut o = [0.0; 3]; for i in 0..3 { o[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]; } o }
-// AgX, by Troy Sobotka and Eary Chow. These numbers were fitted to what Blender 5.3 makes of some 5000 colours: on average it is
-// 1.5 of 255 steps off, and more only for colours far outside of what a screen has. GREY: for each of 64 parts of 16.5 stops.
-const WIDER: Three = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0113], [0.0164, 0.0880, 0.8956]];
-const NARROWER: Three = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]];
-const GREY: [f32; 65] = [0.0000, 0.0000, 0.0000, 0.0001, 0.0003, 0.0005, 0.0008, 0.0012, 0.0018, 0.0026, 0.0036, 0.0049, 0.0065, 0.0086, 0.0112, 0.0144, 0.0184, 0.0233, 0.0294, 0.0367, 0.0458, 0.0553, 0.0659, 0.0772, 0.0893, 0.1029, 0.1170, 0.1333, 0.1503, 0.1693, 0.1899, 0.2120, 0.2369, 0.2629, 0.2924, 0.3235, 0.3571, 0.3932, 0.4306, 0.4697, 0.5086, 0.5461, 0.5824, 0.6170, 0.6493, 0.6805, 0.7089, 0.7363, 0.7613, 0.7850, 0.8072, 0.8275, 0.8472, 0.8647, 0.8816, 0.8972, 0.9117, 0.9256, 0.9381, 0.9503, 0.9613, 0.9719, 0.9818, 0.9908, 0.9994];
-const IN: Three = [[0.89664, 0.05876, 0.04460], [0.08931, 0.80843, 0.10225], [0.10654, 0.07077, 0.82269]];
-const OUT: Three = [[1.07809, -0.08168, 0.00359], [-0.04057, 1.04728, -0.00671], [-0.10997, -0.08689, 1.19686]];
-const HUE: f32 = 1.136;
-fn grey(x: f32) -> f32 { let k = x * 64.0; let i = (k as usize).min(63); GREY[i] + (GREY[i + 1] - GREY[i]) * (k - i as f32) }
-/// As a screen shows it: it takes values that are bent, for the eye.
-fn screen(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 } }
-pub fn shown(v: Vec3, film: Film) -> [u8; 3] {
-    let mut c = [v.x, v.y, v.z];
-    if film == Film::Agx {
-        c = by(&IN, by(&WIDER, c));
-        for x in c.iter_mut() { *x = ((x.max(1.0e-10).log2() + 12.47393) / 16.5).max(0.0).min(1.0); }
-        let ends = |c: &[f32; 3]| (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
-        let (was, before) = (ends(&c), c);
-        for x in c.iter_mut() { *x = grey(*x); }
-        // The curve alone would turn an orange yellow: which colour it is stays as it was.
-        let now = ends(&c);
-        for (x, b) in c.iter_mut().zip(before.iter()) { let kept = now.0 + (now.1 - now.0) * (b - was.0) / (was.1 - was.0).max(1.0e-6); *x = (*x + (kept - *x) * HUE).max(0.0).min(1.0).powf(2.4); }
-        c = by(&OUT, c);
-        for x in c.iter_mut() { *x = x.max(0.0); }
-        c = by(&NARROWER, c);
-        // Blender's is made for a screen that bends by 2.4 alone.
-        let one = |x: f32| (x.max(0.0).min(1.0).powf(1.0 / 2.4) * 255.0 + 0.5) as u8;
-        return [one(c[0]), one(c[1]), one(c[2])];
-    }
-    let one = |x: f32| (screen(x.max(0.0).min(1.0)) * 255.0 + 0.5) as u8;
-    [one(c[0]), one(c[1]), one(c[2])]
-}
-
 /// Two numbers of 16 bits in one.
 fn halves(v: f32) -> (f32, f32) {
     let one = |b: u32| { let (e, m) = (b >> 10 & 31, b & 1023); let s = if b & 0x8000 != 0 { -1.0 } else { 1.0 }; if e == 0 { s * m as f32 / 16777216.0 } else if e == 31 { 0.0 } else { s * (1.0 + m as f32 / 1024.0) * 2.0f32.powi(e as i32 - 15) } };
@@ -183,14 +149,30 @@ fn halves(v: f32) -> (f32, f32) {
     (one(b & 0xffff), one(b >> 16))
 }
 static PREPARING: Mutex<()> = Mutex::new(());
+/// Works out what modifiers do, on several cores.
+fn finish(scene: &mut Scene, stop: &AtomicBool) {
+    let n = match std::thread::available_parallelism() { Ok(n) => n.get().saturating_sub(1).max(1).min(12), Err(_) => 4 };
+    while !stop.load(Ordering::SeqCst) {
+        let mut todo: Vec<Mutex<(Option<Work>, Option<(Vec<ObjectId>, Shown)>)>> = scene.work().into_iter().take(64).map(|w| Mutex::new((Some(w), None))).collect();
+        if todo.is_empty() { return; }
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|t| { for _ in 0..n.min(todo.len()) { t.spawn(|| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= todo.len() || stop.load(Ordering::SeqCst) { break; }
+            if let Ok(mut w) = todo[i].lock() { if let Some(k) = w.0.take() { w.1 = Some(k.run()); } }
+        }); } });
+        if stop.load(Ordering::SeqCst) { return; }
+        for w in todo.drain(..) { if let Ok((_, Some(d))) = w.into_inner() { scene.take(d); } }
+    }
+}
 
 impl Making {
-    /// `view`: how to look if the scene has no camera. `ask`: a GPU may do it: see `handed`. `threads`: 0 for all but one. `wake` is called when there is more to
+    /// `view`: how to look if the scene has no camera. `ask`: a GPU may do it: see `handed`. `threads`: 0 for all but one. `known`: see `finer`. `wake` is called when there is more to
     /// see.
-    pub fn start(scene: Scene, view: Camera, ask: bool, threads: usize, wake: fn()) -> Making {
+    pub fn start(scene: Scene, view: Camera, ask: bool, threads: usize, known: Finer, wake: fn()) -> Making {
         let set = scene.setup().clone();
         let (w, h) = (set.width as usize, set.height as usize);
-        let shared = Arc::new(Shared { film: Exposed::new(w, h), stop: AtomicBool::new(false), over: AtomicBool::new(false), ready: AtomicBool::new(false), lit: AtomicBool::new(false), triangles: AtomicUsize::new(0), tiles: AtomicU64::new(0), of: set.samples, millis: AtomicU64::new(0), how: Mutex::new((set.exposure, set.film, set.denoise)), denoise: set.denoise, cleaning: AtomicBool::new(false), enough: AtomicBool::new(false), short: AtomicBool::new(false), handed: Mutex::new(Handed::No), fed: Mutex::new(None), picture: Mutex::new(None), asked: AtomicU64::new(0), answered: Mutex::new(0), noise: set.noise });
+        let shared = Arc::new(Shared { film: Exposed::new(w, h), stop: AtomicBool::new(false), over: AtomicBool::new(false), ready: AtomicBool::new(false), lit: AtomicBool::new(false), triangles: AtomicUsize::new(0), others: AtomicUsize::new(0), lowered: AtomicUsize::new(0), tiles: AtomicU64::new(0), of: set.samples, millis: AtomicU64::new(0), how: Mutex::new((set.tone.clone(), set.denoise)), denoise: set.denoise, cleaning: AtomicBool::new(false), enough: AtomicBool::new(false), short: AtomicBool::new(false), handed: Mutex::new(Handed::No), finer: Mutex::new(None), fed: Mutex::new(None), picture: Mutex::new(None), asked: AtomicU64::new(0), answered: Mutex::new(0), noise: set.noise });
         let began = Instant::now();
         let s = shared.clone();
         std::thread::spawn(move || {
@@ -198,7 +180,11 @@ impl Making {
             // One at a time: who starts again and again would need the memory for all of them.
             let stage = {
                 let _one = PREPARING.lock();
-                while !s.stop.load(Ordering::SeqCst) && scene.finish_some(8) {}
+                let (others, lowered) = scene.for_pictures(&known);
+                s.others.store(others, Ordering::SeqCst);
+                s.lowered.store(lowered, Ordering::SeqCst);
+                finish(&mut scene, &s.stop);
+                if let Ok(mut f) = s.finer.lock() { *f = Some(scene.finer()); }
                 if ask && !s.stop.load(Ordering::SeqCst) {
                     if let Ok(mut h) = s.handed.lock() { *h = Handed::Ready(scene.before(), view); }
                     wake();
@@ -259,22 +245,24 @@ impl Making {
         let n = s.film.tiles.len() as u64;
         let done = s.tiles.load(Ordering::Relaxed);
         let _ = self.began;
-        Progress { rays: (done / n.max(1)) as u32, of: s.of, seconds: s.millis.load(Ordering::Relaxed) as f32 / 1000.0, cleaning: s.cleaning.load(Ordering::SeqCst), done: self.is_over() && !s.short.load(Ordering::SeqCst) && (done >= n * s.of as u64 || s.enough.load(Ordering::SeqCst)), ready: s.ready.load(Ordering::SeqCst), lit: s.lit.load(Ordering::SeqCst), triangles: s.triangles.load(Ordering::SeqCst) }
+        Progress { rays: (done / n.max(1)) as u32, of: s.of, seconds: s.millis.load(Ordering::Relaxed) as f32 / 1000.0, cleaning: s.cleaning.load(Ordering::SeqCst), done: self.is_over() && !s.short.load(Ordering::SeqCst) && (done >= n * s.of as u64 || s.enough.load(Ordering::SeqCst)), ready: s.ready.load(Ordering::SeqCst), lit: s.lit.load(Ordering::SeqCst), triangles: s.triangles.load(Ordering::SeqCst), others: (s.others.load(Ordering::SeqCst), s.lowered.load(Ordering::SeqCst)) }
     }
     /// What there is to see, if that is new.
     pub fn picture(&self) -> Option<Picture> { match self.shared.picture.lock() { Ok(mut p) => p.take(), Err(_) => None } }
     /// To develop it on another thread, also once this is gone.
     pub fn kept(&self) -> Kept { Kept(self.shared.clone()) }
+    /// What objects show in pictures, once that is worked out: the next picture may use it again. It is given once.
+    pub fn finer(&self) -> Option<Finer> { match self.shared.finer.lock() { Ok(mut f) => f.take(), Err(_) => None } }
     pub fn film(&self) -> &Exposed { &self.shared.film }
-    /// Other exposure or film, for the same light. `wake` is called when that is to be seen.
-    pub fn develop(&self, exposure: f32, film: Film, cleaned: bool, wake: fn()) {
-        if let Ok(mut h) = self.shared.how.lock() { *h = (exposure, film, cleaned); }
+    /// Developed in another way, for the same light. `wake` is called when that is to be seen.
+    pub fn develop(&self, tone: &Tone, cleaned: bool, wake: fn()) {
+        if let Ok(mut h) = self.shared.how.lock() { *h = (tone.clone(), cleaned); }
         let s = self.shared.clone();
         std::thread::spawn(move || { s.renew(); wake(); });
     }
 }
 pub struct Kept(Arc<Shared>);
-impl Kept { pub fn develop(&self, exposure: f32, film: Film, cleaned: bool) -> Picture { self.0.film.develop(exposure, film, cleaned) } }
+impl Kept { pub fn develop(&self, tone: &Tone, cleaned: bool) -> Picture { self.0.film.develop(tone, cleaned) } }
 impl Shared {
     /// All rays are in.
     fn end(&self, began: Instant, threads: usize, wake: fn()) {
@@ -317,8 +305,8 @@ impl Shared {
         let mut answered = match self.answered.lock() { Ok(a) => a, Err(_) => return };
         if *answered >= me { return; }
         let now = self.asked.load(Ordering::SeqCst);
-        let (e, f, c) = match self.how.lock() { Ok(h) => *h, Err(_) => return };
-        let p = self.film.glance(e, f, c);
+        let (t, c) = match self.how.lock() { Ok(h) => h.clone(), Err(_) => return };
+        let p = self.film.glance(&t, c);
         if let Ok(mut o) = self.picture.lock() { *o = Some(p); }
         *answered = now;
     }
