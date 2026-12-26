@@ -20,6 +20,7 @@
 #   ./run.sh bones           a figure that walks and waves, and a worm, with bones in them (BeeModel/app/bones.txt)
 #   ./run.sh weights         a figure with a backpack, whose bone weights were painted (BeeModel/app/weights.txt)
 #   ./run.sh rig             skeletons that Blender made, with what they move (BeeModel/app/rig.txt)
+#   ./run.sh physics         a wall, a ramp, dominoes and a heap: Space lets it all fall (BeeModel/app/physics.txt)
 #   ./run.sh large           the same with 16,384 objects, for how fast it draws (BeeModel/app/large.txt)
 #   ./run.sh widgets         BeeUi's widgets, without BeeModel
 #   ./run.sh notes           a small app on BeeUi alone: search, keys, files and recovery
@@ -44,7 +45,7 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones|weights|rig) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|bones|weights|rig|physics) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
         "$bin" --size 1560x923 --do "${script//PICTURES/$PWD/BeeModel/app/pictures} run file.save_as path=\"$tmp/$what.bee\"" "$@"
@@ -53,17 +54,17 @@ case "$what" in
         [[ $what != nodes && $what != blender ]] || first=(--first "app.page name=Shading")
         [[ $what != cad ]] || first=(--first "app.page name=CAD")
         [[ $what != sculpt ]] || first=(--first "app.page name=Sculpting")
-        [[ $what != animation && $what != bones && $what != rig ]] || first=(--first "app.page name=Animation")
+        [[ $what != animation && $what != bones && $what != rig && $what != physics ]] || first=(--first "app.page name=Animation")
         "$bin" "${first[@]}" "$tmp/$what.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;
-    test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //scene:test //render:test //ops:test & b=$!; wait $a; wait $b ;;
-    prove) bazel_in BeeUi build //calc:bee_calc //commands:bee_commands //mcp:bee_mcp //wire:bee_wire //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //scene:bee_scene //render:bee_render //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_commands bee_mcp bee_text bee_ui bee_scene bee_render bee_ops, and bee_wire, bee_files and bee_exchange, which also never panic" ;;
+    test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //physics:test //scene:test //render:test //ops:test & b=$!; wait $a; wait $b ;;
+    prove) bazel_in BeeUi build //calc:bee_calc //commands:bee_commands //mcp:bee_mcp //wire:bee_wire //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //physics:bee_physics //scene:bee_scene //render:bee_render //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_commands bee_mcp bee_text bee_ui bee_physics bee_scene bee_render bee_ops, and bee_wire, bee_files and bee_exchange, which also never panic" ;;
     bench) bazel_in BeeModel build //bench; exec BeeModel/bazel-bin/bench/bench ;;
     rust)
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         libs=()
-        for c in BeeUi/calc BeeUi/wire BeeUi/wire_test BeeUi/commands BeeUi/mcp BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/exchange BeeModel/exchange_test BeeModel/scene BeeModel/render BeeModel/ops; do
+        for c in BeeUi/calc BeeUi/wire BeeUi/wire_test BeeUi/commands BeeUi/mcp BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/exchange BeeModel/exchange_test BeeModel/physics BeeModel/scene BeeModel/render BeeModel/ops; do
             n="bee_$(basename "$c")"; mkdir "$tmp/$n"
             for f in "$c"/src/*.rt; do sed '/^#!\[\(dialect(Rust)\|never_panics\)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
             rustc --edition 2024 -O -Awarnings --crate-type rlib --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -o "$tmp/lib$n.rlib"
@@ -77,5 +78,5 @@ case "$what" in
         bazel_in BeeModel build //app:beemodel
         BeeModel/bazel-bin/app/beemodel --do "click Add; click Torus; shot $tmp" "$@"
         magick "$tmp" "$out" ;;
-    *) sed -n '2,26p' "$0"; exit 2 ;;
+    *) sed -n '2,27p' "$0"; exit 2 ;;
 esac

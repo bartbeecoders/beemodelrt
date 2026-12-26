@@ -1,0 +1,473 @@
+//! What falls and hits other things. The numbers of an object always say where it begins; where it is at a later frame
+//! follows from that, and is kept here beside the document: nothing of it is saved, undone or written into an object.
+use crate::math::{Mat4, Vec3};
+use crate::scene::{Object, ObjectId, Scene};
+use bee_physics::{Form, Ground, Hull, Quat, Thing, World, V3};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What it is taken for when it hits others. `Auto`: a ball if it is one, or else what fits tightly around it; and what
+/// others fall on is its mesh, with every hole in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rigids { Auto, Box, Ball, Hull, Mesh }
+pub const RIGIDS: &[&str] = &["Auto", "Box", "Ball", "Hull", "Mesh"];
+impl Rigids {
+    pub fn of(name: &str) -> Option<Rigids> { match name { "Auto" => Some(Rigids::Auto), "Box" => Some(Rigids::Box), "Ball" => Some(Rigids::Ball), "Hull" => Some(Rigids::Hull), "Mesh" => Some(Rigids::Mesh), _ => None } }
+    pub fn name(self) -> &'static str { RIGIDS[self as usize] }
+}
+/// How an object takes part. The numbers mean what they do in Blender, and begin as they do there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rigid {
+    /// It falls and is pushed; or else others only hit it, and it goes where its keys take it.
+    pub falls: bool,
+    pub shape: Rigids,
+    /// In kilograms.
+    pub mass: f32,
+    /// Of two that touch, both are multiplied.
+    pub friction: f32,
+    pub bounce: f32,
+    /// What part of its speed, and of its spin, it loses in a second.
+    pub drag: f32,
+    pub spin_drag: f32,
+}
+impl Rigid {
+    pub fn new(falls: bool) -> Rigid { Rigid { falls, shape: Rigids::Auto, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1 } }
+    pub fn is_sound(&self) -> bool { self.mass >= 0.001 && self.mass <= 1.0e6 && [self.bounce, self.drag, self.spin_drag].iter().all(|v| *v >= 0.0 && *v <= 1.0) && self.friction >= 0.0 && self.friction <= 100.0 }
+    /// As a file has it.
+    pub fn values(&self) -> Vec<f32> { vec![self.falls as u8 as f32, self.shape as u8 as f32, self.mass, self.friction, self.bounce, self.drag, self.spin_drag] }
+    pub fn of(v: &[f32]) -> Option<Rigid> {
+        let shape = match v.get(1).copied()? { s if s == 0.0 => Rigids::Auto, s if s == 1.0 => Rigids::Box, s if s == 2.0 => Rigids::Ball, s if s == 3.0 => Rigids::Hull, s if s == 4.0 => Rigids::Mesh, _ => return None };
+        let r = Rigid { falls: *v.get(0)? != 0.0, shape, mass: *v.get(2)?, friction: *v.get(3)?, bounce: *v.get(4)?, drag: *v.get(5)?, spin_drag: *v.get(6)? };
+        if r.is_sound() { Some(r) } else { None }
+    }
+}
+
+/// Which object of its scene it is. That is nothing by which one differs from another.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Who(pub Option<ObjectId>);
+impl PartialEq for Who { fn eq(&self, _: &Who) -> bool { true } }
+
+/// More than this many bytes of places aren't kept: about 250 frames of 50,000 objects.
+const MOST: usize = 400_000_000;
+
+/// Everything that takes part, from the first frame to as far as it was asked for.
+#[derive(Clone)]
+struct Run {
+    /// Of all that it follows from: with another one it is worth nothing.
+    key: u64,
+    start: i32,
+    world: World,
+    /// What falls: its number in the world, and where it lay at the start.
+    falling: Vec<(ObjectId, usize, Mat4)>,
+    /// What only goes along with its keys.
+    led: Vec<(ObjectId, usize, Mat4)>,
+    /// Where each that falls is, frame by frame.
+    frames: Vec<Arc<Vec<(V3, Quat)>>>,
+}
+impl Run { fn is_full(&self) -> bool { self.frames.len().saturating_mul(self.falling.len()).saturating_mul(28) >= MOST } }
+#[derive(Clone)]
+pub(crate) struct Falls {
+    run: Option<Arc<Run>>,
+    /// Where they are at the frame that is shown.
+    now: Arc<HashMap<ObjectId, Mat4>>,
+    /// Whether that counts: while a command works, everything is where it begins.
+    counts: bool,
+    /// It was there for this version of the scene.
+    done: u64,
+}
+impl Falls { pub fn new() -> Falls { Falls { run: None, now: Arc::new(HashMap::new()), counts: true, done: u64::MAX } } }
+
+fn to(v: Vec3) -> V3 { V3::new(v.x, v.y, v.z) }
+fn from(v: V3) -> Vec3 { Vec3::new(v.x, v.y, v.z) }
+fn origin(m: &Mat4) -> Vec3 { Vec3::new(m.m[12], m.m[13], m.m[14]) }
+/// Its axes, each one long and at right angles, whatever its scale; mirrored or not they are a turn.
+fn turn(m: &Mat4) -> Mat4 { Mat4::placed(Vec3::zero(), m.parted(Vec3::zero()).1, Vec3::new(1.0, 1.0, 1.0)) }
+/// How it was turned from the one to the other.
+fn twist(a: &Mat4, b: &Mat4) -> Quat {
+    let (a, b) = (turn(a), turn(b));
+    let col = |k: usize| { let mut v = Vec3::zero(); for i in 0..3 { v = v.plus(Vec3::new(b.m[i * 4], b.m[i * 4 + 1], b.m[i * 4 + 2]).times(a.m[i * 4 + k])); } to(v) };
+    Quat::of(col(0), col(1), col(2))
+}
+/// What lay there at the start, once it was carried there.
+fn carried(start: &Mat4, at: V3, q: Quat) -> Mat4 {
+    let r = q.matrix();
+    let mut m = start.clone();
+    for i in 0..3 { let v = r.of(V3::new(start.m[i * 4], start.m[i * 4 + 1], start.m[i * 4 + 2])); m.m[i * 4] = v.x; m.m[i * 4 + 1] = v.y; m.m[i * 4 + 2] = v.z; }
+    m.m[12] = at.x; m.m[13] = at.y; m.m[14] = at.z;
+    m
+}
+/// Where it is and how it is turned, if its size is as before: also where that is mirrored.
+fn lying(m: &Mat4, scale: Vec3, turn: Vec3) -> (Vec3, Vec3) {
+    let mut m = m.clone();
+    for i in 0..3 { if scale.get(i) < 0.0 { for k in 0..3 { m.m[i * 4 + k] = -m.m[i * 4 + k]; } } }
+    let (at, turn, _) = m.parted(turn);
+    (at, turn)
+}
+/// The shape of a mesh that lies like `m`, seen from its origin. `None` if there is nothing to hit.
+fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid) -> Option<Form> {
+    if mesh.count() == 0 { return None; }
+    let used: Vec<bool> = { let mut u = vec![false; mesh.points().len()]; for c in mesh.faces().corners.iter() { u[*c as usize] = true; } u };
+    let own: Vec<Vec3> = mesh.points().iter().zip(used.iter()).filter(|p| *p.1).map(|p| *p.0).collect();
+    let points: Vec<V3> = own.iter().map(|p| to(m.direction(*p))).collect();
+    let (mut low, mut high) = (own[0], own[0]);
+    for p in own.iter() { low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
+    let middle = to(m.direction(low.plus(high).times(0.5)));
+    let far = points.iter().map(|p| p.minus(middle).length()).fold(0.0f32, |a, b| a.max(b));
+    if !(far > 0.0) || !far.is_finite() { return None; }
+    // As round as a ball of a few dozen faces, on every side: also in the middles of its faces.
+    let round = || points.len() >= 24 && points.iter().all(|p| p.minus(middle).length() > far * 0.99) && (0..mesh.count()).all(|f| { let c = mesh.face(f); let sum = c.iter().fold(V3::ZERO, |a, i| a.plus(to(m.direction(mesh.points()[*i as usize])))); sum.times(1.0 / c.len() as f32).minus(middle).length() > far * 0.93 });
+    let ground = || {
+        let (mut corners, mut cut) = (Vec::new(), Vec::new());
+        for f in 0..mesh.count() { let c = mesh.face(f); if c.len() == 3 { corners.extend_from_slice(c); } else { mesh.cut(f, &mut cut); for t in cut.iter() { for i in t.iter() { corners.push(c[*i as usize]); } } } }
+        let all: Vec<V3> = mesh.points().iter().map(|p| to(m.direction(*p))).collect();
+        Ground::new(&all, &corners).map(|g| Form::Ground(Arc::new(g)))
+    };
+    let hull = || Hull::around(&points).map(|h| Form::Hull(h));
+    match r.shape {
+        Rigids::Ball => Some(Form::Ball(middle, far)),
+        Rigids::Box => { let p: Vec<V3> = (0..8).map(|i| to(m.direction(Vec3::new(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z })))).collect(); Hull::around(&p).map(|h| Form::Hull(h)) }
+        Rigids::Auto if round() => Some(Form::Ball(middle, far)),
+        Rigids::Hull => hull(),
+        // What falls has no holes: its mesh is only for what others fall on.
+        _ if r.falls => hull(),
+        Rigids::Mesh => ground(),
+        // Without dents it is the same, and nothing can get inside it.
+        Rigids::Auto => { if mesh.count() <= 200 && mesh.is_closed() { if let Some(h) = Hull::around(&points) { let (a, b) = (h.weight().volume, (mesh.volume() * m.volume()).abs()); if (a - b).abs() < a * 1.0e-3 { return Some(Form::Hull(h)); } } } ground() }
+    }
+}
+
+impl Scene {
+    /// Where physics has it now. `None` for what doesn't fall, and at the start.
+    pub(crate) fn ride(&self, o: &Object) -> Option<&Mat4> { if !self.falls.counts || o.rigid.is_none() || self.falls.now.is_empty() { None } else { self.falls.now.get(&o.who.0?) } }
+    /// The same for one of them, also while a command works.
+    pub fn fallen(&self, id: ObjectId) -> Option<Mat4> { self.falls.now.get(&id).cloned() }
+    /// Whether it falls, or hangs on something that does.
+    pub fn falls_with(&self, id: ObjectId) -> bool { self.falls_itself(id) || self.above(id).iter().any(|i| self.falls_itself(*i)) }
+    fn falls_itself(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid).map(|r| r.falls) == Some(true) }
+    /// All that takes part.
+    pub fn rigids(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.rigid.is_some() && o.is_mesh()) == Some(true)).copied().collect() }
+    /// Whether it is a box along its own axes.
+    pub fn is_boxy(&self, id: ObjectId) -> bool {
+        let p = self.shown(id).points();
+        let one = match p.first() { Some(p) if self.shown(id).points().len() == 8 && self.shown(id).count() == 6 => *p, _ => return false };
+        let (low, high) = p.iter().fold((one, one), |(a, b), p| (Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)), Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))));
+        let near = high.minus(low).length() * 1.0e-4;
+        p.iter().all(|p| (0..3).all(|i| p.get(i) - low.get(i) < near || high.get(i) - p.get(i) < near))
+    }
+    /// Whether Auto takes it for a ball.
+    pub fn is_round(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid.map(|r| matches!(form(self.shown(id), &self.place(o), &Rigid { shape: Rigids::Auto, ..r }), Some(Form::Ball(..))))) == Some(true) }
+    /// Whether it goes elsewhere by keys, its own or those of what it hangs on.
+    pub fn is_led(&self, id: ObjectId) -> bool { let moves = |i: ObjectId| self.get(i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true); moves(id) || self.above(id).into_iter().any(|i| moves(i)) }
+    /// Shows these where they begin, if any of them falls: then `true`.
+    pub fn show_starts(&mut self, ids: &[ObjectId]) -> bool { if !self.with_children(ids).iter().any(|i| self.falls_with(*i)) { return false; } self.show_falls(false); self.frame() != self.setup().start as f32 }
+    /// All as it is at another frame, also in the middle of a command. `None` if there is no such frame.
+    pub fn at_frame(&self, f: f32) -> Option<Scene> { let mut c = self.clone(); c.commit(""); c.finish_these(None); if !c.set_frame(f) { return None; } c.show_falls(true); c.finish(); Some(c) }
+    /// Up to which frame it is known where things are, if anything falls.
+    pub fn fallen_to(&self) -> Option<i32> { self.falls.run.as_ref().map(|r| r.start + r.frames.len() as i32 - 1) }
+    /// Whether everything is where physics has it, or where it begins. That is no change of the document.
+    pub fn show_falls(&mut self, on: bool) { if self.falls.counts != on { self.falls.counts = on; if !self.falls.now.is_empty() { self.version += 1; } } }
+
+    /// A number that is another one as soon as anything falls otherwise. `None` if nothing falls.
+    fn cause(&self, all: &[ObjectId]) -> Option<u64> {
+        if !all.iter().any(|i| self.falls_itself(*i)) { return None; }
+        let mut h = DefaultHasher::new();
+        let real = |v: f32, h: &mut DefaultHasher| (v + 0.0).to_bits().hash(h);
+        let s = self.setup();
+        s.start.hash(&mut h);
+        for v in [s.rate].iter().chain(s.gravity.iter()) { real(*v, &mut h); }
+        // Where one is follows from its own numbers, its keys, and those of what it hangs on.
+        let lies = |id: ObjectId, h: &mut DefaultHasher| for i in [id].iter().chain(self.above(id).iter()) {
+            let o = match self.get(*i) { Some(o) => o, None => continue };
+            for p in 0..9u8 {
+                match o.motion().and_then(|m| m.track(p)) {
+                    Some(t) => { (t.keys.len(), t.before as u8, t.after as u8).hash(h); for k in t.keys.iter() { (k.between as u8).hash(h); for v in [k.at, k.value, k.left[0], k.left[1], k.right[0], k.right[1]].iter() { real(*v, h); } } }
+                    None => real([o.at, o.turn, o.scale][p as usize / 3].get(p as usize % 3), h),
+                }
+            }
+            if let Some(f) = o.fix() { for v in f.m.iter() { real(*v, h); } }
+        };
+        // Its shape: also by what its modifiers go by, and what that goes by.
+        let mut to_do: Vec<ObjectId> = Vec::new();
+        let mut had: std::collections::HashSet<ObjectId> = all.iter().copied().collect();
+        let mut shape = |id: ObjectId, h: &mut DefaultHasher, to_do: &mut Vec<ObjectId>| {
+            let o = match self.get(id) { Some(o) => o, None => return };
+            id.hash(h);
+            lies(id, h);
+            self.mesh(o).stamp().hash(h);
+            if let Some(b) = o.bone() { format!("{:?}", b).hash(h); }
+            let mut need: Vec<ObjectId> = Vec::new();
+            for m in o.modifiers.iter().filter(|m| m.on) {
+                (m.kind as u32).hash(h);
+                for v in m.values.iter() { real(*v, h); }
+                if let Some(f) = &m.held { for v in f.m.iter() { real(*v, h); } }
+                if let Some(p) = m.object {
+                    p.hash(h);
+                    if m.is_skeleton() { for p in o.pullers.iter() { p.hash(h); } need.extend(self.with_children(&[p])); } else { need.push(p); }
+                }
+            }
+            for n in need.into_iter() { if had.insert(n) { to_do.push(n); } }
+        };
+        for id in all.iter() {
+            for v in self.get(*id).and_then(|o| o.rigid).iter().flat_map(|r| r.values()) { real(v, &mut h); }
+            shape(*id, &mut h, &mut to_do);
+        }
+        while let Some(id) = to_do.pop() { shape(id, &mut h, &mut to_do); }
+        Some(h.finish())
+    }
+    fn begin(&self, key: u64, all: &[ObjectId]) -> Run {
+        let s = self.setup();
+        let g = s.gravity;
+        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), frames: Vec::new() };
+        for id in all.iter() {
+            let o = match self.get(*id) { Some(o) => o, None => continue };
+            let b = match o.rigid { Some(b) => b, None => continue };
+            let above = self.above(*id);
+            // What only goes along with something that falls would be in its way.
+            if !b.falls && above.iter().any(|i| self.falls_itself(*i)) { continue; }
+            let m = self.place_at(o, s.start as f32);
+            let f = match form(self.shown(*id), &m, &b) { Some(f) => f, None => continue };
+            let n = r.world.add(Thing { at: to(origin(&m)), form: f, still: !b.falls, mass: b.mass, friction: b.friction, bounce: b.bounce, drag: b.drag, spin_drag: b.spin_drag });
+            if b.falls { r.falling.push((*id, n, m)); }
+            else if [*id].iter().chain(above.iter()).any(|i| self.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true)) { r.led.push((*id, n, m)); }
+        }
+        r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
+        r
+    }
+    /// Lets everything fall up to the frame that is shown, for no longer than `most`. `true` when it is there. While something
+    /// is being changed it waits, and what was known is still shown.
+    pub fn fall(&mut self, most: Option<Duration>) -> bool {
+        if self.is_open() || !self.falls.counts { return true; }
+        if self.falls.done == self.version { return true; }
+        let all = self.rigids();
+        let key = match self.cause(&all) { Some(k) => k, None => { self.falls.run = None; self.ride_as(HashMap::new()); self.falls.done = self.version; return true; } };
+        let began = Instant::now();
+        let s = self.setup();
+        let (start, frame) = (s.start, self.frame.min(s.end as f32));
+        let (rate, need) = (s.rate, if frame > start as f32 { (frame - start as f32).ceil() as usize + 1 } else { 1 });
+        if self.falls.run.as_ref().map(|r| r.key) != Some(key) {
+            if need == 1 { self.falls.run = None; self.ride_as(HashMap::new()); self.falls.done = self.version; return true; }
+            if most == Some(Duration::from_secs(0)) { return false; }
+            // Modifiers may go by what moves: their shape is the one that they have at the beginning, whatever is shown now.
+            let bent = all.iter().any(|i| self.get(*i).map(|o| o.modifiers.iter().any(|m| m.on)) == Some(true));
+            let run = if bent {
+                let mut then = self.clone();
+                then.show_falls(false);
+                then.show_frame(s.start as f32);
+                then.finish_these(Some(&all));
+                then.begin(key, &all)
+            } else { self.begin(key, &all) };
+            self.falls.run = Some(Arc::new(run));
+        }
+        let mut run = match self.falls.run.take() { Some(r) => r, None => return true };
+        let (mut there, mut made) = (true, 0);
+        while run.frames.len() < need && !run.is_full() {
+            // One at least, however short the time is, or it would never get there.
+            if most.map(|m| m == Duration::from_secs(0) || made > 0 && began.elapsed() >= m) == Some(true) { there = false; break; }
+            made += 1;
+            let f = start as f32 + run.frames.len() as f32;
+            let led: Vec<(usize, V3, Quat)> = run.led.iter().filter_map(|(id, n, m)| self.get(*id).map(|o| { let now = self.place_at(o, f); (*n, to(origin(&now)), twist(m, &now)) })).collect();
+            let r = Arc::make_mut(&mut run);
+            r.world.go(1.0 / rate, &led);
+            let l: Vec<(V3, Quat)> = r.falling.iter().map(|f| r.world.place(f.1)).collect();
+            r.frames.push(Arc::new(l));
+        }
+        if there {
+            let mut now = HashMap::new();
+            if need > 1 {
+                let f = (frame - start as f32).min((run.frames.len() - 1) as f32);
+                let (i, part) = (f.floor() as usize, f - f.floor());
+                let (a, b) = (&run.frames[i], &run.frames[(i + 1).min(run.frames.len() - 1)]);
+                for (k, (id, _, m)) in run.falling.iter().enumerate() {
+                    let ((p, q), (p2, q2)) = (a[k], b[k]);
+                    now.insert(*id, if part > 0.0 { carried(m, p.plus(p2.minus(p).times(part)), q.between(q2, part)) } else { carried(m, p, q) });
+                }
+            }
+            self.falls.run = Some(run);
+            self.ride_as(now);
+            self.falls.done = self.version;
+        } else { self.falls.run = Some(run); }
+        there
+    }
+    fn ride_as(&mut self, now: HashMap<ObjectId, Mat4>) { if *self.falls.now != now { self.falls.now = Arc::new(now); self.version += 1; } }
+    /// It is wholly known where everything is: how far it is, and how far it has to go.
+    pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.falls_itself(*i)) }
+    /// Those that take part, but can't: they have no faces, or only go along with something that falls.
+    pub fn left_out(&self) -> Vec<(ObjectId, &'static str)> {
+        self.rigids().into_iter().filter_map(|i| { let o = self.get(i)?; if self.shown(i).count() == 0 { Some((i, "it has no faces")) } else if o.rigid.map(|r| r.falls) == Some(false) && self.above(i).iter().any(|a| self.falls_itself(*a)) { Some((i, "it hangs on something that falls, and only goes along")) } else { None } }).collect()
+    }
+    /// Keys for where physics has these from the first frame to the last, in place of it: as they are seen from what they
+    /// hang on. How many there were.
+    pub fn bake(&mut self, ids: &[ObjectId]) -> usize {
+        let these: Vec<ObjectId> = ids.iter().filter(|i| self.falls_itself(**i)).copied().collect();
+        let mut run = self.clone();
+        run.roll_back();
+        run.falls.counts = true;
+        let s = run.setup().clone();
+        let mut all: Vec<Vec<(f32, Vec3, Vec3)>> = these.iter().map(|_| Vec::new()).collect();
+        for f in s.start..=s.end {
+            run.set_frame(f as f32);
+            for (n, id) in these.iter().enumerate() {
+                let o = match run.get(*id) { Some(o) => o, None => continue };
+                let m = run.place(o);
+                let m = match run.base(o).and_then(|b| b.inverse()) { Some(b) => b.times(&m), None => m };
+                let (at, turn) = lying(&m, o.scale, all[n].last().map(|l| l.2).unwrap_or(o.turn));
+                all[n].push((f as f32, at, turn));
+            }
+        }
+        for (id, l) in these.iter().zip(all.iter()) {
+            self.edit_keys(*id, |m| for p in 0..6u8 {
+                let of = |k: &(f32, Vec3, Vec3)| if p < 3 { k.1.get(p as usize) } else { k.2.get(p as usize - 3) };
+                let t = m.track_of(p);
+                *t = crate::keys::Track::new(p);
+                // Where three are in a line the one in between says nothing.
+                for (i, k) in l.iter().enumerate() { if i > 0 && i + 1 < l.len() && of(&l[i - 1]) == of(k) && of(k) == of(&l[i + 1]) { continue; } t.keys.push(crate::keys::Key { between: crate::keys::Between::Linear, ..crate::keys::Key::new(k.0, of(k)) }); }
+                t.fit();
+            });
+            if let Some(o) = self.edit(*id) { o.rigid = None; }
+        }
+        these.len()
+    }
+    /// They begin where they are now.
+    pub fn begin_here(&mut self, ids: &[ObjectId]) -> usize { let now = self.clone(); self.begin_as(ids, &now) }
+    /// The same, as `then` has them: this scene at another frame.
+    pub fn begin_as(&mut self, ids: &[ObjectId], then: &Scene) -> usize {
+        let mut n = 0;
+        // Parents first: a child's own place is seen from there.
+        for id in self.from_the_top(ids).iter() {
+            let (m, o) = match (then.fallen(*id), self.get(*id)) { (Some(m), Some(o)) => (m, o), _ => continue };
+            let m = match self.base(o).and_then(|b| b.inverse()) { Some(b) => b.times(&m), None => m };
+            let (at, turn) = lying(&m, o.scale, o.turn);
+            // Its keys said where it begins: now this does.
+            if o.motion().map(|m| m.tracks.iter().any(|t| t.prop < 6)) == Some(true) { self.edit_keys(*id, |m| m.keep(|p, _| p >= 6)); }
+            if let Some(o) = self.edit(*id) { o.at = at; o.turn = turn; n += 1; }
+        }
+        n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{Between, Track};
+    use crate::Mesh;
+    fn put(s: &mut Scene, name: &str, mesh: Mesh, at: Vec3, r: Option<Rigid>) -> ObjectId { let m = s.add_mesh(mesh); let mut o = Object::new(name, m); o.at = at; o.rigid = r; s.add(o) }
+    fn at(s: &Scene, id: ObjectId) -> Vec3 { origin(&s.place(s.get(id).unwrap())) }
+    /// A floor, and a cube two metres above it.
+    fn scene() -> (Scene, ObjectId, ObjectId) {
+        let mut s = Scene::new();
+        let floor = put(&mut s, "Floor", Mesh::plane(20.0), Vec3::zero(), Some(Rigid::new(false)));
+        let cube = put(&mut s, "Cube", Mesh::cube(1.0), Vec3::new(0.0, 0.0, 2.5), Some(Rigid::new(true)));
+        s.commit("");
+        (s, floor, cube)
+    }
+    #[test]
+    fn the_document_stays_as_it_is() {
+        let (mut s, _, cube) = scene();
+        let was = s.before();
+        assert!(s.set_frame(60.0));
+        assert!((at(&s, cube).z - 0.5).abs() < 0.01 && s.get(cube).unwrap().at.z == 2.5 && s == was && s.commit("").is_none());
+        assert!((s.flat(s.get(cube).unwrap()).at.z - 0.5).abs() < 0.01 && s.ball(cube).0.z < 0.6);
+        // Between two frames it is between where it is at them; and going back needs nothing new.
+        s.set_frame(9.0); let a = at(&s, cube).z;
+        s.set_frame(10.0); let b = at(&s, cube).z;
+        s.set_frame(9.5); let c = at(&s, cube).z;
+        assert!(a > c && c > b && ((a + b) * 0.5 - c).abs() < 1.0e-5 && s.fallen_to() == Some(60));
+        s.set_frame(1.0);
+        assert!(at(&s, cube).z == 2.5 && s.is_own(s.get(cube).unwrap()));
+        // Beyond the last frame it stays, and before the first it has not begun.
+        s.set_frame(100_000.0);
+        assert!(s.fallen_to() == Some(250) && (at(&s, cube).z - 0.5).abs() < 0.01);
+        s.set_frame(-5.0);
+        assert!(at(&s, cube).z == 2.5);
+    }
+    #[test]
+    fn a_change_begins_it_anew() {
+        let (mut s, floor, cube) = scene();
+        s.set_frame(100.0);
+        let v = s.version();
+        // What has nothing to do with it does not.
+        s.edit(cube).unwrap().color = [1.0, 0.0, 0.0]; s.commit("");
+        s.fall(None);
+        assert!(s.fallen_to() == Some(100) && s.version() > v);
+        let was = s.falls.run.as_ref().unwrap().key;
+        s.edit(floor).unwrap().at.z = -3.0;
+        let mut c = s.commit("").unwrap();
+        s.fall(None);
+        assert!((at(&s, cube).z + 2.5).abs() < 0.01 && s.falls.run.as_ref().unwrap().key != was);
+        s.swap(&mut c);
+        s.fall(None);
+        assert!((at(&s, cube).z - 0.5).abs() < 0.01 && s.falls.run.as_ref().unwrap().key == was);
+        // By little steps it comes to the same.
+        let mut t = scene().0;
+        t.show_frame(100.0);
+        let mut n = 0;
+        while !t.fall(Some(Duration::from_nanos(1))) { n += 1; assert!(n < 1000); }
+        assert!(at(&t, t.ids()[1]) == at(&s, cube) && t.is_fallen());
+        // Without what falls there is nothing.
+        s.edit(cube).unwrap().rigid = None; s.commit("");
+        assert!(s.fall(None) && at(&s, cube).z == 2.5 && s.fallen_to().is_none());
+    }
+    #[test]
+    fn what_hangs_on_it_goes_along() {
+        let (mut s, _, cube) = scene();
+        let lamp = put(&mut s, "Lamp", Mesh::cube(0.1), Vec3::new(0.0, 0.0, 3.5), None);
+        s.hang(lamp, cube).unwrap();
+        s.commit("");
+        s.set_frame(100.0);
+        assert!((at(&s, lamp).z - 1.5).abs() < 0.02 && s.falls_with(lamp));
+        // One that falls and hangs on something begins there, with a scale that isn't even.
+        let (mut s, _, cube) = scene();
+        let hook = put(&mut s, "Hook", Mesh::empty(), Vec3::new(3.0, 0.0, 0.0), None);
+        s.edit(hook).unwrap().turn = Vec3::new(0.0, 0.0, 90.0);
+        s.edit(hook).unwrap().scale = Vec3::new(2.0, 2.0, 2.0);
+        s.hang(cube, hook).unwrap();
+        s.edit(cube).unwrap().scale = Vec3::new(0.5, 0.5, 1.0);
+        s.commit("");
+        s.set_frame(150.0);
+        let p = s.place(s.get(cube).unwrap());
+        assert!((p.m[14] - 0.5).abs() < 0.02 && (p.lengths().z - 1.0).abs() < 1.0e-3, "{:?}", p);
+        // And baked it is in the same place, by its keys alone.
+        assert!(s.bake(&[cube]) == 1);
+        s.commit("");
+        s.set_frame(3.0); s.set_frame(150.0);
+        let q = s.place(s.get(cube).unwrap());
+        assert!(s.get(cube).unwrap().rigid.is_none() && (0..16).all(|i| (p.m[i] - q.m[i]).abs() < 2.0e-3), "{:?} {:?}", p, q);
+    }
+    #[test]
+    fn keys_lead_what_pushes() {
+        let (mut s, _, cube) = scene();
+        s.edit(cube).unwrap().at = Vec3::new(3.0, 0.0, 0.5);
+        let ram = put(&mut s, "Ram", Mesh::cube(1.0), Vec3::new(0.0, 0.0, 0.5), Some(Rigid::new(false)));
+        let mut t = Track::new(0);
+        t.put(1.0, 0.0, Some(Between::Linear)); t.put(49.0, 4.0, None);
+        s.give_motion(ram, vec![t]);
+        s.commit("");
+        s.set_frame(49.0);
+        assert!((at(&s, ram).x - 4.0).abs() < 1.0e-4 && at(&s, cube).x > 4.95 && at(&s, cube).x < 6.0, "{:?}", at(&s, cube));
+        // They begin where they are, and stay there.
+        let x = at(&s, cube);
+        s.show_falls(false);
+        assert!(s.begin_here(&[cube]) == 1);
+        s.commit(""); s.show_falls(true);
+        s.set_frame(1.0);
+        assert!(at(&s, cube).minus(x).length() < 1.0e-5);
+    }
+    #[test]
+    fn shapes_that_are_meant() {
+        let one = Mat4::identity();
+        let f = |m: &Mesh, r: Rigid| form(m, &one, &r);
+        let (on, off) = (Rigid::new(true), Rigid::new(false));
+        assert!(matches!(f(&Mesh::uv_sphere(1.0, 32, 16), on), Some(Form::Ball(_, r)) if (r - 1.0).abs() < 1.0e-4));
+        assert!(matches!(f(&Mesh::cube(1.0), on), Some(Form::Hull(h)) if h.points.len() == 8));
+        assert!(matches!(f(&Mesh::cube(1.0), off), Some(Form::Hull(_))) && matches!(f(&Mesh::plane(1.0), off), Some(Form::Ground(_))) && matches!(f(&Mesh::torus(1.0, 0.3, 24, 12), off), Some(Form::Ground(_))));
+        assert!(matches!(f(&Mesh::torus(1.0, 0.3, 24, 12), Rigid { shape: Rigids::Mesh, ..on }), Some(Form::Hull(_))));
+        // Stretched, a ball isn't one.
+        assert!(matches!(form(&Mesh::uv_sphere(1.0, 32, 16), &Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(1.0, 1.0, 2.0)), &on), Some(Form::Hull(_))));
+        assert!(f(&Mesh::empty(), on).is_none() && form(&Mesh::cube(1.0), &Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::zero()), &on).is_none());
+        for r in [on, off, Rigid { shape: Rigids::Box, mass: 3.0, ..on }].iter() { assert!(Rigid::of(&r.values()) == Some(*r)); }
+        assert!(Rigid::of(&[1.0, 9.0, 1.0, 1.0, 0.0, 0.0, 0.0]).is_none() && Rigid::of(&[1.0, 0.0, f32::NAN, 1.0, 0.0, 0.0, 0.0]).is_none() && Rigid::of(&[]).is_none());
+    }
+}

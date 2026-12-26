@@ -348,7 +348,11 @@ impl Model {
     pub fn edit<F: FnOnce(&mut Doc, &Eye) -> Result<String, String>>(&mut self, name: &str, f: F) -> Result<String, String> {
         if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
         self.end_tweak();
-        match f(&mut self.doc, &self.eye) { Ok(s) => { self.keep(name)?; Ok(s) } Err(e) => { self.doc.scene.roll_back(); Err(e) } }
+        // A command is about where things begin, and not about where they have fallen.
+        self.doc.scene.show_falls(false);
+        let r = match f(&mut self.doc, &self.eye) { Ok(s) => self.keep(name).map(|_| s), Err(e) => { self.doc.scene.roll_back(); Err(e) } };
+        self.doc.scene.show_falls(true);
+        r
     }
     /// Ends the open transaction. `true` if it changed anything.
     pub(crate) fn keep(&mut self, name: &str) -> Result<bool, String> {
@@ -395,7 +399,7 @@ impl Model {
             Run::Look(f) => return f(self, given),
             Run::View(f) => f(&mut self.eye, &self.doc.scene, given),
             Run::Edit(_) if self.editing() && ["object.", "select.", "bone."].iter().any(|p| c.id.starts_with(*p)) => Err("that is for whole objects: Tab leaves edit mode".to_string()),
-            Run::Edit(f) | Run::Mesh(f) => self.edit(if c.id == "mesh.edit" && self.editing() { "Leave edit mode" } else { c.label }, |d, e| { let s = f(d, e, given)?; if ["key.", "time.", "material.", "select.", "folder.", "edit."].iter().any(|p| c.id.starts_with(*p)) { return Ok(s); } let w = d.keys_follow(MOVES.contains(&c.id)); Ok(w.unwrap_or(s)) }),
+            Run::Edit(f) | Run::Mesh(f) => self.edit(if c.id == "mesh.edit" && self.editing() { "Leave edit mode" } else { c.label }, |d, e| { let s = f(d, e, given)?; if ["key.", "time.", "material.", "select.", "folder.", "edit.", "physics.bake"].iter().any(|p| c.id.starts_with(*p)) { return Ok(s); } let w = d.keys_follow(MOVES.contains(&c.id)); Ok(w.unwrap_or(s)) }),
             Run::Flow(_) if self.editing() && (c.id.starts_with("object.") || c.id.starts_with("bone.")) => Err("that is for whole objects: Tab leaves edit mode".to_string()),
             Run::Flow(f) => if self.transform.is_some() { Err("finish or cancel the move first".to_string()) } else { self.end_tweak(); f(self, given) },
         };
@@ -439,6 +443,8 @@ impl Model {
         if self.transform.is_some() || !new.is_sound() { return; }
         if self.doc.scene.get(id).map(|o| o.mesh() == new.mesh()) != Some(true) { return; }
         let slots: Vec<usize> = match self.doc.scene.get(id) { Some(o) => (0..new.slots()).filter(|k| *k >= o.slots() || !o.look(*k).is_as(&new.look(*k))).collect(), None => return };
+        // Where it begins can only be seen there.
+        if self.doc.scene.get(id).map(|o| o.at != new.at || o.turn != new.turn || o.scale != new.scale) == Some(true) { self.begin_shown(&[id]); }
         if let Some(o) = self.doc.scene.edit(id) { *o = new.clone(); }
         for k in slots.iter() { self.doc.scene.spread(id, *k); }
         self.tweaking = Some(name.to_string());
@@ -501,10 +507,12 @@ impl Model {
     pub(crate) fn tweaks_as(&mut self, name: &str) { self.tweaking = Some(name.to_string()); }
     pub fn tweaks(&self) -> bool { self.tweaking.is_some() }
     /// As if the drag hadn't been.
-    pub fn drop_tweak(&mut self) { self.keying = false; if self.tweaking.take().is_some() { self.doc.scene.roll_back(); } }
+    pub fn drop_tweak(&mut self) { self.keying = false; if self.tweaking.take().is_some() { self.doc.scene.roll_back(); self.doc.scene.show_falls(true); } }
+    /// While these are moved, if any of them falls or something that hangs on it does, everything is where it begins.
+    fn begin_shown(&mut self, ids: &[ObjectId]) { self.doc.scene.show_starts(ids); }
     pub fn end_tweak(&mut self) {
         let keys = std::mem::replace(&mut self.keying, false);
-        if let Some(name) = self.tweaking.take() { if !keys { if let Some(w) = self.doc.keys_follow(true) { self.said = (w, false); } } if let Err(e) = self.keep(&name) { self.said = (e, true); } }
+        if let Some(name) = self.tweaking.take() { if !keys { if let Some(w) = self.doc.keys_follow(true) { self.said = (w, false); } } if let Err(e) = self.keep(&name) { self.said = (e, true); } self.doc.scene.show_falls(true); }
     }
 
     // ---- the pointer in the view
@@ -605,10 +613,11 @@ impl Model {
         if self.editing() { return self.start_mesh(way); }
         let ids = self.doc.scene.selected();
         if ids.is_empty() { return Err("nothing is selected".to_string()); }
+        let begins = self.doc.scene.show_starts(&ids);
         let middle = self.doc.middle(&ids);
         self.transform = Some(Transform::new(way, &self.doc.scene, &ids, middle, self.pointer));
         self.follow();
-        Ok(String::new())
+        Ok(if begins { format!("You move where it begins, at frame {}", self.doc.scene.setup().start) } else { String::new() })
     }
     /// Puts the objects where the pointer, or what was typed, says.
     pub(crate) fn follow(&mut self) {
@@ -645,7 +654,8 @@ impl Model {
         }
         self.follow();
     }
-    pub fn finish(&mut self, keep: bool) {
+    pub fn finish(&mut self, keep: bool) { self.finish_move(keep); if self.transform.is_none() { self.doc.scene.show_falls(true); } }
+    fn finish_move(&mut self, keep: bool) {
         self.settle();
         if let Some(t) = &self.transform { if t.way == Way::Ring || t.way == Way::Knife { self.end_tool(keep); return; } }
         self.tool = Tool::None;

@@ -1,0 +1,287 @@
+//! Where two shapes touch, or are about to. Everything is as the world has it, but seen from the middle of the first one,
+//! so that it is as exact far away as near.
+use crate::ground::{Ground, Tile};
+use crate::hull::Hull;
+use crate::tree::Bounds;
+use crate::vector::{M3, V3};
+
+/// `normal`: from the first to the second; `at`: on the second one's surface; `gap`: less than 0 if they are in each other.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit { pub normal: V3, pub at: V3, pub gap: f32 }
+/// A hull as it is turned now.
+#[derive(Clone, Debug)]
+pub struct Turned { pub points: Vec<V3>, pub normals: Vec<V3>, pub bounds: Bounds }
+impl Turned {
+    pub fn new() -> Turned { Turned { points: Vec::new(), normals: Vec::new(), bounds: Bounds::none() } }
+    pub fn turn(&mut self, h: &Hull, m: &M3) {
+        self.points.clear(); self.normals.clear();
+        self.points.extend(h.points.iter().map(|p| m.of(*p)));
+        self.normals.extend(h.faces.iter().map(|f| m.of(f.normal)));
+        self.bounds = self.points.iter().fold(Bounds::none(), |b, p| b.with(*p));
+    }
+    fn least(&self, n: V3) -> f32 { let mut m = f32::MAX; for p in self.points.iter() { m = m.min(n.dot(*p)); } m }
+    fn opposite(&self, n: V3) -> usize { let (mut best, mut least) = (0, f32::MAX); for (i, m) in self.normals.iter().enumerate() { let d = n.dot(*m); if d < least { least = d; best = i; } } best }
+}
+
+/// What is left of a polygon inside the sides of another one, which lie along `n`.
+fn clipped(mut poly: Vec<V3>, sides: &[V3], n: V3) -> Vec<V3> {
+    for k in 0..sides.len() {
+        let (p, q) = (sides[k], sides[(k + 1) % sides.len()]);
+        let out = q.minus(p).cross(n);
+        let mut new: Vec<V3> = Vec::with_capacity(poly.len() + 1);
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (da, db) = (out.dot(a.minus(p)), out.dot(b.minus(p)));
+            if da <= 0.0 { new.push(a); }
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) { new.push(a.plus(b.minus(a).times(da / (da - db)))); }
+        }
+        poly = new;
+        if poly.is_empty() { break; }
+    }
+    poly
+}
+/// Of many that push the same way four are enough: the deepest, and those that are farthest around.
+pub fn fewer(all: &mut Vec<Hit>, from: usize) {
+    if all.len() - from <= 4 { return; }
+    let l: Vec<Hit> = all[from..].to_vec();
+    all.truncate(from);
+    let n = l[0].normal;
+    let best = |f: &dyn Fn(&Hit) -> f32| { let (mut b, mut m) = (0, -f32::MAX); for (i, h) in l.iter().enumerate() { let v = f(h); if v > m { m = v; b = i; } } (b, m) };
+    let deep = l.iter().map(|h| h.gap).fold(f32::MAX, |a, b| a.min(b));
+    // One at the side, of those that are about as deep: so it is the same one the next time.
+    let way = n.aside();
+    let size = l.iter().map(|h| h.at.minus(l[0].at).length()).fold(0.0f32, |a, b| a.max(b));
+    let a = best(&|h| way.dot(h.at) - (h.gap - deep) * 20.0 - if h.gap > deep + size * 0.05 { size * 100.0 } else { 0.0 }).0;
+    let b = best(&|h| { let d = h.at.minus(l[a].at); d.dot(d) }).0;
+    let area = |h: &Hit| n.dot(l[b].at.minus(l[a].at).cross(h.at.minus(l[a].at)));
+    let (c, up) = best(&|h| area(h));
+    let (d, down) = best(&|h| -area(h));
+    let least = size * size * 1.0e-4;
+    let mut on = vec![a];
+    if !on.contains(&b) { on.push(b); }
+    if up > least && !on.contains(&c) { on.push(c); }
+    if down > least && !on.contains(&d) { on.push(d); }
+    for i in on.iter() { all.push(l[*i]); }
+}
+/// The nearest places on two lines, from `a` along `u` and from `b` along `v`, each no longer than those are.
+fn lines(a: V3, u: V3, b: V3, v: V3) -> (V3, V3) {
+    let r = a.minus(b);
+    let (uu, vv, uv, ur, vr) = (u.dot(u), v.dot(v), u.dot(v), u.dot(r), v.dot(r));
+    let d = uu * vv - uv * uv;
+    let mut s = if d > 1.0e-12 * uu * vv { ((uv * vr - ur * vv) / d).max(0.0).min(1.0) } else { 0.5 };
+    let t = ((uv * s + vr) / vv).max(0.0).min(1.0);
+    s = ((uv * t - ur) / uu).max(0.0).min(1.0);
+    (a.plus(u.times(s)), b.plus(v.times(t)))
+}
+
+/// Which way two hulls are least in each other, or farthest apart.
+#[derive(Clone, Copy)]
+enum Way { First(usize), Second(usize), Edges(V3, V3) }
+
+/// `d`: from the middle of the first to that of the second. `slop`: so little doesn't count.
+pub fn hulls(a: &Hull, ta: &Turned, b: &Hull, tb: &Turned, d: V3, margin: f32, slop: f32, out: &mut Vec<Hit>) {
+    let from = out.len();
+    let (mut best, mut way) = (-f32::MAX, Way::First(0));
+    for (i, n) in ta.normals.iter().enumerate() {
+        let far = n.dot(d) - a.faces[i].far;
+        if far <= best { continue; }
+        let gap = far + tb.least(*n);
+        if gap > margin { return; }
+        if gap > best { best = gap; way = Way::First(i); }
+    }
+    let mine = best;
+    for (i, n) in tb.normals.iter().enumerate() {
+        let far = -n.dot(d) - b.faces[i].far;
+        if far <= best { continue; }
+        let gap = far + ta.least(*n);
+        if gap > margin { return; }
+        // The same one as the last time, if both are as good.
+        if gap > best.max(mine + slop * 0.5) { best = gap; way = Way::Second(i); }
+    }
+    // Only edges where the two are near each other can meet.
+    let there = Bounds { low: tb.bounds.low.plus(d), high: tb.bounds.high.plus(d) };
+    let both = Bounds { low: ta.bounds.low.most(there.low), high: ta.bounds.high.least(there.high) }.grown(margin + slop);
+    let near: Vec<(V3, V3, V3, V3)> = b.edges.iter().filter_map(|e| { let (p, q) = (tb.points[e.a as usize].plus(d), tb.points[e.b as usize].plus(d)); if Bounds::none().with(p).with(q).meets(&both) { Some((p, q.minus(p), tb.normals[e.left as usize].times(-1.0), tb.normals[e.right as usize].times(-1.0))) } else { None } }).collect();
+    let mut sharp = best + slop * 0.5;
+    if !near.is_empty() {
+        for e in a.edges.iter() {
+            let (p, q) = (ta.points[e.a as usize], ta.points[e.b as usize]);
+            if !Bounds::none().with(p).with(q).meets(&both) { continue; }
+            let (u, l, r) = (q.minus(p), ta.normals[e.left as usize], ta.normals[e.right as usize]);
+            let rl = r.cross(l);
+            for (p2, v, l2, r2) in near.iter() {
+                // Only where the two stand across each other they are what touches.
+                let (x, y) = (l2.dot(rl), r2.dot(rl));
+                if x * y >= 0.0 { continue; }
+                let rl2 = r2.cross(*l2);
+                let (z, w) = (l.dot(rl2), r.dot(rl2));
+                if z * w >= 0.0 || x * w <= 0.0 { continue; }
+                let n = u.cross(*v);
+                let long = n.length();
+                if long * long < 1.0e-5 * u.dot(u) * v.dot(*v) { continue; }
+                let n = n.times(if n.dot(p) < 0.0 { -1.0 } else { 1.0 } / long);
+                let gap = n.dot(p2.minus(p));
+                if gap > margin { return; }
+                if gap > sharp { sharp = gap; way = Way::Edges(n, lines(p, u, *p2, *v).1); }
+            }
+        }
+    }
+    match way {
+        Way::Edges(n, t) => out.push(Hit { normal: n, at: t, gap: sharp }),
+        Way::First(f) => {
+            let n = ta.normals[f];
+            let ring: Vec<V3> = a.ring(f).iter().map(|i| ta.points[*i as usize]).collect();
+            let other: Vec<V3> = b.ring(tb.opposite(n)).iter().map(|i| tb.points[*i as usize].plus(d)).collect();
+            for p in clipped(other, &ring, n).iter() { let gap = n.dot(*p) - a.faces[f].far; if gap <= margin { out.push(Hit { normal: n, at: *p, gap }); } }
+        }
+        Way::Second(f) => {
+            let n = tb.normals[f];
+            let ring: Vec<V3> = b.ring(f).iter().map(|i| tb.points[*i as usize].plus(d)).collect();
+            let other: Vec<V3> = a.ring(ta.opposite(n)).iter().map(|i| ta.points[*i as usize]).collect();
+            for p in clipped(other, &ring, n).iter() { let gap = n.dot(p.minus(d)) - b.faces[f].far; if gap <= margin { out.push(Hit { normal: n.times(-1.0), at: p.minus(n.times(gap)), gap }); } }
+        }
+    }
+    if out.len() == from {
+        // They only just miss each other's faces: then the point that is deepest in.
+        let deep = |l: &[V3], n: V3| l.iter().fold(l[0], |a, p| if n.dot(*p) < n.dot(a) { *p } else { a });
+        match way {
+            Way::First(f) => { let n = ta.normals[f]; let p = deep(&tb.points, n).plus(d); out.push(Hit { normal: n, at: p, gap: n.dot(p) - a.faces[f].far }); }
+            Way::Second(f) => { let n = tb.normals[f]; let p = deep(&ta.points, n); let gap = n.dot(p.minus(d)) - b.faces[f].far; out.push(Hit { normal: n.times(-1.0), at: p.minus(n.times(gap)), gap }); }
+            Way::Edges(..) => {}
+        }
+    }
+    fewer(out, from);
+}
+
+/// The nearest place in a triangle or another flat ring to the middle.
+fn nearest(ring: &[V3], n: V3) -> V3 {
+    let on = n.times(n.dot(ring[0]));
+    let (mut inside, mut best, mut least) = (true, ring[0], f32::MAX);
+    for i in 0..ring.len() {
+        let (a, u) = (ring[i], ring[(i + 1) % ring.len()].minus(ring[i]));
+        if u.cross(n).dot(on.minus(a)) > 0.0 { inside = false; }
+        let t = (-a.dot(u) / u.dot(u).max(1.0e-30)).max(0.0).min(1.0);
+        let p = a.plus(u.times(t));
+        if p.dot(p) < least { least = p.dot(p); best = p; }
+    }
+    if inside { on } else { best }
+}
+/// A ball around the middle, and a hull `d` away.
+pub fn ball_hull(r: f32, h: &Hull, t: &Turned, d: V3, margin: f32, out: &mut Vec<Hit>) {
+    let (mut most, mut face) = (-f32::MAX, 0);
+    for (i, n) in t.normals.iter().enumerate() { let s = -n.dot(d) - h.faces[i].far; if s > most { most = s; face = i; } }
+    if most - r > margin { return; }
+    if most <= 0.0 { let n = t.normals[face]; out.push(Hit { normal: n.times(-1.0), at: n.times(-most), gap: most - r }); return; }
+    let mut best = V3::ZERO;
+    let mut least = f32::MAX;
+    for (i, n) in t.normals.iter().enumerate() {
+        if -n.dot(d) - h.faces[i].far <= 0.0 { continue; }
+        let ring: Vec<V3> = h.ring(i).iter().map(|k| t.points[*k as usize].plus(d)).collect();
+        let p = nearest(&ring, *n);
+        if p.dot(p) < least { least = p.dot(p); best = p; }
+    }
+    let far = least.sqrt();
+    if far - r <= margin { out.push(Hit { normal: if far > r * 1.0e-4 { best.times(1.0 / far) } else { t.normals[face].times(-1.0) }, at: best, gap: far - r }); }
+}
+pub fn balls(r: f32, s: f32, d: V3, margin: f32, out: &mut Vec<Hit>) {
+    let far = d.length();
+    if far - r - s <= margin { let n = if far > 1.0e-9 { d.times(1.0 / far) } else { V3::new(0.0, 0.0, 1.0) }; out.push(Hit { normal: n, at: d.minus(n.times(s)), gap: far - r - s }); }
+}
+
+/// A triangle as the world has it, seen from the side where the middle of the other one is.
+fn faced(g: &Tile, m: &M3, d: V3) -> Tile {
+    let c = g.c.map(|p| m.of(p).plus(d));
+    let (n, b) = (m.of(g.normal), g.beside.map(|n| n.map(|n| m.of(n))));
+    if n.dot(c[0]) <= 0.0 { Tile { c, normal: n, beside: b } } else { Tile { c: [c[0], c[2], c[1]], normal: n.times(-1.0), beside: [b[2], b[1], b[0]].map(|n| n.map(|n| n.times(-1.0))) } }
+}
+/// Whether something can be pushed that way by this triangle: not across an edge behind which the surface goes on flat or
+/// rises. Or else what slides over a floor would trip over the lines in it.
+fn may_push(t: &Tile, m: V3) -> bool {
+    if m.dot(t.normal) > 0.9999 { return true; }
+    let along = |p: V3| m.dot(p);
+    let top = t.c.iter().map(|p| along(*p)).fold(-f32::MAX, |a, b| a.max(b));
+    let size = t.c[1].minus(t.c[0]).length().max(t.c[2].minus(t.c[0]).length());
+    for k in 0..3 {
+        let (a, b) = (t.c[k], t.c[(k + 1) % 3]);
+        // An edge is meant if one of its ends is what sticks out that way.
+        if top - along(a) > size * 1.0e-3 && top - along(b) > size * 1.0e-3 { continue; }
+        let out = b.minus(a).cross(t.normal).unit();
+        let lean = m.dot(out);
+        if lean < 0.01 { continue; }
+        if let Some(n) = t.beside[k] { if n.dot(out) <= 0.01 || lean.atan2(m.dot(t.normal)) > n.dot(out).atan2(n.dot(t.normal)) + 0.02 { return false; } }
+    }
+    true
+}
+/// Where a hull around the middle touches triangles that are turned like `m`, and `d` away.
+pub fn hull_ground(h: &Hull, t: &Turned, g: &Ground, which: &[u32], m: &M3, d: V3, margin: f32, slop: f32, out: &mut Vec<Hit>) {
+    for i in which.iter() {
+        let tile = faced(&g.tiles[*i as usize], m, d);
+        let box3 = Bounds::none().with(tile.c[0]).with(tile.c[1]).with(tile.c[2]).grown(margin + slop);
+        if box3.meets(&t.bounds) { hull_tile(h, t, &tile, &box3, margin, slop, out); }
+    }
+}
+fn hull_tile(h: &Hull, t: &Turned, tile: &Tile, there: &Bounds, margin: f32, slop: f32, out: &mut Vec<Hit>) {
+    let (c, nt) = (&tile.c, tile.normal);
+    let level = nt.dot(c[0]);
+    let flat = t.least(nt) - level;
+    if flat > margin { return; }
+    let (mut best, mut face) = (-f32::MAX, 0);
+    for (i, n) in t.normals.iter().enumerate() {
+        let gap = n.dot(c[0]).min(n.dot(c[1])).min(n.dot(c[2])) - h.faces[i].far;
+        if gap > margin { return; }
+        if gap > best { best = gap; face = i; }
+    }
+    let mut sharp = best.max(flat) + slop * 0.5;
+    let mut edge: Option<(V3, V3)> = None;
+    for e in h.edges.iter() {
+        let (p, q) = (t.points[e.a as usize], t.points[e.b as usize]);
+        if !Bounds::none().with(p).with(q).meets(there) { continue; }
+        let (u, l, r) = (q.minus(p), t.normals[e.left as usize], t.normals[e.right as usize]);
+        let lr = l.cross(r);
+        for k in 0..3 {
+            let (a, v) = (c[k], c[(k + 1) % 3].minus(c[k]));
+            let n = u.cross(v);
+            let long = n.length();
+            if long * long < 1.0e-5 * u.dot(u) * v.dot(v) { continue; }
+            let n = n.times(if n.dot(p) < 0.0 { -1.0 } else { 1.0 } / long);
+            // Between the two faces of its edge, and with all of the triangle behind it.
+            if l.cross(n).dot(lr) < 0.0 || n.cross(r).dot(lr) < 0.0 || n.dot(c[(k + 2) % 3].minus(a)) < 0.0 { continue; }
+            let gap = n.dot(a.minus(p));
+            if gap > margin { return; }
+            if gap > sharp { sharp = gap; edge = Some((n, lines(p, u, a, v).1)); }
+        }
+    }
+    let from = out.len();
+    if let Some((n, at)) = edge { if may_push(tile, n.times(-1.0)) { out.push(Hit { normal: n, at, gap: sharp }); return; } }
+    else if best > flat + slop * 0.5 && may_push(tile, t.normals[face].times(-1.0)) {
+        let n = t.normals[face];
+        let ring: Vec<V3> = h.ring(face).iter().map(|i| t.points[*i as usize]).collect();
+        for p in clipped(c.to_vec(), &ring, n).iter() { let gap = n.dot(*p) - h.faces[face].far; if gap <= margin { out.push(Hit { normal: n, at: *p, gap }); } }
+        if out.len() > from { return; }
+    }
+    let ring: Vec<V3> = h.ring(t.opposite(nt)).iter().map(|i| t.points[*i as usize]).collect();
+    for p in clipped(ring, c, nt).iter() { let gap = nt.dot(*p) - level; if gap <= margin { out.push(Hit { normal: nt.times(-1.0), at: p.minus(nt.times(gap)), gap }); } }
+}
+pub fn ball_ground(r: f32, g: &Ground, which: &[u32], m: &M3, d: V3, margin: f32, out: &mut Vec<Hit>) {
+    for i in which.iter() {
+        let t = faced(&g.tiles[*i as usize], m, d);
+        let p = nearest(&t.c, t.normal);
+        let far = p.length();
+        if far - r > margin { continue; }
+        let n = if far > r * 1.0e-4 { p.times(1.0 / far) } else { t.normal.times(-1.0) };
+        if may_push(&t, n.times(-1.0)) { out.push(Hit { normal: n, at: p, gap: far - r }); }
+    }
+}
+/// Of hits on many triangles: those that push about the same way count as one place, of which four are kept.
+pub fn gathered(all: &mut Vec<Hit>, from: usize) {
+    if all.len() - from <= 4 { return; }
+    let l: Vec<Hit> = all[from..].to_vec();
+    all.truncate(from);
+    let mut had = vec![false; l.len()];
+    for i in 0..l.len() {
+        if had[i] { continue; }
+        let start = all.len();
+        for k in i..l.len() { if !had[k] && l[k].normal.dot(l[i].normal) > 0.985 { had[k] = true; all.push(l[k]); } }
+        fewer(all, start);
+    }
+}
