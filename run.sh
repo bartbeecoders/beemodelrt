@@ -17,6 +17,7 @@
 #   ./run.sh animation       the same with a mill, a ball that bounces and a lamp that goes on, which move (BeeModel/app/animation.txt)
 #   ./run.sh cuts            CAD parts that are cut from each other, to export as STEP (BeeModel/app/cuts.txt)
 #   ./run.sh rounds          the same with the edges of the cuts rounded (BeeModel/app/rounds.txt)
+#   ./run.sh step            a stand with bearings that comes from a STEP file (BeeModel/app/step.txt)
 #   ./run.sh cad             four parts made of sketches with sizes and rounded edges, to change and to draw on (BeeModel/app/cad.txt)
 #   ./run.sh sculpt          a ball of clay that has become a face, and one that is still a ball, to sculpt (BeeModel/app/sculpt.txt)
 #   ./run.sh bones           a figure that walks and waves, and a worm, with bones in them (BeeModel/app/bones.txt)
@@ -52,14 +53,15 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|cuts|rounds|bones|weights|rig|physics|joints|parts|looks|rays|normals) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|cuts|rounds|step|bones|weights|rig|physics|joints|parts|looks|rays|normals) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
-        "$bin" --size 1560x923 --do "${script//PICTURES/$PWD/BeeModel/app/pictures} run file.save_as path=\"$tmp/$what.bee\"" "$@"
+        script="${script//PICTURES/$PWD/BeeModel/app/pictures}"; script="${script//PARTS/$PWD/BeeModel/app/parts}"
+        "$bin" --size 1560x923 --do "${script} run file.save_as path=\"$tmp/$what.bee\"" "$@"
         # The brush is ready then.
         first=(); [[ $what != paint ]] || first=(--first "app.page name=Painting")
         [[ $what != nodes && $what != blender ]] || first=(--first "app.page name=Shading")
-        [[ $what != cad && $what != cuts && $what != rounds ]] || first=(--first "app.page name=CAD")
+        [[ $what != cad && $what != cuts && $what != rounds && $what != step ]] || first=(--first "app.page name=CAD")
         [[ $what != sculpt ]] || first=(--first "app.page name=Sculpting")
         [[ $what != animation && $what != bones && $what != rig && $what != physics && $what != joints ]] || first=(--first "app.page name=Animation")
         "$bin" "${first[@]}" "$tmp/$what.bee" ;;
@@ -74,6 +76,8 @@ case "$what" in
         for c in BeeUi/calc BeeUi/wire BeeUi/wire_test BeeUi/commands BeeUi/mcp BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/exchange BeeModel/exchange_test BeeModel/physics BeeModel/scene BeeModel/render BeeModel/ops; do
             n="bee_$(basename "$c")"; mkdir "$tmp/$n"
             for f in "$c"/src/*.rt; do sed '/^#!\[\(dialect(Rust)\|never_panics\)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
+            # What only Rattle has yet, in plain Rust.
+            if [[ -d "$c/plain" ]]; then cp "$c"/plain/*.rs "$tmp/$n/"; fi
             rustc --edition 2024 -O -Awarnings --crate-type rlib --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -o "$tmp/lib$n.rlib"
             rustc --edition 2024 -O -Awarnings --test --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -L "$tmp" -o "$tmp/$n.test"
             echo "$n:$("$tmp/$n.test" -q | grep 'test result')"

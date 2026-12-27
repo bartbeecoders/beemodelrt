@@ -1,0 +1,311 @@
+//! Cuts a flat area with holes into triangles whose corners are given (Delaunay's, but the outline is kept). Places are whole numbers, so that
+//! which side a place is on is always exact.
+
+pub type Spot = [i64; 2];
+const NO: u32 = u32::MAX;
+/// No number is farther from 0 than this: then nothing below can be too large for 128 bits.
+const FAR: i64 = 1 << 30;
+#[derive(Clone, Copy, Debug)]
+struct Tri { c: [u32; 3], /** Beyond the side that is across from each corner. */ next: [u32; 3], /** Whether that side is a part of the outline. */ kept: [bool; 3] }
+const NONE: Tri = Tri { c: [NO; 3], next: [NO; 3], kept: [false; 3] };
+
+/// More than 0 if `c` is left of the way from `a` to `b`.
+pub fn side(a: Spot, b: Spot, c: Spot) -> i128 {
+    let ([ax, ay], [bx, by], [cx, cy]) = (a, b, c);
+    let (p, q, r, s) = (bx.wrapping_sub(ax) as i128, cy.wrapping_sub(ay) as i128, by.wrapping_sub(ay) as i128, cx.wrapping_sub(ax) as i128);
+    p.wrapping_mul(q).wrapping_sub(r.wrapping_mul(s))
+}
+/// Whether `d` is inside the circle through the others, which go around counterclockwise.
+fn within(a: Spot, b: Spot, c: Spot, d: Spot) -> bool {
+    let of = |p: Spot| { let ([x, y], [u, v]) = (p, d); (x.wrapping_sub(u) as f64, y.wrapping_sub(v) as f64) };
+    let ((ax, ay), (bx, by), (cx, cy)) = (of(a), of(b), of(c));
+    let (p, q, r) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+    let (s, t, u) = (p * (bx * cy - cx * by), q * (ax * cy - cx * ay), r * (ax * by - bx * ay));
+    s - t + u > (s.abs() + t.abs() + u.abs()) * 1.0e-12
+}
+fn rest(i: usize) -> (usize, usize) { match i { 0 => (1, 2), 1 => (2, 0), _ => (0, 1) } }
+fn get(a: &[u32; 3], i: usize) -> u32 { match i { 0 => a[0], 1 => a[1], _ => a[2] } }
+fn set(a: &mut [u32; 3], i: usize, v: u32) { match i { 0 => a[0] = v, 1 => a[1] = v, _ => a[2] = v } }
+fn has(a: &[bool; 3], i: usize) -> bool { match i { 0 => a[0], 1 => a[1], _ => a[2] } }
+fn mark(a: &mut [bool; 3], i: usize, v: bool) { match i { 0 => a[0] = v, 1 => a[1] = v, _ => a[2] = v } }
+fn place(a: &[u32; 3], v: u32) -> Option<usize> { let [x, y, z] = *a; if x == v { Some(0) } else if y == v { Some(1) } else if z == v { Some(2) } else { None } }
+
+struct Cut { at: Vec<Spot>, all: Vec<Tri>, /** One that each place is a corner of. */ of: Vec<u32>, last: u32 }
+impl Cut {
+    fn spot(&self, i: u32) -> Spot { match self.at.get(i as usize) { Some(p) => *p, None => [0, 0] } }
+    fn tri(&self, t: u32) -> Tri { match self.all.get(t as usize) { Some(t) => *t, None => NONE } }
+    /// Puts it in its place, and says so to those beside it.
+    fn put(&mut self, t: u32, v: Tri) {
+        if let Some(o) = self.all.get_mut(t as usize) { *o = v; }
+        for c in v.c.iter() { if let Some(o) = self.of.get_mut(*c as usize) { *o = t; } }
+    }
+    fn tell(&mut self, t: u32, old: u32, new: u32) { if let Some(o) = self.all.get_mut(t as usize) { if let Some(i) = place(&o.next, old) { set(&mut o.next, i, new); } } }
+    /// The triangle that has this place in it, and across from which corner the side is that it lies on, if it does.
+    fn find(&self, p: Spot) -> Option<(u32, Option<usize>)> {
+        let mut t = self.last;
+        let mut turn = 0usize;
+        for _ in 0..self.all.len().saturating_mul(2).saturating_add(16) {
+            let v = self.tri(t);
+            let mut on = None;
+            let mut gone = false;
+            turn = turn.wrapping_add(1);
+            for k in 0..3usize {
+                // Begins at another side each time: then it can't go around.
+                let i = k.wrapping_add(turn) % 3;
+                let (a, b) = rest(i);
+                let s = side(self.spot(get(&v.c, a)), self.spot(get(&v.c, b)), p);
+                if s < 0 { let n = get(&v.next, i); if n == NO { return None; } t = n; gone = true; break; }
+                if s == 0 { on = Some(i); }
+            }
+            if !gone { return Some((t, on)); }
+        }
+        None
+    }
+    fn add(&mut self, p: u32) -> Result<(), u32> {
+        let at = self.spot(p);
+        let (t, on) = match self.find(at) { Some(f) => f, None => return Err(NO) };
+        let v = self.tri(t);
+        for c in v.c.iter() { if self.spot(*c) == at { return Err(*c); } }
+        let new = self.all.len() as u32;
+        let mut look: Vec<(u32, usize)> = Vec::with_capacity(4);
+        match on {
+            None => {
+                let ([a, b, c], [na, nb, nc], [ka, kb, kc]) = (v.c, v.next, v.kept);
+                let (t1, t2) = (new, new.wrapping_add(1));
+                self.all.push(NONE); self.all.push(NONE);
+                self.put(t, Tri { c: [p, b, c], next: [na, t1, t2], kept: [ka, false, false] });
+                self.put(t1, Tri { c: [p, c, a], next: [nb, t2, t], kept: [kb, false, false] });
+                self.put(t2, Tri { c: [p, a, b], next: [nc, t, t1], kept: [kc, false, false] });
+                self.tell(nb, t, t1); self.tell(nc, t, t2);
+                look.push((t, 0)); look.push((t1, 0)); look.push((t2, 0));
+            }
+            Some(i) => {
+                // Both beside that side become two.
+                let (j, k) = rest(i);
+                let (a, b, c) = (get(&v.c, i), get(&v.c, j), get(&v.c, k));
+                let (nb, nc, o) = (get(&v.next, j), get(&v.next, k), get(&v.next, i));
+                let (kb, kc, held) = (has(&v.kept, j), has(&v.kept, k), has(&v.kept, i));
+                let t1 = new;
+                self.all.push(NONE);
+                let t2 = if o == NO { NO } else { self.all.push(NONE); new.wrapping_add(1) };
+                self.put(t, Tri { c: [p, a, b], next: [nc, o, t1], kept: [kc, held, false] });
+                self.put(t1, Tri { c: [p, c, a], next: [nb, t, t2], kept: [kb, false, held] });
+                self.tell(nb, t, t1);
+                look.push((t, 0)); look.push((t1, 0));
+                if o != NO {
+                    let w = self.tri(o);
+                    let i = match place(&w.next, t) { Some(i) => i, None => return Err(NO) };
+                    let (j, k) = rest(i);
+                    // Its corners there are c and b.
+                    let (d, x, y) = (get(&w.c, i), get(&w.next, j), get(&w.next, k));
+                    let (kx, ky) = (has(&w.kept, j), has(&w.kept, k));
+                    self.put(o, Tri { c: [p, b, d], next: [x, t2, t], kept: [kx, false, held] });
+                    self.put(t2, Tri { c: [p, d, c], next: [y, t1, o], kept: [ky, held, false] });
+                    self.tell(y, o, t2);
+                    look.push((o, 0)); look.push((t2, 0));
+                }
+            }
+        }
+        self.last = t;
+        self.mend(look);
+        Ok(())
+    }
+    /// Turns sides over until no place is in the circle of a triangle beside it.
+    fn mend(&mut self, mut look: Vec<(u32, usize)>) {
+        let mut left = self.all.len().saturating_mul(20).saturating_add(1000);
+        while let Some((t, i)) = look.pop() {
+            left = left.saturating_sub(1);
+            if left == 0 { return; }
+            let v = self.tri(t);
+            let o = get(&v.next, i);
+            if o == NO || has(&v.kept, i) { continue; }
+            let w = self.tri(o);
+            let k = match place(&w.next, t) { Some(k) => k, None => continue };
+            let d = get(&w.c, k);
+            if !within(self.spot(v.c[0]), self.spot(v.c[1]), self.spot(v.c[2]), self.spot(d)) { continue; }
+            if self.flip(t, i) { for x in [t, o].iter() { for i in 0..3usize { look.push((*x, i)); } } }
+        }
+    }
+    /// The side across from corner `i` becomes the other one of the two that four corners can have.
+    fn flip(&mut self, t: u32, i: usize) -> bool {
+        let v = self.tri(t);
+        let o = get(&v.next, i);
+        if o == NO || has(&v.kept, i) { return false; }
+        let w = self.tri(o);
+        let k = match place(&w.next, t) { Some(k) => k, None => return false };
+        let ((i1, i2), (k1, k2)) = (rest(i), rest(k));
+        let (a, b, c, d) = (get(&v.c, i), get(&v.c, i1), get(&v.c, i2), get(&w.c, k));
+        // Only if the four are a shape without a dent.
+        let (pa, pb, pc, pd) = (self.spot(a), self.spot(b), self.spot(c), self.spot(d));
+        if side(pa, pb, pd) <= 0 || side(pa, pd, pc) <= 0 { return false; }
+        // In v: across from b is ca, and from c is ab. In w the corners after d are c and b: across from c is bd, and from b is dc.
+        let (ca, ab, bd, dc) = (get(&v.next, i1), get(&v.next, i2), get(&w.next, k1), get(&w.next, k2));
+        let (kca, kab, kbd, kdc) = (has(&v.kept, i1), has(&v.kept, i2), has(&w.kept, k1), has(&w.kept, k2));
+        self.put(t, Tri { c: [a, b, d], next: [bd, o, ab], kept: [kbd, false, kab] });
+        self.put(o, Tri { c: [a, d, c], next: [dc, ca, t], kept: [kdc, kca, false] });
+        self.tell(bd, o, t);
+        self.tell(ca, t, o);
+        true
+    }
+    /// All around a corner: each triangle there, and which of its corners it is.
+    fn around(&self, p: u32) -> Vec<(u32, usize)> {
+        let mut out = Vec::new();
+        let first = match self.of.get(p as usize) { Some(t) => *t, None => return out };
+        let mut t = first;
+        for _ in 0..self.all.len() {
+            let v = self.tri(t);
+            let i = match place(&v.c, p) { Some(i) => i, None => return out };
+            out.push((t, i));
+            t = get(&v.next, rest(i).0);
+            if t == first || t == NO { return out; }
+        }
+        out
+    }
+    /// Makes the way from one to another a side that stays. `false`: something that stays is in its way.
+    fn keep(&mut self, a: u32, b: u32) -> bool {
+        let mut a = a;
+        for _ in 0..self.at.len().saturating_add(1) {
+            if a == b { return true; }
+            let (pa, pb) = (self.spot(a), self.spot(b));
+            // Where it leaves from: along a side, or across one.
+            let mut next = None;
+            let mut cross = None;
+            for (t, i) in self.around(a).into_iter() {
+                let v = self.tri(t);
+                let (j, k) = rest(i);
+                let (p, q) = (get(&v.c, j), get(&v.c, k));
+                let (sp, sq) = (side(pa, pb, self.spot(p)), side(pa, pb, self.spot(q)));
+                let ahead = |c: u32| { let ([x, y], [u, v], [w, z]) = (pa, pb, self.spot(c)); (u.wrapping_sub(x) as i128).wrapping_mul(w.wrapping_sub(x) as i128).wrapping_add((v.wrapping_sub(y) as i128).wrapping_mul(z.wrapping_sub(y) as i128)) > 0 };
+                if sp == 0 && ahead(p) { next = Some((t, k, p)); break; }
+                if sq == 0 && ahead(q) { next = Some((t, j, q)); break; }
+                if sp < 0 && sq > 0 { cross = Some((t, i)); }
+            }
+            if let Some((t, across, c)) = next { self.hold(t, across); a = c; continue; }
+            let (t, i) = match cross { Some(c) => c, None => return false };
+            // Those that it goes across, up to the first place that is on it.
+            let mut sides: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
+            let (mut t, mut i) = (t, i);
+            let mut end = NO;
+            for _ in 0..self.all.len() {
+                let v = self.tri(t);
+                if has(&v.kept, i) { return false; }
+                let (j, k) = rest(i);
+                let (p, q) = (get(&v.c, j), get(&v.c, k));
+                sides.push_back((p, q));
+                let o = get(&v.next, i);
+                let w = self.tri(o);
+                let m = match place(&w.next, t) { Some(m) => m, None => return false };
+                let d = get(&w.c, m);
+                let s = side(pa, pb, self.spot(d));
+                if s == 0 { end = d; break; }
+                // On to the side that it goes out by: across from the one that is on the same side as d.
+                let drop = if s > 0 { q } else { p };
+                i = match place(&w.c, drop) { Some(i) => i, None => return false };
+                t = o;
+            }
+            if end == NO { return false; }
+            let mut left = sides.len().saturating_mul(sides.len()).saturating_mul(2).saturating_add(100);
+            let mut turned: Vec<(u32, u32)> = Vec::new();
+            while let Some((p, q)) = sides.pop_front() {
+                left = left.saturating_sub(1);
+                if left == 0 { return false; }
+                let (t, i) = match self.across(p, q) { Some(f) => f, None => continue };
+                let v = self.tri(t);
+                let o = get(&v.next, i);
+                let w = self.tri(o);
+                let c = get(&v.c, i);
+                let d = match place(&w.next, t) { Some(m) => get(&w.c, m), None => return false };
+                if !self.flip(t, i) { sides.push_back((p, q)); continue; }
+                let (sc, sd) = (side(pa, pb, self.spot(c)), side(pa, pb, self.spot(d)));
+                if (sc < 0 && sd > 0) || (sc > 0 && sd < 0) { sides.push_back((c, d)); } else { turned.push((c, d)); }
+            }
+            match self.across(a, end) { Some((t, i)) => self.hold(t, i), None => return false }
+            let again: Vec<(u32, usize)> = turned.iter().filter_map(|(c, d)| self.across(*c, *d)).collect();
+            self.mend(again);
+            a = end;
+        }
+        false
+    }
+    fn hold(&mut self, t: u32, i: usize) {
+        let o = get(&self.tri(t).next, i);
+        if let Some(v) = self.all.get_mut(t as usize) { mark(&mut v.kept, i, true); }
+        if let Some(w) = self.all.get_mut(o as usize) { if let Some(k) = place(&w.next, t) { mark(&mut w.kept, k, true); } }
+    }
+    /// The triangle that has this side, and the corner across from it.
+    fn across(&self, a: u32, b: u32) -> Option<(u32, usize)> {
+        for (t, i) in self.around(a).into_iter() { let v = self.tri(t); let (j, k) = rest(i); if get(&v.c, j) == b { return Some((t, k)); } if get(&v.c, k) == b { return Some((t, j)); } }
+        None
+    }
+}
+
+pub struct Tiles { /** Corners counterclockwise. */ pub all: Vec<[u32; 3]>, /** What is beside each side, across from each corner: another one, or `u32::MAX`. */ pub next: Vec<[u32; 3]> }
+/// `loops`: around the area counterclockwise and around its holes clockwise, by their places in `at`; the others lie in it. `None`: the outline
+/// crosses itself, so that some of it would be missing.
+pub fn tile(at: &[Spot], loops: &[Vec<u32>]) -> Option<Tiles> {
+    let n = at.len() as u32;
+    if at.len() >= 50_000_000 || at.iter().any(|p| { let [x, y] = *p; x >= FAR || y >= FAR || x <= -FAR || y <= -FAR }) { return None; }
+    let mut c = Cut { at: at.to_vec(), all: Vec::with_capacity(at.len().saturating_mul(2)), of: vec![0; at.len().saturating_add(3)], last: 0 };
+    let big = FAR.wrapping_mul(8);
+    c.at.push([0i64.wrapping_sub(big), 0i64.wrapping_sub(big)]); c.at.push([big, 0i64.wrapping_sub(big)]); c.at.push([0, big]);
+    c.all.push(NONE);
+    c.put(0, Tri { c: [n, n.wrapping_add(1), n.wrapping_add(2)], next: [NO; 3], kept: [false; 3] });
+    // In an order that goes to and fro: then the next one is never far.
+    let mut order: Vec<(i64, i64, u32)> = Vec::with_capacity(at.len());
+    let wide = ((at.len() as f64).sqrt() * 0.7).max(1.0);
+    let (mut low, mut high) = (i64::MAX, i64::MIN);
+    for p in at.iter() { low = low.min(p[1]); high = high.max(p[1]); }
+    let band = ((high.saturating_sub(low) as f64 / wide) as i64).saturating_add(1).max(1);
+    for (i, p) in at.iter().enumerate() { let r = p[1].saturating_sub(low).checked_div(band).unwrap_or(0); order.push((r, if r & 1 == 0 { p[0] } else { 0i64.wrapping_sub(p[0]) }, i as u32)); }
+    order.sort_unstable();
+    // Two at one place are one here.
+    let mut same: Vec<u32> = (0..n).collect();
+    for (_, _, i) in order.iter() { match c.add(*i) { Ok(()) => {} Err(o) => { if o == NO || o >= n { return None; } if let Some(s) = same.get_mut(*i as usize) { *s = o; } } } }
+    let one = |i: u32| match same.get(i as usize) { Some(s) => *s, None => i };
+    for l in loops.iter() { for (a, b) in l.iter().zip(l.iter().skip(1).chain(l.first())) { if !c.keep(one(*a), one(*b)) { return None; } } }
+    // The sides by how high they are, as there can be thousands of areas and of sides.
+    let rows = at.len().min(4096).max(1);
+    let row = |y: i64| -> usize { let k = (y.saturating_sub(low) as f64) / (high.saturating_sub(low).max(1) as f64) * rows as f64; (k.max(0.0) as usize).min(rows.saturating_sub(1)) };
+    let mut across: Vec<Vec<(u32, u32)>> = vec![Vec::new(); rows];
+    for l in loops.iter() { for (a, b) in l.iter().zip(l.iter().skip(1).chain(l.first())) {
+        let (p, q) = (c.spot(*a)[1], c.spot(*b)[1]);
+        if p == q { continue; }
+        for r in row(p.min(q))..=row(p.max(q)) { if let Some(r) = across.get_mut(r) { r.push((*a, *b)); } }
+    } }
+    // Areas between sides that stay, each whole in or whole out: by how often the outline goes around one of its triangles.
+    let mut state: Vec<u8> = vec![0; c.all.len()];
+    let mut stack: Vec<u32> = Vec::new();
+    for first in 0..c.all.len() as u32 {
+        if state.get(first as usize) != Some(&0) { continue; }
+        let v = c.tri(first);
+        let inside = if v.c.iter().any(|i| *i >= n) { false } else {
+            // Its middle, three times as large.
+            let ([a, b], [d, e], [f, g]) = (c.spot(v.c[0]), c.spot(v.c[1]), c.spot(v.c[2]));
+            let m = [a.wrapping_add(d).wrapping_add(f), b.wrapping_add(e).wrapping_add(g)];
+            let three = |i: u32| { let [x, y] = c.spot(i); [x.wrapping_mul(3), y.wrapping_mul(3)] };
+            let mut turns = 0i64;
+            let near: &[(u32, u32)] = match across.get(row(m[1] / 3)) { Some(r) => r.as_slice(), None => &[] };
+            for (a, b) in near.iter() {
+                let (p, q) = (three(*a), three(*b));
+                if p[1] <= m[1] { if q[1] > m[1] && side(p, q, m) > 0 { turns = turns.wrapping_add(1); } } else if q[1] <= m[1] && side(p, q, m) < 0 { turns = turns.wrapping_sub(1); }
+            }
+            turns > 0
+        };
+        let s = if inside { 2u8 } else { 1 };
+        stack.push(first);
+        if let Some(x) = state.get_mut(first as usize) { *x = s; }
+        while let Some(t) = stack.pop() {
+            let v = c.tri(t);
+            for i in 0..3usize { let o = get(&v.next, i); if o == NO || has(&v.kept, i) { continue; } if let Some(x) = state.get_mut(o as usize) { if *x == 0 { *x = s; stack.push(o); } } }
+        }
+    }
+    let mut number: Vec<u32> = Vec::with_capacity(state.len());
+    let mut count = 0u32;
+    for (s, t) in state.iter().zip(c.all.iter()) { if *s == 2 && t.c.iter().all(|i| *i < n) { number.push(count); count = count.saturating_add(1); } else { number.push(NO); } }
+    let mut out = Tiles { all: Vec::with_capacity(count as usize), next: Vec::with_capacity(count as usize) };
+    for (k, t) in number.iter().zip(c.all.iter()) { if *k == NO { continue; }
+        out.all.push(t.c);
+        let to = |i: usize| if has(&t.kept, i) { NO } else { match number.get(get(&t.next, i) as usize) { Some(n) => *n, None => NO } };
+        out.next.push([to(0), to(1), to(2)]);
+    }
+    Some(out)
+}

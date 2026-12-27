@@ -3,6 +3,8 @@
 use crate::{BeeModel, FOLDER};
 use bee_shell::claude::{asks, heard, interrupts, Heard};
 use bee_shell::{home, png, Area, Asked, Given, Color, Door, Helper, Json, Rect, Ui};
+use bee_ops::Past;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -21,6 +23,13 @@ const ITEMS: usize = 400;
 const MUCH: usize = 200_000;
 /// So long the text of the user may be.
 const LONG: usize = 20_000;
+
+/// How long the text of a tool may be for Claude Code. Ours fit in what is usual; this is for when they grow.
+const ROOM: &str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
+const ENOUGH: usize = 32_768;
+
+/// The file with what the user asked for lately.
+const PROMPTS: &str = "prompts";
 
 const HOW: &str = "You are the assistant inside BeeModel, a 3D modeller. The user talks with you in a narrow panel beside the 3D view, and sees at once what you do there.\n\
     - Do the work with the tools of the server beemodelrt. You have no others: no files of your own, no shell, no web.\n\
@@ -54,11 +63,14 @@ pub struct Assistant {
     picture: Option<(String, &'static str, Vec<u8>)>,
     /// The next message is typed.
     typing: bool,
+    /// What was sent before; and whether the list of it is open.
+    past: Past,
+    listed: bool,
     /// A script waits until it is done.
     pub holds: bool,
 }
 impl Assistant {
-    pub fn new() -> Assistant { Assistant { helper: None, door: None, talk: String::new(), items: Vec::new(), draft: String::new(), may: 1, model: 0, about: true, since: None, stops: None, stopped: 0, picture: None, typing: false, holds: false } }
+    pub fn new() -> Assistant { Assistant { helper: None, door: None, talk: String::new(), items: Vec::new(), draft: String::new(), may: 1, model: 0, about: true, since: None, stops: None, stopped: 0, picture: None, typing: false, past: Past::new(), listed: false, holds: false } }
     pub fn works(&self) -> bool { self.since.is_some() }
     pub fn is_waited_for(&self) -> bool { self.holds && self.works() }
     /// It is to do nothing more.
@@ -104,11 +116,40 @@ fn claude() -> PathBuf {
     for d in folders.iter() { let p = d.join("claude"); if let Ok(m) = std::fs::metadata(&p) { if m.is_file() { return p; } } }
     PathBuf::from("claude")
 }
+/// What is ours of the user's `~/.local/state`.
+fn state() -> Result<PathBuf, String> {
+    match std::env::var("XDG_STATE_HOME") { Ok(d) if d.starts_with("/") => Ok(PathBuf::from(d).join(FOLDER)), _ => match home() { Some(h) => Ok(h.join(".local/state").join(FOLDER)), None => Err("HOME isn't set".to_string()) } }
+}
 /// A folder of ours with nothing in it: it reads no instructions that lie about.
 fn folder() -> Result<PathBuf, String> {
-    let base = match std::env::var("XDG_STATE_HOME") { Ok(d) if d.starts_with("/") => PathBuf::from(d), _ => match home() { Some(h) => h.join(".local/state"), None => return Err("HOME isn't set".to_string()) } };
-    let d = base.join(FOLDER).join("assistant");
+    let d = state()?.join("assistant");
     match std::fs::create_dir_all(&d) { Ok(()) => Ok(d), Err(e) => Err(format!("{} can't be made: {}", d.to_string_lossy(), e)) }
+}
+/// As it is in the file now: other windows write there too.
+fn recall(past: &mut Past) {
+    let f = match state() { Ok(d) => d.join(PROMPTS), Err(_) => return };
+    // Ours is never so long.
+    if std::fs::metadata(&f).map(|m| !m.is_file() || m.len() > 16_000_000).unwrap_or(true) { return; }
+    if let Ok(b) = std::fs::read(&f) { past.read(&b); }
+}
+/// This was sent: it goes in the file, which only the user can read.
+fn remember(past: &mut Past, text: &str) -> Result<(), String> {
+    let r = put_away(past, text);
+    past.is_kept(r.is_ok(), text);
+    // Also if it stopped before that.
+    if r.is_err() { past.add(text); }
+    r
+}
+fn put_away(past: &mut Past, text: &str) -> Result<(), String> {
+    let d = state()?;
+    let wrong = |e: std::io::Error| format!("Your prompt can't be kept for later: {}", e);
+    std::fs::create_dir_all(&d).map_err(wrong)?;
+    // One window at a time, but nobody waits long for another that hangs.
+    let lock = std::fs::File::open(&d).ok();
+    if let Some(l) = &lock { for _ in 0..50 { if l.try_lock().is_ok() { break; } std::thread::sleep(std::time::Duration::from_millis(5)); } }
+    recall(past);
+    past.add(text);
+    bee_shell::Ready::new(&d.join(PROMPTS), past.write().as_bytes(), false, true).and_then(|n| n.place()).map_err(wrong)
 }
 /// What a tool does, for the user.
 fn tells(tool: &str, given: &Json) -> String {
@@ -116,6 +157,7 @@ fn tells(tool: &str, given: &Json) -> String {
     match tool.rsplit("__").next().unwrap_or(tool) {
         "look" => "Looks at the scene".to_string(),
         "picture" => { let f = t("from"); if f.is_empty() || f == "here" { "Takes a picture".to_string() } else { format!("Takes a picture from: {}", f) } }
+        "commands" => "Reads about commands".to_string(),
         "change" => format!("Changes: {}", t("step")),
         // The panel says so itself, while it does.
         "proposal" => String::new(),
@@ -160,6 +202,10 @@ impl BeeModel {
         if self.assistant.model > 0 { words.push("--model"); words.push(&model); }
         let talk = self.assistant.talk.clone();
         if !talk.is_empty() { words.push("--resume"); words.push(&talk); }
+        // It would cut off what our tools say of themselves, if that is longer. If it can't be started, starting it without `env` says why.
+        let room = std::env::var(ROOM).ok().and_then(|r| r.parse::<usize>().ok()).unwrap_or(0).max(ENOUGH);
+        let room = format!("{}={}", ROOM, room);
+        if at.starts_with("/") && !at.contains('=') && std::fs::metadata(&at).map(|m| m.is_file() && m.mode() & 0o111 != 0).unwrap_or(false) { words.insert(0, &room); words.insert(0, "env"); }
         match Helper::start(&words, &dir) {
             Ok(h) => { if let Some(d) = &self.assistant.door { d.only(h.number()); } self.assistant.helper = Some(h); Ok(()) }
             Err(e) => { self.assistant.end(); Err(format!("Claude Code can't be started: {}. The assistant works with it: install it from claude.com/claude-code, run `claude` once in a terminal to sign in, and try again.", e)) }
@@ -344,14 +390,38 @@ impl BeeModel {
         let line = ui.row(t.row);
         let button = if narrow { line.w } else { 58.0 };
         let field = if narrow { line } else { Rect::new(line.x, line.y, (line.w - button - 4.0).max(10.0), line.h) };
-        if self.assistant.typing { self.assistant.typing = false; ui.type_into("Say"); }
+        let field = Rect::new(field.x, field.y, (field.w - 26.0).max(10.0), field.h);
+        let list = Rect::new(field.x + field.w + 3.0, field.y, 23.0, field.h);
+        if self.assistant.typing { self.assistant.typing = false; ui.type_after("Say"); }
         let enters = ui.types_in("Say") && (ui.input.key == 0xff0d || ui.input.key == 0xff8d);
         let mut draft = std::mem::take(&mut self.assistant.draft);
+        // Up and Down go through what was sent before.
+        if ui.types_in("Say") && !ui.has_menu() && !ui.input.shift && !ui.input.ctrl {
+            let a = &mut self.assistant;
+            let other = match ui.input.key { 0xff52 => { if !a.past.is_walked() { recall(&mut a.past); } a.past.older(&draft) } 0xff54 => a.past.newer(&draft), _ => None };
+            if let Some(o) = other { draft = o; ui.type_after("Say"); }
+        }
         ui.field_in(field, "Say", &mut draft, if self.assistant.picture.is_some() { "What about the picture? Or just: Send" } else { "Say what to do" }, true);
+        let open = ui.chooser_in(list, "Earlier", "");
+        if open {
+            if !self.assistant.listed && !self.assistant.past.is_walked() { recall(&mut self.assistant.past); }
+            ui.group(if self.assistant.past.all.is_empty() { "What you send is kept here, to send it again" } else { "Sent before" });
+            let mut chosen = None;
+            for (i, p) in self.assistant.past.all.iter().enumerate() {
+                let short = p.chars().take(100).map(|c| if c < ' ' { ' ' } else { c }).collect::<String>();
+                if ui.item(&format!("{}##past{}", short, i), "") { chosen = Some(i); }
+                ui.tip(p);
+            }
+            ui.end_menu();
+            if let Some(t) = chosen.and_then(|i| self.assistant.past.choose(i, &draft)) { draft = t; self.assistant.typing = true; }
+        } else { ui.tip("What you sent before: the last 50. The keys Up and Down go through them too."); }
+        self.assistant.listed = open;
         self.assistant.draft = draft;
         let at = if narrow { ui.row(t.row) } else { Rect::new(line.x + line.w - button, line.y, button, line.h) };
         if self.assistant.works() {
             if ui.button_in(at, "Stop") { self.order(ui, "assistant.stop"); }
+            // Enter sends nothing now, but what is typed next still goes there.
+            if enters { self.assistant.typing = true; ui.again = true; }
             ui.tip("It leaves what it is at. What it did already stays, and can be undone.");
         } else {
             let can = !self.assistant.draft.trim().is_empty() || self.assistant.picture.is_some();
@@ -359,7 +429,10 @@ impl BeeModel {
                 let text = self.assistant.draft.clone();
                 self.assistant.holds = false;
                 match self.assistant_asks(&text) { Ok(_) => {} Err(e) => self.model.said = (e, true) }
-                if self.assistant.works() { self.assistant.draft.clear(); }
+                if self.assistant.works() {
+                    self.assistant.draft.clear();
+                    if let Err(e) = remember(&mut self.assistant.past, &text) { self.model.said = (e, true); }
+                }
                 self.assistant.typing = true;
                 ui.again = true;
             }
