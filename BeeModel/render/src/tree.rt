@@ -1,5 +1,7 @@
-//! Which boxes a ray goes through: a tree with four branches at each node, so that four boxes are tried at once.
+//! Which boxes a ray goes through: a tree with eight branches at each node, so that eight boxes are tried at once. That,
+//! and how the nearest branch stays in hand, is after Bob's `render.rt` (see NOTICE).
 
+use crate::lanes::Eight;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug)]
@@ -16,9 +18,11 @@ impl Bounds {
     fn middle(&self, k: usize) -> f32 { (self.low[k] + self.high[k]) * 0.5 }
 }
 
-/// The boxes of four branches: their low sides along X, Y and Z, then their high ones.
+/// How many branches a node has.
+const WIDE: usize = 8;
+/// The boxes of its branches: their low sides along X, Y and Z, then their high ones.
 #[derive(Clone, Copy)]
-pub struct Node { sides: [[f32; 4]; 6], /** A node, or the first item of a leaf. */ to: [u32; 4], /** Items in a leaf; 0 for a node. */ count: [u32; 4] }
+pub struct Node { sides: [Eight; 6], /** A node, or the first item of a leaf. */ to: [u32; WIDE], /** Items in a leaf; 0 for a node. */ count: [u32; WIDE], /** A bit for each branch that there is. */ there: u32 }
 /// No branch.
 const NONE: u32 = u32::MAX;
 
@@ -91,19 +95,19 @@ impl Tree {
         let mut twigs = Vec::with_capacity(boxes.len() / most.max(1) * 2 + 1);
         if boxes.is_empty() { return Tree { nodes: Vec::new(), order, all: Bounds::none() }; }
         grow(boxes, &mut order, 0, most, 0, stop, &mut twigs);
-        let mut nodes = Vec::with_capacity(twigs.len() / 3 + 1);
+        let mut nodes = Vec::with_capacity(twigs.len() / 7 + 1);
         gather(&twigs, 0, &mut nodes);
         Tree { nodes, order, all: twigs[0].bounds }
     }
 }
 impl Tree {
     /// Asks for each leaf what it is to lead to instead of its first item.
-    pub fn leaves<F: FnMut(u32, u32) -> u32>(&mut self, mut f: F) { for n in self.nodes.iter_mut() { for i in 0..4 { if n.count[i] > 0 { n.to[i] = f(n.to[i], n.count[i]); } } } }
+    pub fn leaves<F: FnMut(u32, u32) -> u32>(&mut self, mut f: F) { for n in self.nodes.iter_mut() { for i in 0..WIDE { if n.count[i] > 0 { n.to[i] = f(n.to[i], n.count[i]); } } } }
 }
-/// Two levels of twigs become one node.
+/// Some levels of twigs become one node.
 fn gather(twigs: &[Twig], at: usize, out: &mut Vec<Node>) -> u32 {
     let mut kids: Vec<u32> = vec![at as u32];
-    while kids.len() < 4 {
+    while kids.len() < WIDE {
         // The largest that can be opened.
         let mut best = (0.0f32, usize::MAX);
         for i in 0..kids.len() { let t = &twigs[kids[i] as usize]; if t.kids[0] != NONE && (best.1 == usize::MAX || t.bounds.area() > best.0) { best = (t.bounds.area(), i); } }
@@ -113,17 +117,20 @@ fn gather(twigs: &[Twig], at: usize, out: &mut Vec<Node>) -> u32 {
         kids.push(t[1]);
     }
     let me = out.len();
-    out.push(Node { sides: [[f32::INFINITY; 4], [f32::INFINITY; 4], [f32::INFINITY; 4], [f32::NEG_INFINITY; 4], [f32::NEG_INFINITY; 4], [f32::NEG_INFINITY; 4]], to: [NONE; 4], count: [0; 4] });
-    for i in 0..kids.len() {
+    // No ray meets a box that isn't there.
+    let mut sides = [[f32::INFINITY; WIDE], [f32::INFINITY; WIDE], [f32::INFINITY; WIDE], [f32::NEG_INFINITY; WIDE], [f32::NEG_INFINITY; WIDE], [f32::NEG_INFINITY; WIDE]];
+    for i in 0..kids.len().min(WIDE) { let b = &twigs[kids[i] as usize].bounds; for k in 0..3 { sides[k][i] = b.low[k]; sides[k + 3][i] = b.high[k]; } }
+    let [a, b, c, d, e, f] = sides;
+    out.push(Node { sides: [Eight::of(a), Eight::of(b), Eight::of(c), Eight::of(d), Eight::of(e), Eight::of(f)], to: [NONE; WIDE], count: [0; WIDE], there: (1u32 << kids.len().min(WIDE)) - 1 });
+    for i in 0..kids.len().min(WIDE) {
         let t = &twigs[kids[i] as usize];
-        for k in 0..3 { out[me].sides[k][i] = t.bounds.low[k]; out[me].sides[k + 3][i] = t.bounds.high[k]; }
         if t.kids[0] == NONE { out[me].to[i] = t.first; out[me].count[i] = t.count; } else { let n = gather(twigs, kids[i] as usize, out); out[me].to[i] = n; }
     }
     me as u32
 }
 
-/// Nodes still to be looked at, and how far away. One for each thread.
-pub type Later = Vec<(u32, f32)>;
+/// Branches still to be looked at: a node, or the first item of a leaf and how many; and how far away. One for each thread.
+pub type Later = Vec<(u32, u32, f32)>;
 
 /// Gives each leaf that the ray goes through before `far` to `leaf`, the nearest first more or less. That says how far the
 /// ray still goes, and with less than 0 that it is done.
@@ -133,35 +140,49 @@ pub fn cross<F: FnMut(u32, u32, f32) -> f32>(nodes: &[Node], from: [f32; 3], dir
     let turned = |d: f32| if d.abs() > 1.0e-20 { 1.0 / d } else if d < 0.0 { -1.0e20 } else { 1.0e20 };
     let inv = [turned(dir[0]), turned(dir[1]), turned(dir[2])];
     let near = [if inv[0] < 0.0 { 3usize } else { 0 }, if inv[1] < 0.0 { 4 } else { 1 }, if inv[2] < 0.0 { 5 } else { 2 }];
+    let away = [if inv[0] < 0.0 { 0usize } else { 3 }, if inv[1] < 0.0 { 1 } else { 4 }, if inv[2] < 0.0 { 2 } else { 5 }];
+    let all = |v: f32| Eight::all(v);
+    let (fx, fy, fz) = (all(from[0]), all(from[1]), all(from[2]));
+    let (vx, vy, vz) = (all(inv[0]), all(inv[1]), all(inv[2]));
+    // A little more on the way out, for what rounding takes.
+    let more = all(1.0000004);
+    let (wx, wy, wz) = (vx * more, vy * more, vz * more);
     let mut far = far;
     let floor = later.len();
-    let mut at = 0u32;
+    let mut now = (0u32, 0u32, 0.0f32);
     loop {
-        let n = &nodes[at as usize];
-        let (mut enter, mut leave) = ([0.0f32; 4], [far; 4]);
-        for k in 0..3 {
-            let (a, b) = (n.sides[near[k]], n.sides[if near[k] == k { k + 3 } else { k }]);
-            let (f, v) = (from[k], inv[k]);
-            // A little more on the way out, for what rounding takes.
-            let w = v * 1.0000004;
-            let a = [(a[0] - f) * v, (a[1] - f) * v, (a[2] - f) * v, (a[3] - f) * v];
-            let b = [(b[0] - f) * w, (b[1] - f) * w, (b[2] - f) * w, (b[3] - f) * w];
-            enter = [if a[0] > enter[0] { a[0] } else { enter[0] }, if a[1] > enter[1] { a[1] } else { enter[1] }, if a[2] > enter[2] { a[2] } else { enter[2] }, if a[3] > enter[3] { a[3] } else { enter[3] }];
-            leave = [if b[0] < leave[0] { b[0] } else { leave[0] }, if b[1] < leave[1] { b[1] } else { leave[1] }, if b[2] < leave[2] { b[2] } else { leave[2] }, if b[3] < leave[3] { b[3] } else { leave[3] }];
-        }
-        let first = later.len();
-        for i in 0..4 {
-            if !(enter[i] <= leave[i]) || n.to[i] == NONE { continue; }
-            if n.count[i] > 0 { far = leaf(n.to[i], n.count[i], far); if far < 0.0 { later.truncate(floor); return; } continue; }
-            // The nearest last, as that is taken first.
-            let mut j = later.len();
-            later.push((n.to[i], enter[i]));
-            while j > first && later[j - 1].1 < enter[i] { later[j] = later[j - 1]; j -= 1; }
-            later[j] = (n.to[i], enter[i]);
+        if now.1 > 0 {
+            far = leaf(now.0, now.1, far);
+            if far < 0.0 { later.truncate(floor); return; }
+        } else {
+            let n = &nodes[now.0 as usize];
+            let enter = ((n.sides[near[0]] - fx) * vx).high(((n.sides[near[1]] - fy) * vy).high(((n.sides[near[2]] - fz) * vz).high(all(0.0))));
+            let leave = ((n.sides[away[0]] - fx) * wx).low(((n.sides[away[1]] - fy) * wy).low(((n.sides[away[2]] - fz) * wz).low(all(far))));
+            // A ray from nowhere (no numbers) would meet the empty ones too.
+            let mut met = enter.upto(leave).bits() & n.there;
+            if met != 0 {
+                let at = enter.list();
+                let i = met.trailing_zeros() as usize % WIDE;
+                met &= met - 1;
+                // The nearest stays in hand, and of the others the nearest goes last, as that is taken first.
+                now = (n.to[i], n.count[i], at[i]);
+                let first = later.len();
+                while met != 0 {
+                    let i = met.trailing_zeros() as usize % WIDE;
+                    met &= met - 1;
+                    let mut other = (n.to[i], n.count[i], at[i]);
+                    if other.2 < now.2 { std::mem::swap(&mut now, &mut other); }
+                    let mut j = later.len();
+                    later.push(other);
+                    while j > first && later[j - 1].2 < other.2 { later[j] = later[j - 1]; j -= 1; }
+                    later[j] = other;
+                }
+                continue;
+            }
         }
         loop {
             if later.len() <= floor { return; }
-            match later.pop() { Some((n, t)) => if t <= far { at = n; break; }, None => return }
+            match later.pop() { Some(b) => if b.2 <= far { now = b; break; }, None => return }
         }
     }
 }
@@ -190,6 +211,10 @@ mod tests {
                 assert!(later.is_empty());
             }
         }
+        // From nowhere: whatever it finds, it comes to an end.
+        let few: Vec<Bounds> = (0..9).map(|i| Bounds { low: [i as f32; 3], high: [i as f32 + 0.5; 3] }).collect();
+        let t = Tree::of(&few, 1, &AtomicBool::new(false));
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].iter() { cross(&t.nodes, [*v; 3], [0.1, 0.2, 1.0], f32::INFINITY, &mut Vec::new(), |_, _, far| far); }
         // All in one place.
         let one = vec![Bounds { low: [0.0; 3], high: [1.0; 3] }; 500];
         assert!(Tree::of(&one, 4, &AtomicBool::new(false)).order.len() == 500);

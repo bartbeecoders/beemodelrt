@@ -2,6 +2,7 @@
 use crate::dice::Dice;
 use crate::lamps::Lit;
 use crate::matter::{bright, Matter, Tables};
+use crate::lanes::Four;
 use crate::tree::{cross, Bounds, Later, Tree};
 use bee_scene::{Box01, Camera, Feel, Mat4, Mesh, ObjectId, Point, Scene, Tape, Vec3, Worn};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Up to four triangles: a corner and two sides, and which they are.
 #[derive(Clone, Copy)]
-struct Pack { v: [[f32; 4]; 9], id: [u32; 4] }
+struct Pack { v: [Four; 9], id: [u32; 4] }
 struct Body { tree: Tree, packs: Vec<Pack>, /** Of smooth ones: a direction for each point or corner, and which of them each triangle has. */ round: Option<(Vec<Vec3>, Vec<[u32; 3]>)>, /** Where the corners of each triangle are in a picture, if the mesh says so. */ map: Option<Vec<[[f32; 2]; 3]>> }
 struct Item { /** A picture on it, what that comes down to, and the object's scale. */ cover: Option<(bee_scene::Cover, [f32; 4], Vec3)>, body: u32, to: Mat4, back: Mat4, matter: u32, /** Which light it is, or `NONE`. */ lamp: u32, /** The rays that it is there for. */ rays: u32, /** The net of nodes on it, and the box that is for. */ net: Option<(Arc<Tape>, Box01, Vec3)> }
 pub const NONE: u32 = u32::MAX;
@@ -58,16 +59,18 @@ fn body(m: &Mesh, smooth: bool, part: Option<u16>, stop: &AtomicBool) -> Body {
     let mut packs: Vec<Pack> = Vec::with_capacity(count / 3 + 1);
     let order = std::mem::replace(&mut tree.order, Vec::new());
     tree.leaves(|first, count| {
-        let mut k = Pack { v: [[0.0; 4]; 9], id: [0; 4] };
-        for i in 0..count as usize {
+        let (mut v, mut ids) = ([[0.0f32; 4]; 9], [0u32; 4]);
+        // A tree that was stopped has leaves with more: nobody looks at that one.
+        for i in 0..count.min(4) as usize {
             let id = order[first as usize + i];
             let t = tris[id as usize];
             let a = p[t[0] as usize];
             let (e, g) = (p[t[1] as usize].minus(a), p[t[2] as usize].minus(a));
-            for (j, v) in [a.x, a.y, a.z, e.x, e.y, e.z, g.x, g.y, g.z].iter().enumerate() { k.v[j][i] = *v; }
-            k.id[i] = id;
+            for (j, w) in [a.x, a.y, a.z, e.x, e.y, e.z, g.x, g.y, g.z].iter().enumerate() { v[j][i] = *w; }
+            ids[i] = id;
         }
-        packs.push(k);
+        let of = |k: usize| Four::of(v[k]);
+        packs.push(Pack { v: [of(0), of(1), of(2), of(3), of(4), of(5), of(6), of(7), of(8)], id: ids });
         packs.len() as u32 - 1
     });
     let round = if smooth && m.is_split(true) {
@@ -276,7 +279,7 @@ impl Stage {
         let (item, k) = (&self.items[best.1 as usize], best.2 as usize);
         let body = &self.bodies[item.body as usize];
         let (pack, i) = (&body.packs[k / 4], k % 4);
-        let get = |j: usize| Vec3::new(pack.v[j][i], pack.v[j + 1][i], pack.v[j + 2][i]);
+        let get = |j: usize| Vec3::new(pack.v[j].list()[i], pack.v[j + 1].list()[i], pack.v[j + 2].list()[i]);
         let (a, e, g) = (get(0), get(3), get(6));
         let local = a.plus(e.times(best.3)).plus(g.times(best.4));
         let at = item.to.point(local);
@@ -387,35 +390,30 @@ impl Stage {
         found
     }
 }
-type Four = [f32; 4];
-#[inline]
-fn less4(a: &Four, b: &Four) -> Four { [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]] }
-#[inline]
-fn by4(a: &Four, b: &Four) -> Four { [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]] }
-#[inline]
-fn over4(a: &Four) -> Four { [1.0 / a[0], 1.0 / a[1], 1.0 / a[2], 1.0 / a[3]] }
-#[inline]
-fn dot4(a: &Four, b: &Four, c: &Four, d: &Four, e: &Four, f: &Four) -> Four { [a[0] * b[0] + c[0] * d[0] + e[0] * f[0], a[1] * b[1] + c[1] * d[1] + e[1] * f[1], a[2] * b[2] + c[2] * d[2] + e[2] * f[2], a[3] * b[3] + c[3] * d[3] + e[3] * f[3]] }
 impl Pack {
     /// The nearest of them before `far`: how far, which, and where on it (Möller and Trumbore).
     #[inline]
     fn hit(&self, o: Vec3, d: Vec3, far: f32) -> (f32, u32, f32, f32) {
         let v = &self.v;
-        let (dx, dy, dz) = ([d.x; 4], [d.y; 4], [d.z; 4]);
-        let px = less4(&by4(&dy, &v[8]), &by4(&dz, &v[7]));
-        let py = less4(&by4(&dz, &v[6]), &by4(&dx, &v[8]));
-        let pz = less4(&by4(&dx, &v[7]), &by4(&dy, &v[6]));
-        let k = over4(&dot4(&v[3], &px, &v[4], &py, &v[5], &pz));
-        let (sx, sy, sz) = (less4(&[o.x; 4], &v[0]), less4(&[o.y; 4], &v[1]), less4(&[o.z; 4], &v[2]));
-        let us = by4(&dot4(&sx, &px, &sy, &py, &sz, &pz), &k);
-        let qx = less4(&by4(&sy, &v[5]), &by4(&sz, &v[4]));
-        let qy = less4(&by4(&sz, &v[3]), &by4(&sx, &v[5]));
-        let qz = less4(&by4(&sx, &v[4]), &by4(&sy, &v[3]));
-        let vs = by4(&dot4(&dx, &qx, &dy, &qy, &dz, &qz), &k);
-        let ts = by4(&dot4(&v[6], &qx, &v[7], &qy, &v[8], &qz), &k);
+        let all = |x: f32| Four::all(x);
+        let (dx, dy, dz) = (all(d.x), all(d.y), all(d.z));
+        let (px, py, pz) = (dy * v[8] - dz * v[7], dz * v[6] - dx * v[8], dx * v[7] - dy * v[6]);
+        let k = all(1.0) / (v[3] * px + v[4] * py + v[5] * pz);
+        let (sx, sy, sz) = (all(o.x) - v[0], all(o.y) - v[1], all(o.z) - v[2]);
+        let us = (sx * px + sy * py + sz * pz) * k;
+        let (qx, qy, qz) = (sy * v[5] - sz * v[4], sz * v[3] - sx * v[5], sx * v[4] - sy * v[3]);
+        let vs = (dx * qx + dy * qy + dz * qz) * k;
+        let ts = (v[6] * qx + v[7] * qy + v[8] * qz) * k;
         let mut best = (far, 0, 0.0, 0.0);
         // An empty place gives no number, and that is never more than anything.
-        for i in 0..4 { if us[i] >= -1.0e-6 && vs[i] >= -1.0e-6 && us[i] + vs[i] <= 1.000001 && ts[i] > 0.0 && ts[i] < best.0 { best = (ts[i], i as u32, us[i], vs[i]); } }
+        let mut met = all(-1.0e-6).upto(us).and(all(-1.0e-6).upto(vs)).and((us + vs).upto(all(1.000001))).and(all(0.0).below(ts)).and(ts.below(all(far))).bits();
+        if met == 0 { return best; }
+        let (us, vs, ts) = (us.list(), vs.list(), ts.list());
+        while met != 0 {
+            let i = met.trailing_zeros() as usize % 4;
+            met &= met - 1;
+            if ts[i] < best.0 { best = (ts[i], i as u32, us[i], vs[i]); }
+        }
         best
     }
 }
@@ -437,5 +435,13 @@ fn studio(back: Vec3, all: &Bounds, out: &mut Vec<Lit>) {
         o.at = at;
         o.turn = bee_scene::facing(way);
         if let Some(l) = Lit::of(&o, Vec3::new(1.0, 1.0, 1.0)) { out.push(l); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_body_can_be_stopped() {
+        for stop in [false, true].iter() { assert!(!super::body(&bee_scene::Mesh::uv_sphere(1.0, 32, 16), false, None, &std::sync::atomic::AtomicBool::new(*stop)).packs.is_empty()); }
     }
 }

@@ -76,6 +76,8 @@ case "$what" in
         for c in BeeUi/calc BeeUi/wire BeeUi/wire_test BeeUi/commands BeeUi/mcp BeeUi/text BeeUi/ui BeeModel/files BeeModel/files_test BeeModel/exchange BeeModel/exchange_test BeeModel/physics BeeModel/scene BeeModel/render BeeModel/ops; do
             n="bee_$(basename "$c")"; mkdir "$tmp/$n"
             for f in "$c"/src/*.rt; do sed '/^#!\[\(dialect(Rust)\|never_panics\)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
+            # What only Rattle has yet, in plain Rust.
+            if [[ -d "$c/plain" ]]; then cp "$c"/plain/*.rs "$tmp/$n/"; fi
             rustc --edition 2024 -O -Awarnings --crate-type rlib --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -o "$tmp/lib$n.rlib"
             rustc --edition 2024 -O -Awarnings --test --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -L "$tmp" -o "$tmp/$n.test"
             echo "$n:$("$tmp/$n.test" -q | grep 'test result')"
