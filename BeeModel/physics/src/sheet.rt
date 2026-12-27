@@ -44,12 +44,12 @@ pub(crate) struct Sheet {
     pub x: Vec<V3>, pub old: Vec<V3>, pub v: Vec<V3>, /** 1 through its mass; 0 for what is held. */ pub light: Vec<f32>,
     lines: Vec<Line>, /** Over several edges: only against getting longer. */ long: Vec<Line>, creases: Vec<Crease>, rooms: Vec<Room>, /** From the middle of a cell to its corners. */ cube: [V3; 8], firm: f32, full: f32, /** How easily one corner of one cell goes; and how far each point has to. */ one: f32, go: Vec<V3>,
     /// What feels others: first the points of the surface, then some in between. Each is so much of some of the weights.
-    feels: Vec<(u32, u32)>, on: Vec<(u32, f32)>, pub skin: usize,
+    pub feels: Vec<(u32, u32)>, pub on: Vec<(u32, f32)>, pub skin: usize,
     pub tiles: Vec<[u32; 3]>,
     /// As it was at first: what was near each other then doesn't hit each other.
     pub rest: Vec<V3>, pub gap: f32,
     pub pins: Vec<Pin>,
-    pub friction: f32, pub thick: f32, air: f32, damp: f32, /** All of it slows down by this part each second. */ calms: f32, pub meets: bool,
+    pub friction: f32, pub thick: f32, pub air: f32, /** How large all of it is; how fast the air goes at each point, if any does; and whether something blows or pulls enough to move it. */ pub area: f32, pub wind: Vec<V3>, pub blown: bool, damp: f32, /** All of it slows down by this part each second. */ calms: f32, pub meets: bool,
     pub awake: bool, /** What holds it is moved. */ pub pulled: bool, calm: f32, /** Where it was before this step. */ last: Vec<V3>,
     /** Where it may meet itself, and where its points were when that was found, from its middle. */ pub folds: Vec<Meet>, pub seen: Vec<V3>,
     pub near: Vec<Near>, pub tips: Vec<Tip>, /** What it touched in this small step: with what of it, which body, which way is out, and where from that one's middle. */ pub hits: Vec<(u32, u32, V3, V3)>,
@@ -58,6 +58,8 @@ pub(crate) struct Sheet {
 const SLOW: f32 = 0.03;
 const CALM: f32 = 0.5;
 const G: f32 = 9.81;
+/// How much wind takes cloth along by its skin, with all the small folds that are not there: as measured on flags.
+const SKIN: f32 = 0.12;
 /// So many of its points at most.
 pub const NODES: usize = 200_000;
 
@@ -104,7 +106,7 @@ fn part(a: f32, b: f32) -> f32 { if b > 0.0 { a / b } else { 0.0 } }
 /// So much of the damping is for the whole of a soft thing.
 const WHOLE: f32 = 1.5;
 impl Sheet {
-    fn empty(friction: f32, thick: f32) -> Sheet { Sheet { home: V3::ZERO, loose: Vec::new(), one: 1.0, go: Vec::new(), dull: 0.0, whole: 0.0, touched: false, lay: false, fast: 0.0, x: Vec::new(), old: Vec::new(), v: Vec::new(), light: Vec::new(), lines: Vec::new(), long: Vec::new(), creases: Vec::new(), rooms: Vec::new(), cube: [V3::ZERO; 8], firm: 0.0, full: 0.0, feels: Vec::new(), on: Vec::new(), skin: 0, tiles: Vec::new(), rest: Vec::new(), gap: 0.0, pins: Vec::new(), friction, thick, air: 0.0, damp: 0.0, calms: 0.0, meets: false, awake: true, pulled: false, calm: 0.0, last: Vec::new(), folds: Vec::new(), seen: Vec::new(), near: Vec::new(), tips: Vec::new(), hits: Vec::new() } }
+    fn empty(friction: f32, thick: f32) -> Sheet { Sheet { area: 0.0, wind: Vec::new(), blown: false, home: V3::ZERO, loose: Vec::new(), one: 1.0, go: Vec::new(), dull: 0.0, whole: 0.0, touched: false, lay: false, fast: 0.0, x: Vec::new(), old: Vec::new(), v: Vec::new(), light: Vec::new(), lines: Vec::new(), long: Vec::new(), creases: Vec::new(), rooms: Vec::new(), cube: [V3::ZERO; 8], firm: 0.0, full: 0.0, feels: Vec::new(), on: Vec::new(), skin: 0, tiles: Vec::new(), rest: Vec::new(), gap: 0.0, pins: Vec::new(), friction, thick, air: 0.0, damp: 0.0, calms: 0.0, meets: false, awake: true, pulled: false, calm: 0.0, last: Vec::new(), folds: Vec::new(), seen: Vec::new(), near: Vec::new(), tips: Vec::new(), hits: Vec::new() } }
     fn feel(&mut self, l: &[(u32, f32)]) { self.feels.push((self.on.len() as u32, l.len() as u32)); self.on.extend_from_slice(l); }
     fn done(mut self) -> Sheet {
         self.whole = 1.0 / self.light.iter().filter(|l| **l > 0.0).map(|l| 1.0 / l).sum::<f32>().max(1.0e-9);
@@ -112,6 +114,7 @@ impl Sheet {
         self.v = vec![V3::ZERO; self.x.len()];
         self.rest = (0..self.feels.len()).map(|f| self.at(f)).collect();
         let long: f32 = self.tiles.iter().map(|t| self.rest[t[0] as usize].minus(self.rest[t[1] as usize]).length()).sum::<f32>() / self.tiles.len().max(1) as f32;
+        self.area = self.tiles.iter().map(|t| { let p = t.map(|f| self.rest[f as usize]); p[1].minus(p[0]).cross(p[2].minus(p[0])).length() * 0.5 }).sum();
         self.gap = (self.thick * 2.0).min(long * 0.6);
         self
     }
@@ -408,7 +411,9 @@ impl Sheet {
             let k = 1.0 - (-self.damp * 0.15 * dt).exp();
             for v in self.v.iter_mut() { *v = v.minus(v.minus(still).times(k)); }
         }
-        if self.calms > 0.0 { let k = (-self.calms * dt).exp(); for v in self.v.iter_mut() { *v = v.times(k); } }
+        // It gives in to the air around it, which may go somewhere itself.
+        if self.calms > 0.0 { let k = (-self.calms * dt).exp(); if self.wind.is_empty() { for v in self.v.iter_mut() { *v = v.times(k); } } else { for ((v, w), l) in self.v.iter_mut().zip(self.wind.iter()).zip(self.light.iter()) { if *l > 0.0 { *v = w.plus(v.minus(*w).times(k)); } } } }
+        if !self.is_open() { self.blown_on(dt); }
         if self.air > 0.0 {
             for i in 0..self.tiles.len() {
                 let p = self.tiles[i].map(|k| self.on[self.feels[k as usize].0 as usize].0 as usize);
@@ -416,11 +421,19 @@ impl Sheet {
                 let long = across.length();
                 if !(long > 0.0) { continue; }
                 let u = across.times(1.0 / long);
-                let speed = u.dot(self.v[p[0]].plus(self.v[p[1]]).plus(self.v[p[2]])) / 3.0;
+                let go = |l: &Vec<V3>| u.dot(l[p[0]].plus(l[p[1]]).plus(l[p[2]])) / 3.0;
+                let speed = go(&self.v) - if self.wind.is_empty() { 0.0 } else { go(&self.wind) };
                 let light = (self.light[p[0]] + self.light[p[1]] + self.light[p[2]]) / 3.0;
                 // Air weighs 1.2 kilograms for each cubic metre. Never more than would stop it.
                 let by = (0.5 * 1.2 * 1.2 * self.air * long * 0.5 * speed.abs() * dt * light / 3.0).min(0.5) * speed;
-                for k in p.iter() { if self.light[*k] > 0.0 { self.v[*k] = self.v[*k].minus(u.times(by)); } }
+                // Wind also takes it along by its skin: a flag that flies stands with its edge to it.
+                let along = if self.wind.is_empty() { V3::ZERO } else {
+                    let mean = |l: &Vec<V3>| l[p[0]].plus(l[p[1]]).plus(l[p[2]]).times(1.0 / 3.0);
+                    let go = mean(&self.wind).minus(mean(&self.v));
+                    let slip = go.minus(u.times(go.dot(u)));
+                    slip.times((0.5 * 1.2 * SKIN * self.air * long * 0.5 * slip.length() * dt * light / 3.0).min(0.5))
+                };
+                for k in p.iter() { if self.light[*k] > 0.0 { self.v[*k] = self.v[*k].minus(u.times(by)).plus(along); } }
             }
         }
         if n > 0 { let far = self.x[0]; if far.length() > 16.0 { self.home = self.home.plus(far); for i in 0..n { self.x[i] = self.x[i].minus(far); self.old[i] = self.old[i].minus(far); } } }
@@ -542,7 +555,7 @@ impl Sheet {
         for (a, b) in self.x.iter().zip(self.last.iter()) { let v = a.minus(*b); most = most.max(v.dot(v)); }
         self.fast = most.sqrt() / dt;
         // At the top of its way it is slow too: it rests on something, or hangs.
-        if stirred || !self.touched && self.pins.is_empty() || most > SLOW * SLOW * dt * dt { self.calm = 0.0; return; }
+        if stirred || self.blown || !self.touched && self.pins.is_empty() || most > SLOW * SLOW * dt * dt { self.calm = 0.0; return; }
         self.calm += dt;
         if self.calm >= CALM { self.awake = false; for v in self.v.iter_mut() { *v = V3::ZERO; } }
     }

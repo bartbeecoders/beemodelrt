@@ -1,0 +1,287 @@
+//! What pushes without touching: air that goes somewhere, and what pulls or pushes from afar. Air pushes on faces, by how
+//! large they are and how fast it comes: what is light and wide flies. A force is felt by everything alike, as gravity is.
+use crate::hull::Hull;
+use crate::sheet::Sheet;
+use crate::vector::{v3, M3, V3};
+use crate::world::{Body, Form, World};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blow { /** Air that goes along `way`. */ Wind, /** Air that goes around `way`. */ Whirl, /** Away from `at`, or to it if it is less than 0. */ Force }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Field {
+    pub kind: Blow, pub at: V3, pub way: V3,
+    /// Metres a second for air, or metres a second squared one metre away.
+    pub strength: f32,
+    /// How uneven a wind is, from 0; and how large one gust is.
+    pub gusts: f32, pub grain: f32,
+    /// Farther it isn't felt: from where it is, or of a whirl from its axis. 0: everywhere. Half way there it begins to fade.
+    pub reach: f32,
+    /// A wind as from a pipe or a fan: only in front of it, and only so far from its axis. 0: everywhere.
+    pub width: f32,
+    /// Of a whirl: how fast the air goes to its axis, and along it.
+    pub inward: f32, pub lift: f32,
+    /// How a force gets less with how far it is: 0 not at all, 1 half as much twice as far, 2 as that of a planet.
+    pub falls: f32,
+    /// What doesn't feel it: what it is on.
+    pub not: Option<usize>,
+}
+/// Air weighs 1.2 kilograms for each cubic metre; and what stands across it feels a little more than its own face.
+const PRESS: f32 = 0.5 * 1.2 * 1.2;
+const ROUND: f32 = 0.5 * 1.2 * 0.47;
+/// What rests wakes up when what pushes it changes by so much, in metres a second squared.
+const STIR: f32 = 0.25;
+
+/// How much harder, in metres a second squared, one part of a soft thing is pulled than another at most; and how hard one that is held.
+const SQUEEZE: f32 = 30.0;
+const DRAWN: f32 = 30.0;
+fn least(v: V3, most: f32) -> V3 { let l = v.length(); if l > most { v.times(most / l) } else { v } }
+
+/// 1 up to half way, and 0 at the end.
+fn fade(far: f32, reach: f32) -> f32 { if reach <= 0.0 { return 1.0; } let t = (2.0 - 2.0 * far / reach).max(0.0).min(1.0); t * t * (3.0 - 2.0 * t) }
+/// Three numbers from -1 to 1 for a corner of a grid.
+fn dice(x: i32, y: i32, z: i32) -> V3 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+    let mut one = || { h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d); h = (h ^ (h >> 12)).wrapping_mul(0x297a_2d39); h ^= h >> 15; (h & 0xffff) as f32 / 32767.5 - 1.0 };
+    let (a, b, c) = (one(), one(), one());
+    v3(a, b, c)
+}
+/// The same, going over smoothly from corner to corner.
+fn noise(p: V3) -> V3 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (u, v, w) = (s(p.x - fx), s(p.y - fy), s(p.z - fz));
+    let (x, y, z) = (fx as i32, fy as i32, fz as i32);
+    let mix = |a: V3, b: V3, k: f32| a.plus(b.minus(a).times(k));
+    let row = |y: i32, z: i32| mix(dice(x, y, z), dice(x.wrapping_add(1), y, z), u);
+    let flat = |z: i32| mix(row(y, z), row(y.wrapping_add(1), z), v);
+    mix(flat(z), flat(z.wrapping_add(1)), w)
+}
+impl Field {
+    fn between(&self, o: &Field, k: f32) -> Field {
+        let one = |a: f32, b: f32| a + (b - a) * k;
+        Field { at: self.at.plus(o.at.minus(self.at).times(k)), way: self.way.plus(o.way.minus(self.way).times(k)).unit(), strength: one(self.strength, o.strength), ..*o }
+    }
+    fn is_air(&self) -> bool { self.kind != Blow::Force }
+    /// How fast the air goes there. `gone`: how far it has blown so far, and which way, and its gusts with it.
+    fn air(&self, p: V3, gone: V3) -> V3 {
+        let d = p.minus(self.at);
+        let along = d.dot(self.way);
+        let side = d.minus(self.way.times(along));
+        let off = side.length();
+        match self.kind {
+            Blow::Force => V3::ZERO,
+            Blow::Wind => {
+                let k = if self.width > 0.0 { if along * self.strength <= 0.0 { 0.0 } else { fade(along.abs(), self.reach) * fade(off, self.width) } } else { fade(d.length(), self.reach) };
+                if k == 0.0 { return V3::ZERO; }
+                let even = self.way.times(self.strength);
+                let all = if self.gusts > 0.0 { even.plus(noise(d.minus(gone).times(1.0 / self.grain.max(1.0e-3))).times(self.strength * self.gusts * 1.5)) } else { even };
+                all.times(k)
+            }
+            Blow::Whirl => {
+                let k = fade(off, self.reach);
+                if k == 0.0 { return V3::ZERO; }
+                // In the middle it stands still.
+                let eye = if self.reach > 0.0 { self.reach * 0.2 } else { 0.5 };
+                let out = side.times(1.0 / off.max(eye));
+                self.way.cross(out).times(self.strength).minus(out.times(self.inward)).plus(self.way.times(self.lift)).times(k)
+            }
+        }
+    }
+    fn force(&self, p: V3) -> V3 {
+        if self.kind != Blow::Force { return V3::ZERO; }
+        let d = p.minus(self.at);
+        let far = d.length();
+        // Close by it is no stronger than a metre away, and nothing at all right there.
+        d.times(self.strength * fade(far, self.reach) / far.max(0.25) / far.max(1.0).powf(self.falls))
+    }
+}
+/// All of them: as they were, as they will be, and as they are now in between.
+#[derive(Clone, Debug)]
+pub(crate) struct Fields { from: Vec<Field>, to: Vec<Field>, now: Vec<Field>, gone: Vec<V3>, air: bool }
+impl Fields {
+    pub fn new() -> Fields { Fields { from: Vec::new(), to: Vec::new(), now: Vec::new(), gone: Vec::new(), air: false } }
+    pub fn part(&mut self, k: f32) { for ((n, a), b) in self.now.iter_mut().zip(self.from.iter()).zip(self.to.iter()) { *n = a.between(b, k); } }
+    pub fn there(&mut self) { self.from.clone_from(&self.to); }
+    fn air(&self, p: V3, of: Option<usize>) -> V3 { self.now.iter().zip(self.gone.iter()).fold(V3::ZERO, |s, (f, g)| if f.is_air() && !(f.not.is_some() && f.not == of) { s.plus(f.air(p, *g)) } else { s }) }
+    /// Pulling so much from there, what each is on is pulled the other way as hard: or it would drag itself along.
+    fn against(&self, p: V3, of: Option<usize>, mass: f32, back: &mut Vec<(usize, V3, V3)>) {
+        for f in self.now.iter() {
+            let on = match f.not { Some(k) if f.kind == Blow::Force && f.not != of => k, _ => continue };
+            let by = f.force(p).times(-mass);
+            match back.iter_mut().find(|b| b.0 == on && b.1 == f.at) { Some(b) => b.2 = b.2.plus(by), None => back.push((on, f.at, by)) }
+        }
+    }
+    fn force(&self, p: V3, of: Option<usize>) -> V3 { self.now.iter().fold(V3::ZERO, |s, f| if f.not.is_some() && f.not == of { s } else { s.plus(f.force(p)) }) }
+}
+/// The faces that air can get at, seen from the middle of the body: the middle of each, and its way out, as long as it is large.
+#[derive(Clone, Debug)]
+pub(crate) struct Side { mid: V3, faces: Vec<(V3, V3)>, /** Of a ball. */ round: f32 }
+
+/// In so many triangles a body is at least, for what comes at it.
+const CUTS: usize = 64;
+/// With more than this each piece feels the air as it is in its middle.
+const MANY: usize = 300;
+fn size(t: &[V3; 3]) -> f32 { t[1].minus(t[0]).cross(t[2].minus(t[0])).length() * 0.5 }
+fn sides(b: &Body) -> Vec<Side> {
+    let hulls: Vec<(usize, V3, &Hull)> = b.parts.iter().enumerate().filter_map(|(i, p)| match &p.form { Form::Hull(h) => Some((i, p.mid, h)), _ => None }).collect();
+    let mut out = Vec::new();
+    for (i, p) in b.parts.iter().enumerate() {
+        match &p.form {
+            Form::Ball(m, r) => out.push(Side { mid: p.mid.plus(*m), faces: Vec::new(), round: r * r * 3.1415927 }),
+            Form::Hull(h) => {
+                let mut faces: Vec<([V3; 3], V3)> = Vec::new();
+                for f in 0..h.faces.len() {
+                    let l: Vec<V3> = h.ring(f).iter().map(|i| h.points[*i as usize].plus(p.mid)).collect();
+                    if l.len() < 3 { continue; }
+                    let n = h.faces[f].normal;
+                    // Where one piece lies on another no air comes.
+                    let near = l.iter().fold(V3::ZERO, |s, p| s.plus(*p)).times(1.0 / l.len() as f32).plus(n.times(h.radius * 0.02));
+                    if hulls.len() > 1 && hulls.iter().any(|(k, m, o)| { let q = near.minus(*m); *k != i && q.length() <= o.radius && o.faces.iter().all(|f| f.normal.dot(q) <= f.far) }) { continue; }
+                    for w in 1..l.len() - 1 { faces.push(([l[0], l[w], l[w + 1]], n)); }
+                }
+                // A narrow stream comes at a part of a large face only: the largest ones are cut.
+                if hulls.len() == 1 { while !faces.is_empty() && faces.len() < CUTS {
+                    let k = (0..faces.len()).fold(0, |a, b| if size(&faces[b].0) > size(&faces[a].0) { b } else { a });
+                    let (t, n) = faces[k];
+                    let long = |i: usize| t[i].minus(t[(i + 1) % 3]).length();
+                    let e = (0..3).fold(0, |a, b| if long(b) > long(a) { b } else { a });
+                    let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                    let mid = a.plus(b).times(0.5);
+                    faces[k] = ([a, mid, c], n);
+                    faces.push(([mid, b, c], n));
+                } }
+                let faces = faces.into_iter().filter(|f| size(&f.0) > 0.0).map(|(t, n)| (t[0].plus(t[1]).plus(t[2]).times(1.0 / 3.0), n.times(size(&t)))).collect();
+                out.push(Side { mid: p.mid, faces, round: 0.0 });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+impl World {
+    /// Where all that blows and pulls is by the end of the next time that goes by, and how strong; always as many, in the same order.
+    pub fn blow(&mut self, l: Vec<Field>) {
+        let f = &mut self.fields;
+        if f.to.len() != l.len() { f.from = l.clone(); f.now = l.clone(); f.gone = vec![V3::ZERO; l.len()]; }
+        f.air = l.iter().any(|f| f.is_air());
+        f.to = l;
+    }
+    /// So long it blows and pulls. Before the step: what rests may wake up by it.
+    pub(crate) fn blown(&mut self, dt: f32) {
+        if self.fields.now.is_empty() { return; }
+        for (g, f) in self.fields.gone.iter_mut().zip(self.fields.now.iter()) { *g = g.plus(f.way.times(f.strength * dt)); }
+        let mut back: Vec<(usize, V3, V3)> = Vec::new();
+        if self.fields.now.iter().any(|f| f.not.is_some()) {
+            for (i, b) in self.bodies.iter().enumerate() { if b.light > 0.0 { self.fields.against(b.x, Some(i), 1.0 / b.light, &mut back); } }
+            for s in self.sheets.iter() { for (x, l) in s.x.iter().zip(s.light.iter()) { if *l > 0.0 { self.fields.against(x.plus(s.home), None, 1.0 / l, &mut back); } } }
+        }
+        let mut wake: Vec<u32> = Vec::new();
+        for i in 0..self.bodies.len() {
+            let b = &mut self.bodies[i];
+            if !(b.light > 0.0) { continue; }
+            let mut pull = self.fields.force(b.x, Some(i));
+            let (mut dv, mut dw, mut spin) = (V3::ZERO, V3::ZERO, V3::ZERO);
+            for (_, at, by) in back.iter().filter(|k| k.0 == i) { pull = pull.plus(by.times(b.light)); spin = spin.plus(at.minus(b.x).cross(*by)); }
+            if self.fields.air {
+                if b.sides.is_none() { let l = sides(b); b.sides = Some(Arc::new(l)); }
+                let m = b.q.matrix();
+                let (f, turn, fast) = pressed(b, i, &m, &self.fields);
+                // The faster it would go by it in this step, the more it already goes along.
+                dv = f.times(b.light * dt);
+                let k = dv.length() / fast.max(1.0e-3);
+                dv = dv.times(1.0 / (1.0 + k));
+                dw = m.of(b.ease.of(m.back(turn))).times(dt);
+                let k = dw.length() * b.radius / fast.max(1.0e-3);
+                dw = dw.times(1.0 / (1.0 + k));
+            }
+            if spin != V3::ZERO { let m = b.q.matrix(); dw = dw.plus(m.of(b.ease.of(m.back(spin))).times(dt)); }
+            let all = pull.plus(dv.times(1.0 / dt));
+            if !all.is_finite() || !dw.is_finite() { continue; }
+            if !b.awake { if all.minus(b.blown).length() > STIR { wake.push(i as u32); } continue; }
+            b.blown = all;
+            b.v = b.v.plus(all.times(dt));
+            b.w = b.w.plus(dw);
+        }
+        if !wake.is_empty() { self.rouse(&wake); }
+        let fields = &self.fields;
+        for s in self.sheets.iter_mut() { s.feel_fields(fields, dt); }
+    }
+}
+/// How hard the air pushes it and turns it, and how fast it comes at most.
+fn pressed(b: &Body, i: usize, m: &M3, fields: &Fields) -> (V3, V3, f32) {
+    let (mut f, mut turn, mut fast) = (V3::ZERO, V3::ZERO, 0.0f32);
+    let (v, w) = (m.back(b.v), m.back(b.w));
+    let fine = b.sides.iter().flat_map(|l| l.iter()).map(|s| s.faces.len()).sum::<usize>() <= MANY;
+    let air = |p: V3| { let a = m.back(fields.air(b.x.plus(m.of(p)), Some(i))); (a, (a.length() * 2.0).min(1.0)) };
+    for s in b.sides.iter().flat_map(|l| l.iter()) {
+        let there = if fine && s.round == 0.0 { (V3::ZERO, 0.0) } else { air(s.mid) };
+        if s.round > 0.0 && there.1 > 0.0 {
+            let go = there.0.minus(v).minus(w.cross(s.mid));
+            let by = go.times(ROUND * s.round * go.length() * there.1);
+            f = f.plus(by); turn = turn.plus(s.mid.cross(by)); fast = fast.max(go.length());
+        }
+        for (c, n) in s.faces.iter() {
+            // Where nothing blows it falls as it always did.
+            let (air, k) = if fine { air(*c) } else { there };
+            if !(k > 0.0) { continue; }
+            let go = air.minus(v).minus(w.cross(*c));
+            let on = go.dot(*n);
+            if on >= 0.0 { continue; }
+            // As fast as it comes straight at the face, squared; `n` is as long as the face is large.
+            let by = n.times(-PRESS * on * on / n.dot(*n).max(1.0e-20) * k);
+            f = f.plus(by); turn = turn.plus(c.cross(by)); fast = fast.max(go.length());
+        }
+    }
+    (m.of(f), m.of(turn), fast)
+}
+impl Sheet {
+    fn feel_fields(&mut self, fields: &Fields, dt: f32) {
+        let cloth = self.is_open();
+        let air = fields.air && (self.air > 0.0 || !cloth);
+        self.blown = false;
+        self.wind.clear();
+        // What it takes to move it: by how large and how heavy it is.
+        let light = if cloth { self.area * self.whole * self.air } else { self.area * 0.25 * self.whole };
+        let strong = |p: V3| { let w = if air { fields.air(p, None).length() } else { 0.0 }; PRESS * w * w * light > STIR || fields.force(p, None).length() > STIR };
+        let step = self.x.len() / 64 + 1;
+        for i in (0..self.x.len()).step_by(step) { if strong(self.x[i].plus(self.home)) { self.blown = true; break; } }
+        if !self.awake { if self.blown { self.wake(); } else { return; } }
+        // What is soft is only squeezed and drawn as hard as it can bear: or it would be torn inside out.
+        let mean = if cloth { V3::ZERO } else { fields.force(self.middle().0.plus(self.home), None) };
+        for i in 0..self.x.len() {
+            let p = self.x[i].plus(self.home);
+            let mut by = fields.force(p, None);
+            if !cloth { by = mean.plus(least(by.minus(mean), SQUEEZE)); if !self.pins.is_empty() { by = least(by, DRAWN); } }
+            if self.light[i] > 0.0 { self.v[i] = self.v[i].plus(by.times(dt)); }
+            if air { self.wind.push(fields.air(p, None)); }
+        }
+    }
+    /// Air on what is closed: only on the side that it comes from.
+    pub(crate) fn blown_on(&mut self, dt: f32) {
+        if self.wind.is_empty() { return; }
+        let of = |s: &Sheet, l: &Vec<V3>, f: u32| { let (a, n) = s.feels[f as usize]; s.on[a as usize..(a + n) as usize].iter().fold(V3::ZERO, |p, (i, k)| p.plus(l[*i as usize].times(*k))) };
+        let mut by: Vec<V3> = vec![V3::ZERO; self.x.len()];
+        for t in self.tiles.iter() {
+            let c = t.map(|f| of(self, &self.x, f));
+            let across = c[1].minus(c[0]).cross(c[2].minus(c[0]));
+            let long = across.length();
+            if !(long > 0.0) { continue; }
+            let n = across.times(1.0 / long);
+            let mid = |l: &Vec<V3>| t.iter().fold(V3::ZERO, |s, f| s.plus(of(self, l, *f))).times(1.0 / 3.0);
+            let air = mid(&self.wind);
+            let on = air.minus(mid(&self.v)).dot(n);
+            if on >= 0.0 { continue; }
+            let push = n.times(-PRESS * on * on * long * 0.5 * (air.length() * 2.0).min(1.0) / 3.0);
+            for f in t.iter() { let (a, m) = self.feels[*f as usize]; for (i, k) in self.on[a as usize..(a + m) as usize].iter() { by[*i as usize] = by[*i as usize].plus(push.times(*k)); } }
+        }
+        // One that is held is drawn out by it.
+        let all = by.iter().fold(V3::ZERO, |s, b| s.plus(*b)).length() * self.whole;
+        let most = if !self.pins.is_empty() && all > DRAWN { DRAWN / all } else { 1.0 };
+        for i in 0..self.x.len() {
+            let dv = by[i].times(most).times(self.light[i] * dt);
+            let go = self.wind[i].minus(self.v[i]).length();
+            self.v[i] = self.v[i].plus(dv.times(1.0 / (1.0 + dv.length() / go.max(1.0e-3))));
+        }
+    }
+}
