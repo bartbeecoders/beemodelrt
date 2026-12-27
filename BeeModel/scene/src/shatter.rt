@@ -1,0 +1,413 @@
+//! Cuts a shape into pieces, as something that broke: around places inside of it, each piece is what is nearest to one of
+//! those. The pieces hang on the object that was there, which holds them together until they are hit.
+use crate::boolean::Boolean;
+use crate::fall::{Rigid, Rigids};
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::scene::{Names, Object, ObjectId, Scene};
+
+/// In so many pieces something is cut at most.
+pub const PIECES: usize = 500;
+type P = [f64; 3];
+fn less(a: P, b: P) -> P { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn dot(a: P, b: P) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross(a: P, b: P) -> P { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn along(a: P, b: P, t: f64) -> P { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+fn wide(p: Vec3) -> P { [p.x as f64, p.y as f64, p.z as f64] }
+fn slim(p: P) -> Vec3 { Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) }
+
+/// The same numbers from the same seed.
+struct Dice(u64);
+impl Dice {
+    fn next(&mut self) -> f64 { self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15); let mut z = self.0; z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); ((z ^ (z >> 31)) >> 11) as f64 / 9007199254740992.0 }
+}
+
+/// A shape without dents: its corners, and its faces, each seen from outside against the clock.
+struct Cell { points: Vec<P>, faces: Vec<Vec<usize>> }
+impl Cell {
+    fn block(low: P, high: P) -> Cell {
+        let points = (0..8).map(|i| [if i & 1 == 0 { low[0] } else { high[0] }, if i & 2 == 0 { low[1] } else { high[1] }, if i & 4 == 0 { low[2] } else { high[2] }]).collect();
+        Cell { points, faces: vec![vec![0, 2, 3, 1], vec![4, 5, 7, 6], vec![0, 1, 5, 4], vec![2, 6, 7, 3], vec![0, 4, 6, 2], vec![1, 3, 7, 5]] }
+    }
+    /// Without what is further along `n` than that. `size`: of all of it.
+    fn cut(&mut self, n: P, far: f64, size: f64) {
+        let off: Vec<f64> = self.points.iter().map(|p| { let d = dot(*p, n) - far; if d.abs() < size * 1.0e-9 { 0.0 } else { d } }).collect();
+        if !off.iter().any(|d| *d > 0.0) { return; }
+        let mut made: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+        let mut rim: Vec<usize> = Vec::new();
+        let mut faces = Vec::new();
+        for f in self.faces.iter() {
+            let mut new = Vec::new();
+            for i in 0..f.len() {
+                let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                if off[a] <= 0.0 { new.push(a); if off[a] == 0.0 { rim.push(a); } }
+                if off[a] * off[b] < 0.0 {
+                    // The same from both sides.
+                    let (p, q) = (a.min(b), a.max(b));
+                    let points = &mut self.points;
+                    let k = *made.entry((p, q)).or_insert_with(|| { points.push(along(points[p], points[q], off[p] / (off[p] - off[q]))); points.len() - 1 });
+                    new.push(k);
+                    rim.push(k);
+                }
+            }
+            if new.len() > 2 { faces.push(new); }
+        }
+        rim.sort_unstable();
+        rim.dedup();
+        if rim.len() > 2 {
+            let mid = rim.iter().fold([0.0; 3], |a, i| { let p = self.points[*i]; [a[0] + p[0], a[1] + p[1], a[2] + p[2]] });
+            let mid = [mid[0] / rim.len() as f64, mid[1] / rim.len() as f64, mid[2] / rim.len() as f64];
+            let x = less(self.points[rim[0]], mid);
+            let y = cross(n, x);
+            let mut l: Vec<(f64, usize)> = rim.iter().map(|i| { let d = less(self.points[*i], mid); (dot(d, y).atan2(dot(d, x)), *i) }).collect();
+            l.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            // What was only touched along a side has that face already.
+            if faces.len() > 2 { faces.push(l.into_iter().map(|p| p.1).collect()); }
+        }
+        self.faces = if faces.len() > 3 { faces } else { Vec::new() };
+    }
+    fn mesh(&self, back: &Mat4) -> Option<Mesh> {
+        let mut to = vec![u32::MAX; self.points.len()];
+        let (mut points, mut starts, mut corners) = (Vec::new(), vec![0u32], Vec::new());
+        for f in self.faces.iter() {
+            for i in f.iter() { if to[*i] == u32::MAX { to[*i] = points.len() as u32; points.push(back.point(slim(self.points[*i]))); } corners.push(to[*i]); }
+            starts.push(corners.len() as u32);
+        }
+        if starts.len() < 5 { return None; }
+        let m = Mesh::from_parts(points, starts, corners)?;
+        Some(if back.mirrors() { crate::topo::flip(&m, &vec![true; m.count()]) } else { m })
+    }
+}
+
+/// How something is cut: `count` pieces, always the same for the same `seed`, and smaller near `near`. `inside`: the slot of the new faces.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Breaks { pub count: usize, pub seed: u32, pub near: Option<Vec3>, pub inside: u16 }
+
+/// All its faces in triangles.
+fn triangles(m: &Mesh, to: &Mat4) -> Vec<[P; 3]> {
+    let at: Vec<P> = m.points().iter().map(|p| wide(to.point(*p))).collect();
+    let (mut out, mut cut) = (Vec::new(), Vec::new());
+    for f in 0..m.count() { let c = m.face(f); m.cut(f, &mut cut); for t in cut.iter() { out.push([at[c[t[0] as usize] as usize], at[c[t[1] as usize] as usize], at[c[t[2] as usize] as usize]]); } }
+    out
+}
+/// Whether a line from there goes out through more faces than in.
+fn is_in(t: &[[P; 3]], p: P) -> bool {
+    let w = [0.613_71, 0.471_93, 0.633_17];
+    let mut n = 0i32;
+    for t in t.iter() {
+        let (a, b, c) = (less(t[0], p), less(t[1], p), less(t[2], p));
+        let (u, v, q) = (dot(w, cross(b, c)), dot(w, cross(c, a)), dot(w, cross(a, b)));
+        let s = if u > 0.0 && v > 0.0 && q > 0.0 { 1 } else if u < 0.0 && v < 0.0 && q < 0.0 { -1 } else { continue };
+        if dot(a, cross(b, c)) * s as f64 > 0.0 { n += s; }
+    }
+    n != 0
+}
+
+/// The pieces of a closed mesh. `to`: how it lies, so that they are as wide as they are long there.
+pub(crate) fn shatter(m: &Mesh, to: &Mat4, how: &Breaks) -> Result<Vec<Mesh>, String> {
+    if m.count() == 0 { return Err("it has no faces".to_string()); }
+    if !m.is_closed() { return Err("it isn't closed: only what has an inside breaks. A Solidify modifier makes a sheet as thick as glass, and mesh.fill closes a hole".to_string()); }
+    if m.corners().saturating_mul(how.count) > 60_000_000 { return Err("that would take too long: it has too many faces for so many pieces".to_string()); }
+    let back = to.inverse().ok_or("one of its scales is 0")?;
+    // One that is inside out has no inside: it is turned first.
+    let turned = if m.volume() < 0.0 { Some(crate::topo::flip(m, &vec![true; m.count()])) } else { None };
+    let m = turned.as_ref().unwrap_or(m);
+    let t = triangles(m, to);
+    let (mut low, mut high) = (t[0][0], t[0][0]);
+    for p in t.iter().flat_map(|t| t.iter()) { for k in 0..3 { low[k] = low[k].min(p[k]); high[k] = high[k].max(p[k]); } }
+    let span = less(high, low);
+    let size = dot(span, span).sqrt();
+    if !(size > 0.0) || !size.is_finite() { return Err("it has no size".to_string()); }
+    let mut dice = Dice(how.seed as u64 ^ 0x5bee);
+    let near = how.near.map(|p| wide(p));
+    // Close to where it is hit there are many, and far away few.
+    let keeps = |p: P, d: &mut Dice| match near { Some(n) => { let d2 = less(p, n); d.next() < 1.0 / (1.0 + dot(d2, d2) * 60.0 / (size * size)).powf(1.5) } None => true };
+    let mut seeds: Vec<P> = Vec::with_capacity(how.count);
+    let mut tries = (how.count * 300).min(80_000_000 / t.len().max(1)).max(how.count);
+    while seeds.len() < how.count && tries > 0 {
+        tries -= 1;
+        let p = [low[0] + span[0] * dice.next(), low[1] + span[1] * dice.next(), low[2] + span[2] * dice.next()];
+        if keeps(p, &mut dice) && is_in(&t, p) { seeds.push(p); }
+    }
+    // Of something thin hardly any place is inside: then on its surface.
+    let mut sums = Vec::with_capacity(t.len());
+    let mut all = 0.0;
+    for t in t.iter() { let c = cross(less(t[1], t[0]), less(t[2], t[0])); all += dot(c, c).sqrt(); sums.push(all); }
+    let mut tries = how.count * 1000;
+    while seeds.len() < how.count && all > 0.0 {
+        tries = tries.saturating_sub(1);
+        let k = dice.next() * all;
+        let c = t[sums.partition_point(|s| *s < k).min(t.len() - 1)];
+        let (mut u, mut v) = (dice.next(), dice.next());
+        if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v; }
+        let p = { let mut p = c[0]; for k in 0..3 { p[k] += (c[1][k] - c[0][k]) * u + (c[2][k] - c[0][k]) * v; } p };
+        if tries == 0 || keeps(p, &mut dice) { seeds.push(p); }
+    }
+    let more = size * 0.05;
+    let (a, b) = ([low[0] - more, low[1] - more, low[2] - more], [high[0] + more, high[1] + more, high[2] + more]);
+    // As it looks is remembered: a crack isn't seen before it opens.
+    let looks = m.corner_looks(true);
+    let whole = m.clone().bare().with_leans(None);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut out: Vec<(usize, Result<Vec<Mesh>, String>)> = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = match seeds.get(i) { Some(p) => *p, None => return out };
+            let mut cell = Cell::block(a, b);
+            // The nearest first: those that are too far away change nothing.
+            let mut l: Vec<(f64, usize)> = seeds.iter().enumerate().filter(|s| s.0 != i).map(|(k, q)| { let d = less(*q, p); (dot(d, d), k) }).filter(|d| d.0 > 0.0).collect();
+            l.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            for (d2, k) in l.iter() {
+                let far = cell.faces.iter().flat_map(|f| f.iter()).map(|c| { let d = less(cell.points[*c], p); dot(d, d) }).fold(0.0, |a: f64, b| a.max(b));
+                if *d2 > far * 4.0 { break; }
+                let d = d2.sqrt();
+                let n = less(seeds[*k], p);
+                let n = [n[0] / d, n[1] / d, n[2] / d];
+                cell.cut(n, dot(n, along(p, seeds[*k], 0.5)), size);
+            }
+            let c = match cell.mesh(&back) { Some(c) => c, None => continue };
+            let c = if how.inside > 0 { let n = c.count(); c.with_parts(Some(vec![how.inside; n])) } else { c };
+            out.push((i, crate::modify::cut(&whole, &c, Boolean::Intersection, [0.0; 3], [0.0; 3]).map(|(r, from)| parted(dressed(r, m, &looks, &from)))));
+        }
+    };
+    let hands = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8).min(seeds.len());
+    let mut all: Vec<(usize, Result<Vec<Mesh>, String>)> = if hands < 2 { work() } else { std::thread::scope(|s| { let l: Vec<_> = (0..hands).map(|_| s.spawn(&work)).collect(); l.into_iter().flat_map(|t| t.join().unwrap_or(Vec::new())).collect() }) };
+    all.sort_by_key(|r| r.0);
+    let mut out = Vec::new();
+    for (_, r) in all.into_iter() { out.extend(r?); }
+    // Splinters that are nothing beside the rest only cost time.
+    let least = m.volume().abs() * 1.0e-6;
+    out.retain(|p| p.count() > 3 && p.volume() > least);
+    if out.is_empty() { return Err("nothing is left of it: it may be inside out. mesh.outward turns its faces".to_string()); }
+    Ok(out)
+}
+/// What is old looks as it did, and what is new is flat.
+fn dressed(r: Mesh, old: &Mesh, looks: &[Vec3], from: &[u32]) -> Mesh {
+    let mut l = Vec::with_capacity(r.corners());
+    for f in 0..r.count() {
+        let k = from[f] as usize;
+        let n = r.normal(f);
+        for c in r.face(f).iter() { l.push(if k < old.count() { crate::lean::within(old, looks, k, r.points()[*c as usize]).unwrap_or(n) } else { n }); }
+    }
+    r.with_looks(&l)
+}
+/// A piece for each part that hangs together: the two ends of a horseshoe aren't one.
+fn parted(m: Mesh) -> Vec<Mesh> {
+    let mut up: Vec<u32> = (0..m.points().len() as u32).collect();
+    fn top(l: &mut Vec<u32>, i: u32) -> u32 { let mut i = i; while l[i as usize] != i { l[i as usize] = l[l[i as usize] as usize]; i = l[i as usize]; } i }
+    for f in 0..m.count() { let c = m.face(f); for i in 1..c.len() { let (a, b) = (top(&mut up, c[0]), top(&mut up, c[i])); if a != b { up[a.max(b) as usize] = a.min(b); } } }
+    let of: Vec<u32> = (0..m.count()).map(|f| top(&mut up, m.face(f)[0])).collect();
+    let mut kinds = of.clone();
+    kinds.sort_unstable();
+    kinds.dedup();
+    if kinds.len() < 2 { return vec![m]; }
+    let l: Vec<Mesh> = kinds.iter().map(|k| m.only(&of.iter().map(|o| o == k).collect::<Vec<bool>>())).collect();
+    // A hollow inside of it is no piece of its own.
+    if l.iter().any(|p| !(p.volume() > 0.0)) { vec![m] } else { l }
+}
+
+impl Scene {
+    /// Breaks an object into pieces that hang on it: it holds them together, and has no faces any more. How many there are.
+    pub fn shatter(&mut self, id: ObjectId, count: usize, seed: u32, near: Option<Vec3>, inside: Option<crate::parts::Stuff>, rigid: Rigid) -> Result<usize, String> {
+        self.finish_these(Some(&[id]));
+        let o = match self.get(id) { Some(o) if o.is_mesh() => o.clone(), _ => return Err("only shapes break".to_string()) };
+        // Its scale goes into the pieces: or one that has turned would be slanted by it.
+        let keyed = o.motion().map(|m| m.tracks.iter().any(|t| (6..9).contains(&t.prop))) == Some(true);
+        let size = if keyed { Vec3::new(1.0, 1.0, 1.0) } else { o.scale };
+        let large = Mat4::placed(Vec3::zero(), Vec3::zero(), size);
+        let small = large.inverse().ok_or("one of its scales is 0")?;
+        let (mesh, place) = (self.shown(id).clone().bare().moved_by(&large), self.place(&o).times(&small));
+        let slots = o.slots();
+        if inside.is_some() && slots >= crate::parts::SLOTS { return Err(format!("{} materials at most", crate::parts::SLOTS)); }
+        let how = Breaks { count: count.max(2).min(PIECES), seed, near, inside: if inside.is_some() { slots as u16 } else { 0 } };
+        let l = shatter(&mesh, &place, &how)?;
+        if l.iter().map(|p| p.volume()).sum::<f32>() < mesh.volume().abs() * 0.98 { return Err("some of its parts stick into each other, and where they do pieces would be missing. A Remesh modifier makes it one shape".to_string()); }
+        if l.len() < 2 { return Err("it stays in one piece".to_string()); }
+        let mut names = Names::of(self);
+        let n = l.len();
+        let mut made = Vec::new();
+        for p in l.into_iter() {
+            // Each about its own middle.
+            let (mid, _) = p.bounds();
+            let mut p = p;
+            let looks = p.looks_told();
+            for q in p.points_mut().iter_mut() { *q = q.minus(mid); }
+            let p = match looks { Some(l) => p.with_looks(&l), None => p };
+            let mesh = self.add_mesh(p);
+            let mut c = o.clone().with_mesh(mesh).plain();
+            c.name = names.take(&format!("{} piece", o.name));
+            c.at = mid; c.turn = Vec3::zero(); c.scale = Vec3::new(1.0, 1.0, 1.0);
+            if let Some(s) = &inside { std::sync::Arc::make_mut(&mut c.more).push(s.clone()); }
+            let k = self.add(c);
+            self.hang_by(k, id, Mat4::identity())?;
+            made.push(k);
+        }
+        if !keyed {
+            let others: Vec<(ObjectId, Mat4)> = self.children(id).into_iter().filter(|c| !made.contains(c)).filter_map(|c| self.get(c).and_then(|o| o.fix().map(|f| (c, large.times(f))))).collect();
+            for (c, f) in others.into_iter() { self.hang_by(c, id, f)?; }
+            if let Some(o) = self.edit(id) { o.scale = Vec3::new(1.0, 1.0, 1.0); }
+        }
+        let none = self.add_mesh(Mesh::empty());
+        self.give_mesh(id, none);
+        if let Some(o) = self.edit(id) { let u = o.clone().undone(); *o = u; o.rigid = Some(Rigid { shape: Rigids::Children, ..rigid }); }
+        Ok(n)
+    }
+    /// The box around all that is one with it, where it lies now.
+    pub(crate) fn shell_lines(&self, id: ObjectId) -> Vec<(Vec3, Vec3, bool)> {
+        let m = match self.get(id) { Some(o) => self.place(o), None => return Vec::new() };
+        let back = match m.inverse() { Some(b) => b, None => return Vec::new() };
+        let (mut low, mut high) = (Vec3::new(f32::MAX, f32::MAX, f32::MAX), Vec3::new(-f32::MAX, -f32::MAX, -f32::MAX));
+        // What has come loose is a thing of its own.
+        for i in self.shards(id).into_iter().filter(|i| !self.is_apart(id, *i)) {
+            let to = match self.get(i) { Some(o) => back.times(&self.place(o)), None => continue };
+            let (c, r) = self.shown_ball(i);
+            if self.shown(i).points().len() > 2000 { let c = to.point(c); low = Vec3::new(low.x.min(c.x - r), low.y.min(c.y - r), low.z.min(c.z - r)); high = Vec3::new(high.x.max(c.x + r), high.y.max(c.y + r), high.z.max(c.z + r)); continue; }
+            for p in self.shown(i).points().iter() { let p = to.point(*p); low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
+        }
+        if !(low.x <= high.x) { return Vec::new(); }
+        let p = |i: u32| m.point(Vec3::new(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z }));
+        let mut out = Vec::new();
+        for i in 0..8u32 { for k in [1u32, 2, 4].iter() { if i & k == 0 { out.push((p(i), p(i | k), true)); } } }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn how(count: usize) -> Breaks { Breaks { count, seed: 1, near: None, inside: 0 } }
+    fn sound(m: &Mesh, l: &[Mesh]) {
+        let v: f32 = l.iter().map(|p| p.volume()).sum();
+        assert!((v - m.volume()).abs() < m.volume() * 1.0e-3 && l.iter().all(|p| p.is_closed()), "{} {}", v, m.volume());
+    }
+    #[test]
+    fn the_pieces_of_a_block_are_all_of_it() {
+        let m = Mesh::cube(2.0);
+        for n in [2, 7, 60].iter() { let l = shatter(&m, &Mat4::identity(), &how(*n)).unwrap(); assert!(l.len() == *n, "{} {}", l.len(), n); sound(&m, &l); }
+        // Always the same ones, and others for another seed.
+        let a = shatter(&m, &Mat4::identity(), &how(9)).unwrap();
+        let b = shatter(&m, &Mat4::identity(), &how(9)).unwrap();
+        let c = shatter(&m, &Mat4::identity(), &Breaks { seed: 2, ..how(9) }).unwrap();
+        assert!(a[3].points() == b[3].points() && a[3].points() != c[3].points());
+    }
+    #[test]
+    fn a_ring_a_pane_and_what_is_mirrored_break_too() {
+        let ring = Mesh::torus(1.0, 0.3, 32, 16);
+        sound(&ring, &shatter(&ring, &Mat4::identity(), &how(20)).unwrap());
+        let pane = Mat4::placed(Vec3::new(3.0, 1.0, 2.0), Vec3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 0.01, 1.0));
+        let l = shatter(&Mesh::cube(1.0), &pane, &how(40)).unwrap();
+        sound(&Mesh::cube(1.0), &l);
+        // As wide as they are long where it stands: none goes all along it.
+        assert!(l.iter().all(|p| { let x: Vec<f32> = p.points().iter().map(|p| p.x).collect(); x.iter().fold(-9.0f32, |a, b| a.max(*b)) - x.iter().fold(9.0f32, |a, b| a.min(*b)) < 0.6 }));
+        let back = Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(-1.0, 1.0, 1.0));
+        sound(&ring, &shatter(&ring, &back, &how(8)).unwrap());
+        assert!(shatter(&Mesh::plane(1.0), &Mat4::identity(), &how(8)).unwrap_err().contains("Solidify"));
+    }
+    #[test]
+    fn near_a_place_they_are_smaller() {
+        let at = Vec3::new(1.0, 1.0, 1.0);
+        let l = shatter(&Mesh::cube(2.0), &Mat4::identity(), &Breaks { near: Some(at), ..how(60) }).unwrap();
+        let n = l.iter().filter(|p| p.bounds().0.minus(at).length() < 1.2).count();
+        assert!(n > 25, "{}", n);
+    }
+    #[test]
+    fn what_is_round_still_looks_round_and_the_inside_has_its_own_material() {
+        let m = Mesh::uv_sphere(1.0, 24, 12);
+        let l = shatter(&m, &Mat4::identity(), &Breaks { inside: 1, ..how(12) }).unwrap();
+        sound(&m, &l);
+        let mut seen = [0, 0];
+        for p in l.iter() { let looks = p.corner_looks(true); for f in 0..p.count() { let k = p.faces().starts[f] as usize; for (i, c) in p.face(f).iter().enumerate() {
+            let (n, q) = (looks[k + i], p.points()[*c as usize]);
+            if p.part(f) == 0 { seen[0] += 1; assert!(n.dot(q.times(1.0 / q.length())) > 0.985, "{}", n.dot(q)); } else { seen[1] += 1; assert!(n.dot(p.normal(f)) > 0.999); }
+        } } }
+        assert!(seen[0] > 100 && seen[1] > 100);
+    }
+    fn put(s: &mut Scene, name: &str, mesh: Mesh, at: Vec3, r: Option<Rigid>) -> ObjectId { let m = s.add_mesh(mesh); let mut o = Object::new(name, m); o.at = at; o.rigid = r; s.add(o) }
+    fn at(s: &Scene, id: ObjectId) -> Vec3 { s.flat(s.get(id).unwrap()).at }
+    fn go(s: &mut Scene, f: f32) { s.set_frame(f); s.finish(); }
+    #[test]
+    fn a_vase_falls_and_breaks() {
+        let mut s = Scene::new();
+        put(&mut s, "Floor", Mesh::cube(10.0), Vec3::new(0.0, 0.0, -5.0), Some(Rigid::new(false)));
+        let v = put(&mut s, "Vase", Mesh::uv_sphere(0.5, 24, 12), Vec3::new(1.0, 0.0, 2.0), None);
+        s.edit(v).unwrap().turn = Vec3::new(20.0, 0.0, 40.0);
+        let n = s.shatter(v, 20, 1, None, None, Rigid { breaks: 3.0, ..Rigid::new(true) }).unwrap();
+        s.commit("");
+        let l: Vec<ObjectId> = s.shards(v);
+        assert!(l.len() == n && s.is_shell(v) && s.left_out().is_empty() && s.loose(v) == 0);
+        let was: Vec<Vec3> = l.iter().map(|i| at(&s, *i)).collect();
+        // In the air it is still whole.
+        go(&mut s, 11.0);
+        let by = at(&s, v).minus(Vec3::new(1.0, 0.0, 2.0));
+        assert!(by.z < -0.5 && s.loose(v) == 0 && l.iter().zip(was.iter()).all(|(i, w)| at(&s, *i).minus(*w).minus(by).length() < 1.0e-3), "{:?}", by);
+        go(&mut s, 80.0);
+        assert!(s.loose(v) > n / 2 && l.iter().all(|i| at(&s, *i).z > 0.0 && at(&s, *i).z < 0.6), "{} of {} {:?}", s.loose(v), n, l.iter().map(|i| at(&s, *i)).collect::<Vec<Vec3>>());
+        // Nothing of that is written down; and back at the start it is whole again.
+        go(&mut s, 1.0);
+        assert!(s.loose(v) == 0 && l.iter().zip(was.iter()).all(|(i, w)| at(&s, *i) == *w));
+        // Keys in place of physics take each piece the same way.
+        go(&mut s, 80.0);
+        let then: Vec<Vec3> = l.iter().map(|i| at(&s, *i)).collect();
+        s.bake(&[v]);
+        s.commit("");
+        go(&mut s, 80.0);
+        assert!(s.rigids().len() == 1 && l.iter().zip(then.iter()).all(|(i, w)| at(&s, *i).minus(*w).length() < 1.0e-3));
+    }
+    #[test]
+    fn a_wall_stays_until_it_is_hit_or_its_frame_comes() {
+        let mut s = Scene::new();
+        put(&mut s, "Floor", Mesh::cube(20.0), Vec3::new(0.0, 0.0, -10.0), Some(Rigid::new(false)));
+        let w = put(&mut s, "Wall", Mesh::cube(1.0), Vec3::new(0.0, 0.0, 1.0), None);
+        s.edit(w).unwrap().scale = Vec3::new(3.0, 0.2, 2.0);
+        s.shatter(w, 40, 1, None, None, Rigid { breaks: 3.0, mass: 20.0, ..Rigid::new(false) }).unwrap();
+        s.commit("");
+        let l = s.shards(w);
+        go(&mut s, 50.0);
+        assert!(s.loose(w) == 0);
+        let r = s.get(w).unwrap().rigid.unwrap();
+        s.edit(w).unwrap().rigid = Some(Rigid { burst: 10.0, ..r });
+        s.commit("");
+        go(&mut s, 10.0);
+        assert!(s.loose(w) == 0);
+        go(&mut s, 60.0);
+        assert!(s.loose(w) == l.len() && l.iter().any(|i| at(&s, *i).z < 0.3) && Rigid::of(&Rigid { burst: 10.0, ..r }.values()) == Some(Rigid { burst: 10.0, ..r }));
+        // What begins as it lies now lies there from the start.
+        let lies: Vec<Vec3> = l.iter().map(|i| at(&s, *i)).collect();
+        s.begin_here(&[w]);
+        s.commit("");
+        go(&mut s, 1.0);
+        assert!(l.iter().zip(lies.iter()).all(|(i, p)| at(&s, *i).minus(*p).length() < 1.0e-3));
+    }
+    #[test]
+    fn what_was_stretched_keeps_its_pieces_straight() {
+        let mut s = Scene::new();
+        put(&mut s, "Floor", Mesh::cube(20.0), Vec3::new(0.0, 0.0, -10.0), Some(Rigid::new(false)));
+        let w = put(&mut s, "Pane", Mesh::cube(1.0), Vec3::new(0.0, 0.0, 2.0), None);
+        s.edit(w).unwrap().scale = Vec3::new(3.0, 0.1, 1.0);
+        let lamp = put(&mut s, "Lamp", Mesh::cube(0.1), Vec3::new(1.0, 0.0, 3.0), None);
+        s.hang(lamp, w).unwrap();
+        let was = at(&s, lamp);
+        s.shatter(w, 12, 1, None, None, Rigid { breaks: 1.0, ..Rigid::new(true) }).unwrap();
+        s.commit("");
+        assert!(at(&s, lamp).minus(was).length() < 1.0e-5 && s.get(w).unwrap().scale == Vec3::new(1.0, 1.0, 1.0));
+        s.shards(w).iter().for_each(|i| assert!(s.get(*i).unwrap().name == "Lamp" || s.shown(*i).volume() < 0.3));
+        go(&mut s, 60.0);
+        let long = |s: &Scene, i: ObjectId| { let m = s.place(s.get(i).unwrap()); let p = s.shown(i).points(); m.point(p[0]).minus(m.point(p[p.len() - 1])).length() };
+        let l: Vec<(ObjectId, f32, Vec3)> = s.shards(w).into_iter().map(|i| (i, long(&s, i), at(&s, i))).collect();
+        s.bake(&[w]);
+        s.commit("");
+        go(&mut s, 60.0);
+        for (i, d, p) in l.iter() { assert!((long(&s, *i) - d).abs() < 1.0e-3 && at(&s, *i).minus(*p).length() < 1.0e-3); }
+    }
+    #[test]
+    fn bricks_that_hang_on_one_of_them_break_as_well() {
+        let mut s = Scene::new();
+        put(&mut s, "Floor", Mesh::cube(20.0), Vec3::new(0.0, 0.0, -10.0), Some(Rigid::new(false)));
+        let first = put(&mut s, "Brick", Mesh::cube(0.5), Vec3::new(0.0, 0.0, 2.25), Some(Rigid { shape: Rigids::Children, breaks: 2.0, ..Rigid::new(true) }));
+        let more: Vec<ObjectId> = (1..6).map(|i| { let b = put(&mut s, "Brick", Mesh::cube(0.5), Vec3::new((i % 3) as f32 * 0.5, 0.0, 2.25 + (i / 3) as f32 * 0.5), None); s.hang(b, first).unwrap(); b }).collect();
+        s.commit("");
+        go(&mut s, 60.0);
+        assert!(s.loose(first) > 0 && at(&s, first).z < 1.3 && more.iter().all(|i| at(&s, *i).z > 0.2 && at(&s, *i).z < 1.3), "{:?}", more.iter().map(|i| at(&s, *i)).collect::<Vec<Vec3>>());
+    }
+}

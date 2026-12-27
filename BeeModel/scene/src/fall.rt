@@ -38,15 +38,21 @@ pub struct Rigid {
     pub spin_drag: f32,
     /// What falls is carried by its keys up to this frame, or stays, and is let go then. 0: it falls from the first one.
     pub until: f32,
+    /// Of what has the shape Children: hit faster than this, in metres a second, its parts come loose. 0: it never breaks.
+    pub breaks: f32,
+    /// At this frame it falls apart by itself; 0: it doesn't.
+    pub burst: f32,
 }
 impl Rigid {
-    pub fn new(falls: bool) -> Rigid { Rigid { falls, shape: Rigids::Auto, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1, until: 0.0 } }
-    pub fn is_sound(&self) -> bool { self.mass >= 0.001 && self.mass <= 1.0e6 && [self.bounce, self.drag, self.spin_drag].iter().all(|v| *v >= 0.0 && *v <= 1.0) && self.friction >= 0.0 && self.friction <= 100.0 && self.until >= 0.0 && self.until <= 1.0e6 }
+    /// It can come apart.
+    pub fn is_brittle(&self) -> bool { self.shape == Rigids::Children && (self.breaks > 0.0 || self.burst > 0.0) }
+    pub fn new(falls: bool) -> Rigid { Rigid { falls, shape: Rigids::Auto, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1, until: 0.0, breaks: 0.0, burst: 0.0 } }
+    pub fn is_sound(&self) -> bool { self.mass >= 0.001 && self.mass <= 1.0e6 && [self.bounce, self.drag, self.spin_drag].iter().all(|v| *v >= 0.0 && *v <= 1.0) && self.friction >= 0.0 && self.friction <= 100.0 && [self.until, self.breaks, self.burst].iter().all(|v| *v >= 0.0 && *v <= 1.0e6) }
     /// As a file has it.
-    pub fn values(&self) -> Vec<f32> { let mut v = vec![self.falls as u8 as f32, self.shape as u8 as f32, self.mass, self.friction, self.bounce, self.drag, self.spin_drag]; if self.until > 0.0 { v.push(self.until); } v }
+    pub fn values(&self) -> Vec<f32> { let mut v = vec![self.falls as u8 as f32, self.shape as u8 as f32, self.mass, self.friction, self.bounce, self.drag, self.spin_drag]; let more = [self.until, self.breaks, self.burst]; let n = more.iter().rposition(|m| *m > 0.0).map(|i| i + 1).unwrap_or(0); v.extend_from_slice(&more[..n]); v }
     pub fn of(v: &[f32]) -> Option<Rigid> {
         let shape = match v.get(1).copied()? { s if s == 0.0 => Rigids::Auto, s if s == 1.0 => Rigids::Box, s if s == 2.0 => Rigids::Ball, s if s == 3.0 => Rigids::Hull, s if s == 4.0 => Rigids::Mesh, s if s == 5.0 => Rigids::Children, _ => return None };
-        let r = Rigid { falls: *v.get(0)? != 0.0, shape, mass: *v.get(2)?, friction: *v.get(3)?, bounce: *v.get(4)?, drag: *v.get(5)?, spin_drag: *v.get(6)?, until: v.get(7).copied().unwrap_or(0.0) };
+        let r = Rigid { falls: *v.get(0)? != 0.0, shape, mass: *v.get(2)?, friction: *v.get(3)?, bounce: *v.get(4)?, drag: *v.get(5)?, spin_drag: *v.get(6)?, until: v.get(7).copied().unwrap_or(0.0), breaks: v.get(8).copied().unwrap_or(0.0), burst: v.get(9).copied().unwrap_or(0.0) };
         if r.is_sound() { Some(r) } else { None }
     }
 }
@@ -60,6 +66,10 @@ impl PartialEq for Who { fn eq(&self, _: &Who) -> bool { true } }
 const MOST: usize = 400_000_000;
 /// More bytes of grains than this, and only every second frame of them is kept.
 const FLOWN: usize = 800_000_000;
+
+/// The whole and its parts by their numbers in the world, when it falls apart by itself, and at which frame the first part was loose.
+#[derive(Clone)]
+struct Brittle { whole: usize, burst: f32, shards: Vec<usize>, from: Option<usize> }
 
 /// Everything that takes part, from the first frame to as far as it was asked for.
 #[derive(Clone)]
@@ -92,6 +102,8 @@ struct Run {
     size: usize,
     /// Those that should bend but can't, and why.
     trouble: Vec<(ObjectId, &'static str)>,
+    /// What can come apart.
+    brittle: Vec<Brittle>,
 }
 /// One that sprays: its number in the world, and what it goes along with if that falls.
 #[derive(Clone, Copy)]
@@ -100,6 +112,8 @@ struct Sprayer { id: ObjectId, n: usize, on: Option<(ObjectId, usize)> }
 #[derive(Clone, Copy)]
 enum Along { World, Falling(usize), Led(usize) }
 impl Run {
+    /// Before the next frame is put to the others.
+    fn loosened(&mut self) { let k = self.frames.len(); let w = &self.world; for b in self.brittle.iter_mut() { if b.from.is_none() && b.shards.iter().any(|s| w.is_loose(*s)) { b.from = Some(k); } } }
     fn is_full(&self) -> bool { self.frames.len().saturating_mul(self.falling.len()).saturating_mul(28).saturating_add(self.size) >= MOST * if self.bent.is_empty() { 1 } else { 4 } }
     /// Every second frame of the grains goes, but not the last: for what still falls there is no end then.
     fn thin_out(&mut self) {
@@ -189,6 +203,8 @@ fn lying(m: &Mat4, scale: Vec3, turn: Vec3) -> (Vec3, Vec3) {
 /// In so many pieces at most something is cut that falls: as Auto, and as Mesh.
 const ROUGH: usize = 32;
 const FINE: usize = 64;
+/// And each part of what can break: there are many of those.
+const SHARD: usize = 6;
 type Cut = Arc<Vec<Vec<Vec3>>>;
 /// Which were asked for in which run: those of the last two stay.
 #[derive(Default)]
@@ -232,7 +248,8 @@ fn ball(mesh: &crate::Mesh, m: &Mat4) -> Option<(V3, f32)> {
     if is { Some((middle, far)) } else { None }
 }
 /// The shape of a mesh that lies like `m`, seen from its origin. `None` if there is nothing to hit.
-fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, cuts: &Cuts) -> Option<Form> {
+fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, cuts: &Cuts) -> Option<Form> { form_in(mesh, m, r, if r.shape == Rigids::Mesh { FINE } else { ROUGH }, cuts) }
+fn form_in(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, most: usize, cuts: &Cuts) -> Option<Form> {
     if mesh.count() == 0 { return None; }
     let used: Vec<bool> = { let mut u = vec![false; mesh.points().len()]; for c in mesh.faces().corners.iter() { u[*c as usize] = true; } u };
     let own: Vec<Vec3> = mesh.points().iter().zip(used.iter()).filter(|p| *p.1).map(|p| *p.0).collect();
@@ -254,7 +271,7 @@ fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, cuts: &Cuts) -> Option<Form> {
         Rigids::Auto if ball(mesh, m).is_some() => Some(Form::Ball(middle, far)),
         Rigids::Hull => hull(),
         _ if r.falls => {
-            let l = pieces(mesh, if r.shape == Rigids::Mesh { FINE } else { ROUGH }, cuts);
+            let l = pieces(mesh, most, cuts);
             let h: Vec<Form> = l.iter().filter_map(|p| Hull::around(&p.iter().map(|p| to(m.direction(*p))).collect::<Vec<V3>>())).map(|h| Form::Hull(h)).collect();
             if h.len() > 1 { Some(Form::Many(h)) } else { hull() }
         }
@@ -266,11 +283,11 @@ fn form(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, cuts: &Cuts) -> Option<Form> {
 
 impl Scene {
     /// Where physics has it now. `None` for what doesn't fall, and at the start.
-    pub(crate) fn ride(&self, o: &Object) -> Option<&Mat4> { if !self.falls.counts || o.rigid.is_none() && o.joint.is_none() || self.falls.now.is_empty() { None } else { self.falls.now.get(&o.who.0?) } }
+    pub(crate) fn ride(&self, o: &Object) -> Option<&Mat4> { if !self.falls.counts || o.rigid.is_none() && o.joint.is_none() && o.parent().is_none() || self.falls.now.is_empty() { None } else { self.falls.now.get(&o.who.0?) } }
     /// The same for one of them, also while a command works.
     pub fn fallen(&self, id: ObjectId) -> Option<Mat4> { self.falls.now.get(&id).cloned() }
     /// Whether it falls, or hangs on something that does.
-    pub fn falls_with(&self, id: ObjectId) -> bool { if self.bends(id) { return true; } let root = self.root_of(id); self.falls_itself(root) && !self.is_carried(root) || self.falls.now.contains_key(&id) || self.above(root).iter().any(|i| self.falls_itself(self.root_of(*i)) && !self.is_carried(*i)) }
+    pub fn falls_with(&self, id: ObjectId) -> bool { if self.bends(id) { return true; } let root = self.root_of(id); self.falls_itself(root) && !self.is_carried(root) || self.is_brittle(root) || self.falls.now.contains_key(&id) || self.above(root).iter().any(|i| self.falls_itself(self.root_of(*i)) && !self.is_carried(*i)) }
     /// What it is a part of, if that falls or stays as one with all that hangs on it.
     pub fn part_of(&self, id: ObjectId) -> Option<ObjectId> {
         let is = |i: ObjectId, f: &dyn Fn(&Rigid) -> bool| self.get(i).filter(|o| o.is_mesh() && !self.bends(i)).and_then(|o| o.rigid).map(|r| f(&r)) == Some(true);
@@ -302,6 +319,31 @@ impl Scene {
     }
     /// Whether it falls later on, and until now goes by its keys.
     pub fn is_carried(&self, id: ObjectId) -> bool { let (start, f) = (self.setup().start as f32, self.frame); self.get(self.root_of(id)).and_then(|o| o.rigid).map(|r| r.falls && r.until > start && f <= r.until) == Some(true) }
+    /// It has parts that come loose.
+    pub fn is_brittle(&self, id: ObjectId) -> bool { self.get(id).filter(|o| o.is_mesh() && !self.bends(id)).and_then(|o| o.rigid).map(|r| r.is_brittle()) == Some(true) }
+    /// Something of it goes where physics takes it, now or later.
+    pub(crate) fn goes(&self, id: ObjectId) -> bool { self.falls_itself(id) || self.is_brittle(id) }
+    /// Those that are one with it, itself too if it has faces.
+    pub fn shards(&self, id: ObjectId) -> Vec<ObjectId> { self.with_children(&[id]).into_iter().filter(|i| match self.get(*i) { Some(o) => o.is_mesh() && !self.bends(*i) && (*i == id || self.part_of(*i) == Some(id) && (o.visible || o.rigid.is_some())) && self.shown(*i).count() > 0, None => false }).collect() }
+    /// It holds its parts together and has no faces itself.
+    pub fn is_shell(&self, id: ObjectId) -> bool { self.get(id).map(|o| o.is_mesh() && o.rigid.map(|r| r.shape == Rigids::Children) == Some(true) && self.mesh(o).count() == 0) == Some(true) }
+    /// How many of its parts have come loose by now.
+    pub fn loose(&self, id: ObjectId) -> usize { if !self.falls.counts { return 0; } self.shards(id).iter().filter(|i| **i != id && self.is_apart(id, **i)).count() }
+    /// Where a piece lies that has come loose, by itself and without what it hung on.
+    pub(crate) fn fell_to(&self, id: ObjectId) -> Option<(Vec3, Vec3)> {
+        self.part_of(id).filter(|w| self.is_brittle(*w) && self.is_apart(*w, id))?;
+        let (m, o) = (self.falls.now.get(&id)?, self.get(id)?);
+        Some(lying(m, o.scale, o.turn))
+    }
+    /// It isn't any more where the whole would have it.
+    pub(crate) fn is_apart(&self, whole: ObjectId, id: ObjectId) -> bool {
+        let (now, o, w) = match (self.falls.now.get(&id), self.get(id), self.get(whole)) { (Some(n), Some(o), Some(w)) => (n, o, w), _ => return false };
+        let start = self.setup().start as f32;
+        let back = match self.place_at(w, start).inverse() { Some(b) => b, None => return false };
+        let goes = self.place(w).times(&back).times(&self.place_at(o, start));
+        let size = (0..12).map(|i| goes.m[i].abs()).fold(0.0f32, |a, b| a.max(b)).max(1.0e-6);
+        origin(now).minus(origin(&goes)).length() > 1.0e-3 || (0..12).any(|i| (now.m[i] - goes.m[i]).abs() > size * 1.0e-2)
+    }
     pub(crate) fn falls_itself(&self, id: ObjectId) -> bool { self.get(id).filter(|_| !self.bends(id)).and_then(|o| o.rigid).map(|r| r.falls) == Some(true) }
     /// All that takes part.
     pub fn rigids(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.rigid.is_some() && o.is_mesh() && !self.bends(**i)) == Some(true) && self.part_of(**i).is_none()).copied().collect() }
@@ -327,11 +369,13 @@ impl Scene {
         let to_do: Vec<(&crate::Mesh, usize)> = self.with_parts(all).into_iter().filter_map(|i| {
             let o = self.get(i)?;
             let mesh = self.shown(i);
-            if !self.falls_itself(self.root_of(i)) { return None; }
+            let root = self.root_of(i);
+            let brittle = self.is_brittle(root);
+            if !self.falls_itself(root) && !brittle { return None; }
             let own = o.rigid.map(|r| r.shape).filter(|s| *s != Rigids::Children).unwrap_or(Rigids::Auto);
-            let n = match own { Rigids::Auto => ROUGH, Rigids::Mesh => FINE, _ => return None };
+            let n = match own { Rigids::Auto if brittle => SHARD, Rigids::Auto => ROUGH, Rigids::Mesh => FINE, _ => return None };
             if !o.is_mesh() || mesh.count() == 0 { return None; }
-            if n == ROUGH && ball(mesh, &self.place(o)).is_some() { return None; }
+            if n != FINE && ball(mesh, &self.place(o)).is_some() { return None; }
             let key = (print_of(mesh), n);
             if self.falls.cuts.lock().map(|c| c.all.contains_key(&key)).unwrap_or(true) || !had.insert(key) { return None; }
             Some((mesh, n))
@@ -370,7 +414,7 @@ impl Scene {
 
     /// A number that is another one as soon as anything falls otherwise. `None` if nothing falls.
     fn cause(&self, all: &[ObjectId], bent: &[ObjectId], sprays: &[ObjectId]) -> Option<u64> {
-        if bent.is_empty() && sprays.is_empty() && !all.iter().any(|i| self.falls_itself(*i)) { return None; }
+        if bent.is_empty() && sprays.is_empty() && !all.iter().any(|i| self.goes(*i)) { return None; }
         let mut h = DefaultHasher::new();
         let real = |v: f32, h: &mut DefaultHasher| (v + 0.0).to_bits().hash(h);
         let s = self.setup();
@@ -445,7 +489,7 @@ impl Scene {
     fn begin(&self, key: u64, all: &[ObjectId], bent: &[(ObjectId, crate::Modifier)], sprays: &[(ObjectId, crate::Modifier)]) -> Run {
         let s = self.setup();
         let g = s.gravity;
-        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new(), bent: Vec::new(), shapes: Vec::new(), sprays: Vec::new(), grains: Vec::new(), flown: 0, size: 0, trouble: Vec::new() };
+        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new(), bent: Vec::new(), shapes: Vec::new(), sprays: Vec::new(), grains: Vec::new(), flown: 0, size: 0, trouble: Vec::new(), brittle: Vec::new() };
         let mut bodies: HashMap<ObjectId, (usize, Mat4)> = HashMap::new();
         for id in all.iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
@@ -455,7 +499,7 @@ impl Scene {
             if !b.falls && above.iter().any(|i| self.falls_itself(*i)) { continue; }
             let m = self.place_at(o, s.start as f32);
             // What stays or is led keeps the mesh of each of its parts: they needn't be one for that.
-            if !b.falls && b.shape == Rigids::Children {
+            if !b.falls && b.shape == Rigids::Children && !b.is_brittle() {
                 for i in self.with_parts(&[*id]).into_iter() {
                     let p = match self.get(i) { Some(p) if p.is_mesh() && !self.bends(i) && (i == *id || p.visible || p.rigid.is_some()) => p, _ => continue };
                     let at = self.place_at(p, s.start as f32);
@@ -467,12 +511,30 @@ impl Scene {
                 }
                 continue;
             }
-            let f = match self.shape_of(*id, &m, &b, s.start as f32) { Some(f) => f, None => continue };
-            let n = r.world.add(Thing { at: to(origin(&m)), form: f, still: !b.falls, mass: b.mass, friction: b.friction, bounce: b.bounce, drag: b.drag, spin_drag: b.spin_drag });
+            let mut thing = Thing { at: to(origin(&m)), form: Form::Many(Vec::new()), still: !b.falls, mass: b.mass, friction: b.friction, bounce: b.bounce, drag: b.drag, spin_drag: b.spin_drag };
+            let mut shards: Vec<(ObjectId, usize, Mat4)> = Vec::new();
+            let n = if b.is_brittle() {
+                let l: Vec<(ObjectId, Mat4, Vec<Form>)> = self.shards(*id).into_iter().filter_map(|i| {
+                    let o = self.get(i)?;
+                    let at = self.place_at(o, s.start as f32);
+                    let own = o.rigid.map(|r| r.shape).filter(|s| *s != Rigids::Children).unwrap_or(Rigids::Auto);
+                    let f = form_in(self.shown(i), &at, &Rigid { falls: true, shape: own, ..b }, if own == Rigids::Mesh { FINE } else { SHARD }, &self.falls.cuts)?;
+                    Some((i, at, match f { Form::Many(l) => l, f => vec![f] }))
+                }).collect();
+                let (n, k) = match r.world.glue(thing, l.iter().map(|l| (to(origin(&l.1)), l.2.clone())).collect(), if b.breaks > 0.0 { b.breaks } else { 1.0e30 }) { Some(g) => g, None => continue };
+                shards = l.into_iter().zip(k.iter()).map(|(l, k)| (l.0, *k, l.1)).collect();
+                r.brittle.push(Brittle { whole: n, burst: b.burst, shards: k, from: None });
+                n
+            } else {
+                thing.form = match self.shape_of(*id, &m, &b, s.start as f32) { Some(f) => f, None => continue };
+                r.world.add(thing)
+            };
             bodies.insert(*id, (n, m.clone()));
             let late = b.falls && b.until > s.start as f32;
             if late { r.world.carry(n); r.late.push((n, b.until)); }
+            // One that is a part of itself goes as that part does once it breaks: that comes later in the list.
             if b.falls { r.falling.push((*id, n, m.clone())); }
+            r.falling.extend(shards);
             // On something that falls it goes along with that, until it is let go.
             let rides = late && above.iter().any(|i| self.falls_itself(self.root_of(*i)));
             if rides || (late || !b.falls) && [*id].iter().chain(above.iter()).any(|i| self.get(*i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true)) { r.led.push((*id, n, m)); }
@@ -513,6 +575,8 @@ impl Scene {
             };
             match self.drape(&mut r.world, *id, k, start, &mut grip) { Ok(b) => r.bent.push(b), Err(why) => r.trouble.push((*id, why)) }
         }
+        r.world.anchor();
+        r.loosened();
         r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
         let blows = self.blowing(&r, s.start as f32);
         r.world.blow(blows);
@@ -589,8 +653,10 @@ impl Scene {
             for (n, g) in grown.into_iter() { r.world.grow(n, g); }
             for (n, at, q) in puts.iter() { r.world.put(*n, *at, *q, 1.0 / rate); }
             for (n, until) in r.late.iter() { if f > *until && f - 1.0 <= *until { r.world.free(*n); } }
+            for i in 0..r.brittle.len() { let b = &r.brittle[i]; if b.burst > 0.0 && (f > b.burst && f - 1.0 <= b.burst || f - 1.0 == start as f32 && b.burst <= start as f32) { let n = b.whole; r.world.burst(n); } }
             r.world.go(1.0 / rate, &led);
             let l: Vec<(V3, Quat)> = r.falling.iter().map(|f| r.world.place(f.1)).collect();
+            r.loosened();
             r.frames.push(Arc::new(l));
             r.keep();
             for t in r.ties.iter() { if r.world.is_broken(t.1) && !r.broke.iter().any(|b| b.0 == t.0) { r.broke.push((t.0, r.frames.len() - 1)); } }
@@ -603,7 +669,13 @@ impl Scene {
                 let (i, part) = (f.floor() as usize, f - f.floor());
                 let (a, b) = (&run.frames[i], &run.frames[(i + 1).min(run.frames.len() - 1)]);
                 for (k, o) in run.bent.iter().enumerate() { bent.push((o.clone(), run.shapes[i][k].clone(), run.shapes[(i + 1).min(run.shapes.len() - 1)][k].clone(), part)); }
+                let parts: HashMap<usize, usize> = run.brittle.iter().enumerate().flat_map(|(i, b)| b.shards.iter().map(move |s| (*s, i))).collect();
                 for (k, (id, n, m)) in run.falling.iter().enumerate() {
+                    // As long as it holds its parts go along with it, as all that hangs on something.
+                    if let Some(b) = parts.get(n).map(|b| &run.brittle[*b]) {
+                        let whole = b.from.map(|i| f > i as f32 - 1.0) != Some(true);
+                        if whole && (!self.falls_itself(*id) || run.late.iter().any(|t| t.0 == b.whole && frame <= t.1)) { continue; }
+                    }
                     // While it is carried its keys say it, also between two frames.
                     if run.late.iter().any(|t| t.0 == *n && frame <= t.1) { continue; }
                     let ((p, q), (p2, q2)) = (a[k], b[k]);
@@ -690,7 +762,7 @@ impl Scene {
     }
     fn ride_as(&mut self, now: HashMap<ObjectId, Mat4>) { if *self.falls.now != now { self.falls.now = Arc::new(now); self.version += 1; } }
     /// It is wholly known where everything is: how far it is, and how far it has to go.
-    pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.falls_itself(*i) || self.bends(*i) || self.sprays(*i)) }
+    pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.goes(*i) || self.bends(*i) || self.sprays(*i)) }
     /// Those that take part, but can't: they have no faces, or only go along with something that falls.
     pub fn left_out(&self) -> Vec<(ObjectId, &'static str)> {
         self.rigids().into_iter().filter_map(|i| { let o = self.get(i)?; if self.solid(i).count() == 0 && !(o.rigid.map(|r| r.shape) == Some(Rigids::Children) && self.with_children(&[i]).iter().any(|c| *c != i && self.shown(*c).count() > 0)) { Some((i, "it has no faces")) } else if { let m = self.place_at(o, self.setup().start as f32).m; (0..3).all(|k| (0..3).all(|j| m[k * 4 + j] == 0.0)) } { Some((i, "its size is 0")) } else if o.rigid.map(|r| r.falls) == Some(false) && self.above(i).iter().any(|a| self.falls_itself(*a)) { Some((i, "it hangs on something that falls, and only goes along")) } else { None } }).collect()
@@ -698,7 +770,10 @@ impl Scene {
     /// Keys for where physics has these from the first frame to the last, in place of it: as they are seen from what they
     /// hang on. How many there were.
     pub fn bake(&mut self, ids: &[ObjectId]) -> usize {
-        let these: Vec<ObjectId> = ids.iter().filter(|i| self.falls_itself(**i) && self.part_of(**i).is_none()).copied().collect();
+        let roots: Vec<ObjectId> = ids.iter().filter(|i| self.goes(**i) && self.part_of(**i).is_none()).copied().collect();
+        // Of what can break each part gets its own.
+        let mut these: Vec<ObjectId> = Vec::new();
+        for i in roots.iter() { if self.falls_itself(*i) { these.push(*i); } if self.is_brittle(*i) { these.extend(self.shards(*i).into_iter().filter(|k| k != i)); } }
         let mut run = self.clone();
         run.roll_back();
         run.falls.counts = true;
@@ -723,10 +798,12 @@ impl Scene {
                 for (i, k) in l.iter().enumerate() { if i > 0 && i + 1 < l.len() && of(&l[i - 1]) == of(k) && of(k) == of(&l[i + 1]) { continue; } t.keys.push(crate::keys::Key { between: crate::keys::Between::Linear, ..crate::keys::Key::new(k.0, of(k)) }); }
                 t.fit();
             });
+        }
+        for id in roots.iter() {
             let parts = if self.get(*id).and_then(|o| o.rigid).map(|r| r.shape) == Some(Rigids::Children) { self.with_children(&[*id]).into_iter().filter(|i| i == id || self.part_of(*i) == Some(*id)).collect() } else { vec![*id] };
             for id in parts.iter() { if self.get(*id).map(|o| o.rigid.is_some()) == Some(true) { if let Some(o) = self.edit(*id) { o.rigid = None; } } }
         }
-        these.len()
+        roots.len()
     }
     /// Joints of what begins elsewhere: they begin where they are then, and mean the same there. A rope is as long as it was, and a
     /// door that has turned has so much less to go.
@@ -767,6 +844,10 @@ impl Scene {
     /// The same, as `then` has them: this scene at another frame.
     pub fn begin_as(&mut self, ids: &[ObjectId], then: &Scene) -> usize {
         let mut n = 0;
+        // Those that are loose by then begin where they are too.
+        let mut all = ids.to_vec();
+        for i in ids.iter() { if self.is_brittle(*i) { all.extend(self.shards(*i).into_iter().filter(|k| k != i && then.fallen(*k).is_some())); } }
+        let ids: &[ObjectId] = &all;
         let places = self.joints_begin(ids, then);
         // Parents first: a child's own place is seen from there.
         for id in self.from_the_top(ids).iter() {
