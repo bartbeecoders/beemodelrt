@@ -4,6 +4,7 @@ use crate::math::{Mat4, Vec3};
 use crate::scene::{Object, ObjectId, Scene};
 use crate::fold::{seen, Bent, Fold, Folded};
 use crate::joint::{Joint, Joints};
+use crate::spray::{Cloud, Flock, Mote, Motes};
 use bee_physics::{Form, Ground, Hold, Hull, Quat, Thing, World, M3, V3};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +58,8 @@ impl PartialEq for Who { fn eq(&self, _: &Who) -> bool { true } }
 
 /// More than this many bytes of places aren't kept: about 250 frames of 50,000 objects.
 const MOST: usize = 400_000_000;
+/// More bytes of grains than this, and only every second frame of them is kept.
+const FLOWN: usize = 800_000_000;
 
 /// Everything that takes part, from the first frame to as far as it was asked for.
 #[derive(Clone)]
@@ -80,16 +83,40 @@ struct Run {
     /// Those that bend, and where the points of each are, frame by frame: the same one while it lies still.
     bent: Vec<Bent>,
     shapes: Vec<Vec<Arc<Vec<V3>>>>,
+    /// Those that spray, and their grains, frame by frame.
+    sprays: Vec<Sprayer>,
+    /// `None`: that frame was left out to make room, and is seen by those around it.
+    grains: Vec<Option<Vec<Flock>>>,
+    flown: usize,
     /// Bytes of those.
     size: usize,
     /// Those that should bend but can't, and why.
     trouble: Vec<(ObjectId, &'static str)>,
 }
+/// One that sprays: its number in the world, and what it goes along with if that falls.
+#[derive(Clone, Copy)]
+struct Sprayer { id: ObjectId, n: usize, on: Option<(ObjectId, usize)> }
 /// What a joint goes along with: nothing, one of those that fall, or of those that are led.
 #[derive(Clone, Copy)]
 enum Along { World, Falling(usize), Led(usize) }
 impl Run {
     fn is_full(&self) -> bool { self.frames.len().saturating_mul(self.falling.len()).saturating_mul(28).saturating_add(self.size) >= MOST * if self.bent.is_empty() { 1 } else { 4 } }
+    /// Every second frame of the grains goes, but not the last: for what still falls there is no end then.
+    fn thin_out(&mut self) {
+        let (mut nth, last) = (0, self.grains.len().saturating_sub(1));
+        for (i, g) in self.grains.iter_mut().enumerate() { if g.is_some() { if nth % 2 == 1 && i < last { *g = None; } nth += 1; } }
+        let mut old: Option<&Vec<Flock>> = None;
+        let mut sum = 0;
+        for g in self.grains.iter().filter_map(|g| g.as_ref()) { sum += g.iter().enumerate().map(|(i, g)| g.more_than(old.and_then(|o| o.get(i)))).sum::<usize>(); old = Some(g); }
+        self.flown = sum;
+    }
+    /// The frames before and after one that have grains.
+    fn around(&self, i: usize, part: f32) -> (usize, usize) {
+        let has = |k: &usize| self.grains.get(*k).map(|g| g.is_some()) == Some(true);
+        let a = (0..=i).rev().find(|k| has(k)).unwrap_or(0);
+        if a == i && part == 0.0 { return (a, a); }
+        (a, (i + 1..self.grains.len()).find(|k| has(k)).unwrap_or(a))
+    }
     /// Remembers how all that bends is now.
     fn keep(&mut self) {
         let mut l: Vec<Arc<Vec<V3>>> = Vec::with_capacity(self.bent.len());
@@ -98,6 +125,11 @@ impl Run {
             l.push(match old { Some(o) if self.world.lies_still(b.sheet) => { let new = self.world.surface(b.sheet); if **o == new { o.clone() } else { self.size += new.len() * 12; Arc::new(new) } } _ => { let new = self.world.surface(b.sheet); self.size += new.len() * 12; Arc::new(new) } });
         }
         self.shapes.push(l);
+        let old = self.grains.last().and_then(|g| g.as_ref());
+        let g: Vec<Flock> = self.sprays.iter().enumerate().map(|(i, s)| Flock::of(self.world.grains(s.n), old.and_then(|o| o.get(i)))).collect();
+        self.flown += g.iter().enumerate().map(|(i, g)| g.more_than(old.and_then(|o| o.get(i)))).sum::<usize>();
+        self.grains.push(Some(g));
+        if self.flown > FLOWN { self.thin_out(); }
     }
 }
 #[derive(Clone)]
@@ -107,6 +139,8 @@ pub(crate) struct Falls {
     now: Arc<HashMap<ObjectId, Mat4>>,
     /// And how those that bend are bent then.
     folds: Arc<HashMap<ObjectId, Folded>>,
+    /// The grains of those that spray.
+    clouds: Arc<HashMap<ObjectId, Motes>>,
     /// Whether that counts: while a command works, everything is where it begins.
     counts: bool,
     /// It was there for this version of the scene.
@@ -116,8 +150,11 @@ pub(crate) struct Falls {
     /// Those that bend, though here the modifier for it is gone: as all is at the first frame.
     pub soft: Arc<HashSet<ObjectId>>,
 }
-impl Falls { pub fn new() -> Falls { Falls { run: None, now: Arc::new(HashMap::new()), folds: Arc::new(HashMap::new()), counts: true, done: u64::MAX, cuts: Arc::new(Cuts::default()), soft: Arc::new(HashSet::new()) } }
+impl Falls { pub fn new() -> Falls { Falls { run: None, now: Arc::new(HashMap::new()), folds: Arc::new(HashMap::new()), clouds: Arc::new(HashMap::new()), counts: true, done: u64::MAX, cuts: Arc::new(Cuts::default()), soft: Arc::new(HashSet::new()) } }
     pub fn fold(&self, id: ObjectId) -> Option<Fold> { if !self.counts || self.folds.is_empty() { None } else { self.now_bent(id) } }
+    pub fn cloud(&self, id: ObjectId) -> Option<Motes> { if self.counts { self.now_cloud(id) } else { None } }
+    pub fn now_cloud(&self, id: ObjectId) -> Option<Motes> { self.clouds.get(&id).cloned() }
+    pub fn put_cloud(&mut self, id: ObjectId, m: Motes) { Arc::make_mut(&mut self.clouds).insert(id, m); }
     /// The same also while a command works.
     pub fn now_bent(&self, id: ObjectId) -> Option<Fold> { self.folds.get(&id).map(|f| f.fold.clone()) }
     pub fn trouble(&self, id: ObjectId) -> Option<&'static str> { self.run.as_ref()?.trouble.iter().find(|t| t.0 == id).map(|t| t.1) }
@@ -271,7 +308,7 @@ impl Scene {
     /// What Auto takes something that falls for: Ball, Hull, or Mesh if it has dents.
     pub fn auto_of(&self, id: ObjectId) -> Rigids {
         let o = match self.get(id) { Some(o) => o, None => return Rigids::Hull };
-        match form(self.shown(id), &self.place(o), &Rigid::new(true), &self.falls.cuts) { Some(Form::Ball(..)) => Rigids::Ball, Some(Form::Many(_)) => Rigids::Mesh, _ => Rigids::Hull }
+        match form(self.solid(id), &self.place(o), &Rigid::new(true), &self.falls.cuts) { Some(Form::Ball(..)) => Rigids::Ball, Some(Form::Many(_)) => Rigids::Mesh, _ => Rigids::Hull }
     }
     /// Of how many pieces it is one that falls.
     pub fn pieces_of(&self, id: ObjectId) -> usize { let o = match self.get(id) { Some(o) => o, None => return 0 }; match o.rigid.and_then(|r| self.shape_of(id, &self.place(o), &r, self.frame)) { Some(Form::Many(l)) => l.len(), Some(_) => 1, None => 0 } }
@@ -312,14 +349,14 @@ impl Scene {
     }
     /// Whether it is a box along its own axes.
     pub fn is_boxy(&self, id: ObjectId) -> bool {
-        let p = self.shown(id).points();
-        let one = match p.first() { Some(p) if self.shown(id).points().len() == 8 && self.shown(id).count() == 6 => *p, _ => return false };
+        let p = self.solid(id).points();
+        let one = match p.first() { Some(p) if self.solid(id).points().len() == 8 && self.solid(id).count() == 6 => *p, _ => return false };
         let (low, high) = p.iter().fold((one, one), |(a, b), p| (Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)), Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))));
         let near = high.minus(low).length() * 1.0e-4;
         p.iter().all(|p| (0..3).all(|i| p.get(i) - low.get(i) < near || high.get(i) - p.get(i) < near))
     }
     /// Whether Auto takes it for a ball.
-    pub fn is_round(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid.map(|r| matches!(form(self.shown(id), &self.place(o), &Rigid { shape: Rigids::Auto, ..r }, &self.falls.cuts), Some(Form::Ball(..))))) == Some(true) }
+    pub fn is_round(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.rigid.map(|r| matches!(form(self.solid(id), &self.place(o), &Rigid { shape: Rigids::Auto, ..r }, &self.falls.cuts), Some(Form::Ball(..))))) == Some(true) }
     /// Whether it goes elsewhere by keys, its own or those of what it hangs on.
     pub fn is_led(&self, id: ObjectId) -> bool { let moves = |i: ObjectId| self.get(i).and_then(|o| o.motion()).map(|m| m.tracks.iter().any(|t| t.prop < 9)) == Some(true); moves(id) || self.above(id).into_iter().any(|i| moves(i)) }
     /// Shows these where they begin, if any of them falls: then `true`.
@@ -329,11 +366,11 @@ impl Scene {
     /// Up to which frame it is known where things are, if anything falls.
     pub fn fallen_to(&self) -> Option<i32> { self.falls.run.as_ref().map(|r| r.start + r.frames.len() as i32 - 1) }
     /// Whether everything is where physics has it, or where it begins. That is no change of the document.
-    pub fn show_falls(&mut self, on: bool) { if self.falls.counts != on { self.falls.counts = on; if !self.falls.now.is_empty() || !self.falls.folds.is_empty() { self.version += 1; } } }
+    pub fn show_falls(&mut self, on: bool) { if self.falls.counts != on { self.falls.counts = on; if !self.falls.now.is_empty() || !self.falls.folds.is_empty() || !self.falls.clouds.is_empty() { self.version += 1; } } }
 
     /// A number that is another one as soon as anything falls otherwise. `None` if nothing falls.
-    fn cause(&self, all: &[ObjectId], bent: &[ObjectId]) -> Option<u64> {
-        if bent.is_empty() && !all.iter().any(|i| self.falls_itself(*i)) { return None; }
+    fn cause(&self, all: &[ObjectId], bent: &[ObjectId], sprays: &[ObjectId]) -> Option<u64> {
+        if bent.is_empty() && sprays.is_empty() && !all.iter().any(|i| self.falls_itself(*i)) { return None; }
         let mut h = DefaultHasher::new();
         let real = |v: f32, h: &mut DefaultHasher| (v + 0.0).to_bits().hash(h);
         let s = self.setup();
@@ -353,7 +390,7 @@ impl Scene {
         // Its shape: also by what its modifiers go by, and what that goes by.
         let mut to_do: Vec<ObjectId> = Vec::new();
         let mut had: std::collections::HashSet<ObjectId> = all.iter().copied().collect();
-        had.extend(bent.iter().copied());
+        had.extend(bent.iter().chain(sprays.iter()).copied());
         let mut shape = |id: ObjectId, h: &mut DefaultHasher, to_do: &mut Vec<ObjectId>| {
             let o = match self.get(id) { Some(o) => o, None => return };
             id.hash(h);
@@ -362,10 +399,13 @@ impl Scene {
             if let Some(b) = o.bone() { format!("{:?}", b).hash(h); }
             let mut need: Vec<ObjectId> = Vec::new();
             // What comes after it was bent by physics changes nothing there.
-            let to = o.bender().filter(|_| bent.contains(&id)).map(|k| k + 1).unwrap_or(o.modifiers.len());
+            let to = o.bender().filter(|_| bent.contains(&id)).or(o.sprayer().filter(|_| !self.is_struck(id))).map(|k| k + 1).unwrap_or(o.modifiers.len());
             for m in o.modifiers[..to].iter().filter(|m| m.on) {
                 (m.kind as u32).hash(h);
-                for v in m.working().values.iter() { real(*v, h); }
+                let mut w = m.working();
+                // How grains look changes nothing in how they fly.
+                if m.is_spray() { for n in ["trail", "slot", "keep"].iter() { if let Some(i) = w.place(n) { w.values[i] = 0.0; } } }
+                for v in w.values.iter() { real(*v, h); }
                 if let Some(f) = &m.held { for v in f.m.iter() { real(*v, h); } }
                 if let Some(p) = m.object {
                     p.hash(h);
@@ -375,6 +415,7 @@ impl Scene {
             for n in need.into_iter() { if had.insert(n) { to_do.push(n); } }
         };
         for id in bent.iter() { 77u8.hash(&mut h); shape(*id, &mut h, &mut to_do); }
+        for id in sprays.iter() { 99u8.hash(&mut h); shape(*id, &mut h, &mut to_do); }
         for id in all.iter() {
             for v in self.get(*id).and_then(|o| o.rigid).iter().flat_map(|r| r.values()) { real(v, &mut h); }
             shape(*id, &mut h, &mut to_do);
@@ -401,10 +442,10 @@ impl Scene {
         Some(h.finish())
     }
     /// `bent`: what bends, and by which modifier: this scene has them no more.
-    fn begin(&self, key: u64, all: &[ObjectId], bent: &[(ObjectId, crate::Modifier)]) -> Run {
+    fn begin(&self, key: u64, all: &[ObjectId], bent: &[(ObjectId, crate::Modifier)], sprays: &[(ObjectId, crate::Modifier)]) -> Run {
         let s = self.setup();
         let g = s.gravity;
-        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new(), bent: Vec::new(), shapes: Vec::new(), size: 0, trouble: Vec::new() };
+        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new(), bent: Vec::new(), shapes: Vec::new(), sprays: Vec::new(), grains: Vec::new(), flown: 0, size: 0, trouble: Vec::new() };
         let mut bodies: HashMap<ObjectId, (usize, Mat4)> = HashMap::new();
         for id in all.iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
@@ -475,7 +516,12 @@ impl Scene {
         r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
         let blows = self.blowing(&r, s.start as f32);
         r.world.blow(blows);
-        r.keep();
+        for (id, k) in sprays.iter() {
+            let on = [*id].iter().chain(self.above(*id).iter()).find_map(|i| { let i = self.root_of(*i); r.falling.iter().find(|f| f.0 == i).map(|f| (i, f.1)) });
+            let lies = match self.lies(&r, *id, on, s.start as f32) { Some(l) => l, None => continue };
+            let own = [*id].iter().chain(self.above(*id).iter()).find_map(|i| bodies.get(&self.root_of(*i))).map(|b| b.0);
+            match self.spray(&mut r.world, *id, k, s.start as f32, on.map(|o| o.1), own, &lies) { Ok(n) => r.sprays.push(Sprayer { id: *id, n, on }), Err(why) => r.trouble.push((*id, why)) }
+        }
         r
     }
     /// Lets everything fall up to the frame that is shown, for no longer than `most`. `true` when it is there. While something
@@ -485,30 +531,40 @@ impl Scene {
         if self.falls.done == self.version { return true; }
         let all = self.rigids();
         let benders = self.all_bent();
-        let key = match self.cause(&all, &benders) { Some(k) => k, None => { self.falls.run = None; self.ride_as(HashMap::new()); self.bend_as(HashMap::new()); self.falls.done = self.version; return true; } };
+        let sprayers = self.all_spraying();
+        let early = self.sprays_early();
+        let key = match self.cause(&all, &benders, &sprayers) { Some(k) => k, None => { self.falls.run = None; self.ride_as(HashMap::new()); self.bend_as(HashMap::new()); self.spray_as(HashMap::new()); self.falls.done = self.version; return true; } };
         let began = Instant::now();
         let s = self.setup();
         let (start, frame) = (s.start, self.frame.min(s.end as f32));
         let (rate, need) = (s.rate, if frame > start as f32 { (frame - start as f32).ceil() as usize + 1 } else { 1 });
         if self.falls.run.as_ref().map(|r| r.key) != Some(key) {
-            if need == 1 { self.falls.run = None; self.ride_as(HashMap::new()); self.bend_as(HashMap::new()); self.falls.done = self.version; return true; }
+            if need == 1 && !early { self.falls.run = None; self.ride_as(HashMap::new()); self.bend_as(HashMap::new()); self.spray_as(HashMap::new()); self.falls.done = self.version; return true; }
             if most == Some(Duration::from_secs(0)) { return false; }
             // Modifiers may go by what moves: their shape is the one that they have at the beginning, whatever is shown now.
             let every = self.with_parts(&all);
             let bent = every.iter().any(|i| self.get(*i).map(|o| o.modifiers.iter().any(|m| m.on)) == Some(true));
             if !bent && !self.cut_first(&all, most) { return false; }
             if let Ok(mut c) = self.falls.cuts.lock() { c.run += 1; }
-            let run = if bent || !benders.is_empty() {
+            let run = if bent || !benders.is_empty() || !sprayers.is_empty() {
                 let mut need = benders.clone();
+                need.extend(sprayers.iter().copied());
                 need.extend(every.iter().copied());
                 let then = self.at_first(&need, s.start as f32);
                 then.cut_first(&all, None);
                 let l: Vec<(ObjectId, crate::Modifier)> = benders.iter().filter_map(|i| { let o = self.get(*i)?; Some((*i, o.modifiers[o.bender()?])) }).collect();
-                then.begin(key, &all, &l)
-            } else { self.begin(key, &all, &[]) };
+                let g: Vec<(ObjectId, crate::Modifier)> = sprayers.iter().filter_map(|i| { let o = self.get(*i)?; Some((*i, o.modifiers[o.sprayer()?])) }).collect();
+                then.begin(key, &all, &l, &g)
+            } else { self.begin(key, &all, &[], &[]) };
             self.falls.run = Some(Arc::new(run));
         }
         let mut run = match self.falls.run.take() { Some(r) => r, None => return true };
+        if run.shapes.is_empty() {
+            let r = Arc::make_mut(&mut run);
+            let mut n = 0;
+            let done = r.world.warm_up(&mut || { n += 1; n < 2 || most.map(|m| began.elapsed() < m) != Some(false) });
+            if done { r.keep(); } else { self.falls.run = Some(run); return false; }
+        }
         let (mut there, mut made) = (true, 0);
         while run.frames.len() < need && !run.is_full() {
             // One at least, however short the time is, or it would never get there.
@@ -519,8 +575,10 @@ impl Scene {
             // What was carried by something that falls is where that has got to.
             let puts: Vec<(usize, V3, Quat)> = run.late.iter().filter(|l| f > l.1 && f - 1.0 <= l.1).filter_map(|l| { let (id, n, m) = run.led.iter().find(|r| r.1 == l.0)?; let now = self.along(&run, *id, *n, f - 1.0)?; Some((*n, to(origin(&now)), twist(m, &now))) }).collect();
             let blows = self.blowing(&run, f);
+            let aims: Vec<(usize, Mat4)> = run.sprays.iter().filter_map(|s| self.lies(&run, s.id, s.on, f).map(|l| (s.n, l))).collect();
             let r = Arc::make_mut(&mut run);
             r.world.blow(blows);
+            for (n, l) in aims.iter() { let (m, at) = crate::spray::parts(l); r.world.aim(*n, m, at); }
             // What it holds goes along with its size too: so a curtain is drawn.
             let grown: Vec<(usize, M3)> = if r.bent.is_empty() { Vec::new() } else { r.led.iter().filter_map(|(id, n, m)| {
                 let (now, back) = (self.place_at(self.get(*id)?, f), m.inverse()?);
@@ -561,8 +619,27 @@ impl Scene {
                     now.insert(*id, carried(place, p.plus(q.matrix().of(to(origin(place).minus(origin(m))))), q));
                 }
             }
+            let mut motes: Vec<(ObjectId, (u64, u32), Vec<Mote>)> = Vec::new();
+            if need > 1 || early {
+                let t = (frame - start as f32).max(0.0).min((run.frames.len() - 1) as f32);
+                let (a, b) = run.around(t.floor() as usize, t - t.floor());
+                let (part, long) = if b > a { ((t - a as f32) / (b - a) as f32, (b - a) as f32) } else { (0.0, 1.0) };
+                for (k, s) in run.sprays.iter().enumerate() {
+                    let of = (run.key, t.to_bits());
+                    let src = run.world.source(s.n);
+                    let l = |i: usize| run.grains.get(i).and_then(|g| g.as_ref()).and_then(|g| g.get(k)).map(|f| f.all()).unwrap_or(Vec::new());
+                    motes.push((s.id, of, crate::spray::motes_at(&src, &l(a), &if part > 0.0 { l(b) } else { Vec::new() }, part, t / rate, long / rate)));
+                }
+            }
             self.falls.run = Some(run);
             self.ride_as(now);
+            let mut clouds = HashMap::new();
+            for (id, key, l) in motes.into_iter() {
+                let place = match self.get(id) { Some(o) => self.place(o), None => continue };
+                if let Some(c) = self.falls.clouds.get(&id) { if c.0.key == key && c.0.place == place { clouds.insert(id, c.clone()); continue; } }
+                clouds.insert(id, Motes(Arc::new(Cloud { key, motes: l, place })));
+            }
+            self.spray_as(clouds);
             // Seen from where each of those is by now. What was so before stays the same one, or its modifiers would be worked out again.
             let mut folds = HashMap::new();
             for (o, a, b, part) in bent.into_iter() {
@@ -602,12 +679,21 @@ impl Scene {
     /// The same also while a command works.
     fn was_broken(&self, id: ObjectId) -> bool { let r = match &self.falls.run { Some(r) => r, None => return false }; let i = self.frame.min(self.setup().end as f32) - r.start as f32; r.broke.iter().any(|b| b.0 == id && b.1 as f32 <= i) }
     fn bend_as(&mut self, now: HashMap<ObjectId, Folded>) { let same = self.falls.folds.len() == now.len() && now.iter().all(|(i, f)| self.falls.folds.get(i).map(|o| o.fold == f.fold) == Some(true)); if !same { self.falls.folds = Arc::new(now); self.version += 1; } }
+    fn spray_as(&mut self, now: HashMap<ObjectId, Motes>) { let same = self.falls.clouds.len() == now.len() && now.iter().all(|(i, c)| self.falls.clouds.get(i).map(|o| o == c) == Some(true)); if !same { self.falls.clouds = Arc::new(now); self.version += 1; } }
+    /// How one that sprays lies at a frame: in the world, or seen from the middle of what falls and takes it along.
+    fn lies(&self, run: &Run, id: ObjectId, on: Option<(ObjectId, usize)>, f: f32) -> Option<Mat4> {
+        let own = self.place_at(self.get(id)?, f);
+        let (i, k) = match on { Some(o) => o, None => return Some(own) };
+        let mut m = run.falling.iter().find(|r| r.1 == k)?.2.clone();
+        for a in 12..15 { m.m[a] = 0.0; }
+        Some(if i == id { m } else { m.times(&self.place_at(self.get(i)?, f).inverse()?).times(&own) })
+    }
     fn ride_as(&mut self, now: HashMap<ObjectId, Mat4>) { if *self.falls.now != now { self.falls.now = Arc::new(now); self.version += 1; } }
     /// It is wholly known where everything is: how far it is, and how far it has to go.
-    pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.falls_itself(*i) || self.bends(*i)) }
+    pub fn is_fallen(&self) -> bool { self.falls.done == self.version || !self.ids().iter().any(|i| self.falls_itself(*i) || self.bends(*i) || self.sprays(*i)) }
     /// Those that take part, but can't: they have no faces, or only go along with something that falls.
     pub fn left_out(&self) -> Vec<(ObjectId, &'static str)> {
-        self.rigids().into_iter().filter_map(|i| { let o = self.get(i)?; if self.shown(i).count() == 0 && !(o.rigid.map(|r| r.shape) == Some(Rigids::Children) && self.with_children(&[i]).iter().any(|c| *c != i && self.shown(*c).count() > 0)) { Some((i, "it has no faces")) } else if { let m = self.place_at(o, self.setup().start as f32).m; (0..3).all(|k| (0..3).all(|j| m[k * 4 + j] == 0.0)) } { Some((i, "its size is 0")) } else if o.rigid.map(|r| r.falls) == Some(false) && self.above(i).iter().any(|a| self.falls_itself(*a)) { Some((i, "it hangs on something that falls, and only goes along")) } else { None } }).collect()
+        self.rigids().into_iter().filter_map(|i| { let o = self.get(i)?; if self.solid(i).count() == 0 && !(o.rigid.map(|r| r.shape) == Some(Rigids::Children) && self.with_children(&[i]).iter().any(|c| *c != i && self.shown(*c).count() > 0)) { Some((i, "it has no faces")) } else if { let m = self.place_at(o, self.setup().start as f32).m; (0..3).all(|k| (0..3).all(|j| m[k * 4 + j] == 0.0)) } { Some((i, "its size is 0")) } else if o.rigid.map(|r| r.falls) == Some(false) && self.above(i).iter().any(|a| self.falls_itself(*a)) { Some((i, "it hangs on something that falls, and only goes along")) } else { None } }).collect()
     }
     /// Keys for where physics has these from the first frame to the last, in place of it: as they are seen from what they
     /// hang on. How many there were.
@@ -981,9 +1067,9 @@ mod tests {
         let leg = s.with_children(&[top])[1];
         assert!((at(&s, leg).z - floor - 0.45).abs() < 0.02 && s.part_of(leg) == Some(top) && s.pieces_of(top) == 5);
         // Another shape of a leg makes it fall otherwise.
-        let key = s.cause(&s.rigids(), &[]);
+        let key = s.cause(&s.rigids(), &[], &[]);
         s.edit(leg).unwrap().scale.z = 0.5; s.commit("");
-        assert!(s.cause(&s.rigids(), &[]) != key);
+        assert!(s.cause(&s.rigids(), &[], &[]) != key);
         // A leg that a rope holds, holds all of it.
         s.roll_back();
         let none = s.add_mesh(Mesh::empty());

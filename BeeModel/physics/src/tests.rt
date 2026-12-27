@@ -1328,3 +1328,151 @@ fn gusts_are_smooth_and_the_same_every_time() {
     let go = || { let mut w = World::new(V3::ZERO); let i = w.add(thing(V3::ZERO, block(0.5, 0.5, 0.5))); w.blow(vec![Field { gusts: 1.0, ..field(Blow::Wind, 5.0) }]); run(&mut w, 2.0); w.place(i) };
     assert!(go() == go() && go().0.y.abs() > 0.001);
 }
+
+/// So far from its middle to its sides.
+fn cube(at: V3, half: f32) -> Thing { thing(at, block(half * 2.0, half * 2.0, half * 2.0)) }
+fn grains(w: &World, i: usize) -> Vec<crate::Grain> { w.grains(i) }
+/// Out of a square of one metre that looks up, all at once.
+fn source(count: u32) -> crate::Source {
+    let p = |x: f32, y: f32| V3::new(x, y, 0.0);
+    crate::Source { faces: vec![[p(-0.5, -0.5), p(0.5, -0.5), p(0.5, 0.5)], [p(-0.5, -0.5), p(0.5, 0.5), p(-0.5, 0.5)]], count, first: 0.0, last: 0.0, life: 0.0, speed: 0.0, spread: 0.0, size: 0.02, vary: 0.0, weight: 1.0, air: 0.0, meets: crate::Meets::Bounce, bounce: 0.0, spin: 0.0, round: 0.5, seed: 0, own: None, closed: false }
+}
+fn flat() -> M3 { Quat::NONE.matrix() }
+fn wide_floor(w: &mut World) -> usize {
+    let p = [V3::new(-20.0, -20.0, 0.0), V3::new(20.0, -20.0, 0.0), V3::new(20.0, 20.0, 0.0), V3::new(-20.0, 20.0, 0.0)];
+    w.add(Thing { at: V3::ZERO, form: Form::Ground(std::sync::Arc::new(crate::Ground::new(&p, &[0, 1, 2, 0, 2, 3]).unwrap())), still: true, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.0, spin_drag: 0.0 })
+}
+#[test]
+fn grains_fly_as_a_ball_that_is_thrown() {
+    let mut w = World::new(V3::new(0.0, 0.0, -10.0));
+    let s = w.spray(crate::Source { speed: 8.0, ..source(500) }, None, flat(), V3::ZERO);
+    for _ in 0..24 { w.go(1.0 / 24.0, &[]); }
+    let l = grains(&w, s);
+    assert!(l.len() == 500 && l.iter().all(|g| (g.at.z - 3.01).abs() < 0.02 && (g.v.z + 2.0).abs() < 0.01 && g.at.x.abs() <= 0.5 && g.at.y.abs() <= 0.5), "{:?}", l[0]);
+    // They come from all over it.
+    for (x, y) in [(-0.25f32, -0.25f32), (0.25, -0.25), (0.25, 0.25), (-0.25, 0.25)].iter() { let n = l.iter().filter(|g| g.at.x * x > 0.0 && g.at.y * y > 0.0).count(); assert!(n > 90 && n < 160, "{}", n); }
+}
+#[test]
+fn grains_come_one_after_another_and_go_when_their_time_is_over() {
+    let mut w = World::new(V3::ZERO);
+    let s = w.spray(crate::Source { last: 2.0, life: 0.5, speed: 1.0, ..source(200) }, None, flat(), V3::ZERO);
+    w.go(1.0, &[]);
+    let l = grains(&w, s);
+    assert!(l.len() >= 49 && l.len() <= 52 && l.windows(2).all(|g| g[0].n < g[1].n), "{}", l.len());
+    // Each is as far as its age says, not only as the steps say.
+    let far = w.source(s);
+    assert!(l.iter().all(|g| (g.at.z - (1.0 - far.born(g.n)) - 0.0101).abs() < 1.0e-3), "{:?}", l[0]);
+    for _ in 0..3 { w.go(1.0, &[]); }
+    assert!(grains(&w, s).is_empty());
+}
+#[test]
+fn grains_lie_on_the_floor_bounce_stay_vanish_or_go_through() {
+    let run = |meets: crate::Meets, bounce: f32, hull: bool| {
+        let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+        if hull { let n = w.add(cube(V3::new(0.0, 0.0, -1.0), 1.0)); w.carry(n); } else { wide_floor(&mut w); }
+        let s = w.spray(crate::Source { meets, bounce, spread: 0.0, ..source(300) }, None, flat(), V3::new(0.0, 0.0, 2.0));
+        let mut top = 0.0f32;
+        for i in 0..48 { w.go(1.0 / 24.0, &[]); if i > 18 { for g in grains(&w, s).iter() { top = top.max(g.at.z); } } }
+        (grains(&w, s), top)
+    };
+    for hull in [false, true].iter() {
+        let (l, _) = run(crate::Meets::Bounce, 0.0, *hull);
+        assert!(l.len() == 300 && l.iter().all(|g| (g.at.z - 0.01).abs() < 1.0e-3 && g.v.length() < 0.1 && g.on.z > 0.99), "{} {:?}", hull, l[0]);
+        let (_, top) = run(crate::Meets::Bounce, 0.7, *hull);
+        assert!((top - 0.98).abs() < 0.06, "{} {}", hull, top);
+        let (l, _) = run(crate::Meets::Stay, 0.7, *hull);
+        assert!(l.len() == 300 && l.iter().all(|g| (g.at.z - 0.01).abs() < 1.0e-3 && g.v == V3::ZERO));
+        assert!(run(crate::Meets::Vanish, 0.0, *hull).0.is_empty());
+        assert!(run(crate::Meets::Pass, 0.0, *hull).0.iter().all(|g| g.at.z < -15.0));
+    }
+}
+#[test]
+fn snow_falls_slowly_and_goes_with_the_wind() {
+    let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+    let s = w.spray(crate::Source { air: 9.81, ..source(50) }, None, flat(), V3::new(0.0, 0.0, 50.0));
+    w.blow(vec![crate::Field { kind: crate::Blow::Wind, at: V3::ZERO, way: V3::new(1.0, 0.0, 0.0), strength: 5.0, gusts: 0.0, grain: 1.0, reach: 0.0, width: 0.0, inward: 0.0, lift: 0.0, falls: 0.0, not: None }]);
+    w.go(2.0, &[]);
+    assert!(grains(&w, s).iter().all(|g| (g.v.z + 1.0).abs() < 0.01 && (g.v.x - 5.0).abs() < 0.01), "{:?}", grains(&w, s)[0]);
+}
+#[test]
+fn no_grain_gets_through_a_thin_floor_however_fast_it_comes_or_that_goes() {
+    // Thrown down at 200 m/s.
+    let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+    let n = wide_floor(&mut w);
+    let s = w.spray(crate::Source { speed: -200.0, spread: 0.5, ..source(2000) }, None, flat(), V3::new(0.0, 0.0, 3.0));
+    for _ in 0..24 { w.go(1.0 / 24.0, &[]); }
+    assert!(grains(&w, s).iter().filter(|g| g.at.x.abs() < 20.0 && g.at.y.abs() < 20.0).all(|g| g.at.z > 0.0));
+    // The floor goes up under those that lie on it, and they with it.
+    let mut w2 = World::new(V3::new(0.0, 0.0, -9.81));
+    let n2 = wide_floor(&mut w2);
+    let s2 = w2.spray(source(500), None, flat(), V3::new(0.0, 0.0, 0.3));
+    for _ in 0..24 { w2.go(1.0 / 24.0, &[]); }
+    for i in 1..=24 { w2.go(1.0 / 24.0, &[(n2, V3::new(0.0, 0.0, i as f32 * 0.2), Quat::NONE)]); }
+    let l = grains(&w2, s2);
+    assert!(n == n2 && l.iter().all(|g| (g.at.z - 4.81).abs() < 0.02), "{:?}", l[0]);
+}
+#[test]
+fn what_sticks_goes_along_and_a_source_on_something_goes_with_it() {
+    let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+    let b = w.add(cube(V3::new(0.0, 0.0, -0.5), 0.5));
+    w.carry(b);
+    let s = w.spray(crate::Source { meets: crate::Meets::Stay, ..source(100) }, None, flat(), V3::new(0.0, 0.0, 0.2));
+    for _ in 0..24 { w.go(1.0 / 24.0, &[]); }
+    let quarter = Quat::of(V3::new(0.0, 1.0, 0.0), V3::new(-1.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0));
+    let old = grains(&w, s);
+    w.go(0.5, &[(b, V3::new(3.0, 0.0, -0.5), quarter)]);
+    for (a, z) in old.iter().zip(grains(&w, s).iter()) { assert!(z.at.minus(V3::new(3.0 - a.at.y, a.at.x, a.at.z)).length() < 1.0e-3, "{:?} {:?}", a, z); }
+    // A falling block that sprays: each begins where it is by then, as fast as it.
+    let mut w = World::new(V3::new(0.0, 0.0, -10.0));
+    let b = w.add(Thing { drag: 0.0, ..cube(V3::new(0.0, 0.0, 100.0), 0.5) });
+    let s = w.spray(crate::Source { last: 1.0, meets: crate::Meets::Pass, ..source(100) }, Some(b), flat(), V3::new(0.0, 0.0, 0.5));
+    for _ in 0..24 { w.go(1.0 / 24.0, &[]); }
+    let (at, _) = w.place(b);
+    assert!(grains(&w, s).len() == 100 && grains(&w, s).iter().all(|g| (g.at.z - at.z - 0.51).abs() < 0.1), "{:?} {:?}", at, grains(&w, s)[0]);
+}
+#[test]
+fn what_began_before_the_start_is_there_already() {
+    let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+    wide_floor(&mut w);
+    let s = w.spray(crate::Source { first: -2.0, last: 2.0, air: 2.0, ..source(400) }, None, flat(), V3::new(0.0, 0.0, 5.0));
+    assert!(!w.warm_up(&mut || false) && w.warm_up(&mut || true));
+    let l = grains(&w, s);
+    assert!(l.len() >= 199 && l.len() <= 201 && l.iter().any(|g| g.at.z < 0.1) && l.iter().any(|g| g.at.z > 4.8), "{}", l.len());
+    w.go(2.0, &[]);
+    assert!(grains(&w, s).len() >= 399);
+}
+#[test]
+fn grains_are_the_same_every_time_and_change_nothing_that_falls() {
+    let run = |some: bool| {
+        let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+        wide_floor(&mut w);
+        let b = w.add(cube(V3::new(0.1, 0.0, 3.0), 0.5));
+        let mut l = Vec::new();
+        if some { let s = w.spray(crate::Source { speed: 5.0, spread: 1.0, vary: 1.0, bounce: 0.5, ..source(5000) }, None, flat(), V3::ZERO); for _ in 0..48 { w.go(1.0 / 24.0, &[]); } l = grains(&w, s); } else { for _ in 0..48 { w.go(1.0 / 24.0, &[]); } }
+        (w.place(b), l)
+    };
+    let (a, b, c) = (run(true), run(true), run(false));
+    assert!(a == b && a.0 == c.0 && a.1.len() == 5000);
+    assert!(a.1.iter().all(|g| g.at.z > 0.0));
+}
+
+#[test]
+fn no_grain_gets_through_a_ridge() {
+    // A roof of two sides without anything under it, and rain as fast as that is.
+    let p = [V3::new(0.0, -5.0, 0.0), V3::new(0.0, 5.0, 0.0), V3::new(5.0, -5.0, -5.0), V3::new(5.0, 5.0, -5.0), V3::new(-5.0, -5.0, -5.0), V3::new(-5.0, 5.0, -5.0)];
+    let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+    w.add(Thing { at: V3::ZERO, form: Form::Ground(std::sync::Arc::new(crate::Ground::new(&p, &[0, 2, 3, 0, 3, 1, 0, 1, 5, 0, 5, 4]).unwrap())), still: true, mass: 1.0, friction: 0.0, bounce: 0.0, drag: 0.0, spin_drag: 0.0 });
+    let q = |x: f32, y: f32| V3::new(x, y, 0.0);
+    let s = w.spray(crate::Source { faces: vec![[q(-0.02, -1.0), q(0.02, -1.0), q(0.0, 1.0)]], speed: -8.0, meets: crate::Meets::Stay, last: 0.5, ..source(3000) }, None, flat(), V3::new(0.0, 0.0, 2.0));
+    for _ in 0..48 { w.go(1.0 / 24.0, &[]); }
+    let l = grains(&w, s);
+    assert!(l.len() == 3000 && l.iter().all(|g| g.at.z > -0.1), "{}", l.iter().filter(|g| g.at.z <= -0.1).count());
+}
+#[test]
+fn what_is_hit_itself_sprays_to_the_other_side() {
+    let mut w = World::new(V3::new(0.0, 0.0, -9.81));
+    let b = wide_floor(&mut w);
+    let s = w.spray(crate::Source { speed: -5.0, meets: crate::Meets::Vanish, ..source(100) }, None, flat(), V3::ZERO);
+    w.go(0.5, &[]);
+    assert!(b == 0 && grains(&w, s).len() == 100);
+}
