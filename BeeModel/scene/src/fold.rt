@@ -1,0 +1,343 @@
+//! What bends by physics: an object with a modifier Cloth or Soft body. At the first frame it is as the modifiers before
+//! that leave it; later ones get it as physics has it by then. As with what falls, nothing of that is saved.
+use crate::fall::{from, to};
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::modify::Modifier;
+use crate::scene::{Object, ObjectId, Scene};
+use bee_physics::{Cloth, Jelly, World, M3, V3};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Of its first shape: what is held where it is, or by the other object if it has one.
+pub const HOLDS: &[&str] = &["Nothing", "Top edge", "Top corners", "Corners", "Rim", "Left edge", "Right edge"];
+
+/// Where the points are, in the object's own space. The same one only if nothing worked it out again.
+#[derive(Clone, Debug)]
+pub(crate) struct Fold(pub Arc<Vec<Vec3>>, /** Its first shape: whose points they are. */ pub Arc<Mesh>);
+impl PartialEq for Fold { fn eq(&self, o: &Fold) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+/// With what it was worked out from.
+#[derive(Clone, Debug)]
+pub(crate) struct Folded { pub shape: (Arc<Vec<V3>>, Arc<Vec<V3>>, f32), pub place: Mat4, pub fold: Fold }
+/// One that bends, in a run.
+#[derive(Clone)]
+pub(crate) struct Bent { pub id: ObjectId, pub sheet: usize, pub mesh: Arc<Mesh> }
+
+impl Object {
+    /// Which of its modifiers bends it by physics: the first that is on.
+    pub fn bender(&self) -> Option<usize> { if !self.is_mesh() { return None; } self.modifiers.iter().position(|m| m.on && m.is_physics()) }
+}
+impl Modifier {
+    pub fn is_cloth(&self) -> bool { self.name() == "Cloth" }
+    pub fn is_physics(&self) -> bool { self.is_cloth() || self.name() == "Soft body" }
+}
+
+/// The points of a surface that are at its rim, and those where that turns a corner.
+fn rim(m: &Mesh, at: &[Vec3]) -> (Vec<u32>, Vec<u32>) {
+    let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+    for f in 0..m.count() { let c = m.face(f); for i in 0..c.len() { let (a, b) = (c[i], c[(i + 1) % c.len()]); *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1; } }
+    let mut beside: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for ((a, b), n) in uses.iter() { if *n == 1 { beside.entry(*a).or_default().push(*b); beside.entry(*b).or_default().push(*a); } }
+    let corners = beside.iter().filter(|(p, l)| l.len() != 2 || { let p = at[**p as usize]; let (u, v) = (at[l[0] as usize].minus(p), at[l[1] as usize].minus(p)); u.unit().dot(v.unit()) > -0.75 }).map(|(p, _)| *p).collect();
+    (beside.keys().copied().collect(), corners)
+}
+/// Which points of what lies so are held.
+fn held(m: &Mesh, at: &[Vec3], place: &Mat4, how: usize) -> Vec<u32> {
+    let mut used = vec![false; at.len()];
+    for c in m.faces().corners.iter() { used[*c as usize] = true; }
+    let used: Vec<u32> = (0..at.len() as u32).filter(|i| used[*i as usize]).collect();
+    if how == 0 || used.is_empty() { return Vec::new(); }
+    let first = at[used[0] as usize];
+    let size = used.iter().fold(0.0f32, |s, i| s.max(at[*i as usize].minus(first).length()));
+    // What lies flat has its top where its own Y goes.
+    let reach = |d: Vec3, l: &[u32]| l.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), i| { let v = at[*i as usize].dot(d); (a.min(v), b.max(v)) });
+    let z = Vec3::axis(2);
+    let (low, high) = reach(z, &used);
+    let way = if high - low > size * 0.02 { z } else { place.direction(Vec3::axis(1)).unit() };
+    let end = |d: Vec3| -> Vec<u32> { let (_, high) = reach(d, &used); used.iter().copied().filter(|i| at[*i as usize].dot(d) > high - size * 0.005).collect() };
+    let top = |l: Vec<u32>| -> Vec<u32> { let (_, high) = reach(way, &l); l.into_iter().filter(|i| at[*i as usize].dot(way) > high - size * 0.005).collect() };
+    match how {
+        1 => top(used),
+        2 => { let (_, c) = rim(m, at); let t = top(c); if t.is_empty() { top(used) } else { t } }
+        3 => rim(m, at).1,
+        5 => end(place.direction(Vec3::axis(0)).unit().times(-1.0)),
+        6 => end(place.direction(Vec3::axis(0)).unit()),
+        _ => rim(m, at).0,
+    }
+}
+
+impl Scene {
+    /// Whether it is bent by physics.
+    pub fn bends(&self, id: ObjectId) -> bool { self.get(id).and_then(|o| o.bender()).is_some() || self.falls.soft.contains(&id) }
+    pub fn all_bent(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.bends(**i)).copied().collect() }
+    /// How it is bent now, if that counts.
+    pub(crate) fn fold(&self, id: ObjectId) -> Option<Fold> { self.falls.fold(id) }
+    /// Its first shape: here its modifiers from that one on are gone, and what is left was worked out.
+    fn first_shape(&self, id: ObjectId, start: f32) -> Option<(&Object, Vec<Vec3>, Mat4)> {
+        let o = self.get(id)?;
+        let m = self.place_at(o, start);
+        Some((o, self.shown(id).points().iter().map(|p| m.point(*p)).collect(), m))
+    }
+    /// Those points of it that another object holds: what is in that one, or touches it.
+    fn held_by(&self, at: &[Vec3], by: ObjectId, start: f32, near: f32) -> Vec<u32> {
+        let o = match self.get(by) { Some(o) if o.is_mesh() => o, _ => return Vec::new() };
+        let mut w = World::new(V3::ZERO);
+        let n = match self.lone(by, &self.place_at(o, start)) { Some(t) => w.add(t), None => return Vec::new() };
+        (0..at.len() as u32).filter(|i| w.is_at(n, to(at[*i as usize]), near)).collect()
+    }
+    /// Puts one in the world, held as it says. `k`: the modifier, which this scene doesn't have any more. `grip` gives what holds what goes along with an object.
+    pub(crate) fn drape(&self, w: &mut World, id: ObjectId, k: &Modifier, start: f32, grip: &mut dyn FnMut(&mut World, ObjectId) -> usize) -> Result<Bent, &'static str> {
+        let (_, at, m) = self.first_shape(id, start).ok_or("it is gone")?;
+        let mesh = self.shown(id);
+        if mesh.count() == 0 { return Err("it has no faces"); }
+        if m.inverse().is_none() { return Err("its size is 0"); }
+        let f = mesh.faces();
+        let points: Vec<V3> = at.iter().map(|p| to(*p)).collect();
+        let (starts, corners) = (f.starts.to_vec(), f.corners.to_vec());
+        let thick = k.get("thickness").max(1.0e-4) * 0.5;
+        if points.len() > bee_physics::NODES { return Err("it has too many points: 200,000 at most"); }
+        let sheet = if k.is_cloth() {
+            w.drape(&Cloth { points, starts, corners, mass: k.get("mass").max(1.0e-3), stretch: k.get("stretch") * 0.01, fold: k.get("stiffness"), air: k.get("air"), friction: k.get("friction"), thick, meets: k.is("collide") })
+        } else {
+            // Its cells lie as the object does.
+            let col = |i: usize| { let d = to(m.direction(Vec3::axis(i))); let l = d.length(); if l > 0.0 { d.times(1.0 / l) } else { V3::ZERO } };
+            let x = col(0);
+            let z = { let z = x.cross(col(1)); let l = z.length(); if l > 1.0e-6 { z.times(1.0 / l) } else { return Err("its size is 0"); } };
+            w.jelly(&Jelly { points, starts, corners, axes: M3 { x, y: z.cross(x), z }, mass: k.get("mass").max(1.0e-3), firm: k.get("firm"), damp: k.get("damping"), friction: k.get("friction"), thick, cells: k.get("cells") as usize })
+        }.ok_or("it has no surface")?;
+        let own = held(mesh, &at, &m, k.get("hold") as usize);
+        if !own.is_empty() { let b = grip(w, id); w.hang(sheet, &own, b); }
+        if let Some(by) = k.object.filter(|b| !self.bends(*b)) {
+            let l: Vec<u32> = self.held_by(&at, by, start, thick * 1.2 + 0.001).into_iter().filter(|i| !own.contains(i)).collect();
+            if !l.is_empty() { let b = grip(w, by); w.hang(sheet, &l, b); }
+        }
+        Ok(Bent { id, sheet, mesh: Arc::new(mesh.clone()) })
+    }
+    /// How many of its points are held, by itself and by the other object: as it lies at the first frame.
+    pub fn held_points(&self, id: ObjectId) -> Option<(usize, usize)> {
+        let k = self.get(id)?.bender()?;
+        let start = self.setup().start as f32;
+        let then = self.at_first(&[id], start);
+        let m = self.get(id)?.modifiers[k];
+        let (_, at, place) = then.first_shape(id, start)?;
+        let thick = m.get("thickness").max(1.0e-4) * 0.5;
+        Some((held(then.shown(id), &at, &place, m.get("hold") as usize).len(), m.object.map(|o| then.held_by(&at, o, start, thick * 1.2 + 0.001).len()).unwrap_or(0)))
+    }
+    /// How many faces it has at the first frame, before physics; how many once each is cut from its middle; and how wide those then are.
+    pub fn first_faces(&self, id: ObjectId) -> (usize, usize, f32) {
+        let start = self.setup().start as f32;
+        let then = self.at_first(&[id], start);
+        let (_, at, _) = match then.first_shape(id, start) { Some(s) => s, None => return (0, 0, 0.0) };
+        let m = then.shown(id);
+        let all: f32 = (0..m.count()).map(|f| { let c = m.face(f); (1..c.len().max(2) - 1).map(|i| { let o = at[c[0] as usize]; at[c[i] as usize].minus(o).cross(at[c[i + 1] as usize].minus(o)) }).fold(Vec3::zero(), |a, n| a.plus(n)).length() * 0.5 }).sum();
+        let cut = m.faces().corners.len();
+        (m.count(), cut, (all / cut.max(1) as f32).sqrt())
+    }
+    /// All as it is at the first frame, and these without what bends them by physics and what comes after that. What the
+    /// shapes of `ids` need is worked out.
+    pub(crate) fn at_first(&self, ids: &[ObjectId], start: f32) -> Scene {
+        let mut then = self.clone();
+        then.show_falls(false);
+        then.show_frame(start);
+        let mut every = ids.to_vec();
+        then.falls.soft = Arc::new(ids.iter().copied().filter(|i| self.bends(*i)).collect());
+        for id in ids.iter() { if let Some(k) = self.get(*id).and_then(|o| o.bender()) { every.extend(self.get(*id).and_then(|o| o.modifiers[k].object)); if let Some(o) = then.edit(*id) { o.modify().truncate(k); } } }
+        then.finish_these(Some(&every));
+        then
+    }
+    /// Those that can't take part, and why; and how many points each of the others has. As far as it was worked out.
+    pub fn bent_badly(&self, id: ObjectId) -> Option<&'static str> { self.falls.trouble(id) }
+    /// The mesh as physics has it now becomes its own, and that modifier goes. Those before it are done with by then. How many there were.
+    pub fn keep_shapes(&mut self, ids: &[ObjectId], then: &Scene) -> Result<usize, String> {
+        let mut n = 0;
+        for id in ids.iter() {
+            let k = match self.get(*id).and_then(|o| o.bender()) { Some(k) => k, None => continue };
+            let fold = match then.falls.now_bent(*id) { Some(f) => f, None => continue };
+            let mut mesh = (*fold.1).clone().bare();
+            if mesh.points().len() != fold.0.len() { return Err("its modifiers changed on the way".to_string()); }
+            mesh.points_mut().clone_from_slice(&fold.0);
+            let new = self.add_mesh(mesh.with_leans(None));
+            self.give_mesh(*id, new);
+            if let Some(o) = self.edit(*id) { o.modify().drain(..=k); }
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+/// Between two frames, in the space of what lies so.
+pub(crate) fn seen(a: &[V3], b: &[V3], part: f32, back: &Mat4) -> Vec<Vec3> { a.iter().zip(b.iter()).map(|(p, q)| back.point(from(if part > 0.0 { p.plus(q.minus(*p).times(part)) } else { *p }))).collect() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Rigid, Rigids};
+    fn add(s: &mut Scene, name: &str, m: Mesh) -> ObjectId { let m = s.add_mesh(m); s.add(Object::new(name, m)) }
+    /// A flat sheet of so many squares each way, two metres wide, and a floor.
+    fn scene(n: usize) -> (Scene, ObjectId, ObjectId) {
+        let mut s = Scene::new();
+        let floor = add(&mut s, "Floor", Mesh::plane(20.0));
+        s.edit(floor).unwrap().rigid = Some(Rigid::new(false));
+        let (mut points, mut starts, mut corners) = (Vec::new(), vec![0u32], Vec::new());
+        for y in 0..=n { for x in 0..=n { points.push(Vec3::new(x as f32 / n as f32 * 2.0 - 1.0, y as f32 / n as f32 * 2.0 - 1.0, 0.0)); } }
+        for y in 0..n { for x in 0..n { let a = (y * (n + 1) + x) as u32; let m = n as u32 + 1; corners.extend_from_slice(&[a, a + 1, a + m + 1, a + m]); starts.push(corners.len() as u32); } }
+        let c = add(&mut s, "Sheet", Mesh::from_parts(points, starts, corners).unwrap());
+        let o = s.edit(c).unwrap();
+        o.at = Vec3::new(0.0, 0.0, 1.5);
+        o.modify().push(Modifier::new("Cloth").unwrap());
+        s.edit_setup(|u| { u.start = 1; u.end = 100; });
+        s.commit("");
+        (s, floor, c)
+    }
+    fn set(s: &mut Scene, id: ObjectId, k: usize, name: &str, v: f32) { let m = &mut s.edit(id).unwrap().modify()[k]; let i = m.place(name).unwrap(); m.values[i] = v; }
+    fn low(s: &Scene, id: ObjectId) -> f32 { let m = s.place(s.get(id).unwrap()); s.shown(id).points().iter().map(|p| m.point(*p).z).fold(9.0e9, |a, b| a.min(b)) }
+    fn high(s: &Scene, id: ObjectId) -> f32 { let m = s.place(s.get(id).unwrap()); s.shown(id).points().iter().map(|p| m.point(*p).z).fold(-9.0e9, |a, b| a.max(b)) }
+    fn at(s: &mut Scene, f: f32) { s.commit(""); s.set_frame(f); s.finish(); }
+
+    #[test]
+    fn cloth_falls_with_the_film_and_comes_back() {
+        let (mut s, _, c) = scene(12);
+        at(&mut s, 1.0);
+        assert!(low(&s, c) == 1.5 && s.is_fallen());
+        at(&mut s, 60.0);
+        assert!(low(&s, c) > 0.0 && high(&s, c) < 0.02, "{} {}", low(&s, c), high(&s, c));
+        assert!(s.is_fresh(c));
+        let there = s.shown(c).points().to_vec();
+        at(&mut s, 1.0);
+        assert!(low(&s, c) == 1.5);
+        at(&mut s, 60.0);
+        assert!(s.shown(c).points() == &there[..]);
+        // Between two frames it is between them, and nothing is worked out twice.
+        at(&mut s, 10.0); let a = low(&s, c); at(&mut s, 11.0); let b = low(&s, c); at(&mut s, 10.5);
+        assert!((low(&s, c) - (a + b) * 0.5).abs() < 1.0e-4);
+        let v = s.version(); s.finish(); assert!(s.version() == v);
+        // Its own mesh, and what a file has, is untouched.
+        assert!(s.mesh(s.get(c).unwrap()).points().iter().all(|p| p.z == 0.0));
+    }
+    #[test]
+    fn what_comes_after_it_goes_along() {
+        let (mut s, _, c) = scene(8);
+        s.edit(c).unwrap().modify().push(Modifier::new("Subdivision").unwrap());
+        s.edit(c).unwrap().modify().insert(0, Modifier::new("Subdivision").unwrap());
+        at(&mut s, 60.0);
+        assert!(s.shown(c).count() == 64 * 16 && high(&s, c) < 0.03);
+        // Finer after it doesn't let it fall in another way, and finer in pictures neither.
+        let run = s.fallen_to();
+        set(&mut s, c, 2, "levels", 2.0);
+        set(&mut s, c, 0, "finer", 3.0);
+        s.commit("");
+        assert!(s.fall(Some(std::time::Duration::from_secs(0))) && s.fallen_to() == run);
+        s.finish();
+        let mut p = s.clone();
+        p.for_pictures(&crate::Finer::new());
+        p.finish();
+        assert!(p.shown(c).count() == 64 * 64 && high(&p, c) < 0.03, "{} {}", p.shown(c).count(), high(&p, c));
+    }
+    #[test]
+    fn it_hangs_from_itself_and_from_others() {
+        let (mut s, _, c) = scene(12);
+        s.edit(c).unwrap().turn = Vec3::new(90.0, 0.0, 0.0);
+        for (hold, n) in [(1, 13), (2, 2), (3, 4), (4, 48), (5, 13), (6, 13)].iter() { set(&mut s, c, 0, "hold", *hold as f32); assert_eq!(s.held_points(c), Some((*n, 0)), "{}", hold); }
+        set(&mut s, c, 0, "hold", 1.0);
+        at(&mut s, 60.0);
+        assert!((high(&s, c) - 2.5).abs() < 1.0e-3 && low(&s, c) > 0.45, "{} {}", high(&s, c), low(&s, c));
+        // It goes along with the keys of the object.
+        s.edit_keys(c, |m| { let t = m.track_of(0); t.keys.push(crate::Key::new(1.0, 0.0)); t.keys.push(crate::Key::new(60.0, 3.0)); });
+        at(&mut s, 60.0);
+        let m = s.place(s.get(c).unwrap());
+        let top: Vec<Vec3> = s.shown(c).points().iter().map(|p| m.point(*p)).filter(|p| p.z > 2.499).collect();
+        assert!(top.len() == 13 && top.iter().all(|p| p.x > 1.9), "{:?}", top);
+        // By a rod through its top that falls: both do.
+        s.edit_keys(c, |m| m.keep(|_, _| false));
+        s.edit(c).unwrap().at = Vec3::new(0.0, 0.0, 1.5);
+        set(&mut s, c, 0, "hold", 0.0);
+        let rod = add(&mut s, "Rod", Mesh::cube(0.2));
+        s.edit(rod).unwrap().at = Vec3::new(0.0, 0.0, 2.5);
+        s.edit(c).unwrap().modify()[0].object = Some(rod);
+        let n = s.held_points(c).unwrap();
+        assert!(n.0 == 0 && n.1 > 0, "{:?}", n);
+        at(&mut s, 60.0);
+        assert!((high(&s, c) - 2.5).abs() < 0.05);
+        s.edit(rod).unwrap().rigid = Some(Rigid::new(true));
+        at(&mut s, 60.0);
+        assert!(high(&s, c) < 0.4 && s.fallen(rod).unwrap().m[14] < 0.3, "{}", high(&s, c));
+    }
+    #[test]
+    fn a_soft_thing_and_what_it_is_not() {
+        let (mut s, floor, c) = scene(4);
+        s.remove(&[c]);
+        let b = add(&mut s, "Jelly", Mesh::cube(1.0));
+        { let o = s.edit(b).unwrap(); o.at = Vec3::new(0.0, 0.0, 1.0); o.modify().push(Modifier::new("Soft body").unwrap()); o.rigid = Some(Rigid { shape: Rigids::Box, ..Rigid::new(true) }); }
+        at(&mut s, 90.0);
+        assert!(s.rigids() == vec![floor] && s.fallen(b).is_none());
+        assert!(low(&s, b) > 0.0 && low(&s, b) < 0.03 && high(&s, b) > 0.8 && high(&s, b) < 1.01, "{} {}", low(&s, b), high(&s, b));
+        // Switched off it falls as what is hard.
+        s.edit(b).unwrap().modify()[0].on = false;
+        at(&mut s, 90.0);
+        assert!(s.rigids().len() == 2 && s.fallen(b).is_some());
+        // Of two only the first does something; and what can't bend says why.
+        s.edit(b).unwrap().modify()[0].on = true;
+        s.edit(b).unwrap().modify().push(Modifier::new("Cloth").unwrap());
+        s.edit(b).unwrap().scale = Vec3::new(1.0, 0.0, 1.0);
+        at(&mut s, 20.0);
+        assert!(s.said(b)[1].is_some() && s.bent_badly(b).is_some());
+    }
+    #[test]
+    fn it_can_stay_as_it_is() {
+        let (mut s, _, c) = scene(10);
+        s.edit(c).unwrap().modify().push(Modifier::new("Solidify").unwrap());
+        at(&mut s, 40.0);
+        let (shape, then) = (s.shown(c).clone(), s.clone());
+        s.show_falls(false);
+        assert!(s.keep_shapes(&[c], &then) == Ok(1));
+        s.show_falls(true);
+        at(&mut s, 1.0);
+        assert!(s.get(c).unwrap().modifiers.len() == 1 && s.all_bent().is_empty() && s.shown(c).points() == shape.points());
+    }
+    /// Of a scene with one more thing on that floor.
+    fn box_at(s: &mut Scene, name: &str, z: f32, rigid: Option<Rigid>) -> ObjectId { let b = add(s, name, Mesh::cube(1.0)); let o = s.edit(b).unwrap(); o.at = Vec3::new(5.0, 0.0, z); o.rigid = rigid; b }
+    #[test]
+    fn what_bends_is_no_part_of_something_hard() {
+        let (mut s, _, c) = scene(8);
+        let mut whole = Rigid::new(true);
+        whole.shape = Rigids::Children;
+        let b = box_at(&mut s, "Box", 2.0, Some(whole));
+        s.hang(c, b).unwrap();
+        s.commit("");
+        let all = s.rigids();
+        let then = s.at_first(&[c, b], 1.0);
+        assert!(all.contains(&b) && !all.contains(&c));
+        assert_eq!((then.bends(c), then.bends(b), then.pieces_of(b)), (true, false, 1));
+        // And one that is both takes nothing with it.
+        let (mut s, _, c) = scene(8);
+        s.edit(c).unwrap().rigid = Some(whole);
+        let b = box_at(&mut s, "Box", 2.0, Some(Rigid::new(true)));
+        s.hang(b, c).unwrap();
+        s.commit("");
+        assert!(s.part_of(b).is_none() && s.rigids().contains(&b));
+    }
+    #[test]
+    fn a_cutter_that_moves_leaves_the_cloth_as_it_was_cut() {
+        let (mut s, _, c) = scene(12);
+        let k = add(&mut s, "Cutter", Mesh::cube(0.5));
+        s.edit(k).unwrap().at = Vec3::new(0.3, 0.0, 1.5);
+        let mut m = Modifier::new("Boolean").unwrap();
+        m.object = Some(k);
+        s.edit(c).unwrap().modify().insert(0, m);
+        s.commit("");
+        s.edit_keys(k, |m| { let t = m.track_of(0); t.keys.push(crate::Key::new(1.0, 0.3)); t.keys.push(crate::Key::new(30.0, 5.0)); });
+        at(&mut s, 40.0);
+        assert!(high(&s, c) < 1.4, "{}", high(&s, c));
+    }
+    #[test]
+    fn a_curtain_is_drawn_by_its_size() {
+        let (mut s, _, c) = scene(16);
+        s.edit(c).unwrap().turn = Vec3::new(90.0, 0.0, 0.0);
+        set(&mut s, c, 0, "hold", 1.0);
+        s.edit_keys(c, |m| { let t = m.track_of(6); t.keys.push(crate::Key::new(1.0, 1.0)); t.keys.push(crate::Key::new(40.0, 0.5)); });
+        at(&mut s, 48.0);
+        let m = s.place(s.get(c).unwrap());
+        let p: Vec<Vec3> = s.shown(c).points().iter().map(|p| m.point(*p)).collect();
+        let far = |f: &dyn Fn(&Vec3) -> f32, top: bool| p.iter().filter(|p| !top || p.z > 2.499).map(|p| f(p).abs()).fold(0.0f32, |a, b| a.max(b));
+        assert!((far(&|p| p.x, true) - 0.5).abs() < 0.01 && far(&|p| p.y, false) > 0.03, "{} {}", far(&|p| p.x, true), far(&|p| p.y, false));
+    }
+}

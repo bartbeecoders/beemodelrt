@@ -4061,3 +4061,102 @@ fn what_was_asked_before_comes_back() {
     q.read(b"\"a\"\n\xff\xfe\n{\n3\n\"\"\n\"a\"\n\"b\"");
     assert_eq!(q.all, vec!["a".to_string(), "b".to_string()]);
 }
+/// The lowest and the highest point that it shows.
+fn span(m: &Model, name: &str) -> (f32, f32) { let s = m.scene(); let i = *s.ids().iter().find(|i| s.get(**i).unwrap().name == name).unwrap(); let p = s.place(s.get(i).unwrap()); s.shown(i).points().iter().map(|q| p.point(*q).z).fold((9.0e9, -9.0e9), |(a, b), z| (a.min(z), b.max(z))) }
+/// The same floor, and a sheet of 2 m at 1.5 m.
+fn drapes() -> Model {
+    let mut m = Model::new();
+    for t in ["select.all", "object.delete", "object.add kind=Plane name=Floor size=20,20,1", "physics.add kind=Passive", "object.add kind=Plane name=Sheet at=0,0,1.5 size=2,2,1"].iter() { m.run_text(t).unwrap(); }
+    m
+}
+#[test]
+fn a_plane_becomes_cloth_in_one_go() {
+    let mut m = drapes();
+    let r = m.run_text("physics.cloth").unwrap();
+    assert!(r.contains("is cloth") && r.contains("into 4096"), "{}", r);
+    assert!(object(&m, "Sheet").modifiers.iter().map(|m| m.name()).collect::<Vec<_>>() == ["Subdivision", "Cloth"]);
+    m.run_text("time.go to=50").unwrap(); m.work_out();
+    let (a, b) = span(&m, "Sheet");
+    assert!(a > 0.0 && b < 0.03 && m.is_worked_out(), "{} {}", a, b);
+    // Again: only what is said changes, and nothing is added.
+    m.run_text("physics.cloth mass=1 hold=\"Top corners\"").unwrap();
+    m.run_text("physics.cloth stiffness=0.1").unwrap();
+    let l = &object(&m, "Sheet").modifiers;
+    assert!(l.len() == 2 && l[1].values[0] == 1.0 && l[1].values[2] == 0.1 && l[1].values[7] == 2.0, "{:?}", l[1]);
+    m.work_out();
+    assert!((span(&m, "Sheet").1 - 1.5).abs() < 0.01);
+    assert!(m.run_text("physics.cloth mass=0").is_err() && m.run_text("physics.cloth hold=Middle").is_err() && m.run_text("physics.cloth by=Sheet").is_err());
+    // It is one or the other, and can be nothing again.
+    assert!(m.run_text("physics.add").is_err() && m.run_text("physics.bake").is_err() && m.run_text("modifier.apply").is_err());
+    m.run_text("physics.soft").unwrap();
+    assert!(object(&m, "Sheet").modifiers.len() == 2 && object(&m, "Sheet").modifiers[1].name() == "Soft body");
+    m.run_text("physics.remove").unwrap();
+    assert!(object(&m, "Sheet").modifiers.len() == 1);
+    assert!(m.run_text("physics.remove").is_err() && m.run_text("physics.keep").is_err());
+    m.run_text("physics.add").unwrap();
+    m.run_text("physics.cloth").unwrap();
+    assert!(object(&m, "Sheet").rigid.is_none());
+}
+#[test]
+fn a_draped_shape_can_be_kept() {
+    let mut m = drapes();
+    for t in ["object.add kind=Cube name=Table at=0,0,0.4 size=0.8,0.8,0.8", "physics.add kind=Passive", "select.object name=Sheet", "physics.cloth"].iter() { m.run_text(t).unwrap(); }
+    assert!(m.run_text("physics.keep").is_err() && m.run_text("physics.keep frame=9999").is_err());
+    m.run_text("physics.keep frame=60").unwrap(); m.work_out();
+    let (a, b) = span(&m, "Sheet");
+    assert!(m.scene().frame() == 1.0 && object(&m, "Sheet").modifiers.is_empty() && b > 0.8 && b < 0.84 && a < 0.5, "{} {}", a, b);
+    m.run_text("edit.undo").unwrap(); m.work_out();
+    assert!(span(&m, "Sheet") == (1.5, 1.5) && object(&m, "Sheet").modifiers.len() == 2);
+    // At the frame that is shown it doesn't jump.
+    m.run_text("time.go to=60").unwrap(); m.work_out();
+    let there = span(&m, "Sheet");
+    assert!(there == (a, b), "{:?}", there);
+    m.run_text("physics.keep").unwrap(); m.work_out();
+    let now = span(&m, "Sheet");
+    assert!((now.0 - a).abs() < 1.0e-5 && (now.1 - b).abs() < 1.0e-5);
+}
+#[test]
+fn cloth_is_saved_and_told_and_goes_elsewhere() {
+    let mut m = drapes();
+    for t in ["object.add kind=Cylinder name=Rod at=0,1,1.5 size=0.05,0.05,3", "object.set name=Rod turn=0,90,0", "select.object name=Sheet"].iter() { m.run_text(t).unwrap(); }
+    let r = m.run_text("physics.cloth by=Rod stretch=3").unwrap();
+    assert!(r.contains("130 of its points are held"), "{}", r);
+    m.run_text("time.go to=20").unwrap(); m.work_out();
+    let was = span(&m, "Sheet");
+    assert!((was.1 - 1.5).abs() < 0.01 && was.0 < 0.8, "{:?}", was);
+    let o = Opened::read(&m.snapshot().write("")).unwrap();
+    assert!(o.lost.is_empty(), "{:?}", o.lost);
+    let mut n = Model::new();
+    n.open(o); n.work_out();
+    assert!(object(&n, "Sheet").modifiers[1].values == object(&m, "Sheet").modifiers[1].values && object(&n, "Sheet").modifiers[1].object.is_some());
+    let now = span(&n, "Sheet");
+    assert!((now.0 - was.0).abs() < 1.0e-4, "{:?} {:?}", was, now);
+    let s = m.scene();
+    let id = *s.ids().iter().find(|i| s.get(**i).unwrap().name == "Sheet").unwrap();
+    assert!(physics_told(s, id, s.get(id).unwrap()).starts_with("cloth: its modifier 2"));
+    // The rod is no cutter: it is drawn as it is. Gone, it holds nothing.
+    assert!(s.cutters().is_empty());
+    m.run_text("select.object name=Rod").unwrap(); m.run_text("object.delete").unwrap();
+    m.run_text("time.go to=50").unwrap(); m.work_out();
+    assert!(span(&m, "Sheet").1 < 0.05);
+    let e = m.snapshot().export(Form::Glb, &How { round: 32.0, selected: false, y_up: true, scale: 1.0 }, "a").unwrap();
+    assert!(e.objects == 2 && !String::from_utf8_lossy(&e.data).contains("\"animations\""));
+}
+#[test]
+fn a_cube_becomes_soft() {
+    let mut m = falls();
+    let r = m.run_text("physics.soft firm=0.2").unwrap();
+    assert!(r.contains("is soft") && object(&m, "Box").rigid.is_none(), "{}", r);
+    m.run_text("time.go to=100").unwrap(); m.work_out();
+    let (a, b) = span(&m, "Box");
+    assert!(a > 0.0 && a < 0.02 && b > 0.7 && b < 1.0, "{} {}", a, b);
+    // While it plays it comes along, and it begins as it was.
+    m.run_text("time.go to=1").unwrap();
+    m.play();
+    let mut now = 10.0; m.play_on(now);
+    for _ in 0..100 { now += 0.02; m.play_on(now); }
+    m.work_out();
+    assert!(span(&m, "Box").1 < 1.2);
+    m.stop(true); m.work_out();
+    assert!(span(&m, "Box") == (2.0, 3.0));
+}

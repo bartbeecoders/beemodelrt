@@ -1,8 +1,10 @@
 //! All things together. Each frame is cut into steps: what touches is found once in each, and pushed apart in several
 //! smaller ones, softly, so that what is in each other comes apart without a jump and a tower stands still.
 use crate::ground::Ground;
+use crate::drape::Meet;
 use crate::hull::Hull;
 use crate::joint::{Joint, Tie};
+use crate::sheet::Sheet;
 use crate::touch::{ball_ground, ball_hull, balls, gathered, hull_ground, hulls, Hit, Turned};
 use crate::tree::{Bounds, Tree};
 use crate::vector::{v3, Quat, M3, V3};
@@ -15,8 +17,28 @@ pub enum Form { /** Its middle and its radius. */ Ball(V3, f32), Hull(Hull), /**
 pub struct Thing { pub at: V3, pub form: Form, /** Nothing pushes it: it stays, or goes where it is led. */ pub still: bool, pub mass: f32, pub friction: f32, pub bounce: f32, /** What part of its speed, and of its spin, is lost in a second. */ pub drag: f32, pub spin_drag: f32 }
 /// One of the shapes that a thing has: its middle, seen from that of the thing, at the beginning and as it is turned now.
 #[derive(Clone, Debug)]
-struct Part { mid: V3, now: V3, form: Form, turned: Turned, least: f32 }
+pub(crate) struct Part { pub mid: V3, now: V3, pub form: Form, turned: Turned, least: f32, /** Where it is sharp, from its own middle: cloth feels those points between its own too. */ pub tips: Arc<Vec<V3>> }
 
+/// Corners that stick out, of which the faces look different ways.
+fn tips(form: &Form) -> Vec<V3> {
+    let sharp = |l: &[V3]| l.iter().enumerate().any(|(i, a)| l[i + 1..].iter().any(|b| a.dot(*b) < 0.8));
+    match form {
+        Form::Hull(h) => {
+            let mut l: Vec<Vec<V3>> = vec![Vec::new(); h.points.len()];
+            for e in h.edges.iter() { for i in [e.a, e.b].iter() { for f in [e.left, e.right].iter() { l[*i as usize].push(h.faces[*f as usize].normal); } } }
+            h.points.iter().zip(l.iter()).filter(|p| sharp(p.1)).map(|p| *p.0).collect()
+        }
+        Form::Ground(g) => {
+            let key = |p: V3| ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits());
+            let mut l: std::collections::HashMap<(u32, u32, u32), (V3, Vec<V3>, V3)> = std::collections::HashMap::new();
+            for t in g.tiles.iter() { let mid = t.c[0].plus(t.c[1]).plus(t.c[2]).times(1.0 / 3.0); for c in t.c.iter() { let e = l.entry(key(*c)).or_insert((*c, Vec::new(), V3::ZERO)); if e.1.len() < 64 { e.1.push(t.normal); } e.2 = e.2.plus(mid.minus(*c)); } }
+            let mut out: Vec<V3> = l.values().filter(|(_, n, way)| sharp(n) && n.iter().fold(V3::ZERO, |a, b| a.plus(*b)).dot(*way) < 0.0).map(|p| p.0).collect();
+            out.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z)));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct Body {
     /// From where it is put to its middle, at the beginning; and where that is now.
@@ -24,13 +46,17 @@ pub(crate) struct Body {
     /// What a push does to it, by how heavy it is and how hard to turn: 0 for what is still.
     pub light: f32, ease: M3, /** How hard it is to turn, for each kilogram. */ heft: M3,
     /// The same as it is turned now; how far it went in this step, and turned.
-    pub now: M3, pub gone: V3, twist: M3, from: Quat,
-    parts: Vec<Part>, round: bool, radius: f32, least: f32,
-    friction: f32, bounce: f32, drag: f32, spin_drag: f32,
-    pub awake: bool, calm: f32, isle: u32,
+    pub now: M3, pub gone: V3, pub twist: M3, pub from: Quat,
+    pub parts: Vec<Part>, round: bool, radius: f32, least: f32,
+    pub friction: f32, bounce: f32, drag: f32, spin_drag: f32,
+    pub awake: bool, pub calm: f32, isle: u32,
     /// How many joints it has; and how fast it was when it began to be calm, and spun.
     ties: u32, was: (V3, V3),
-    bare: bool,
+    pub bare: bool,
+    /// The sheet that it lies on or that lies on it, and whether that touched it in this step.
+    pub borne: Option<u32>, pub felt: bool, /** It was led at some time: no wall, also while it waits. */ pub guided: bool, /** A sheet hangs on it, or it on that. */ pub hangs: bool,
+    /// How much what it holds has grown since the start: from, and to by the end of this time.
+    pub grown: Option<(M3, M3)>, pub growth: M3, pub grows: bool,
     /// It is carried: what a push will do to it once it is let go.
     held: Option<(f32, M3)>,
 }
@@ -54,7 +80,7 @@ impl Body {
         if n.is_finite() { self.w = n; }
     }
     fn is_ground(&self) -> bool { matches!(self.parts.first().map(|p| &p.form), Some(Form::Ground(_))) }
-    fn moves(&self) -> bool { self.light > 0.0 } /** What rests is as firm as a wall, until it is woken. */ pub fn eased(&self) -> (f32, M3) { if self.awake { (self.light, self.now) } else { (0.0, M3::ZERO) } } fn is_led(&self) -> bool { !self.moves() && (self.v != V3::ZERO || self.w != V3::ZERO) } }
+    fn moves(&self) -> bool { self.light > 0.0 } /** What rests is as firm as a wall, until it is woken. */ pub fn eased(&self) -> (f32, M3) { if self.awake { (self.light, self.now) } else { (0.0, M3::ZERO) } } pub fn is_led(&self) -> bool { !self.moves() && (self.grows || self.v != V3::ZERO || self.w != V3::ZERO) } }
 
 #[derive(Clone, Copy, Debug)]
 struct Contact {
@@ -66,7 +92,7 @@ struct Contact {
     friction: f32, bounce: f32, slop: f32, firm: bool,
 }
 #[derive(Clone, Debug)]
-pub struct World { bodies: Vec<Body>, contacts: Vec<Contact>, ties: Vec<Tie>, /** How often they are gone through: as often as one thing has joints. */ passes: usize, /** What holds what is held by the world. */ nail: Option<usize>, /** Those that a joint keeps from hitting each other, in order. */ joined: Vec<(u32, u32)>, /** What is carried by something that falls doesn't push that. */ rides: Vec<(u32, u32)>, pub gravity: V3, /** Something is much heavier than another. */ uneven: bool }
+pub struct World { pub(crate) bodies: Vec<Body>, /** What bends. */ pub(crate) sheets: Vec<Sheet>, pub(crate) meets: Vec<Meet>, contacts: Vec<Contact>, ties: Vec<Tie>, /** How often they are gone through: as often as one thing has joints. */ passes: usize, /** What holds what is held by the world. */ nail: Option<usize>, /** Those that a joint keeps from hitting each other, in order. */ joined: Vec<(u32, u32)>, /** What is carried by something that falls doesn't push that. */ rides: Vec<(u32, u32)>, pub gravity: V3, /** Something is much heavier than another. */ uneven: bool }
 
 /// How often in a second what touches is found, at least; and in how many parts each of those steps is.
 const RATE: f32 = 120.0;
@@ -91,7 +117,7 @@ pub(crate) struct Soft { pub rate: f32, pub mass: f32, pub keep: f32 }
 pub(crate) fn soft(hertz: f32, h: f32) -> Soft { let o = 6.2831853 * hertz; let a = 20.0 + h * o; let b = h * o * a; let c = 1.0 / (1.0 + b); Soft { rate: o / a, mass: b * c, keep: c } }
 
 impl World {
-    pub fn new(gravity: V3) -> World { World { bodies: Vec::new(), contacts: Vec::new(), ties: Vec::new(), passes: TIES, nail: None, joined: Vec::new(), rides: Vec::new(), gravity, uneven: false } }
+    pub fn new(gravity: V3) -> World { World { bodies: Vec::new(), sheets: Vec::new(), meets: Vec::new(), contacts: Vec::new(), ties: Vec::new(), passes: TIES, nail: None, joined: Vec::new(), rides: Vec::new(), gravity, uneven: false } }
     pub fn len(&self) -> usize { self.bodies.len() }
     pub fn is_empty(&self) -> bool { self.bodies.is_empty() }
     pub fn add(&mut self, t: Thing) -> usize {
@@ -108,7 +134,7 @@ impl World {
                 Form::Hull(h) => { let w = h.weight(); let h = h.moved(w.middle); (w.middle, h.faces.iter().map(|f| f.far).fold(f32::MAX, |a, b| a.min(b)).max(h.radius * 0.01), w.volume, w.spin, Form::Hull(h)) }
                 f => (V3::ZERO, f32::MAX, 0.0, M3::ZERO, f),
             };
-            l.push((Part { mid, now: mid, form, turned: Turned::new(), least }, volume, spin));
+            l.push((Part { mid, now: mid, tips: Arc::new(tips(&form)), form, turned: Turned::new(), least }, volume, spin));
         }
         let volume: f32 = l.iter().map(|p| p.1).sum();
         let off = if l.len() == 1 { l[0].0.mid } else if volume > 0.0 { l.iter().fold(V3::ZERO, |a, p| a.plus(p.0.mid.times(p.1 / volume))) } else { V3::ZERO };
@@ -133,7 +159,7 @@ impl World {
             heft = M3 { x: whole.x.times(light), y: whole.y.times(light), z: whole.z.times(light) };
         }
         let parts: Vec<Part> = l.into_iter().map(|p| p.0).collect();
-        self.bodies.push(Body { off, x: t.at.plus(off), q: Quat::NONE, v: V3::ZERO, w: V3::ZERO, light, ease, heft, now: ease, gone: V3::ZERO, twist: Quat::NONE.matrix(), from: Quat::NONE, parts, round, radius, least, friction: t.friction, bounce: t.bounce, drag: t.drag, spin_drag: t.spin_drag, awake: light > 0.0, calm: 0.0, isle: u32::MAX, ties: 0, was: (V3::ZERO, V3::ZERO), bare: false, held: None });
+        self.bodies.push(Body { off, x: t.at.plus(off), q: Quat::NONE, v: V3::ZERO, w: V3::ZERO, light, ease, heft, now: ease, gone: V3::ZERO, twist: Quat::NONE.matrix(), from: Quat::NONE, parts, round, radius, least, friction: t.friction, bounce: t.bounce, drag: t.drag, spin_drag: t.spin_drag, awake: light > 0.0, calm: 0.0, isle: u32::MAX, ties: 0, was: (V3::ZERO, V3::ZERO), bare: false, borne: None, felt: false, hangs: false, guided: false, grown: None, growth: Quat::NONE.matrix(), grows: false, held: None });
         let all = self.bodies.iter().filter(|b| b.moves()).map(|b| b.light);
         let (low, high) = all.fold((f32::MAX, 0.0f32), |(a, b), l| (a.min(l), b.max(l)));
         self.uneven = high > low * 8.0;
@@ -160,6 +186,8 @@ impl World {
         self.bodies[n].bare = true;
         n
     }
+    /// What a hand holds is so much further from its middle by the end of the next time that goes by.
+    pub fn grow(&mut self, i: usize, to: M3) { let b = &mut self.bodies[i]; let from = b.growth; b.grown = Some((from, to)); }
     /// It goes where it is led, as if nothing could push it, until it is let go. Before any time has gone by, and before it is joined.
     pub fn carry(&mut self, i: usize) { let b = &mut self.bodies[i]; if b.moves() { b.held = Some((b.light, b.ease)); b.light = 0.0; b.ease = M3::ZERO; b.now = M3::ZERO; b.awake = false; } }
     /// Until it is let go it is carried by that one, and doesn't push it.
@@ -210,24 +238,33 @@ impl World {
         for (i, at, q) in led.iter() {
             let b = &mut self.bodies[*i];
             if b.moves() { continue; }
+            b.guided = true;
             b.v = at.plus(q.matrix().of(b.off)).minus(b.x).times(1.0 / seconds);
             b.w = b.q.speed_to(*q, seconds);
             if b.v.length() < 1.0e-6 { b.v = V3::ZERO; }
             if b.w.length() < 1.0e-6 { b.w = V3::ZERO; }
         }
-        for _ in 0..n { self.step(seconds / n as f32); }
+        for b in self.bodies.iter_mut() { b.grows = match &b.grown { Some((a, z)) => a.x != z.x || a.y != z.y || a.z != z.z, None => false }; }
+        for i in 0..n {
+            let k = (i + 1) as f32 / n as f32;
+            for b in self.bodies.iter_mut().filter(|b| b.grows) { if let Some((a, z)) = &b.grown { let one = |a: V3, z: V3| a.plus(z.minus(a).times(k)); b.growth = M3 { x: one(a.x, z.x), y: one(a.y, z.y), z: one(a.z, z.z) }; } }
+            self.step(seconds / n as f32);
+        }
+        for b in self.bodies.iter_mut() { if let Some((a, z)) = &mut b.grown { *a = *z; b.growth = *z; } }
         // Without what rounding did on the way.
         for (i, at, q) in led.iter() { let b = &mut self.bodies[*i]; if !b.moves() { b.q = *q; b.x = at.plus(q.matrix().of(b.off)); } }
     }
 
     fn step(&mut self, dt: f32) {
-        if !self.bodies.iter().any(|b| b.awake || b.is_led()) { return; }
+        if !self.has_loose() && !self.bodies.iter().any(|b| b.awake || b.is_led()) { return; }
         let h = dt / PARTS as f32;
         for b in self.bodies.iter_mut() { if b.moves() && !b.awake { continue; } let m = b.q.matrix(); for p in b.parts.iter_mut() { p.now = m.of(p.mid); if let Form::Hull(k) = &p.form { p.turned.turn(k, &m); } } b.now = m.after(&b.ease).after(&m.flipped()); b.gone = V3::ZERO; b.from = b.q; b.twist = Quat::NONE.matrix(); }
         self.find(dt);
+        self.feel(dt);
+        let loose = self.has_loose();
         // As stiff as so small a step can bear: or else small things sink in so far that a tower of them falls over.
         let hertz = 0.25 / h;
-        let (loose, firm) = (soft(hertz, h), soft(hertz * 2.0, h));
+        let (weak, firm) = (soft(hertz, h), soft(hertz * 2.0, h));
         let tied = Tie::stiff(h);
         for part in 0..PARTS {
             for b in self.bodies.iter_mut() {
@@ -238,10 +275,11 @@ impl World {
                 if v > FAST { b.v = b.v.times(FAST / v); }
                 if w * dt > ROUND { b.w = b.w.times(ROUND / (w * dt)); }
             }
+            let was = if loose { self.poses() } else { Vec::new() };
             self.warm();
             for t in self.ties.iter_mut() { t.begin(&mut self.bodies); }
             self.tie(h, Some(tied), part % 2 == 1);
-            self.solve(h, Some((loose, firm)), part % 2 == 1);
+            self.solve(h, Some((weak, firm)), part % 2 == 1);
             for b in self.bodies.iter_mut() {
                 if !b.awake && !b.is_led() { continue; }
                 b.gone = b.gone.plus(b.v.times(h));
@@ -249,6 +287,7 @@ impl World {
                 // A ball touches with whatever is nearest, and not with the same place all along.
                 if !b.round { b.twist = b.q.after(b.from.undone()).matrix(); }
             }
+            if loose { self.bend(h, was); }
             self.tie(h, None, part % 2 == 0);
             self.solve(h, None, part % 2 == 0);
             for t in self.ties.iter_mut() { t.count(); }
@@ -260,6 +299,7 @@ impl World {
         for b in self.bodies.iter_mut() { if !b.v.is_finite() || !b.w.is_finite() || !b.gone.is_finite() { b.v = V3::ZERO; b.w = V3::ZERO; b.gone = V3::ZERO; b.q = b.from; } }
         for b in self.bodies.iter_mut() { b.x = b.x.plus(b.gone); b.gone = V3::ZERO; }
         self.rest(dt);
+        if loose { self.settle(dt); }
     }
 
     fn tie(&mut self, h: f32, how: Option<Soft>, back: bool) {
@@ -297,7 +337,7 @@ impl World {
         let b = &self.bodies[i];
         b.parts.iter().fold(Bounds::none(), |k, p| { let b = World::around(b, p); k.with(b.low).with(b.high) })
     }
-    fn around(b: &Body, p: &Part) -> Bounds {
+    pub(crate) fn around(b: &Body, p: &Part) -> Bounds {
         let x = b.x.plus(p.now);
         match &p.form {
             Form::Ball(_, r) => Bounds { low: x, high: x }.grown(*r),
@@ -307,7 +347,7 @@ impl World {
         }
     }
     /// How far it can get in so long, as far as that matters.
-    fn reach(&self, i: usize, dt: f32) -> f32 { let b = &self.bodies[i]; (b.v.length() + self.gravity.length() * dt * if b.awake { 1.0 } else { 0.0 }) * dt + (b.w.length() * b.radius * dt).min(b.radius * 0.5) }
+    pub(crate) fn reach(&self, i: usize, dt: f32) -> f32 { let b = &self.bodies[i]; (b.v.length() + self.gravity.length() * dt * if b.awake { 1.0 } else { 0.0 }) * dt + (b.w.length() * b.radius * dt).min(b.radius * 0.5) }
 
     /// Finds what touches, or will before the next step.
     fn find(&mut self, dt: f32) {
@@ -566,6 +606,7 @@ impl World {
         for t in self.ties.iter() { if !t.broken && self.bodies[t.a].moves() && self.bodies[t.b].moves() { let (a, b) = (find(&mut top, t.a as u32), find(&mut top, t.b as u32)); if a != b { top[a.max(b) as usize] = a.min(b); } } }
         let (mut led, mut leans) = (vec![false; self.bodies.len()], vec![false; self.bodies.len()]);
         for c in self.contacts.iter() { if c.push > 0.0 { leans[c.a as usize] = true; leans[c.b as usize] = true; } }
+        for (i, b) in self.bodies.iter().enumerate() { if b.borne.is_some() { leans[i] = true; } }
         for c in self.contacts.iter() { if c.push > 0.0 && self.bodies[c.b as usize].is_led() { led[c.a as usize] = true; } }
         let lies = leans.clone();
         // What is held by something that stays leans on that, and so does all that it holds.

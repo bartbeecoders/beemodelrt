@@ -2,7 +2,7 @@
 use crate::model::{Doc, Eye};
 use crate::table::{many, named, some};
 use bee_commands::{Arg, Given, Kind};
-use bee_scene::{Joint, Joints, Mesh, Names, Object, ObjectId, Rigid, Rigids, Scene, Vec3, What, JOINTS, RIGIDS};
+use bee_scene::{Joint, Joints, Mesh, Modifier, Names, Object, ObjectId, Rigid, Rigids, Scene, Vec3, What, JOINTS, RIGIDS};
 
 const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
 /// As Blender calls them.
@@ -13,6 +13,13 @@ pub(crate) const SET_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(RIGID_KINDS), "Act
     arg("mass", Kind::Number, "kilograms, 0.001 to 1000000; 1 if it isn't said"), arg("friction", Kind::Number, "0 slides as on ice, 0.5 is usual; of two that touch, both are multiplied"), arg("bounce", Kind::Number, "0 to 1: how much of its speed it comes back with; of two that touch, both are multiplied, so what bounces and what it bounces on need some"),
     arg("drag", Kind::Number, "0 to 1: what part of its speed the air takes in a second; 0.04 if it isn't said"), arg("spin_drag", Kind::Number, "the same for how it spins; 0.1 if it isn't said"), NAME];
 const NAME: Arg = arg("name", Kind::Text, "which object; without it what is selected");
+const HELD: Arg = arg("hold", Kind::OneOf(bee_scene::HOLDS), "which of its points stay, or go along with the keys of the object, as it lies at the first frame: Top edge for a curtain, Top corners for washing on a line, Left edge for a flag, Rim for a trampoline; what lies flat has its top where its own Y goes");
+const BY: Arg = arg("by", Kind::Text, "another object that holds what is in it or touches it at the first frame, and takes it along: a rod, a hand, a ring; empty for none");
+pub(crate) const CLOTH_ARGS: &[Arg] = &[NAME, HELD, BY, arg("mass", Kind::Number, "kilograms for each square metre: silk 0.1, cotton 0.2, denim 0.5, leather 1; 0.3 if it isn't said"), arg("stiffness", Kind::Number, "so far it sticks out over the edge of a table before it hangs down, in metres: silk 0.03, denim 0.08, felt 0.15; 0.04 if it isn't said"),
+    arg("stretch", Kind::Number, "percent that it grows if it hangs by its own weight, 0 to 100; 0 if it isn't said; a trampoline 5, or less for heavy things"), arg("air", Kind::Number, "how much the air holds it back; 1 as it is, 0 for none"), arg("friction", Kind::Number, "0 slides, 0.5 is usual; of two that touch, both are multiplied"),
+    arg("thickness", Kind::Number, "how far two layers of it stay apart, in metres; 0.01 if it isn't said"), arg("collide", Kind::Flag, "it doesn't go through itself (usual)"), arg("cut", Kind::Flag, "false: its faces stay as they are; else what has too few to fold is cut finer first")];
+pub(crate) const SOFT_ARGS: &[Arg] = &[NAME, HELD, BY, arg("mass", Kind::Number, "all of it, in kilograms; 1 if it isn't said. It says how hard it pushes others, not how far it sags"), arg("firm", Kind::Number, "0 is jelly that sags under its own weight, 1 firm rubber; 0.5 if it isn't said"), arg("damping", Kind::Number, "0 to 1: how soon it stops wobbling; 0.2 if it isn't said"),
+    arg("friction", Kind::Number, "0 slides, 0.5 is usual; of two that touch, both are multiplied"), arg("thickness", Kind::Number, "half of this is how far it stays away from others, in metres; 0.01 if it isn't said"), arg("cells", Kind::Whole, "it bends in so many cells along its longest side, 1 to 32; 8 if it isn't said"), arg("cut", Kind::Flag, "false: its faces stay as they are; else what has too few to bend is cut finer first")];
 pub(crate) const ONE_ARGS: &[Arg] = &[NAME];
 pub(crate) const HERE_ARGS: &[Arg] = &[NAME, arg("frame", Kind::Number, "as it lies at that frame; without it as it lies at the one that is shown")];
 pub(crate) const WORLD_ARGS: &[Arg] = &[Arg { name: "gravity", kind: Kind::Vector, needed: true, about: "which way things fall and how fast they get: 0,0,-9.81 on Earth, 0,0,-1.62 on the moon, 0,0,0 for none" }];
@@ -25,6 +32,7 @@ fn whose(d: &Doc, g: &Given) -> Result<Vec<ObjectId>, String> {
 pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let ids = whose(d, g)?;
     let falls = g.text("kind").map(|k| k == "Active");
+    if let Some(i) = ids.iter().find(|i| d.scene.bends(**i)) { return Err(format!("{} is {}: physics.remove first makes it hard again", called(&d.scene, *i), if is_cloth(&d.scene, *i) { "cloth" } else { "soft" })); }
     for id in ids.iter() {
         let mut r = d.scene.get(*id).and_then(|o| o.rigid).unwrap_or(Rigid::new(falls.unwrap_or(true)));
         if let Some(f) = falls { r.falls = f; }
@@ -50,22 +58,103 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     Ok(if now.iter().all(|f| *f) { format!("{} fall{} when it plays{}", many(ids.len()), if ids.len() == 1 { "s" } else { "" }, if on { "" } else { ". Nothing is there to fall on yet: make a floor passive" }) } else if now.iter().all(|f| !*f) { format!("Others hit {} now", many(ids.len())) } else { String::new() })
 }
 pub(crate) fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
-    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.rigid.is_some()) == Some(true)).collect();
+    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.rigid.is_some() || o.modifiers.iter().any(|m| m.is_physics())) == Some(true)).collect();
     if ids.is_empty() { return Err("it takes no part in physics".to_string()); }
     let idle = |s: &Scene| s.holders().iter().filter(|i| s.get(**i).and_then(|o| o.joint).map(|j| s.idle(&j).is_some()) == Some(true)).count();
     let was = idle(&d.scene);
-    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.rigid = None; } }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.rigid = None; if o.modifiers.iter().any(|m| m.is_physics()) { o.modify().retain(|m| !m.is_physics()); } } }
     let less = match idle(&d.scene).saturating_sub(was) { 0 => String::new(), 1 => ". 1 joint does nothing now".to_string(), n => format!(". {} joints do nothing now", n) };
     Ok(format!("{} take{} no part in physics any more{}", many(ids.len()), if ids.len() == 1 { "s" } else { "" }, less))
 }
+fn is_cloth(s: &Scene, id: ObjectId) -> bool { s.get(id).and_then(|o| o.bender().map(|k| o.modifiers[k].is_cloth())) == Some(true) }
+pub(crate) fn cloth(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { bend(d, g, "Cloth", CLOTH_ARGS) }
+pub(crate) fn soft(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> { bend(d, g, "Soft body", SOFT_ARGS) }
+/// Cloth with fewer faces than this is cut until it has as many: or it couldn't fold.
+const FACES: usize = 1500;
+/// Gives each the modifier with these values, or changes the one that it has.
+fn bend(d: &mut Doc, g: &Given, kind: &str, args: &[Arg]) -> Result<String, String> {
+    let ids = whose(d, g)?;
+    let by = match g.text("by") { Some("") => Some(None), Some(n) => { let o = named(&d.scene, n)?; if d.scene.get(o).map(|o| o.is_mesh()) != Some(true) { return Err(format!("{} has no shape: it can't hold anything", n)); } Some(Some(o)) } None => None };
+    let mut finer = 0;
+    for id in ids.iter() {
+        let l = match d.scene.get(*id) { Some(o) => o.modifiers.clone(), None => continue };
+        // One of the other kind makes room for it.
+        let had = l.iter().position(|m| m.is_physics());
+        let mut m = match had { Some(k) if l[k].name() == kind => l[k], _ => Modifier::new(kind).ok_or("there is no such modifier")? };
+        for a in args.iter() {
+            let v = match (g.number(a.name), g.whole(a.name), g.flag(a.name)) { (Some(v), _, _) => v, (_, Some(v), _) => v as f32, (_, _, Some(v)) => v as u8 as f32, _ => match (a.name, g.text(a.name)) { ("hold", Some(h)) => bee_scene::HOLDS.iter().position(|n| *n == h).unwrap_or(0) as f32, _ => continue } };
+            let (p, at) = match (m.params().iter().find(|p| p.name == a.name), m.place(a.name)) { (Some(p), Some(at)) => (p, at), _ => continue };
+            if !(v >= p.low && v <= p.high) { return Err(format!("{} should be from {} to {}", p.name, p.low, p.high)); }
+            m.values[at] = v;
+        }
+        if let Some(by) = by { if let Some(o) = by { if d.scene.needs(o, *id) { return Err("it can't hold itself, or be held by what needs it".to_string()); } if d.scene.bends(o) { return Err(format!("{} is cloth or soft itself: it can't hold anything", called(&d.scene, o))); } } m.object = by; }
+        m.on = true; m.drawn = true;
+        // With all that its modifiers make.
+        let (has, first, wide) = if had.is_none() && g.flag("cut") != Some(false) { d.scene.first_faces(*id) } else { (0, 0, 0.0) };
+        let need = if kind == "Cloth" { FACES } else { 400 };
+        let mut cut = None;
+        if has > 0 && has < need {
+            // Each face is cut into as many as it has corners, and those into four. Finer than it is thick would be of no use.
+            let (mut levels, mut all, mut wide) = (1, first, wide);
+            let thick = m.place("thickness").map(|i| m.values[i]).unwrap_or(0.0);
+            while all < need && levels < 6 && (all < 64 || wide * 0.5 > thick) { levels += 1; all *= 4; wide *= 0.5; }
+            let mut s = Modifier::new("Subdivision").ok_or("there is no such modifier")?;
+            for (n, v) in [("levels", levels as f32), ("simple", 1.0)].iter() { if let Some(i) = s.place(n) { s.values[i] = *v; } }
+            cut = Some(s);
+            finer = finer.max(all);
+        }
+        if had.is_none() && l.len() + 1 + cut.is_some() as usize > bee_scene::STACK { return Err(format!("{} modifiers at most", bee_scene::STACK)); }
+        if let Some(o) = d.scene.edit(*id) {
+            // It is one or the other.
+            o.rigid = None;
+            if cut.is_some() { o.smooth = true; }
+            let l = o.modify();
+            match had { Some(k) => l[k] = m, None => {
+                // What is soft keeps the edges that it has, and is round where it is dented.
+                let edges = cut.is_some() && kind != "Cloth" && !l.iter().any(|m| m.name() == "Smooth by angle") && l.len() + 3 <= bee_scene::STACK;
+                if let Some(c) = cut { bee_scene::put_in(l, c); }
+                bee_scene::put_in(l, m);
+                if edges { if let Some(e) = Modifier::new("Smooth by angle") { l.push(e); } }
+            } }
+        }
+    }
+    let mut out = vec![format!("{} {} when it plays", many(ids.len()), match (kind == "Cloth", ids.len() == 1) { (true, true) => "is cloth", (true, false) => "are cloth", (false, true) => "is soft", _ => "are soft" })];
+    if finer > 0 { out.push(format!("it is cut into {} faces first, by a Subdivision modifier: more levels give {}", finer, if kind == "Cloth" { "finer folds" } else { "rounder dents" })); }
+    let mut held = false;
+    for id in ids.iter() {
+        let m = match d.scene.get(*id).and_then(|o| o.bender().map(|k| o.modifiers[k])) { Some(m) => m, None => continue };
+        let (own, other) = match d.scene.held_points(*id) { Some(n) => n, None => continue };
+        held = held || own + other > 0;
+        if m.object.is_some() && other == 0 { out.push(format!("{} holds nothing of {}: at the first frame it touches none of its points", m.object.map(|o| called(&d.scene, o)).unwrap_or(String::new()), called(&d.scene, *id))); }
+        if m.place("hold").map(|i| m.values[i] > 0.0) == Some(true) && own == 0 { out.push(format!("{} has no such points to hold it at", called(&d.scene, *id))); }
+        if own + other > 0 && ids.len() == 1 { out.push(format!("{} of its points are held", own + other)); }
+    }
+    if !held && d.scene.rigids().is_empty() { out.push("nothing is there to fall on yet: make a floor passive with physics.add".to_string()); }
+    Ok(out.join(". ").replace(". it is", ". It is").replace(". nothing", ". Nothing"))
+}
+pub(crate) fn keep(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.bends(*i)).collect();
+    if ids.is_empty() { return Err("it is neither cloth nor soft".to_string()); }
+    if d.scene.editing().map(|e| ids.contains(&e)) == Some(true) { return Err("leave edit mode first".to_string()); }
+    let u = d.scene.setup();
+    let f = g.number("frame").unwrap_or(d.scene.frame());
+    if !(f >= u.start as f32 && f <= u.end as f32) { return Err(format!("the film goes from frame {} to {}: time.set makes it longer", u.start, u.end)); }
+    if f == u.start as f32 { return Err("at the first frame it is as it was: go to a later one first, or say which with frame".to_string()); }
+    let then = d.scene.at_frame(f).ok_or("there is no such frame")?;
+    if let Some((i, why)) = ids.iter().find_map(|i| then.bent_badly(*i).map(|w| (*i, w))) { return Err(format!("{} doesn't bend: {}", called(&d.scene, i), why)); }
+    let n = d.scene.keep_shapes(&ids, &then)?;
+    if n == 0 { return Err("nothing of it was bent".to_string()); }
+    Ok(format!("{} keep{} this shape now, and no physics bends {} any more", many(n), if n == 1 { "s" } else { "" }, if n == 1 { "it" } else { "them" }))
+}
 /// Of these, those that fall.
-fn falling(d: &Doc, g: &Given) -> Result<Vec<ObjectId>, String> {
+fn falling(d: &Doc, g: &Given, cloth: &str) -> Result<Vec<ObjectId>, String> {
     let mut had = std::collections::HashSet::new();
     let ids: Vec<ObjectId> = whose(d, g)?.into_iter().map(|i| d.scene.part_of(i).unwrap_or(i)).filter(|i| had.insert(*i)).filter(|i| d.scene.get(*i).and_then(|o| o.rigid).map(|r| r.falls) == Some(true)).collect();
+    if ids.is_empty() && whose(d, g)?.iter().any(|i| d.scene.bends(*i)) { return Err(cloth.to_string()); }
     if ids.is_empty() { Err("nothing of it falls: only what is active is moved by physics".to_string()) } else { Ok(ids) }
 }
 pub(crate) fn bake(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
-    let ids = falling(d, g)?;
+    let ids = falling(d, g, "cloth and soft things can't have keys for how they bend: physics.keep makes the shape that they have at a frame their own")?;
     let s = d.scene.setup();
     let (start, end) = (s.start, s.end);
     if (end - start) as i64 * ids.len() as i64 > 5_000_000 { return Err(format!("that would be too many keys: {} for {} frames", many(ids.len()), end - start + 1)); }
@@ -78,7 +167,7 @@ pub(crate) fn bake(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     Ok(format!("{} move{} by keys now, from frame {} to {}{}", many(n), if n == 1 { "s" } else { "" }, start, end, more))
 }
 pub(crate) fn here(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
-    let ids = falling(d, g)?;
+    let ids = falling(d, g, "cloth and soft things always begin in their own shape: physics.keep makes the one that they have at this frame their own")?;
     let n = match g.number("frame") {
         Some(f) => {
             let u = d.scene.setup();
@@ -191,7 +280,8 @@ pub(crate) fn join(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
         } else { let on = first.ok_or("click what holds the others last")?; pairs.extend(rest.into_iter().map(|i| (i, Some(on)))); }
     }
     for (a, b) in pairs.iter() {
-        for i in [Some(*a), *b].iter().flatten() { if d.scene.get(*i).map(|o| o.is_mesh()) != Some(true) { return Err(format!("{} is no shape: only those can be held", called(&d.scene, *i))); } }
+        for i in [Some(*a), *b].iter().flatten() { if d.scene.get(*i).map(|o| o.is_mesh()) != Some(true) { return Err(format!("{} is no shape: only those can be held", called(&d.scene, *i))); }
+            if d.scene.bends(*i) { return Err(format!("{} is cloth or soft: joints hold only what is hard", called(&d.scene, *i))); } }
         if Some(*a) == *b { return Err("it can't hold something to itself".to_string()); }
     }
     if pairs.len() > 1 && g.vector("at").is_some() { return Err("at is for one joint: those of several are each halfway between the two".to_string()); }
@@ -274,6 +364,12 @@ fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
 /// In a few words, or "" if it takes no part.
 pub fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
     if let Some(j) = &o.joint { return joint_told(s, id, j); }
+    if let Some(k) = o.bender() {
+        let mut out = format!("{}: its modifier {}", if o.modifiers[k].is_cloth() { "cloth" } else { "soft" }, k + 1);
+        if let Some(why) = s.bent_badly(id) { out.push_str(&format!("; takes no part: {}", why)); }
+        if s.frame() > s.setup().start as f32 { out.push_str("; its box is that of the shape at this frame"); }
+        return out;
+    }
     if let Some(p) = s.part_of(id).filter(|_| o.is_mesh() && (o.visible || o.rigid.is_some())).and_then(|p| s.get(p)) { return format!("part of {}, which has the shape Children{}", p.name, o.rigid.map(|r| format!("; shape={}", r.shape.name())).unwrap_or(String::new())); }
     let r = match o.rigid { Some(r) if o.is_mesh() => r, _ => return String::new() };
     let mut out = format!("{} shape={} mass={} friction={} bounce={}", if r.falls { "Active" } else { "Passive" }, r.shape.name(), r.mass, r.friction, r.bounce);
