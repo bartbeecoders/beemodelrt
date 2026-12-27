@@ -1,6 +1,6 @@
 //! The other editors: a list of the objects, the active one's values, the history, and the keys.
 use crate::{BeeModel, HEAD};
-use bee_scene::{SHOWN_AS, Wrap, WRAPS, Film, Lamp, What, FILMS, LAMPS, Object, ObjectId, Sort, LIMIT, MODIFIERS};
+use bee_scene::{Modifier, SHOWN_AS, Wrap, WRAPS, Film, Lamp, What, FILMS, LAMPS, Object, ObjectId, Sort, LIMIT, MODIFIERS};
 use bee_ops::SIZES;
 use bee_shell::{quoted, Area, Color, Icon, Rect, Stats, Ui};
 
@@ -397,13 +397,33 @@ impl BeeModel {
             if ui.button(&format!("Select {}", name)) { *order = Some(format!("select.object name={}", quoted(&name))); }
             return;
         }
-        let mut r = match o.rigid {
+        let mut r = match o.rigid.filter(|_| o.bender().is_none()) {
             Some(r) => r,
             None => {
+                if let Some(k) = o.bender() {
+                    let mut m = o.modifiers[k];
+                    let was = m;
+                    ui.explain(if m.is_cloth() { "It is cloth: it falls over all that is passive or active." } else { "It is soft: it gives way to all that is passive or active, and pushes back." });
+                    self.values_of(ui, id, &mut m);
+                    if m != was { m.bound(); o.modify()[k] = m; *changed = Some("Physics"); }
+                    if let Some(why) = self.model.scene().bent_badly(id) { ui.label(&format!("Takes no part: {}", why)); }
+                    let plays = self.model.plays();
+                    if m.object.is_none() && m.values[m.place("hold").unwrap_or(0)] == 0.0 && self.model.scene().rigids().is_empty() { ui.label("Nothing is there to fall on yet"); }
+                    if ui.button(if plays { "Stop" } else { "Play" }) { *order = Some("time.play".to_string()); }
+                    ui.tip("Plays the film, from the frame that is shown");
+                    if ui.button("Keep this shape") { *order = Some("physics.keep".to_string()); }
+                    ui.tip("The shape that it has at this frame becomes its own mesh, and physics bends it no more");
+                    if ui.button("No physics") { *order = Some("physics.remove".to_string()); }
+                    return;
+                }
                 if ui.button("Falls (active)") { *order = Some("physics.add kind=Active".to_string()); }
                 ui.tip("What is selected falls when the film plays, and is pushed by what hits it");
                 if ui.button("Stays (passive)") { *order = Some("physics.add kind=Passive".to_string()); }
                 ui.tip("For a floor, a wall or what pushes others: it stays, or goes where its keys take it, and others hit it");
+                if ui.button("Cloth") { *order = Some("physics.cloth".to_string()); }
+                ui.tip("It hangs, falls and folds over others when the film plays");
+                if ui.button("Soft body") { *order = Some("physics.soft".to_string()); }
+                ui.tip("It gives way and comes back to its shape, as rubber or jelly");
                 return;
             }
         };
@@ -562,6 +582,37 @@ impl BeeModel {
         k.min(n - 1)
     }
 
+    /// Every value of a modifier, and its other object.
+    fn values_of(&mut self, ui: &mut Ui, id: ObjectId, m: &mut Modifier) {
+        let was = *m;
+        let mut at = 0;
+        for p in m.params().iter() {
+            match p.sort {
+                Sort::Flag => { let mut v = m.values[at] >= 0.5; if ui.checkbox(p.label, &mut v) { m.values[at] = if v { 1.0 } else { 0.0 }; } }
+                Sort::Whole => { let mut v = m.values[at] as i32; if ui.whole(p.label, &mut v, p.step, p.low as i32, p.high as i32) { m.values[at] = v as f32; } }
+                Sort::Vector => for (k, axis) in ["X", "Y", "Z"].iter().enumerate() { ui.number(&format!("{} {}", p.label, axis), &mut m.values[at + k], p.step, p.low, p.high); },
+                Sort::Number => { ui.number(p.label, &mut m.values[at], p.step, p.low, p.high); }
+                Sort::OneOf(l) => {
+                    ui.split(2);
+                    ui.label(p.label);
+                    if ui.chooser(p.label, l.get(m.values[at] as usize).map(|s| *s).unwrap_or("")) { for (k, name) in l.iter().enumerate() { if ui.item_if(name, "", true, k as f32 == m.values[at]) { m.values[at] = k as f32; } } ui.end_menu(); }
+                }
+            }
+            ui.tip(p.about);
+            at += p.long();
+        }
+        if MODIFIERS[m.kind].object {
+            let s = self.model.scene();
+            ui.split(2);
+            let holds = m.is_physics();
+            ui.label(if holds { "Held by" } else { "Object" });
+            if ui.chooser("Object", m.object.and_then(|i| s.get(i)).map(|o| o.name.as_str()).unwrap_or(if holds { "Nothing" } else { "Choose…" })) {
+                if holds && ui.item_if("Nothing", "", true, m.object.is_none()) { m.object = None; }
+                for i in s.ids().iter().filter(|i| if was.is_skeleton() { s.top_bone(**i) == Some(**i) } else { !s.needs(**i, id) && (!holds || s.get(**i).map(|o| o.is_mesh()) == Some(true)) }) { if let Some(o) = s.get(*i) { if ui.item_if(&format!("{}##{}", o.name, i.number()), "", true, m.object == Some(*i)) { if m.object != Some(*i) { m.held = None; } m.object = Some(*i); } } }
+                ui.end_menu();
+            }
+        }
+    }
     /// The stack of an object, with every value.
     fn modifiers(&mut self, ui: &mut Ui, id: ObjectId, o: &mut Object, changed: &mut Option<&'static str>, order: &mut Option<String>) {
         let said = self.model.scene().said(id);
@@ -584,33 +635,7 @@ impl BeeModel {
             if ui.button_in(Rect::new(r.x + r.w - 26.0, r.y + 1.0, 24.0, r.h - 2.0), &format!("…##modifier{}", i)) { self.modifier = Some((id, i)); ui.open_popup("modifier"); }
             ui.tip("Up, down, apply, remove");
             if let Some(Some(w)) = said.get(i) { let r = ui.row(row); ui.text_fit(Rect::new(r.x + 4.0, r.y, r.w - 8.0, r.h), w, warn); ui.tip(w); }
-            if open {
-                let mut at = 0;
-                for p in m.params().iter() {
-                    match p.sort {
-                        Sort::Flag => { let mut v = m.values[at] >= 0.5; if ui.checkbox(p.label, &mut v) { m.values[at] = if v { 1.0 } else { 0.0 }; } }
-                        Sort::Whole => { let mut v = m.values[at] as i32; if ui.whole(p.label, &mut v, p.step, p.low as i32, p.high as i32) { m.values[at] = v as f32; } }
-                        Sort::Vector => for (k, axis) in ["X", "Y", "Z"].iter().enumerate() { ui.number(&format!("{} {}", p.label, axis), &mut m.values[at + k], p.step, p.low, p.high); },
-                        Sort::Number => { ui.number(p.label, &mut m.values[at], p.step, p.low, p.high); }
-                        Sort::OneOf(l) => {
-                            ui.split(2);
-                            ui.label(p.label);
-                            if ui.chooser(p.label, l.get(m.values[at] as usize).map(|s| *s).unwrap_or("")) { for (k, name) in l.iter().enumerate() { if ui.item_if(name, "", true, k as f32 == m.values[at]) { m.values[at] = k as f32; } } ui.end_menu(); }
-                        }
-                    }
-                    ui.tip(p.about);
-                    at += p.long();
-                }
-            }
-            if open && MODIFIERS[m.kind].object {
-                let s = self.model.scene();
-                ui.split(2);
-                ui.label("Object");
-                if ui.chooser("Object", m.object.and_then(|i| s.get(i)).map(|o| o.name.as_str()).unwrap_or("Choose…")) {
-                    for i in s.ids().iter().filter(|i| if was.is_skeleton() { s.top_bone(**i) == Some(**i) } else { !s.needs(**i, id) }) { if let Some(o) = s.get(*i) { if ui.item_if(&format!("{}##{}", o.name, i.number()), "", true, m.object == Some(*i)) { if m.object != Some(*i) { m.held = None; } m.object = Some(*i); } } }
-                    ui.end_menu();
-                }
-            }
+            if open { self.values_of(ui, id, &mut m); }
             if m != was { m.bound(); o.modify()[i] = m; *changed = Some("Modifier"); }
             ui.space(3.0);
         }
@@ -619,7 +644,7 @@ impl BeeModel {
         ui.tip("What an object goes through before it is shown. Its mesh stays as it is.");
     }
     pub fn modifier_items(&mut self, ui: &mut Ui) {
-        for k in MODIFIERS.iter() { if ui.item(k.name, "") { self.order(ui, &format!("modifier.add kind={}", k.name)); } ui.tip(k.about); }
+        for k in MODIFIERS.iter() { if ui.item(k.name, "") { self.order(ui, &match k.name { "Cloth" => "physics.cloth".to_string(), "Soft body" => "physics.soft".to_string(), n => format!("modifier.add kind={}", quoted(n)) }); } ui.tip(k.about); }
     }
     /// The menu of one of them.
     pub fn one_modifier(&mut self, ui: &mut Ui) {

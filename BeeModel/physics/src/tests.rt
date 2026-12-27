@@ -772,3 +772,376 @@ fn let_go_under_pressure() {
         assert!(top < 1.8 && (w.place(b).0.z - 1.5).abs() < 0.05 && (w.place(a).0.z - 0.5).abs() < 0.05, "{}: {} {:?}", deep, top, w.place(b).0);
     }
 }
+
+/// A grid of so many squares each way.
+fn sheet(n: u32, wide: f32, at: &dyn Fn(f32, f32) -> V3) -> Cloth {
+    let (mut points, mut starts, mut corners) = (Vec::new(), vec![0], Vec::new());
+    for y in 0..=n { for x in 0..=n { points.push(at((x as f32 / n as f32 - 0.5) * wide, (y as f32 / n as f32 - 0.5) * wide)); } }
+    for y in 0..n { for x in 0..n { let a = y * (n + 1) + x; corners.extend_from_slice(&[a, a + 1, a + n + 2, a + n + 1]); starts.push(corners.len() as u32); } }
+    Cloth { points, starts, corners, mass: 0.3, stretch: 0.0, fold: 0.04, air: 1.0, friction: 1.0, thick: 0.005, meets: false }
+}
+/// A box in squares, soft.
+fn soft(n: u32, wide: f32, at: V3) -> Jelly {
+    let (mut points, mut starts, mut corners) = (Vec::new(), vec![0u32], Vec::new());
+    for side in 0..6 {
+        let first = points.len() as u32;
+        for v in 0..=n { for u in 0..=n {
+            let (a, b) = ((u as f32 / n as f32 - 0.5) * wide, (v as f32 / n as f32 - 0.5) * wide);
+            let h = wide * 0.5;
+            points.push(at.plus(match side { 0 => v3(a, b, h), 1 => v3(b, a, -h), 2 => v3(a, -h, b), 3 => v3(b, h, a), 4 => v3(h, a, b), _ => v3(-h, b, a) }));
+        } }
+        for v in 0..n { for u in 0..n { let a = first + v * (n + 1) + u; corners.extend_from_slice(&[a, a + 1, a + n + 2, a + n + 1]); starts.push(corners.len() as u32); } }
+    }
+    Jelly { points, starts, corners, axes: Quat::NONE.matrix(), mass: 1.0, firm: 0.5, damp: 0.2, friction: 1.0, thick: 0.005, cells: 8 }
+}
+fn low_high(p: &[V3]) -> (V3, V3) { p.iter().fold((p[0], p[0]), |(a, b), p| (a.least(*p), b.most(*p))) }
+
+#[test]
+fn a_sheet_that_hangs() {
+    let mut w = world();
+    let c = sheet(40, 2.0, &|x, y| v3(x, 0.0, y + 1.0));
+    let s = w.drape(&c).unwrap();
+    let hand = w.hand(v3(0.0, 0.0, 2.0));
+    w.hang(s, &(40 * 41..41 * 41).collect::<Vec<u32>>(), hand);
+    let t = std::time::Instant::now();
+    run(&mut w, 3.0);
+    let (a, b) = low_high(&w.surface(s));
+    eprintln!("hangs {:?} {:?} in {:.3} s", a, b, t.elapsed().as_secs_f32());
+    assert!(b.z == 2.0 && a.z < 0.01 && a.z > -0.06, "{:?} {:?}", a, b);
+}
+#[test]
+fn a_sheet_over_a_box() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let b = w.add(thing(v3(0.0, 0.0, 0.5), block(1.0, 1.0, 1.0)));
+    let s = w.drape(&Cloth { meets: true, ..sheet(50, 2.4, &|x, y| v3(x + 0.01, y, 1.1)) }).unwrap();
+    let t = std::time::Instant::now();
+    run(&mut w, 4.0);
+    let p = w.surface(s);
+    let (a, c) = low_high(&p);
+    eprintln!("over a box {:?} {:?} in {:.3} s, still {} {:?}", a, c, t.elapsed().as_secs_f32(), w.lies_still(s), w.place(b));
+    // Nothing of it is in the box or under the floor, and it lies on top.
+    assert!(a.z > 0.0 && c.z < 1.03 && c.z > 1.0, "{:?} {:?}", a, c);
+    for q in p.iter() { assert!(!(q.x.abs() < 0.499 && q.y.abs() < 0.499 && q.z < 0.999), "{:?}", q); }
+    assert!(w.place(b).0.minus(v3(0.0, 0.0, 0.5)).length() < 0.02);
+}
+#[test]
+fn a_ball_on_a_sheet() {
+    let mut w = world();
+    let s = w.drape(&Cloth { stretch: 0.02, ..sheet(40, 2.0, &|x, y| v3(x, y, 1.0)) }).unwrap();
+    let hand = w.hand(V3::ZERO);
+    w.hang(s, &(0..41u32).flat_map(|i| [i, 40 * 41 + i, i * 41, i * 41 + 40]).collect::<Vec<u32>>(), hand);
+    let b = w.add(thing(v3(0.0, 0.0, 2.0), Form::Ball(V3::ZERO, 0.2)));
+    let mut low = 9.0f32;
+    let mut top = 0.0f32;
+    for i in 0..120 { w.go(1.0 / 24.0, &[]); let z = w.place(b).0.z; low = low.min(z); if i > 15 { top = top.max(z); } if i % 6 == 0 { eprint!("{:.2} ", z); } }
+    eprintln!("ball low {} top after {}", low, top);
+    assert!(low > 0.4 && low < 1.19 && w.place(b).0.x.abs() < 0.2 && top > low + 0.1);
+}
+#[test]
+fn soft_things() {
+    for firm in [0.0, 0.5, 1.0f32].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 20.0)));
+        let s = w.jelly(&Jelly { firm: *firm, ..soft(6, 1.0, v3(0.0, 0.0, 1.5)) }).unwrap();
+        let t = std::time::Instant::now();
+        run(&mut w, 5.0);
+        let (a, b) = low_high(&w.surface(s));
+        eprintln!("firm {} {:?} {:?} in {:.3} s, still {}", firm, a, b, t.elapsed().as_secs_f32(), w.lies_still(s));
+        assert!(a.z > 0.0 && a.z < 0.02 && b.z > 0.4 && b.z < 1.03);
+    }
+}
+
+#[test]
+fn a_sheet_comes_to_rest() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let s = w.drape(&sheet(30, 1.5, &|x, y| v3(x, y, 0.3))).unwrap();
+    let mut at = 99;
+    for i in 0..12 { run(&mut w, 1.0); if w.lies_still(s) { at = i; break; } }
+    let (a, b) = low_high(&w.surface(s));
+    eprintln!("still after {} s, {:?} {:?}", at, a, b);
+    assert!(at < 5 && b.z < 0.02);
+    // What falls on it wakes it.
+    let b = w.add(thing(v3(0.0, 0.0, 0.6), Form::Ball(V3::ZERO, 0.1)));
+    for _ in 0..60 { w.go(1.0 / 60.0, &[]); if !w.lies_still(s) { return; } }
+    panic!("{:?}", w.place(b));
+}
+#[test]
+fn a_sheet_meets_itself_and_another() {
+    // Folded over by its own fall: one half is held up, and lies down on the other.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let one = w.drape(&Cloth { meets: true, ..sheet(24, 1.0, &|x, y| v3(x, y, 0.02)) }).unwrap();
+    let two = w.drape(&Cloth { meets: true, ..sheet(20, 0.6, &|x, y| v3(x, y, 0.3)) }).unwrap();
+    run(&mut w, 3.0);
+    let (a, b) = (w.surface(one), w.surface(two));
+    let (low, _) = low_high(&b);
+    eprintln!("lower {:?} upper {:?}", low_high(&a), low_high(&b));
+    assert!(low.z > 0.009, "{:?}", low);
+    // A strip that hangs over and is let fall in a heap keeps its layers apart.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let c = Cloth { meets: true, ..sheet(22, 1.0, &|x, y| v3(x, y * 0.2, x + 0.8)) };
+    let s = w.drape(&c).unwrap();
+    let t = std::time::Instant::now();
+    run(&mut w, 2.5);
+    let p = w.surface(s);
+    let mut near = 0;
+    for i in 0..p.len() { for j in 0..i { let far = c.points[i].minus(c.points[j]).length(); if far > 0.1 && p[i].minus(p[j]).length() < 0.004 { near += 1; } } }
+    eprintln!("heap {:?} too near {} in {:.2}", low_high(&p), near, t.elapsed().as_secs_f32());
+    assert!(near < 12);
+}
+#[test]
+fn heavy_and_light_on_a_sheet() {
+    // A box on a cloth that lies on the floor stays where it is; pulled away under it, that takes it along.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let s = w.drape(&sheet(20, 1.5, &|x, y| v3(x, y, 0.01))).unwrap();
+    let b = w.add(thing(v3(0.0, 0.0, 0.13), block(0.2, 0.2, 0.2)));
+    run(&mut w, 3.0);
+    let p = w.place(b).0;
+    eprintln!("box {:?}", p);
+    assert!(p.minus(v3(0.0, 0.0, 0.11)).length() < 0.012, "{:?}", p);
+    assert!(w.rests(b) && w.lies_still(s));
+    // Held up by its rim, and then let go: what lay on it falls with it.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let s = w.drape(&sheet(20, 1.0, &|x, y| v3(x, y, 1.0))).unwrap();
+    let hand = w.hand(V3::ZERO);
+    w.hang(s, &(0..21u32).flat_map(|i| [i, 20 * 21 + i, i * 21, i * 21 + 20]).collect::<Vec<u32>>(), hand);
+    let b = w.add(thing(v3(0.0, 0.0, 1.12), block(0.2, 0.2, 0.2)));
+    let mut at = 99;
+    for i in 0..12 { run(&mut w, 1.0); if w.rests(b) && w.lies_still(s) { at = i; break; } }
+    eprintln!("rests on a held sheet after {} s at {:?}", at, w.place(b).0);
+    assert!(at < 10 && w.place(b).0.z > 0.8);
+    for i in 0..60 { let z = -(i as f32) * 0.012; w.go(1.0 / 60.0, &[(hand, v3(0.0, 0.0, z), Quat::NONE)]); }
+    eprintln!("then at {:?}", w.place(b).0);
+    assert!(w.place(b).0.z < 0.5);
+}
+#[test]
+fn nothing_goes_through_a_sheet_or_a_sheet_through_it() {
+    // Fast, thin, and small.
+    let mut w = world();
+    w.add(still(v3(0.0, 0.0, 0.0), block(3.0, 3.0, 0.02)));
+    let s = w.drape(&Cloth { ..sheet(20, 1.0, &|x, y| v3(x, y, 1.0)) }).unwrap();
+    w.sheets[s].v.iter_mut().for_each(|v| *v = v3(0.0, 0.0, -30.0));
+    run(&mut w, 2.0);
+    let (a, b) = low_high(&w.surface(s));
+    eprintln!("on the plate {:?} {:?}", a, b);
+    assert!(a.z > 0.009 && b.z < 0.3);
+}
+#[test]
+fn bent_things_go_the_same_way_every_time() {
+    let one = || {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 20.0)));
+        w.add(thing(v3(0.1, 0.0, 0.3), block(0.5, 0.5, 0.5)));
+        let s = w.drape(&Cloth { meets: true, ..sheet(40, 1.6, &|x, y| v3(x, y, 0.9)) }).unwrap();
+        let j = w.jelly(&soft(5, 0.4, v3(0.0, 0.1, 1.5))).unwrap();
+        run(&mut w, 1.5);
+        let mut l = w.surface(s); l.extend(w.surface(j)); (l, w.place(1))
+    };
+    let (a, b) = std::thread::scope(|s| { let a = s.spawn(&one); let b = s.spawn(&one); (a.join().unwrap(), b.join().unwrap()) });
+    assert!(a == b);
+    let (low, high) = low_high(&a.0);
+    eprintln!("{:?} {:?}", low, high);
+    assert!(low.z > 0.0 && high.z < 1.4);
+}
+#[test]
+fn a_soft_thing_carries_and_falls_far_away() {
+    let mut w = world();
+    let far = v3(4000.0, -3000.0, 0.0);
+    w.add(still(far, floor(1, 20.0)));
+    let j = w.jelly(&Jelly { firm: 0.8, ..soft(5, 0.6, far.plus(v3(0.0, 0.0, 0.4))) }).unwrap();
+    let b = w.add(thing(far.plus(v3(0.0, 0.0, 1.0)), block(0.3, 0.3, 0.3)));
+    run(&mut w, 4.0);
+    let p = w.place(b).0.minus(far);
+    eprintln!("carried {:?} {:?} still {}", p, low_high(&w.surface(j)), w.lies_still(j));
+    assert!(p.z > 0.6 && p.z < 0.78 && p.x.abs() < 0.1 && p.y.abs() < 0.1);
+}
+#[test]
+fn no_surface_no_sheet() {
+    let mut w = world();
+    let none = Cloth { points: vec![V3::ZERO; 3], starts: vec![0, 3], corners: vec![0, 1, 2], ..sheet(1, 1.0, &|x, y| v3(x, y, 0.0)) };
+    assert!(w.drape(&none).is_none());
+    assert!(w.drape(&Cloth { corners: vec![0, 1, 9], points: vec![V3::ZERO, v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], ..none.clone() }).is_none());
+    assert!(w.drape(&Cloth { points: vec![v3(f32::NAN, 0.0, 0.0); 3], ..none.clone() }).is_none());
+    assert!(w.jelly(&Jelly { points: Vec::new(), starts: vec![0], corners: Vec::new(), ..soft(1, 1.0, V3::ZERO) }).is_none());
+    // A flat one is soft as well: one cell thick.
+    let c = sheet(6, 1.0, &|x, y| v3(x, y, 1.0));
+    let j = w.jelly(&Jelly { points: c.points, starts: c.starts, corners: c.corners, ..soft(1, 1.0, V3::ZERO) }).unwrap();
+    run(&mut w, 0.5);
+    assert!(w.surface(j).iter().all(|p| p.is_finite() && p.z < 0.0));
+}
+#[test]
+fn soft_on_soft() {
+    for mass in [1.0f32, 1.5, 4.0, 10.0].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 20.0)));
+        let a = w.jelly(&soft(8, 0.5, v3(0.0, 0.0, 0.27))).unwrap();
+        let b = w.jelly(&Jelly { mass: *mass, ..soft(8, 0.4, v3(0.0, 0.0, 0.75)) }).unwrap();
+        let t = std::time::Instant::now();
+        let mut most = 0;
+        for i in 0..16 { run(&mut w, 0.25); most = most.max(w.meets.len()); if i % 3 == 0 { let (l, u) = (low_high(&w.surface(a)), low_high(&w.surface(b))); eprint!("[{:.3} {:.3} | {:.3} {:.3} {:.3}] ", (l.0.x + l.1.x) * 0.5, (l.0.y + l.1.y) * 0.5, (u.0.x + u.1.x) * 0.5, (u.0.y + u.1.y) * 0.5, u.0.z); } }
+        let (l, u) = (low_high(&w.surface(a)), low_high(&w.surface(b)));
+        eprintln!("upper {} kg: lower {:?} upper {:?} fast {} {} meets {} in {:.2}", mass, l, u, w.sheets[a].fast, w.sheets[b].fast, most, t.elapsed().as_secs_f32());
+        assert!(most < 30_000 && l.0.z > 0.0 && l.1.z < 0.6 && l.1.x - l.0.x < 0.9);
+        // One that is much heavier may tip off.
+        if *mass < 2.0 { assert!(u.0.z > 0.4 && (u.0.x + u.1.x).abs() < 0.05 && (u.0.y + u.1.y).abs() < 0.05); }
+    }
+}
+#[test]
+fn what_is_mirrored_is_as_firm() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let mut j = soft(6, 1.0, v3(0.0, 0.0, 0.51));
+    for p in j.points.iter_mut() { p.x = -p.x; }
+    w.jelly(&j).unwrap();
+    let c = w.drape(&sheet(20, 1.6, &|x, y| v3(x, y, 1.1))).unwrap();
+    run(&mut w, 2.0);
+    let p = w.surface(c)[20 * 21 / 2 + 10];
+    eprintln!("on top at {:?}", p);
+    assert!(p.z > 0.9);
+}
+#[test]
+fn a_sheet_at_rest_isnt_pressed_down() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let c = Cloth { thick: 0.001, ..sheet(20, 1.0, &|x, y| v3(x, y, 0.01)) };
+    let a = w.drape(&c).unwrap();
+    let b = w.drape(&Cloth { points: c.points.iter().map(|p| p.plus(v3(0.01, 0.01, 0.5))).collect(), ..c.clone() }).unwrap();
+    run(&mut w, 4.0);
+    let (l, u) = (low_high(&w.surface(a)), low_high(&w.surface(b)));
+    eprintln!("{:?} {:?} {} {}", l, u, w.lies_still(a), w.lies_still(b));
+    assert!(l.0.z > 0.0 && u.0.z > 0.0);
+}
+#[test]
+fn a_weight_that_hangs_on_a_sheet_rests() {
+    let mut w = world();
+    let s = w.drape(&sheet(12, 1.0, &|x, y| v3(x, 0.0, y + 1.0))).unwrap();
+    let hand = w.hand(V3::ZERO);
+    w.hang(s, &(12 * 13..13 * 13).collect::<Vec<u32>>(), hand);
+    let b = w.add(thing(v3(0.0, 0.0, 0.45), block(1.0, 0.1, 0.1)));
+    w.hang(s, &(0..13).collect::<Vec<u32>>(), b);
+    let mut at = 99;
+    for i in 0..15 { run(&mut w, 1.0); if w.rests(b) && w.lies_still(s) { at = i; break; } }
+    let there = w.place(b).0;
+    run(&mut w, 2.0);
+    eprintln!("rests after {} at {:?}", at, there);
+    assert!(at < 14 && w.place(b).0 == there && w.rests(b) && w.lies_still(s) && there.z > 0.3);
+}
+#[test]
+fn a_rim_and_what_hangs_loose() {
+    // A point halfway an edge of a face with five corners, and one that no face has.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let c = Cloth { points: vec![v3(0.0, 0.0, 1.0), v3(0.5, 0.0, 1.0), v3(1.0, 0.0, 1.0), v3(1.0, 1.0, 1.0), v3(0.0, 1.0, 1.0), v3(60.0, 0.0, 1.0)], starts: vec![0, 5], corners: vec![0, 1, 2, 3, 4], ..sheet(1, 1.0, &|x, y| v3(x, y, 0.0)) };
+    let s = w.drape(&c).unwrap();
+    run(&mut w, 3.0);
+    let p = w.surface(s);
+    assert!(p[..5].iter().all(|p| p.z < 0.1 && p.z > 0.0), "{:?}", p);
+    let mut j = soft(4, 1.0, V3::ZERO);
+    let few = { let mut w = world(); let s = w.jelly(&j).unwrap(); w.sheets[s].x.len() };
+    j.points.push(v3(60.0, 0.0, 0.0));
+    let s = w.jelly(&j).unwrap();
+    assert!(w.sheets[s].x.len() == few);
+    // Where there is hardly any gravity it goes on falling.
+    let mut w = World::new(v3(0.0, 0.0, -0.05));
+    let s = w.drape(&sheet(4, 1.0, &|x, y| v3(x, y, 5.0))).unwrap();
+    run(&mut w, 6.0);
+    assert!(w.surface(s)[0].z < 4.8 && !w.lies_still(s));
+}
+#[test]
+fn what_holds_it_can_shrink() {
+    let mut w = world();
+    let s = w.drape(&Cloth { meets: true, ..sheet(20, 1.0, &|x, y| v3(x, 0.0, y + 1.0)) }).unwrap();
+    let hand = w.hand(v3(0.0, 0.0, 1.5));
+    w.hang(s, &(20 * 21..21 * 21).collect::<Vec<u32>>(), hand);
+    for i in 1..=24 { let k = 1.0 - i as f32 / 24.0 * 0.5; let mut m = Quat::NONE.matrix(); m.x = m.x.times(k); w.grow(hand, m); w.go(1.0 / 24.0, &[]); }
+    let p = w.surface(s);
+    let top: Vec<V3> = p[20 * 21..].to_vec();
+    let (a, b) = low_high(&top);
+    assert!((b.x - a.x - 0.5).abs() < 1.0e-3 && (b.z - 1.5).abs() < 1.0e-4, "{:?} {:?}", a, b);
+    assert!(p.iter().any(|p| p.y.abs() > 0.02));
+}
+#[test]
+fn a_soft_thing_stops_sliding() {
+    for (mass, thrown) in [(1.0f32, 1.0f32), (4.0, 1.0), (10.0, 2.0)].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 40.0)));
+        let a = w.jelly(&Jelly { mass: *mass, ..soft(8, 0.4, v3(0.0, 0.0, 0.21)) }).unwrap();
+        for v in w.sheets[a].v.iter_mut() { v.x = *thrown; }
+        for _ in 0..12 { run(&mut w, 0.25); let (l, u) = low_high(&w.surface(a)); eprint!("{:.3}({:.2},{:.2}) ", (l.x + u.x) * 0.5, u.x - l.x, u.z); }
+        let s = w.sheets[a].middle().1;
+        eprintln!("| {:?} touched {} feels {}", s, w.sheets[a].touched, w.sheets[a].near.len());
+        assert!(s.length() < 0.1, "{:?}", s);
+    }
+}
+#[test]
+fn a_hard_box_on_a_soft_one() {
+    for mass in [1.0f32, 3.0, 10.0].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 20.0)));
+        let a = w.jelly(&soft(8, 1.0, v3(0.0, 0.0, 0.51))).unwrap();
+        let b = w.add(Thing { mass: *mass, ..thing(v3(0.0, 0.0, 1.35), block(0.6, 0.6, 0.6)) });
+        for _ in 0..16 { run(&mut w, 0.25); let p = w.place(b).0; eprint!("{:.2},{:.2},{:.2} ", p.x, p.y, p.z); }
+        let l = low_high(&w.surface(a));
+        eprintln!("| {} kg soft {:.3} to {:.3} rests {}", mass, l.0.z, l.1.z, w.rests(b));
+        assert!(l.0.z > 0.0);
+        if *mass < 4.0 { assert!(w.place(b).0.z > 1.0); }
+    }
+}
+#[test]
+fn a_held_sheet_catches() {
+    for (mass, from) in [(100.0f32, 0.05f32), (20.0, 1.0), (5.0, 10.0), (1.0, 10.0), (10.0, 0.0)].iter() {
+        let mut w = world();
+        w.add(still(V3::ZERO, floor(1, 30.0)));
+        let n = 32u32;
+        let s = w.drape(&sheet(n, 2.0, &|x, y| v3(x, y, 1.5))).unwrap();
+        let hand = w.hand(V3::ZERO);
+        let rim: Vec<u32> = (0..(n + 1) * (n + 1)).filter(|i| { let (x, y) = (i % (n + 1), i / (n + 1)); x == 0 || y == 0 || x == n || y == n }).collect();
+        w.hang(s, &rim, hand);
+        let b = w.add(Thing { mass: *mass, ..thing(v3(0.0, 0.0, 1.71 + from), Form::Ball(V3::ZERO, 0.2)) });
+        run(&mut w, (from * 2.0 / 9.81).sqrt());
+        let (mut low, mut high) = (9.0f32, 0.0f32);
+        for i in 0..24 { run(&mut w, 0.125); low = low.min(w.place(b).0.z); if i > 3 { high = high.max(w.place(b).0.z); } if i % 2 == 0 { eprint!("{:.2} ", w.place(b).0.z); } }
+        eprintln!("| {} kg from {}: low {:.2}, cloth {:.2}", mass, from, low, low_high(&w.surface(s)).0.z);
+        assert!(low > 0.5 && high < 1.9 + from * 0.2, "{} {}", low, high);
+    }
+}
+#[test]
+fn what_is_squeezed_stays_above_the_floor() {
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    let a = w.jelly(&soft(8, 1.0, v3(0.0, 0.0, 0.51))).unwrap();
+    let c = w.drape(&sheet(20, 1.0, &|x, y| v3(x + 3.0, y, 0.01))).unwrap();
+    let p = w.add(still(v3(0.0, 0.0, 2.0), block(2.0, 2.0, 0.2)));
+    let q = w.add(still(v3(3.0, 0.0, 1.0), block(0.4, 0.4, 0.2)));
+    let to = |k: f32| (2.0 + (0.05 - 2.0) * k, 1.0 + (0.05 - 1.0) * k);
+    let mut low = 9.0f32;
+    for i in 1..=68 { let k = if i <= 24 { i as f32 / 24.0 } else if i < 44 { 1.0 } else { (68 - i) as f32 / 24.0 }; let (u, v) = to(k); w.go(1.0 / 24.0, &[(p, v3(0.0, 0.0, u), Quat::NONE), (q, v3(3.0, 0.0, v), Quat::NONE)]); low = low.min(low_high(&w.surface(a)).0.z).min(low_high(&w.surface(c)).0.z); }
+    let then = low;
+    for _ in 0..3 { w.go(1.0, &[]); }
+    let (l, u) = (low_high(&w.surface(a)), low_high(&w.surface(c)));
+    eprintln!("while squeezed {} after {:?} {:?}", then, l, u);
+    assert!(l.0.z > 0.0 && u.0.z > 0.0 && l.1.z > 0.8);
+}
+#[test]
+fn a_thin_pole_holds_a_sheet_up() {
+    // Its top is smaller than the space between the points of the sheet; and as finely cut as it is, it hardly stretches.
+    let mut w = world();
+    w.add(still(V3::ZERO, floor(1, 20.0)));
+    w.add(still(v3(0.02, 0.01, 0.6), block(0.04, 0.04, 1.2)));
+    let s = w.drape(&sheet(40, 2.0, &|x, y| v3(x, y, 1.3))).unwrap();
+    run(&mut w, 4.0);
+    let (l, u) = low_high(&w.surface(s));
+    assert!(u.z > 1.19 && u.z < 1.25 && l.z < 0.6, "{:?} {:?}", l, u);
+    let n = 64u32;
+    let mut w = world();
+    let s = w.drape(&sheet(n, 2.0, &|x, y| v3(x, y, 1.0))).unwrap();
+    let hand = w.hand(V3::ZERO);
+    w.hang(s, &(0..(n + 1) * (n + 1)).filter(|i| { let (x, y) = (i % (n + 1), i / (n + 1)); x == 0 || y == 0 || x == n || y == n }).collect::<Vec<u32>>(), hand);
+    run(&mut w, 2.0);
+    assert!(low_high(&w.surface(s)).0.z > 0.93, "{:?}", low_high(&w.surface(s)));
+}

@@ -1,0 +1,550 @@
+//! What bends: cloth, and soft things. Each is many small weights with lines between them that want to stay as long as
+//! they are. A cloth has a weight at each of its points; a soft thing has a grid of cells inside it, and its surface goes
+//! along with those. All of it is worked out in the same small steps as what is hard, so that both push each other.
+//! After "Small Steps in Physics Simulation" and "XPBD" (Macklin, Müller and others) and, for how a cloth resists being
+//! folded, "A Quadratic Bending Model for Inextensible Surfaces" (Bergou and others).
+use crate::drape::{Meet, Tip};
+use crate::tree::Bounds;
+use crate::vector::{v3, M3, Quat, V3};
+use std::collections::HashMap;
+
+/// A surface that folds. `starts` and `corners`: its faces, one after the other.
+#[derive(Clone, Debug)]
+pub struct Cloth { pub points: Vec<V3>, pub starts: Vec<u32>, pub corners: Vec<u32>, /** In kilograms for each square metre. */ pub mass: f32, /** By what part of its length it grows if it hangs by its own weight. */ pub stretch: f32, /** So far it sticks out over an edge before it hangs down, in metres. */ pub fold: f32, /** How much the air holds it back: 1 as it is. */ pub air: f32, pub friction: f32, /** So far it stays away from what it lies on. */ pub thick: f32, /** It doesn't go through itself. */ pub meets: bool }
+/// What gives way and comes back to its shape. `axes`: how its cells lie.
+#[derive(Clone, Debug)]
+pub struct Jelly { pub points: Vec<V3>, pub starts: Vec<u32>, pub corners: Vec<u32>, pub axes: M3, /** All of it, in kilograms. */ pub mass: f32, /** 0: it sinks in by a quarter under its own weight; 1: by hardly anything. */ pub firm: f32, /** How soon it stops wobbling. */ pub damp: f32, pub friction: f32, pub thick: f32, /** So many cells along its longest side. */ pub cells: usize }
+
+/// Wants to stay so long. `give`: how far it gives way for each newton.
+#[derive(Clone, Copy, Debug)]
+struct Line { a: u32, b: u32, long: f32, give: f32 }
+/// Two triangles beside each other: `k` of each of the four points together is how much it is bent there.
+#[derive(Clone, Copy, Debug)]
+struct Crease { p: [u32; 4], k: [f32; 4], /** As it was, along its normal. */ bent: f32, give: f32 }
+/// The eight corners of a cell. It is pulled back to its shape, as that lies best on where its corners are now: that way
+/// it never turns by itself, and comes back even from flat, or inside out. It also resists losing volume (`six`: times 6).
+#[derive(Clone, Copy, Debug)]
+struct Room { p: [u32; 8], six: f32, /** How it is turned by now. */ turn: Quat }
+/// A cell in five parts.
+const PARTS: [[usize; 4]; 5] = [[0, 1, 2, 4], [3, 2, 1, 7], [5, 4, 7, 1], [6, 7, 4, 2], [1, 2, 4, 7]];
+/// A point that goes where a body has it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pin { pub node: u32, pub body: u32, pub local: V3, /** As it is when nothing holds it. */ pub light: f32 }
+/// One that may touch part of a body before the next step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Near { pub feel: u32, pub body: u32, pub part: u32, pub tile: u32, /** On which side of the tile it is. */ pub side: f32 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct Sheet {
+    /// All its places are seen from here: so they are as exact far away as near.
+    pub home: V3,
+    loose: Vec<bool>,
+    /// It touched something in this step; and how fast the fastest of it went.
+    /** 1: what falls on it doesn't come back up; 0: like a trampoline. */ pub dull: f32, /** One through what it weighs. */ pub whole: f32, pub touched: bool, pub lay: bool, pub fast: f32,
+    pub x: Vec<V3>, pub old: Vec<V3>, pub v: Vec<V3>, /** 1 through its mass; 0 for what is held. */ pub light: Vec<f32>,
+    lines: Vec<Line>, /** Over several edges: only against getting longer. */ long: Vec<Line>, creases: Vec<Crease>, rooms: Vec<Room>, /** From the middle of a cell to its corners. */ cube: [V3; 8], firm: f32, full: f32, /** How easily one corner of one cell goes; and how far each point has to. */ one: f32, go: Vec<V3>,
+    /// What feels others: first the points of the surface, then some in between. Each is so much of some of the weights.
+    feels: Vec<(u32, u32)>, on: Vec<(u32, f32)>, pub skin: usize,
+    pub tiles: Vec<[u32; 3]>,
+    /// As it was at first: what was near each other then doesn't hit each other.
+    pub rest: Vec<V3>, pub gap: f32,
+    pub pins: Vec<Pin>,
+    pub friction: f32, pub thick: f32, air: f32, damp: f32, /** All of it slows down by this part each second. */ calms: f32, pub meets: bool,
+    pub awake: bool, /** What holds it is moved. */ pub pulled: bool, calm: f32, /** Where it was before this step. */ last: Vec<V3>,
+    /** Where it may meet itself, and where its points were when that was found, from its middle. */ pub folds: Vec<Meet>, pub seen: Vec<V3>,
+    pub near: Vec<Near>, pub tips: Vec<Tip>, /** What it touched in this small step: with what of it, which body, which way is out, and where from that one's middle. */ pub hits: Vec<(u32, u32, V3, V3)>,
+}
+/// Slower than this, in metres a second, for so long, and it lies still.
+const SLOW: f32 = 0.03;
+const CALM: f32 = 0.5;
+const G: f32 = 9.81;
+/// So many of its points at most.
+pub const NODES: usize = 200_000;
+
+/// Faces in triangles, and for those of four corners also both of their diagonals.
+fn cut(points: &[V3], starts: &[u32], corners: &[u32]) -> Option<(Vec<[u32; 3]>, Vec<[u32; 2]>)> {
+    let (mut tiles, mut across) = (Vec::new(), Vec::new());
+    for w in starts.windows(2) {
+        let c = corners.get(w[0] as usize..w[1] as usize)?;
+        if c.iter().any(|i| *i as usize >= points.len()) { return None; }
+        if c.len() == 4 {
+            across.push([c[0], c[2]]); across.push([c[1], c[3]]);
+            // Along the shorter one.
+            let p = |i: usize| points[c[i] as usize];
+            if p(0).minus(p(2)).length() <= p(1).minus(p(3)).length() { tiles.push([c[0], c[1], c[2]]); tiles.push([c[0], c[2], c[3]]); } else { tiles.push([c[0], c[1], c[3]]); tiles.push([c[1], c[2], c[3]]); }
+        } else { for i in 2..c.len() { tiles.push([c[0], c[i - 1], c[i]]); } }
+    }
+    Some((tiles, across))
+}
+fn area(a: V3, b: V3, c: V3) -> f32 { b.minus(a).cross(c.minus(a)).length() * 0.5 }
+/// The place on a triangle that is nearest to a point, as how much of each corner.
+pub(crate) fn nearest(p: V3, a: V3, b: V3, c: V3) -> [f32; 3] {
+    let (ab, ac, ap) = (b.minus(a), c.minus(a), p.minus(a));
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0]; }
+    let bp = p.minus(b);
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0]; }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { let t = part(d1, d1 - d3); return [1.0 - t, t, 0.0]; }
+    let cp = p.minus(c);
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0]; }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { let t = part(d2, d2 - d6); return [1.0 - t, 0.0, t]; }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { let t = part(d4 - d3, d4 - d3 + d5 - d6); return [0.0, 1.0 - t, t]; }
+    let sum = va + vb + vc;
+    if !(sum > 0.0) { return [1.0, 0.0, 0.0]; }
+    let (v, w) = (vb / sum, vc / sum);
+    [1.0 - v - w, v, w]
+}
+fn part(a: f32, b: f32) -> f32 { if b > 0.0 { a / b } else { 0.0 } }
+
+/// So much of the damping is for the whole of a soft thing.
+const WHOLE: f32 = 1.5;
+impl Sheet {
+    fn empty(friction: f32, thick: f32) -> Sheet { Sheet { home: V3::ZERO, loose: Vec::new(), one: 1.0, go: Vec::new(), dull: 0.0, whole: 0.0, touched: false, lay: false, fast: 0.0, x: Vec::new(), old: Vec::new(), v: Vec::new(), light: Vec::new(), lines: Vec::new(), long: Vec::new(), creases: Vec::new(), rooms: Vec::new(), cube: [V3::ZERO; 8], firm: 0.0, full: 0.0, feels: Vec::new(), on: Vec::new(), skin: 0, tiles: Vec::new(), rest: Vec::new(), gap: 0.0, pins: Vec::new(), friction, thick, air: 0.0, damp: 0.0, calms: 0.0, meets: false, awake: true, pulled: false, calm: 0.0, last: Vec::new(), folds: Vec::new(), seen: Vec::new(), near: Vec::new(), tips: Vec::new(), hits: Vec::new() } }
+    fn feel(&mut self, l: &[(u32, f32)]) { self.feels.push((self.on.len() as u32, l.len() as u32)); self.on.extend_from_slice(l); }
+    fn done(mut self) -> Sheet {
+        self.whole = 1.0 / self.light.iter().filter(|l| **l > 0.0).map(|l| 1.0 / l).sum::<f32>().max(1.0e-9);
+        self.old = self.x.clone();
+        self.v = vec![V3::ZERO; self.x.len()];
+        self.rest = (0..self.feels.len()).map(|f| self.at(f)).collect();
+        let long: f32 = self.tiles.iter().map(|t| self.rest[t[0] as usize].minus(self.rest[t[1] as usize]).length()).sum::<f32>() / self.tiles.len().max(1) as f32;
+        self.gap = (self.thick * 2.0).min(long * 0.6);
+        self
+    }
+    /// Where everything is seen from: the middle of it.
+    fn settle(points: &[V3], corners: &[u32]) -> Option<(V3, f32)> {
+        if corners.is_empty() || !points.iter().all(|p| p.is_finite()) { return None; }
+        let b = corners.iter().filter_map(|c| points.get(*c as usize)).fold(Bounds::none(), |b, p| b.with(*p));
+        let size = b.high.minus(b.low);
+        if !(size.length() > 1.0e-6) || !size.is_finite() { return None; }
+        Some((b.low.plus(b.high).times(0.5), size.x.max(size.y).max(size.z)))
+    }
+    /// `None` if it has no surface.
+    pub fn cloth(c: &Cloth) -> Option<Sheet> {
+        let (home, size) = Sheet::settle(&c.points, &c.corners)?;
+        let (tiles, across) = cut(&c.points, &c.starts, &c.corners)?;
+        let mut s = Sheet::empty(c.friction, c.thick);
+        s.home = home;
+        s.air = c.air; s.meets = c.meets; s.damp = 8.0; s.calms = 0.3 * c.air;
+        // Points in one place are one: what was cut open to lay it flat holds together.
+        let mut known: HashMap<(u32, u32, u32), u32> = HashMap::new();
+        let of: Vec<u32> = c.points.iter().map(|p| { let key = ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()); *known.entry(key).or_insert_with(|| { s.x.push(p.minus(home)); s.x.len() as u32 - 1 }) }).collect();
+        if s.x.len() > NODES { return None; }
+        for i in of.iter() { s.feel(&[(*i, 1.0)]); }
+        s.skin = of.len();
+        let mut mass = vec![0.0f32; s.x.len()];
+        let mut sides: HashMap<(u32, u32), (u32, Option<u32>)> = HashMap::new();
+        let mut order: Vec<(u32, u32)> = Vec::new();
+        let mut thin: Vec<(u32, u32)> = Vec::new();
+        for t in tiles.iter() {
+            let n = [of[t[0] as usize], of[t[1] as usize], of[t[2] as usize]];
+            let m = area(s.x[n[0] as usize], s.x[n[1] as usize], s.x[n[2] as usize]) * c.mass;
+            if n[0] == n[1] || n[1] == n[2] || n[2] == n[0] { continue; }
+            // One without an area, as beside a point on a straight edge: only its lines count.
+            if !(m > 0.0) { for k in 0..3 { let (a, b) = (n[k], n[(k + 1) % 3]); thin.push((a.min(b), a.max(b))); } continue; }
+            for i in n.iter() { mass[*i as usize] += m / 3.0; }
+            s.tiles.push(*t);
+            for k in 0..3 {
+                let (a, b, o) = (n[k], n[(k + 1) % 3], n[(k + 2) % 3]);
+                let key = (a.min(b), a.max(b));
+                match sides.get_mut(&key) { Some(e) => if e.1.is_none() { e.1 = Some(o); }, None => { sides.insert(key, (o, None)); order.push(key); } }
+            }
+        }
+        if s.tiles.is_empty() { return None; }
+        let least = mass.iter().copied().filter(|m| *m > 0.0).sum::<f32>() / mass.len() as f32 * 0.05;
+        for t in thin.iter() { for i in [t.0, t.1].iter() { mass[*i as usize] = mass[*i as usize].max(least); } }
+        s.light = mass.iter().map(|m| if *m > 0.0 { 1.0 / m.max(least) } else { 0.0 }).collect();
+        // What belongs to no face stays, and nothing asks for it.
+        s.loose = mass.iter().map(|m| !(*m > 0.0)).collect();
+        // Along the edges it is as firm as was asked for; across them, as woven cloth is, a little less.
+        let give = c.stretch / (c.mass * G * size);
+        // Woven cloth throws nothing back: what gives little loses it all.
+        s.dull = 1.0 / (1.0 + (c.stretch * 150.0).powi(2));
+        let mut had: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        let diagonal: std::collections::HashSet<(u32, u32)> = across.iter().map(|d| { let (a, b) = (of[d[0] as usize], of[d[1] as usize]); (a.min(b), a.max(b)) }).collect();
+        for e in order.iter().chain(thin.iter()) { if !diagonal.contains(e) && had.insert(*e) { s.line(e.0, e.1, give); } }
+        // A pull goes on by one edge at a time: over many of them long threads carry it, that only see to it that nothing gets
+        // too long.
+        let mut beside: Vec<Vec<u32>> = vec![Vec::new(); s.x.len()];
+        for l in s.lines.iter() { beside[l.a as usize].push(l.b); beside[l.b as usize].push(l.a); }
+        for far in [16usize, 4].iter() {
+            let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+            for a in 0..s.x.len() { for b in beside[a].iter() {
+                let (mut from, mut at) = (a, *b as usize);
+                let mut long = s.x[at].minus(s.x[from]).length();
+                let mut steps = 1;
+                while steps < *far {
+                    let way = s.x[at].minus(s.x[from]);
+                    let way = way.times(1.0 / way.length().max(1.0e-12));
+                    let mut best: Option<(usize, f32, f32)> = None;
+                    for n in beside[at].iter() { let d = s.x[*n as usize].minus(s.x[at]); let l = d.length().max(1.0e-12); let k = d.dot(way) / l; if k > 0.9 && best.map(|b| k > b.1) != Some(false) { best = Some((*n as usize, k, l)); } }
+                    match best { Some((n, _, l)) => { from = at; at = n; long += l; steps += 1; } None => break }
+                }
+                if steps < 3 || steps < *far / 4 { continue; }
+                let key = (a.min(at) as u32, a.max(at) as u32);
+                if a != at && !had.contains(&key) && seen.insert(key) { s.long.push(Line { a: a as u32, b: at as u32, long, give: give * steps as f32 }); }
+            } }
+        }
+        let slack = give * 4.0 + 0.02 / (c.mass * G * size);
+        for d in across.iter() { let (a, b) = (of[d[0] as usize], of[d[1] as usize]); if a != b && had.insert((a.min(b), a.max(b))) { s.line(a, b, slack); } }
+        let firm = c.mass * G * c.fold * c.fold * c.fold;
+        if firm > 0.0 {
+            let cot = |u: V3, v: V3| { let x = u.cross(v).length(); if x > 0.0 { (u.dot(v) / x).max(-20.0).min(20.0) } else { 0.0 } };
+            for e in order.iter() {
+                let (o, q) = match sides.get(e) { Some((o, Some(q))) if o != q => (*o, *q), _ => continue };
+                let p = [e.0, e.1, o, q];
+                let [a, b, c, d] = p.map(|i| s.x[i as usize]);
+                let long = b.minus(a);
+                let (c1, c2) = (cot(long, c.minus(a)), cot(long, d.minus(a)));
+                let (c3, c4) = (cot(long.times(-1.0), c.minus(b)), cot(long.times(-1.0), d.minus(b)));
+                let k = [c3 + c4, c1 + c2, -c1 - c3, -c2 - c4];
+                let wide = area(a, b, c) + area(a, b, d);
+                let e = a.times(k[0]).plus(b.times(k[1])).plus(c.times(k[2])).plus(d.times(k[3]));
+                let mut bent = e.dot(Sheet::up(a, b, c, d));
+                if bent.abs() < long.length() * 1.0e-3 { bent = 0.0; }
+                s.creases.push(Crease { p, k, bent, give: wide / (3.0 * firm) });
+            }
+        }
+        // The middle of each triangle feels too: or else a corner of a box would stick out between three points.
+        for i in 0..s.tiles.len() { let t = s.tiles[i]; let l = t.map(|k| (of[k as usize], 1.0 / 3.0)); s.feel(&l); }
+        Some(s.done())
+    }
+    fn line(&mut self, a: u32, b: u32, give: f32) { let long = self.x[a as usize].minus(self.x[b as usize]).length(); if long > 0.0 { self.lines.push(Line { a, b, long, give }); } }
+    /// Which way the two triangles at an edge look.
+    fn up(a: V3, b: V3, c: V3, d: V3) -> V3 { let n = b.minus(a).cross(c.minus(a)).plus(d.minus(a).cross(b.minus(a))); let l = n.length(); if l > 0.0 { n.times(1.0 / l) } else { V3::ZERO } }
+
+    /// `None` if it has no surface.
+    pub fn jelly(j: &Jelly) -> Option<Sheet> {
+        let (home, _) = Sheet::settle(&j.points, &j.corners)?;
+        let (tiles, _) = cut(&j.points, &j.starts, &j.corners)?;
+        if tiles.is_empty() { return None; }
+        let mut s = Sheet::empty(j.friction, j.thick);
+        s.home = home;
+        s.damp = j.damp * (20.0 + 20.0 * (1.0 - j.firm.max(0.0).min(1.0)));
+        s.tiles = tiles.iter().copied().filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
+        // Outward, also if it is mirrored or inside out: or else what lies on it would be drawn in.
+        let volume: f32 = s.tiles.iter().map(|t| { let [a, b, c] = t.map(|i| j.points[i as usize].minus(home)); a.dot(b.cross(c)) }).sum();
+        if volume < 0.0 { for t in s.tiles.iter_mut() { *t = [t[0], t[2], t[1]]; } }
+        // As its cells lie, from the corner of the first one.
+        let own: Vec<V3> = j.points.iter().map(|p| j.axes.back(p.minus(home))).collect();
+        let b = j.corners.iter().fold(Bounds::none(), |b, c| b.with(own[*c as usize]));
+        let size = b.high.minus(b.low);
+        let long = size.x.max(size.y).max(size.z);
+        let wide = long / j.cells.max(1).min(64) as f32;
+        let many = |v: f32| ((v / wide - 1.0e-3).ceil().max(1.0)) as usize;
+        let n = [many(size.x), many(size.y), many(size.z)];
+        let low = b.low.plus(b.high).times(0.5).minus(v3(n[0] as f32, n[1] as f32, n[2] as f32).times(wide * 0.5));
+        let cell = |p: V3| { let q = p.minus(low).times(1.0 / wide); let one = |v: f32, n: usize| (v.floor().max(0.0) as usize).min(n - 1); [one(q.x, n[0]), one(q.y, n[1]), one(q.z, n[2])] };
+        let nth = |c: [usize; 3]| (c[2] * n[1] + c[1]) * n[0] + c[0];
+        let mut full = vec![false; n[0] * n[1] * n[2]];
+        // Between its corners a large triangle feels too.
+        let mut more: Vec<V3> = Vec::new();
+        for t in s.tiles.iter() {
+            let [p, q, r] = t.map(|i| own[i as usize]);
+            let far = p.minus(q).length().max(q.minus(r).length()).max(r.minus(p).length());
+            let parts = ((far / wide * 3.0).ceil().max(1.0) as usize).min(200);
+            for u in 0..=parts { for v in 0..=parts - u {
+                let (a, b) = (u as f32 / parts as f32, v as f32 / parts as f32);
+                let at = p.times(1.0 - a - b).plus(q.times(a)).plus(r.times(b));
+                full[nth(cell(at))] = true;
+                if parts >= 3 && u % 3 == 1 && v % 3 == 1 && more.len() < 20_000 { more.push(at); }
+            } }
+        }
+        // What is inside: a line upwards through the middle of each column goes in and out.
+        let mut through: Vec<Vec<f32>> = vec![Vec::new(); n[0] * n[1]];
+        for t in s.tiles.iter() {
+            let [p, q, r] = t.map(|i| own[i as usize]);
+            let (a, b) = (cell(p.least(q).least(r)), cell(p.most(q).most(r)));
+            let d = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+            if d == 0.0 { continue; }
+            for y in a[1]..=b[1] { for x in a[0]..=b[0] {
+                // Off the middle by a hair: lines of a grid go right through that.
+                let (cx, cy) = (low.x + (x as f32 + 0.50137) * wide, low.y + (y as f32 + 0.50071) * wide);
+                let u = ((cx - p.x) * (r.y - p.y) - (cy - p.y) * (r.x - p.x)) / d;
+                let v = ((q.x - p.x) * (cy - p.y) - (q.y - p.y) * (cx - p.x)) / d;
+                if u >= 0.0 && v >= 0.0 && u + v < 1.0 { through[y * n[0] + x].push(p.z + (q.z - p.z) * u + (r.z - p.z) * v); }
+            } }
+        }
+        for y in 0..n[1] { for x in 0..n[0] {
+            let l = &mut through[y * n[0] + x];
+            if l.len() % 2 == 1 { continue; }
+            l.sort_unstable_by(|a, b| a.total_cmp(b));
+            for z in 0..n[2] { let h = low.z + (z as f32 + 0.5) * wide; if l.iter().filter(|v| **v < h).count() % 2 == 1 { full[nth([x, y, z])] = true; } }
+        } }
+        let mut nodes: HashMap<[usize; 3], u32> = HashMap::new();
+        let mut corner = |s: &mut Sheet, c: [usize; 3]| -> u32 { *nodes.entry(c).or_insert_with(|| { s.x.push(j.axes.of(low.plus(v3(c[0] as f32, c[1] as f32, c[2] as f32).times(wide)))); s.x.len() as u32 - 1 }) };
+        let mut cells: HashMap<[usize; 3], [u32; 8]> = HashMap::new();
+        let mut order: Vec<([usize; 3], [u32; 8])> = Vec::new();
+        for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+            if !full[nth([x, y, z])] { continue; }
+            let mut c = [0u32; 8];
+            for (i, k) in c.iter_mut().enumerate() { *k = corner(&mut s, [x + (i & 1), y + (i >> 1 & 1), z + (i >> 2 & 1)]); }
+            cells.insert([x, y, z], c); order.push(([x, y, z], c));
+        } } }
+        if order.is_empty() || s.x.len() > NODES { return None; }
+        let mut mass = vec![0.0f32; s.x.len()];
+        let one = j.mass / order.len() as f32 / 8.0;
+        // As firm as it takes to sink in by that part of its height, whatever it weighs.
+        let sinks = 0.25 * 0.002f32.powf(j.firm.max(0.0).min(1.0));
+        let ground = (size.x.max(wide) * size.y.max(wide)).max(1.0e-12);
+        let young = j.mass * G / ground / sinks * 0.5;
+        // So much for each of its corners, and for its volume.
+        s.firm = 2.0 / (young * wide).max(1.0e-9);
+        s.full = 36.0 * wide * wide * wide / (young * 2.0).max(1.0e-9);
+        for i in 0..8usize { s.cube[i] = j.axes.of(v3((i & 1) as f32 - 0.5, (i >> 1 & 1) as f32 - 0.5, (i >> 2 & 1) as f32 - 0.5).times(wide)); }
+        for (_, c) in order.iter() {
+            for i in c.iter() { mass[*i as usize] += one; }
+            s.rooms.push(Room { p: *c, six: wide * wide * wide * 6.0, turn: Quat::NONE });
+        }
+        s.one = 1.0 / one;
+        s.light = mass.iter().map(|m| 1.0 / m).collect();
+        let held = |p: V3| -> Vec<(u32, f32)> {
+            let at = cell(p);
+            let c = match cells.get(&at) { Some(c) => c, None => return vec![(0, 1.0)] };
+            let q = p.minus(low).times(1.0 / wide).minus(v3(at[0] as f32, at[1] as f32, at[2] as f32));
+            (0..8).map(|i| (c[i], (if i & 1 == 0 { 1.0 - q.x } else { q.x }) * (if i & 2 == 0 { 1.0 - q.y } else { q.y }) * (if i & 4 == 0 { 1.0 - q.z } else { q.z }))).filter(|k| k.1.abs() > 1.0e-5).collect()
+        };
+        for p in own.iter() { let l = held(*p); s.feel(&l); }
+        s.skin = own.len();
+        for p in more.iter() { let l = held(*p); s.feel(&l); }
+        Some(s.done())
+    }
+
+    pub fn feels(&self) -> usize { self.feels.len() }
+    /// Whether that body holds a part of this place. `held`: what holds each weight, or `u32::MAX`.
+    pub fn is_held(&self, f: usize, body: u32, held: &[u32]) -> bool { self.of(f).iter().any(|k| held[k.0 as usize] == body) }
+    /// How easily a place on a triangle is pushed: its corners may be parts of the same weights.
+    pub fn ease_on(&self, t: [usize; 3], k: [f32; 3]) -> f32 {
+        let (mut l, mut n) = ([(0u32, 0.0f32); 24], 0);
+        for (f, k) in t.iter().zip(k.iter()) { for (i, w) in self.of(*f).iter() { match l[..n].iter_mut().find(|l| l.0 == *i) { Some(l) => l.1 += w * k, None => if n < 24 { l[n] = (*i, w * k); n += 1; } } } }
+        let sum: f32 = l[..n].iter().map(|l| l.1 * l.1 * self.light[l.0 as usize]).sum();
+        l[..n].iter().fold(sum, |a, l| a.max(l.1 * self.light[l.0 as usize]))
+    }
+    /// The same, but so that none of its weights goes further than the place itself has to: or each push would add a little.
+    pub fn tame(&self, f: usize) -> f32 { self.of(f).iter().fold(self.ease(f), |a, k| a.max(k.1 * self.light[k.0 as usize])) }
+    /// Has it no inside?
+    pub fn is_open(&self) -> bool { self.rooms.is_empty() }
+    #[inline(always)]
+    fn of(&self, f: usize) -> &[(u32, f32)] { let (a, n) = self.feels[f]; &self.on[a as usize..(a + n) as usize] }
+    #[inline(always)]
+    fn sum(&self, f: usize, l: &[V3]) -> V3 { let mut p = V3::ZERO; for (i, w) in self.of(f).iter() { p = p.plus(l[*i as usize].times(*w)); } p }
+    #[inline(always)]
+    pub fn at(&self, f: usize) -> V3 { self.sum(f, &self.x) }
+    #[inline(always)]
+    pub fn was(&self, f: usize) -> V3 { self.sum(f, &self.old) }
+    pub fn speed(&self, f: usize) -> V3 { self.sum(f, &self.v) }
+    /// How easily it is pushed there.
+    #[inline(always)]
+    pub fn ease(&self, f: usize) -> f32 { let mut e = 0.0; for (i, w) in self.of(f).iter() { e += w * w * self.light[*i as usize]; } e }
+    #[inline(always)]
+    pub fn push(&mut self, f: usize, by: V3) { let (a, n) = self.feels[f]; for k in a as usize..(a + n) as usize { let (i, w) = self.on[k]; let i = i as usize; self.x[i] = self.x[i].plus(by.times(w * self.light[i])); } }
+    pub fn kick(&mut self, f: usize, by: V3) { let (a, n) = self.feels[f]; for k in a as usize..(a + n) as usize { let (i, w) = self.on[k]; let i = i as usize; self.v[i] = self.v[i].plus(by.times(w * self.light[i])); } }
+    /// Held at these points of its surface by a body: `place` says where on that.
+    pub fn hold(&mut self, points: &[u32], body: usize, place: &dyn Fn(V3) -> V3) {
+        let mut had: std::collections::HashSet<u32> = self.pins.iter().map(|k| k.node).collect();
+        for p in points.iter() { for (i, w) in self.of(*p as usize).to_vec().iter() {
+            // Of a soft thing the corners of the cell that are nearest.
+            if *w < 0.12 || !had.insert(*i) { continue; }
+            self.pins.push(Pin { node: *i, body: body as u32, local: place(self.x[*i as usize].plus(self.home)), light: self.light[*i as usize] });
+        } }
+    }
+    /// Its middle, and how that goes.
+    pub fn middle(&self) -> (V3, V3) { let k = 1.0 / self.x.len().max(1) as f32; (self.x.iter().fold(V3::ZERO, |s, p| s.plus(*p)).times(k), self.v.iter().fold(V3::ZERO, |s, p| s.plus(*p)).times(k)) }
+    pub fn surface(&self) -> Vec<V3> { (0..self.skin).map(|f| self.at(f).plus(self.home)).collect() }
+    pub fn bounds(&self) -> Bounds { self.x.iter().enumerate().filter(|p| self.loose.get(p.0) != Some(&true)).fold(Bounds::none(), |b, p| b.with(*p.1)) }
+
+    /// Before each step: the air, what wobbles, and where it is seen from.
+    pub fn begin(&mut self, dt: f32) {
+        let n = self.x.len();
+        // Along its lines it calms down.
+        let k = 1.0 - (-self.damp * dt).exp();
+        for l in self.lines.iter() {
+            let (a, b) = (l.a as usize, l.b as usize);
+            let sum = self.light[a] + self.light[b];
+            if sum == 0.0 { continue; }
+            let d = self.x[b].minus(self.x[a]);
+            let long = d.dot(d);
+            if !(long > 0.0) { continue; }
+            let by = d.times(d.dot(self.v[b].minus(self.v[a])) / long * k / sum);
+            self.v[a] = self.v[a].plus(by.times(self.light[a]));
+            self.v[b] = self.v[b].minus(by.times(self.light[b]));
+        }
+        for r in self.rooms.iter() {
+            let p = r.p.map(|i| i as usize);
+            let (mut mid, mut go, mut light) = (V3::ZERO, V3::ZERO, 0.0f32);
+            for i in p.iter() { mid = mid.plus(self.x[*i]); go = go.plus(self.v[*i]); light = light.max(self.light[*i]); }
+            if !(light > 0.0) { continue; }
+            let (mid, go) = (mid.times(0.125), go.times(0.125));
+            let (mut spin, mut size) = (V3::ZERO, 0.0);
+            for i in p.iter() { let q = self.x[*i].minus(mid); spin = spin.plus(q.cross(self.v[*i])); size += q.dot(q); }
+            let w = spin.times(1.5 / size.max(1.0e-12));
+            for i in p.iter() { let d = self.v[*i].minus(go).minus(w.cross(self.x[*i].minus(mid))); self.v[*i] = self.v[*i].minus(d.times(k * self.light[*i] / light)); }
+        }
+        // A cell by itself knows little of how the whole one wobbles.
+        if !self.rooms.is_empty() && self.light.iter().all(|l| *l > 0.0) {
+            let mut all = 0.0f32;
+            let (mut mid, mut go) = (V3::ZERO, V3::ZERO);
+            for i in 0..n { let m = 1.0 / self.light[i]; all += m; mid = mid.plus(self.x[i].times(m)); go = go.plus(self.v[i].times(m)); }
+            let (mid, go) = (mid.times(1.0 / all), go.times(1.0 / all));
+            let (mut spin, mut a) = (V3::ZERO, M3::ZERO);
+            for i in 0..n {
+                let (m, q) = (1.0 / self.light[i], self.x[i].minus(mid));
+                spin = spin.plus(q.cross(self.v[i]).times(m));
+                let d = q.dot(q);
+                a.x = a.x.plus(v3(d, 0.0, 0.0).minus(q.times(q.x)).times(m)); a.y = a.y.plus(v3(0.0, d, 0.0).minus(q.times(q.y)).times(m)); a.z = a.z.plus(v3(0.0, 0.0, d).minus(q.times(q.z)).times(m));
+            }
+            let (w, k) = (a.inverse().of(spin), 1.0 - (-self.damp * WHOLE * dt).exp());
+            for i in 0..n { let d = self.v[i].minus(go).minus(w.cross(self.x[i].minus(mid))); self.v[i] = self.v[i].minus(d.times(k)); }
+            // What lies there and only rocks a little gives that up.
+            if self.lay && go.length() < 0.3 { let k = 0.05f32.powf(dt); for v in self.v.iter_mut() { *v = v.times(k); } }
+        }
+        // One that is held swings: as seen from there it gives that up too.
+        if !self.rooms.is_empty() && !self.pins.is_empty() {
+            let still = self.pins.iter().fold(V3::ZERO, |s, p| s.plus(self.v[p.node as usize])).times(1.0 / self.pins.len() as f32);
+            let k = 1.0 - (-self.damp * 0.15 * dt).exp();
+            for v in self.v.iter_mut() { *v = v.minus(v.minus(still).times(k)); }
+        }
+        if self.calms > 0.0 { let k = (-self.calms * dt).exp(); for v in self.v.iter_mut() { *v = v.times(k); } }
+        if self.air > 0.0 {
+            for i in 0..self.tiles.len() {
+                let p = self.tiles[i].map(|k| self.on[self.feels[k as usize].0 as usize].0 as usize);
+                let across = self.x[p[1]].minus(self.x[p[0]]).cross(self.x[p[2]].minus(self.x[p[0]]));
+                let long = across.length();
+                if !(long > 0.0) { continue; }
+                let u = across.times(1.0 / long);
+                let speed = u.dot(self.v[p[0]].plus(self.v[p[1]]).plus(self.v[p[2]])) / 3.0;
+                let light = (self.light[p[0]] + self.light[p[1]] + self.light[p[2]]) / 3.0;
+                // Air weighs 1.2 kilograms for each cubic metre. Never more than would stop it.
+                let by = (0.5 * 1.2 * 1.2 * self.air * long * 0.5 * speed.abs() * dt * light / 3.0).min(0.5) * speed;
+                for k in p.iter() { if self.light[*k] > 0.0 { self.v[*k] = self.v[*k].minus(u.times(by)); } }
+            }
+        }
+        if n > 0 { let far = self.x[0]; if far.length() > 16.0 { self.home = self.home.plus(far); for i in 0..n { self.x[i] = self.x[i].minus(far); self.old[i] = self.old[i].minus(far); } } }
+        self.last.clear(); self.last.extend_from_slice(&self.x);
+    }
+    /// It falls on for a moment.
+    pub fn fall(&mut self, h: f32, gravity: V3) {
+        let g = gravity.times(h);
+        for i in 0..self.x.len() {
+            self.old[i] = self.x[i];
+            if self.light[i] == 0.0 { continue; }
+            self.v[i] = self.v[i].plus(g);
+            self.x[i] = self.x[i].plus(self.v[i].times(h));
+        }
+    }
+    /// All that holds it together, once; always in the same order: by turns from either end, what is wedged would jump
+    /// between two places and never lie still.
+    pub fn solve(&mut self, h: f32) {
+        let k = 1.0 / (h * h);
+        for l in self.long.iter() {
+            let (a, b) = (l.a as usize, l.b as usize);
+            let d = self.x[b].minus(self.x[a]);
+            let far = d.dot(d);
+            if far <= l.long * l.long { continue; }
+            let (p, q) = (self.light[a], self.light[b]);
+            let (long, w) = (far.sqrt(), p + q + l.give * k);
+            if !(w > 0.0) { continue; }
+            let by = d.times((long - l.long) / (long * w));
+            self.x[a] = self.x[a].plus(by.times(p));
+            self.x[b] = self.x[b].minus(by.times(q));
+        }
+        let n = self.lines.len();
+        for i in 0..n {
+            let l = self.lines[i];
+            let (a, b) = (l.a as usize, l.b as usize);
+            let (p, q) = (self.light[a], self.light[b]);
+            let d = self.x[b].minus(self.x[a]);
+            let long = d.length();
+            let w = p + q + l.give * k;
+            if !(long > 0.0) || !(w > 0.0) { continue; }
+            let by = d.times((long - l.long) / (long * w));
+            self.x[a] = self.x[a].plus(by.times(p));
+            self.x[b] = self.x[b].minus(by.times(q));
+        }
+        for c in self.creases.iter() {
+            let p = c.p.map(|i| i as usize);
+            let mut e = V3::ZERO;
+            let mut w = c.give * k;
+            for i in 0..4 { e = e.plus(self.x[p[i]].times(c.k[i])); w += c.k[i] * c.k[i] * self.light[p[i]]; }
+            if c.bent != 0.0 { e = e.minus(Sheet::up(self.x[p[0]], self.x[p[1]], self.x[p[2]], self.x[p[3]]).times(c.bent)); }
+            if !(w > 0.0) { continue; }
+            let e = e.times(1.0 / w);
+            for i in 0..4 { self.x[p[i]] = self.x[p[i]].minus(e.times(c.k[i] * self.light[p[i]])); }
+        }
+        if self.rooms.is_empty() { return; }
+        // All cells from the same state, and each point goes to the middle of where its cells want it: one after the other
+        // it would lean to where the last ones are, and never lie still.
+        let (cube, firm, full, one, x) = (self.cube, self.firm * k, self.full * k, self.one, &self.x);
+        let mut go = std::mem::replace(&mut self.go, Vec::new());
+        go.clear(); go.resize(x.len(), V3::ZERO);
+        let by = one / (one + firm);
+        for r in self.rooms.iter_mut() {
+            let at = r.p.map(|i| x[i as usize]);
+            let mid = at.iter().fold(V3::ZERO, |a, p| a.plus(*p)).times(0.125);
+            // "A Robust Method to Extract the Rotational Part of Deformations" (Müller and others): from how it was turned
+            // a moment ago, a little further.
+            let mut m = r.turn.matrix();
+            for _ in 0..2 {
+                let (mut twist, mut along) = (V3::ZERO, 0.0f32);
+                for k in 0..8 { let (g, x) = (m.of(cube[k]), at[k].minus(mid)); twist = twist.plus(g.cross(x)); along += g.dot(x); }
+                // Of a turn a cube feels two thirds: with all of it, it is there at once, and nothing comes too late.
+                let w = twist.times(1.5 / (along.abs() + cube[0].dot(cube[0]) * 0.08));
+                let s = w.length();
+                if !(s > 1.0e-7) { break; }
+                r.turn = r.turn.turned(w.times((0.5 / s).min(1.0)), 1.0);
+                m = r.turn.matrix();
+            }
+            let mut to = at;
+            for k in 0..8 { to[k] = at[k].plus(mid.plus(m.of(cube[k])).minus(at[k]).times(by)); }
+            let (six, g) = Sheet::six(&to);
+            let mut w = full;
+            for k in 0..8 { w += one * g[k].dot(g[k]); }
+            // Of one that is almost flat it can't be said which way is out: the rest above sees to that.
+            if w > 0.0 && six >= r.six * 0.1 { let by = (r.six - six) / w * one; for k in 0..8 { to[k] = to[k].plus(g[k].times(by)); } }
+            for k in 0..8 { let i = r.p[k] as usize; go[i] = go[i].plus(to[k].minus(at[k])); }
+        }
+        // As light as it is, it is the corner of so many.
+        for (i, d) in go.iter().enumerate() { if self.light[i] > 0.0 { self.x[i] = self.x[i].plus(d.times(self.light[i] / one)); } }
+        self.go = go;
+    }
+    #[cfg(test)]
+    pub fn no_volume(&mut self) { self.full = f32::INFINITY; }
+    /// Six times the volume of a cell, and how that grows if each of its corners goes.
+    fn six(x: &[V3; 8]) -> (f32, [V3; 8]) {
+        let (mut six, mut g) = (0.0, [V3::ZERO; 8]);
+        for t in PARTS.iter() {
+            let a = x[t[0]];
+            let (b, c, d) = (x[t[1]].minus(a), x[t[2]].minus(a), x[t[3]].minus(a));
+            let (gb, gc, gd) = (c.cross(d), d.cross(b), b.cross(c));
+            six += gb.dot(b);
+            g[t[0]] = g[t[0]].minus(gb).minus(gc).minus(gd);
+            g[t[1]] = g[t[1]].plus(gb); g[t[2]] = g[t[2]].plus(gc); g[t[3]] = g[t[3]].plus(gd);
+        }
+        (six, g)
+    }
+    /// How fast it goes now follows from where it got to.
+    pub fn end(&mut self, h: f32) {
+        let k = 1.0 / h;
+        for i in 0..self.x.len() {
+            let v = self.x[i].minus(self.old[i]).times(k);
+            if !v.is_finite() { self.x[i] = self.old[i]; self.v[i] = V3::ZERO; continue; }
+            let s = v.length();
+            self.v[i] = if s > 300.0 { self.x[i] = self.old[i].plus(v.times(300.0 / s * h)); v.times(300.0 / s) } else { v };
+        }
+    }
+    /// Whether it lies still by now. `stirred`: something that moves touches or holds it.
+    pub fn rests(&mut self, dt: f32, stirred: bool) {
+        let mut most = 0.0f32;
+        for (a, b) in self.x.iter().zip(self.last.iter()) { let v = a.minus(*b); most = most.max(v.dot(v)); }
+        self.fast = most.sqrt() / dt;
+        // At the top of its way it is slow too: it rests on something, or hangs.
+        if stirred || !self.touched && self.pins.is_empty() || most > SLOW * SLOW * dt * dt { self.calm = 0.0; return; }
+        self.calm += dt;
+        if self.calm >= CALM { self.awake = false; for v in self.v.iter_mut() { *v = V3::ZERO; } }
+    }
+    pub fn wake(&mut self) { self.awake = true; self.calm = 0.0; }
+}
