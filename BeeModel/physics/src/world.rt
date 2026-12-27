@@ -44,10 +44,10 @@ pub(crate) struct Body {
     /// From where it is put to its middle, at the beginning; and where that is now.
     off: V3, pub x: V3, pub q: Quat, pub v: V3, pub w: V3,
     /// What a push does to it, by how heavy it is and how hard to turn: 0 for what is still.
-    pub light: f32, ease: M3, /** How hard it is to turn, for each kilogram. */ heft: M3,
+    pub light: f32, pub ease: M3, /** How hard it is to turn, for each kilogram. */ heft: M3,
     /// The same as it is turned now; how far it went in this step, and turned.
     pub now: M3, pub gone: V3, pub twist: M3, pub from: Quat,
-    pub parts: Vec<Part>, round: bool, radius: f32, least: f32,
+    pub parts: Vec<Part>, round: bool, pub radius: f32, least: f32,
     pub friction: f32, bounce: f32, drag: f32, spin_drag: f32,
     pub awake: bool, pub calm: f32, isle: u32,
     /// How many joints it has; and how fast it was when it began to be calm, and spun.
@@ -59,6 +59,8 @@ pub(crate) struct Body {
     pub grown: Option<(M3, M3)>, pub growth: M3, pub grows: bool,
     /// It is carried: what a push will do to it once it is let go.
     held: Option<(f32, M3)>,
+    /// Where air can push it, once there is some; and how it was pushed from afar when it went to rest.
+    pub sides: Option<Arc<Vec<crate::field::Side>>>, pub blown: V3,
 }
 impl Body {
     /// How fast it goes, all in all: what only turns about its own length is slow, however long it is.
@@ -92,7 +94,7 @@ struct Contact {
     friction: f32, bounce: f32, slop: f32, firm: bool,
 }
 #[derive(Clone, Debug)]
-pub struct World { pub(crate) bodies: Vec<Body>, /** What bends. */ pub(crate) sheets: Vec<Sheet>, pub(crate) meets: Vec<Meet>, contacts: Vec<Contact>, ties: Vec<Tie>, /** How often they are gone through: as often as one thing has joints. */ passes: usize, /** What holds what is held by the world. */ nail: Option<usize>, /** Those that a joint keeps from hitting each other, in order. */ joined: Vec<(u32, u32)>, /** What is carried by something that falls doesn't push that. */ rides: Vec<(u32, u32)>, pub gravity: V3, /** Something is much heavier than another. */ uneven: bool }
+pub struct World { pub(crate) bodies: Vec<Body>, /** What bends. */ pub(crate) sheets: Vec<Sheet>, pub(crate) meets: Vec<Meet>, /** What blows and pulls. */ pub(crate) fields: crate::field::Fields, contacts: Vec<Contact>, ties: Vec<Tie>, /** How often they are gone through: as often as one thing has joints. */ passes: usize, /** What holds what is held by the world. */ nail: Option<usize>, /** Those that a joint keeps from hitting each other, in order. */ joined: Vec<(u32, u32)>, /** What is carried by something that falls doesn't push that. */ rides: Vec<(u32, u32)>, pub gravity: V3, /** Something is much heavier than another. */ uneven: bool }
 
 /// How often in a second what touches is found, at least; and in how many parts each of those steps is.
 const RATE: f32 = 120.0;
@@ -117,7 +119,7 @@ pub(crate) struct Soft { pub rate: f32, pub mass: f32, pub keep: f32 }
 pub(crate) fn soft(hertz: f32, h: f32) -> Soft { let o = 6.2831853 * hertz; let a = 20.0 + h * o; let b = h * o * a; let c = 1.0 / (1.0 + b); Soft { rate: o / a, mass: b * c, keep: c } }
 
 impl World {
-    pub fn new(gravity: V3) -> World { World { bodies: Vec::new(), sheets: Vec::new(), meets: Vec::new(), contacts: Vec::new(), ties: Vec::new(), passes: TIES, nail: None, joined: Vec::new(), rides: Vec::new(), gravity, uneven: false } }
+    pub fn new(gravity: V3) -> World { World { bodies: Vec::new(), sheets: Vec::new(), meets: Vec::new(), fields: crate::field::Fields::new(), contacts: Vec::new(), ties: Vec::new(), passes: TIES, nail: None, joined: Vec::new(), rides: Vec::new(), gravity, uneven: false } }
     pub fn len(&self) -> usize { self.bodies.len() }
     pub fn is_empty(&self) -> bool { self.bodies.is_empty() }
     pub fn add(&mut self, t: Thing) -> usize {
@@ -159,7 +161,7 @@ impl World {
             heft = M3 { x: whole.x.times(light), y: whole.y.times(light), z: whole.z.times(light) };
         }
         let parts: Vec<Part> = l.into_iter().map(|p| p.0).collect();
-        self.bodies.push(Body { off, x: t.at.plus(off), q: Quat::NONE, v: V3::ZERO, w: V3::ZERO, light, ease, heft, now: ease, gone: V3::ZERO, twist: Quat::NONE.matrix(), from: Quat::NONE, parts, round, radius, least, friction: t.friction, bounce: t.bounce, drag: t.drag, spin_drag: t.spin_drag, awake: light > 0.0, calm: 0.0, isle: u32::MAX, ties: 0, was: (V3::ZERO, V3::ZERO), bare: false, borne: None, felt: false, hangs: false, guided: false, grown: None, growth: Quat::NONE.matrix(), grows: false, held: None });
+        self.bodies.push(Body { off, x: t.at.plus(off), q: Quat::NONE, v: V3::ZERO, w: V3::ZERO, light, ease, heft, now: ease, gone: V3::ZERO, twist: Quat::NONE.matrix(), from: Quat::NONE, parts, round, radius, least, friction: t.friction, bounce: t.bounce, drag: t.drag, spin_drag: t.spin_drag, awake: light > 0.0, calm: 0.0, isle: u32::MAX, ties: 0, was: (V3::ZERO, V3::ZERO), bare: false, borne: None, felt: false, hangs: false, guided: false, grown: None, growth: Quat::NONE.matrix(), grows: false, sides: None, blown: V3::ZERO, held: None });
         let all = self.bodies.iter().filter(|b| b.moves()).map(|b| b.light);
         let (low, high) = all.fold((f32::MAX, 0.0f32), |(a, b), l| (a.min(l), b.max(l)));
         self.uneven = high > low * 8.0;
@@ -247,15 +249,28 @@ impl World {
         for b in self.bodies.iter_mut() { b.grows = match &b.grown { Some((a, z)) => a.x != z.x || a.y != z.y || a.z != z.z, None => false }; }
         for i in 0..n {
             let k = (i + 1) as f32 / n as f32;
+            self.fields.part(k);
             for b in self.bodies.iter_mut().filter(|b| b.grows) { if let Some((a, z)) = &b.grown { let one = |a: V3, z: V3| a.plus(z.minus(a).times(k)); b.growth = M3 { x: one(a.x, z.x), y: one(a.y, z.y), z: one(a.z, z.z) }; } }
             self.step(seconds / n as f32);
         }
         for b in self.bodies.iter_mut() { if let Some((a, z)) = &mut b.grown { *a = *z; b.growth = *z; } }
+        self.fields.there();
         // Without what rounding did on the way.
         for (i, at, q) in led.iter() { let b = &mut self.bodies[*i]; if !b.moves() { b.q = *q; b.x = at.plus(q.matrix().of(b.off)); } }
     }
 
+    /// These wake up, and all that rests with them.
+    pub(crate) fn rouse(&mut self, wake: &[u32]) {
+        let isles: std::collections::HashSet<u32> = wake.iter().map(|i| self.bodies[*i as usize].isle).collect();
+        for (i, b) in self.bodies.iter_mut().enumerate() {
+            if b.awake || !b.moves() || !(isles.contains(&b.isle) && b.isle != u32::MAX || wake.contains(&(i as u32))) { continue; }
+            b.awake = true; b.calm = 0.0;
+            let m = b.q.matrix();
+            b.now = m.after(&b.ease).after(&m.flipped()); b.gone = V3::ZERO; b.from = b.q; b.twist = Quat::NONE.matrix();
+        }
+    }
     fn step(&mut self, dt: f32) {
+        self.blown(dt);
         if !self.has_loose() && !self.bodies.iter().any(|b| b.awake || b.is_led()) { return; }
         let h = dt / PARTS as f32;
         for b in self.bodies.iter_mut() { if b.moves() && !b.awake { continue; } let m = b.q.matrix(); for p in b.parts.iter_mut() { p.now = m.of(p.mid); if let Form::Hull(k) = &p.form { p.turned.turn(k, &m); } } b.now = m.after(&b.ease).after(&m.flipped()); b.gone = V3::ZERO; b.from = b.q; b.twist = Quat::NONE.matrix(); }
@@ -400,13 +415,7 @@ impl World {
                 for k in hits.iter() { new.push(self.contact(i, j, k, &mut old[first..last])); }
             }
             if wake.is_empty() { break; }
-            let isles: std::collections::HashSet<u32> = wake.iter().map(|i| self.bodies[*i as usize].isle).collect();
-            for (i, b) in self.bodies.iter_mut().enumerate() {
-                if b.awake || !b.moves() || !(isles.contains(&b.isle) && b.isle != u32::MAX || wake.contains(&(i as u32))) { continue; }
-                b.awake = true; b.calm = 0.0;
-                let m = b.q.matrix();
-                b.now = m.after(&b.ease).after(&m.flipped()); b.gone = V3::ZERO; b.from = b.q; b.twist = Quat::NONE.matrix();
-            }
+            self.rouse(&wake);
         }
         // What rests on what rests is as it was.
         let had: Vec<(u32, u32)> = pairs.iter().filter(|p| !p.2).map(|p| (p.0, p.1)).collect();

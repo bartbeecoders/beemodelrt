@@ -265,7 +265,7 @@ impl Scene {
     }
     /// Whether it falls later on, and until now goes by its keys.
     pub fn is_carried(&self, id: ObjectId) -> bool { let (start, f) = (self.setup().start as f32, self.frame); self.get(self.root_of(id)).and_then(|o| o.rigid).map(|r| r.falls && r.until > start && f <= r.until) == Some(true) }
-    fn falls_itself(&self, id: ObjectId) -> bool { self.get(id).filter(|_| !self.bends(id)).and_then(|o| o.rigid).map(|r| r.falls) == Some(true) }
+    pub(crate) fn falls_itself(&self, id: ObjectId) -> bool { self.get(id).filter(|_| !self.bends(id)).and_then(|o| o.rigid).map(|r| r.falls) == Some(true) }
     /// All that takes part.
     pub fn rigids(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.rigid.is_some() && o.is_mesh() && !self.bends(**i)) == Some(true) && self.part_of(**i).is_none()).copied().collect() }
     /// What Auto takes something that falls for: Ball, Hull, or Mesh if it has dents.
@@ -389,6 +389,14 @@ impl Scene {
             for v in j.values().iter() { real(*v, &mut h); }
             lies(*id, &mut h);
         }
+        for id in self.fields().iter() {
+            88u8.hash(&mut h); id.hash(&mut h);
+            // Its strength may have keys: those say it then, and not what it is at the frame that is shown.
+            let keyed = self.get(*id).and_then(|o| o.motion()).and_then(|m| m.track(crate::keys::STRENGTH)).filter(|t| !t.keys.is_empty());
+            for (i, v) in self.get(*id).and_then(|o| o.field).iter().flat_map(|f| f.values()).enumerate() { if i != 1 || keyed.is_none() { real(v, &mut h); } }
+            if let Some(t) = keyed { (t.keys.len(), t.before as u8, t.after as u8).hash(&mut h); for k in t.keys.iter() { (k.between as u8).hash(&mut h); for v in [k.at, k.value, k.left[0], k.left[1], k.right[0], k.right[1]].iter() { real(*v, &mut h); } } }
+            lies(*id, &mut h);
+        }
         while let Some(id) = to_do.pop() { shape(id, &mut h, &mut to_do); }
         Some(h.finish())
     }
@@ -465,6 +473,8 @@ impl Scene {
             match self.drape(&mut r.world, *id, k, start, &mut grip) { Ok(b) => r.bent.push(b), Err(why) => r.trouble.push((*id, why)) }
         }
         r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
+        let blows = self.blowing(&r, s.start as f32);
+        r.world.blow(blows);
         r.keep();
         r
     }
@@ -508,7 +518,9 @@ impl Scene {
             let led: Vec<(usize, V3, Quat)> = run.led.iter().filter(|l| !run.late.iter().any(|t| t.0 == l.1 && f > t.1)).filter_map(|(id, n, m)| self.get(*id).map(|o| { let now = self.along(&run, *id, *n, f).unwrap_or(self.place_at(o, f)); (*n, to(origin(&now)), twist(m, &now)) })).collect();
             // What was carried by something that falls is where that has got to.
             let puts: Vec<(usize, V3, Quat)> = run.late.iter().filter(|l| f > l.1 && f - 1.0 <= l.1).filter_map(|l| { let (id, n, m) = run.led.iter().find(|r| r.1 == l.0)?; let now = self.along(&run, *id, *n, f - 1.0)?; Some((*n, to(origin(&now)), twist(m, &now))) }).collect();
+            let blows = self.blowing(&run, f);
             let r = Arc::make_mut(&mut run);
+            r.world.blow(blows);
             // What it holds goes along with its size too: so a curtain is drawn.
             let grown: Vec<(usize, M3)> = if r.bent.is_empty() { Vec::new() } else { r.led.iter().filter_map(|(id, n, m)| {
                 let (now, back) = (self.place_at(self.get(*id)?, f), m.inverse()?);
@@ -563,6 +575,20 @@ impl Scene {
             self.falls.done = self.version;
         } else { self.falls.run = Some(run); }
         there
+    }
+    /// All that blows and pulls, as it is at a frame. What hangs on something that falls is where that has got to, and that feels nothing of it.
+    fn blowing(&self, run: &Run, f: f32) -> Vec<bee_physics::Field> {
+        self.fields().into_iter().filter_map(|id| {
+            let o = self.get(id)?;
+            let w = o.field_at(f)?;
+            let own = self.place_at(o, f);
+            let on = self.above(id).into_iter().find_map(|i| { let i = self.root_of(i); run.falling.iter().find(|r| r.0 == i).map(|r| (i, r)) });
+            Some(match on {
+                Some((_, (_, k, _))) if run.late.iter().any(|l| l.0 == *k && f <= l.1) => self.blows(&w, &own, Some(*k)),
+                Some((i, (_, k, m))) => { let (p, q) = run.world.place(*k); let now = self.get(i).and_then(|o| self.place_at(o, f).inverse()).map(|b| carried(m, p, q).times(&b).times(&own)).unwrap_or(own); self.blows(&w, &now, Some(*k)) }
+                None => self.blows(&w, &own, None),
+            })
+        }).collect()
     }
     /// Where something is that is carried by what falls.
     fn along(&self, run: &Run, id: ObjectId, n: usize, f: f32) -> Option<Mat4> {

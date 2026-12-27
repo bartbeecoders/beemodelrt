@@ -2,7 +2,7 @@
 use crate::model::{Doc, Eye};
 use crate::table::{many, named, some};
 use bee_commands::{Arg, Given, Kind};
-use bee_scene::{Joint, Joints, Mesh, Modifier, Names, Object, ObjectId, Rigid, Rigids, Scene, Vec3, What, JOINTS, RIGIDS};
+use bee_scene::{Field, Fields, Joint, Joints, Mesh, Modifier, Names, Object, ObjectId, Rigid, Rigids, Scene, Vec3, What, JOINTS, RIGIDS};
 
 const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
 /// As Blender calls them.
@@ -348,6 +348,70 @@ pub(crate) fn joint(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     }
     Ok(says)
 }
+pub(crate) const FIELD_ADD_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(bee_scene::FIELDS), "Wind blows one way. Whirl goes round, as a tornado. Force pulls to where it is or pushes away, as a magnet; Wind if it isn't said"), arg("at", Kind::Vector, "where it is; it matters only with a reach or a width, and for a Whirl and a Force"), arg("name", Kind::Text, "what it is called"), WAY, STRENGTH, GUSTS, GUST, REACH, WIDTH, INWARD, LIFT, FALLOFF];
+pub(crate) const FIELD_ARGS: &[Arg] = &[arg("name", Kind::Text, "which field; without it the selected ones"), arg("kind", Kind::OneOf(bee_scene::FIELDS), "another kind, which begins as usual"), WAY, STRENGTH, GUSTS, GUST, REACH, WIDTH, INWARD, LIFT, FALLOFF];
+const WAY: Arg = arg("direction", Kind::Vector, "which way the wind blows, 1,0,0 if it isn't said; or what a whirl goes around, 0,0,1");
+const STRENGTH: Arg = arg("strength", Kind::Number, "of air: metres a second. 3 is a breeze, 8 moves a flag well, 20 is a storm; a minus turns it round. Of a Force: metres a second squared at a metre or nearer, 10 is about as strong as gravity; less than 0 pulls, more pushes away. It can have keys: key.insert what=Strength");
+const GUSTS: Arg = arg("gusts", Kind::Number, "of a Wind: how uneven it is, 0 to 1; 0.3 if it isn't said");
+const GUST: Arg = arg("gust_size", Kind::Number, "how large one gust is, in metres; 2 if it isn't said");
+const REACH: Arg = arg("reach", Kind::Number, "so many metres from it nothing is felt any more, and from half way it fades; of a Whirl from its axis. 0: everywhere. 5 for a Whirl, else 0 if it isn't said");
+const WIDTH: Arg = arg("width", Kind::Number, "of a Wind: a stream as from a fan, so wide from its middle, and only in front of it. 0: everywhere");
+const INWARD: Arg = arg("inward", Kind::Number, "of a Whirl: how fast the air goes to its middle, in metres a second; 4 if it isn't said. With too little all is flung out");
+const LIFT: Arg = arg("lift", Kind::Number, "of a Whirl: how fast the air goes up in it; 3 if it isn't said");
+const FALLOFF: Arg = arg("falloff", Kind::Number, "of a Force: how it gets less with how far it is. 0 not at all, 1 half as strong twice as far, 2 a quarter; 1 if it isn't said");
+/// What is given of its values.
+fn blow(w: &mut Field, g: &Given) -> Result<(), String> {
+    for (kind, l) in [(Fields::Wind, &["gusts", "gust_size", "width"][..]), (Fields::Whirl, &["inward", "lift"][..]), (Fields::Force, &["falloff"][..])].iter() { if w.kind != *kind { if let Some(n) = l.iter().find(|n| g.number(n).is_some()) { return Err(format!("only a {} has {}", kind.name(), n)); } } }
+    if w.kind == Fields::Force && g.vector("direction").is_some() { return Err("a Force has no direction: it pulls to where it is, or pushes away from there".to_string()); }
+    for (n, to) in [("strength", &mut w.strength), ("gusts", &mut w.gusts), ("gust_size", &mut w.grain), ("reach", &mut w.reach), ("width", &mut w.width), ("inward", &mut w.inward), ("lift", &mut w.lift), ("falloff", &mut w.falls)].into_iter() { if let Some(v) = g.number(n) { *to = v; } }
+    if !w.is_sound() { return Err("strength, inward and lift are -1000 to 1000, gusts 0 to 1, a gust 0.01 to 10000 metres, reach and width 0 to 10000, and falloff 0 to 10".to_string()); }
+    Ok(())
+}
+pub(crate) fn field_add(d: &mut Doc, e: &Eye, g: &Given) -> Result<String, String> {
+    let kind = g.text("kind").and_then(Fields::of).unwrap_or(Fields::Wind);
+    let mut w = Field::new(kind);
+    blow(&mut w, g)?;
+    let wanted = g.text("name").unwrap_or(kind.name());
+    crate::table::good_name(wanted)?;
+    let mut names = Names::of(&d.scene);
+    let mesh = d.scene.add_mesh(Mesh::empty());
+    let mut o = Object::new(&names.take(wanted), mesh);
+    o.what = What::Empty(0.5);
+    o.color = [1.0, 1.0, 1.0];
+    o.at = g.vector("at").map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(e.camera.target);
+    let way = g.vector("direction").map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(if kind == Fields::Wind { Vec3::axis(0) } else { Vec3::axis(2) });
+    o.turn = along(Joints::Hinge, way)?;
+    o.field = Some(w);
+    if !o.is_sound() { return Err("it can't be so far away".to_string()); }
+    let name = o.name.clone();
+    let id = d.scene.add(o);
+    d.scene.select_only(&[id]);
+    Ok(format!("{} {}{}", name, match kind { _ if w.strength == 0.0 => "does nothing yet: its strength is 0", Fields::Wind => "blows", Fields::Whirl => "goes round", Fields::Force => if w.strength < 0.0 { "pulls" } else { "pushes away" } }, if d.scene.feels() { "" } else { ". Nothing falls or bends yet that could feel it" }))
+}
+pub(crate) fn field(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = match g.text("name") { Some(n) => vec![named(&d.scene, n)?], None => some(&d.scene)? };
+    let ids: Vec<ObjectId> = ids.into_iter().filter(|i| d.scene.get(*i).map(|o| o.field.is_some()) == Some(true)).collect();
+    if ids.is_empty() { return Err("that is no wind, whirl or force: field.add makes one".to_string()); }
+    let turn = match g.vector("direction") { Some(v) => Some(along(Joints::Hinge, Vec3::new(v[0], v[1], v[2]))?), None => None };
+    let mut says = String::new();
+    for id in ids.iter() {
+        let mut w = match d.scene.get(*id).and_then(|o| o.field) { Some(w) => w, None => continue };
+        if let Some(k) = g.text("kind").and_then(Fields::of) { w = w.as_a(k); }
+        blow(&mut w, g)?;
+        if turn.is_some() && d.scene.get(*id).and_then(|o| o.parent()).is_some() { return Err("it hangs on something: turn it with object.set".to_string()); }
+        if g.number("strength").is_some() && d.scene.get(*id).and_then(|o| o.motion()).map(|m| m.track(bee_scene::STRENGTH).is_some()) == Some(true) { says = "Its strength has keys: they say it. key.insert what=Strength changes it at a frame".to_string(); }
+        if let Some(o) = d.scene.edit(*id) { o.field = Some(w); if let Some(t) = turn { o.turn = t; } }
+    }
+    Ok(says)
+}
+/// What a field is, in a few words.
+fn field_told(s: &Scene, w: &Field) -> String {
+    let mut out = format!("{} field strength={}", w.kind.name(), w.strength);
+    match w.kind { Fields::Wind => { out.push_str(&format!(" gusts={} gust_size={}", w.gusts, w.grain)); if w.width > 0.0 { out.push_str(&format!(" width={}", w.width)); } } Fields::Whirl => out.push_str(&format!(" inward={} lift={}", w.inward, w.lift)), Fields::Force => out.push_str(&format!(" falloff={}", w.falls)) }
+    if w.reach > 0.0 { out.push_str(&format!(" reach={}", w.reach)); }
+    if !s.feels() { out.push_str("; nothing falls or bends that could feel it"); }
+    out
+}
 /// What a joint is, in a few words.
 fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
     let name = |i: Option<ObjectId>, none: &str| i.and_then(|i| s.get(i)).map(|o| format!("\"{}\"", o.name)).unwrap_or(none.to_string());
@@ -364,6 +428,7 @@ fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
 /// In a few words, or "" if it takes no part.
 pub fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
     if let Some(j) = &o.joint { return joint_told(s, id, j); }
+    if let Some(w) = &o.field { return field_told(s, w); }
     if let Some(k) = o.bender() {
         let mut out = format!("{}: its modifier {}", if o.modifiers[k].is_cloth() { "cloth" } else { "soft" }, k + 1);
         if let Some(why) = s.bent_badly(id) { out.push_str(&format!("; takes no part: {}", why)); }

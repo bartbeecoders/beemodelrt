@@ -28,6 +28,7 @@
 #   ./run.sh normals         two blocks with rounded edges: as the shape says, and with normals set by hand (BeeModel/app/normals.txt)
 #   ./run.sh cloth           a tablecloth, a curtain and a net: Space lets them fall (BeeModel/app/cloth.txt)
 #   ./run.sh soft            jelly, rubber and a cushion with a weight on it (BeeModel/app/soft.txt)
+#   ./run.sh wind            a flag, a fan, a whirl and a magnet: Space lets them blow and pull (BeeModel/app/wind.txt)
 #   ./run.sh parts           tables, cups and rings that fall with their dents, and a crane that lets go (BeeModel/app/parts.txt)
 #   ./run.sh joints          a car over a hanging bridge, a door, a mill, a rope and springs: Space lets it all go (BeeModel/app/joints.txt)
 #   ./run.sh physics         a wall, a ramp, dominoes and a heap: Space lets it all fall (BeeModel/app/physics.txt)
@@ -55,7 +56,7 @@ BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 export BEEMODEL_COMMIT
 case "$what" in
     app) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"; cd "$from"; exec "$bin" "$@" ;;
-    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|cuts|rounds|step|bones|weights|rig|physics|joints|parts|cloth|soft|looks|rays|normals) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
+    chair|tools|large|modifiers|render|materials|parents|uv|paint|nodes|blender|animation|sculpt|cad|cuts|rounds|step|bones|weights|rig|physics|joints|parts|cloth|soft|wind|looks|rays|normals) bazel_in BeeModel build //app:beemodel; bin="$PWD/BeeModel/bazel-bin/app/beemodel"
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         script="$(grep -v '^#' BeeModel/app/$what.txt | tr '\n' ' ')"
         script="${script//PICTURES/$PWD/BeeModel/app/pictures}"; script="${script//PARTS/$PWD/BeeModel/app/parts}"
@@ -65,7 +66,7 @@ case "$what" in
         [[ $what != nodes && $what != blender ]] || first=(--first "app.page name=Shading")
         [[ $what != cad && $what != cuts && $what != rounds && $what != step ]] || first=(--first "app.page name=CAD")
         [[ $what != sculpt ]] || first=(--first "app.page name=Sculpting")
-        [[ $what != animation && $what != bones && $what != rig && $what != physics && $what != joints && $what != cloth && $what != soft ]] || first=(--first "app.page name=Animation")
+        [[ $what != animation && $what != bones && $what != rig && $what != physics && $what != joints && $what != cloth && $what != soft && $what != wind ]] || first=(--first "app.page name=Animation")
         "$bin" "${first[@]}" "$tmp/$what.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;

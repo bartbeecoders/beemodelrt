@@ -1,0 +1,128 @@
+//! What pushes without touching: wind, a whirl, or a force that pulls or pushes from afar. It is an object of its own, an
+//! empty: where that is it comes from, and along Z of it wind blows and a whirl stands. All that falls or bends feels it.
+use crate::math::{Mat4, Vec3};
+use crate::scene::{Object, ObjectId, Scene};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fields { Wind, Whirl, Force }
+pub const FIELDS: &[&str] = &["Wind", "Whirl", "Force"];
+impl Fields {
+    pub fn of(name: &str) -> Option<Fields> { match name { "Wind" => Some(Fields::Wind), "Whirl" => Some(Fields::Whirl), "Force" => Some(Fields::Force), _ => None } }
+    pub fn name(self) -> &'static str { FIELDS[self as usize] }
+}
+/// The most that a strength can be, either way.
+pub const STRONG: f32 = 1000.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Field {
+    pub kind: Fields,
+    /// Of air: metres a second. Of a force: metres a second squared, a metre away; less than 0 pulls.
+    pub strength: f32,
+    /// How uneven a wind is, 0 to 1, and how large one gust is, in metres.
+    pub gusts: f32, pub grain: f32,
+    /// So far it is felt, in metres; 0: everywhere.
+    pub reach: f32,
+    /// How wide a stream of wind is, from its middle; 0: everywhere.
+    pub width: f32,
+    /// Of a whirl: how fast the air goes to the middle, and up.
+    pub inward: f32, pub lift: f32,
+    /// How a force gets less with how far it is: 0 not at all, 1 half as much twice as far, 2 a quarter.
+    pub falls: f32,
+}
+impl Field {
+    pub fn new(kind: Fields) -> Field {
+        let n = Field { kind, strength: 5.0, gusts: 0.0, grain: 2.0, reach: 0.0, width: 0.0, inward: 0.0, lift: 0.0, falls: 0.0 };
+        match kind { Fields::Wind => Field { gusts: 0.3, ..n }, Fields::Whirl => Field { strength: 8.0, inward: 4.0, lift: 3.0, reach: 5.0, ..n }, Fields::Force => Field { strength: -10.0, falls: 1.0, ..n } }
+    }
+    /// Another kind of the same: it begins as usual.
+    pub fn as_a(&self, kind: Fields) -> Field { if kind == self.kind { *self } else { Field::new(kind) } }
+    pub fn is_sound(&self) -> bool {
+        [self.strength, self.inward, self.lift].iter().all(|v| v.abs() <= STRONG) && self.gusts >= 0.0 && self.gusts <= 1.0 && self.grain >= 0.01 && self.grain <= 1.0e4
+            && [self.reach, self.width].iter().all(|v| *v >= 0.0 && *v <= 1.0e4) && self.falls >= 0.0 && self.falls <= 10.0
+    }
+    /// As a file has it.
+    pub fn values(&self) -> Vec<f32> { vec![self.kind as u8 as f32, self.strength, self.gusts, self.grain, self.reach, self.width, self.inward, self.lift, self.falls] }
+    pub fn of(v: &[f32]) -> Option<Field> {
+        let k = *v.first()?;
+        let kind = *[Fields::Wind, Fields::Whirl, Fields::Force].iter().find(|j| **j as u8 as f32 == k)?;
+        let f = Field { kind, strength: *v.get(1)?, gusts: *v.get(2)?, grain: *v.get(3)?, reach: *v.get(4)?, width: *v.get(5)?, inward: *v.get(6)?, lift: *v.get(7)?, falls: *v.get(8)? };
+        if f.is_sound() { Some(f) } else { None }
+    }
+}
+impl Object {
+    /// Its field as it is at a frame: its strength may have keys.
+    pub(crate) fn field_at(&self, f: f32) -> Option<Field> {
+        let w = self.field?;
+        Some(match self.motion().and_then(|m| m.track(crate::keys::STRENGTH)) { Some(t) if !t.keys.is_empty() => Field { strength: t.at(f).max(-STRONG).min(STRONG), ..w }, _ => w })
+    }
+}
+impl Scene {
+    /// Something falls or bends: only that feels a field.
+    pub fn feels(&self) -> bool { self.ids().iter().any(|i| self.falls_itself(*i) || self.bends(*i)) }
+    pub fn fields(&self) -> Vec<ObjectId> { self.ids().iter().filter(|i| self.get(**i).map(|o| o.field.is_some()) == Some(true)).copied().collect() }
+    /// The same field seen from the solver, for an object that is there.
+    pub(crate) fn blows(&self, w: &Field, at: &Mat4, not: Option<usize>) -> bee_physics::Field {
+        use bee_physics::Blow;
+        let v = |p: Vec3| bee_physics::V3::new(p.x, p.y, p.z);
+        bee_physics::Field { kind: match w.kind { Fields::Wind => Blow::Wind, Fields::Whirl => Blow::Whirl, Fields::Force => Blow::Force }, at: v(Vec3::new(at.m[12], at.m[13], at.m[14])), way: v(at.direction(Vec3::axis(2))).unit(), strength: w.strength, gusts: w.gusts, grain: w.grain, reach: w.reach, width: w.width, inward: w.inward, lift: w.lift, falls: w.falls, not }
+    }
+    /// The lines of a field, and whether each is part of it; the others say how far it reaches.
+    pub fn field_lines(&self, id: ObjectId, size: f32) -> Vec<(Vec3, Vec3, bool)> {
+        let mut out = Vec::new();
+        let o = match self.get(id) { Some(o) => o, None => return out };
+        let w = match o.field { Some(w) => w, None => return out };
+        let f = self.flat(o);
+        // As it blows, also if it is mirrored.
+        let x = f.ways().0;
+        let z = { let z = f.ways().2; if z.dot(self.place(o).direction(Vec3::axis(2))) < 0.0 { z.times(-1.0) } else { z } };
+        let y = z.cross(x);
+        let at = |a: f32, b: f32, c: f32| f.at.plus(x.times(a)).plus(y.times(b)).plus(z.times(c));
+        let circle = |out: &mut Vec<(Vec3, Vec3, bool)>, r: f32, up: f32, way: u8, mine: bool| for i in 0..32 {
+            let p = |i: usize| { let k = i as f32 * 0.19634954; let (a, b) = (k.cos() * r, k.sin() * r); match way { 0 => at(a, b, up), 1 => at(a, 0.0, b), _ => at(0.0, a, b) } };
+            out.push((p(i), p(i + 1), mine));
+        };
+        // An arrow in the plane of X and Z of it, or of X and Y.
+        let s = size;
+        match w.kind {
+            Fields::Wind => {
+                let to = if w.strength < 0.0 { -1.0 } else { 1.0 };
+                circle(&mut out, s * 0.6, 0.0, 0, true);
+                for (a, b) in [(0.0f32, 0.0f32), (0.6, 0.0), (-0.6, 0.0), (0.0, 0.6), (0.0, -0.6)].iter() {
+                    let (a, b) = (a * s, b * s);
+                    let end = 2.0 * s * to;
+                    out.push((at(a, b, 0.0), at(a, b, end), true));
+                    for k in [-0.15f32, 0.15].iter() { out.push((at(a, b, end), at(a + k * s, b, end - 0.3 * s * to), true)); }
+                }
+                if w.width > 0.0 {
+                    let far = to * if w.reach > 0.0 { w.reach } else { 4.0 * s.max(w.width) };
+                    circle(&mut out, w.width, 0.0, 0, false); circle(&mut out, w.width, far, 0, false);
+                    for (a, b) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter() { out.push((at(a * w.width, b * w.width, 0.0), at(a * w.width, b * w.width, far), false)); }
+                } else if w.reach > 0.0 { for k in 0..3 { circle(&mut out, w.reach, 0.0, k, false); } }
+            }
+            Fields::Whirl => {
+                let round = if w.strength < 0.0 { -1.0 } else { 1.0 };
+                let p = |i: usize| { let t = i as f32 / 48.0; let a = t * 18.849556 * round; let r = s * (0.25 + 0.75 * t); at(a.cos() * r, a.sin() * r, 2.0 * s * t) };
+                for i in 0..48 { out.push((p(i), p(i + 1), true)); }
+                out.push((at(0.0, 0.0, 0.0), at(0.0, 0.0, 2.2 * s), true));
+                if w.reach > 0.0 { circle(&mut out, w.reach, 0.0, 0, false); circle(&mut out, w.reach, 2.0 * s, 0, false); }
+            }
+            Fields::Force => {
+                for k in 0..3 { circle(&mut out, s * 0.4, 0.0, k, true); }
+                for d in [(1.0f32, 0.0f32, 0.0f32), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0)].iter() {
+                    let p = |r: f32, k: f32| { let r = r * s; let k = k * s; at(d.0 * r + if d.0 == 0.0 { k } else { 0.0 }, d.1 * r, d.2 * r + if d.0 != 0.0 { k } else { 0.0 }) };
+                    out.push((p(0.5, 0.0), p(1.3, 0.0), true));
+                    let (tip, back) = if w.strength < 0.0 { (0.5, 0.75) } else { (1.3, 1.05) };
+                    for k in [-0.12f32, 0.12].iter() { out.push((p(tip, 0.0), p(back, *k), true)); }
+                }
+                if w.reach > 0.0 { for k in 0..3 { circle(&mut out, w.reach, 0.0, k, false); } }
+            }
+        }
+        out
+    }
+    /// The lines of what an object is besides its empty, and whether they stand instead of that.
+    pub fn more_lines(&self, id: ObjectId) -> (Vec<(Vec3, Vec3, bool)>, bool) {
+        let o = match self.get(id) { Some(o) => o, None => return (Vec::new(), false) };
+        let size = match &o.what { crate::What::Empty(l) => l * o.scale.x.abs(), _ => return (Vec::new(), false) };
+        if o.field.is_some() { return (self.field_lines(id, size), true); }
+        match o.joint { Some(j) => (self.joint_lines(id, size), j.kind.has_way()), None => (Vec::new(), false) }
+    }
+}
