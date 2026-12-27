@@ -58,11 +58,11 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     Ok(if now.iter().all(|f| *f) { format!("{} fall{} when it plays{}", many(ids.len()), if ids.len() == 1 { "s" } else { "" }, if on { "" } else { ". Nothing is there to fall on yet: make a floor passive" }) } else if now.iter().all(|f| !*f) { format!("Others hit {} now", many(ids.len())) } else { String::new() })
 }
 pub(crate) fn remove(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
-    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.rigid.is_some() || o.modifiers.iter().any(|m| m.is_physics())) == Some(true)).collect();
+    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.rigid.is_some() || o.modifiers.iter().any(|m| m.is_physics() || m.is_spray())) == Some(true)).collect();
     if ids.is_empty() { return Err("it takes no part in physics".to_string()); }
     let idle = |s: &Scene| s.holders().iter().filter(|i| s.get(**i).and_then(|o| o.joint).map(|j| s.idle(&j).is_some()) == Some(true)).count();
     let was = idle(&d.scene);
-    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.rigid = None; if o.modifiers.iter().any(|m| m.is_physics()) { o.modify().retain(|m| !m.is_physics()); } } }
+    for id in ids.iter() { if let Some(o) = d.scene.edit(*id) { o.rigid = None; if o.modifiers.iter().any(|m| m.is_physics() || m.is_spray()) { o.modify().retain(|m| !m.is_physics() && !m.is_spray()); } } }
     let less = match idle(&d.scene).saturating_sub(was) { 0 => String::new(), 1 => ". 1 joint does nothing now".to_string(), n => format!(". {} joints do nothing now", n) };
     Ok(format!("{} take{} no part in physics any more{}", many(ids.len()), if ids.len() == 1 { "s" } else { "" }, less))
 }
@@ -129,20 +129,23 @@ fn bend(d: &mut Doc, g: &Given, kind: &str, args: &[Arg]) -> Result<String, Stri
         if m.place("hold").map(|i| m.values[i] > 0.0) == Some(true) && own == 0 { out.push(format!("{} has no such points to hold it at", called(&d.scene, *id))); }
         if own + other > 0 && ids.len() == 1 { out.push(format!("{} of its points are held", own + other)); }
     }
+    if ids.iter().any(|i| d.scene.get(*i).map(|o| o.modifiers.iter().any(|m| m.on && m.is_spray())) == Some(true)) { out.push("it sprays no particles any more: cloth and soft things can't".to_string()); }
     if !held && d.scene.rigids().is_empty() { out.push("nothing is there to fall on yet: make a floor passive with physics.add".to_string()); }
     Ok(out.join(". ").replace(". it is", ". It is").replace(". nothing", ". Nothing"))
 }
 pub(crate) fn keep(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
-    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.bends(*i)).collect();
-    if ids.is_empty() { return Err("it is neither cloth nor soft".to_string()); }
+    let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.bends(*i) || d.scene.sprays(*i)).collect();
+    if ids.is_empty() { return Err("it is neither cloth nor soft, and sprays nothing".to_string()); }
     if d.scene.editing().map(|e| ids.contains(&e)) == Some(true) { return Err("leave edit mode first".to_string()); }
     let u = d.scene.setup();
     let f = g.number("frame").unwrap_or(d.scene.frame());
     if !(f >= u.start as f32 && f <= u.end as f32) { return Err(format!("the film goes from frame {} to {}: time.set makes it longer", u.start, u.end)); }
-    if f == u.start as f32 { return Err("at the first frame it is as it was: go to a later one first, or say which with frame".to_string()); }
+    if f == u.start as f32 && ids.iter().any(|i| d.scene.bends(*i)) { return Err("at the first frame it is as it was: go to a later one first, or say which with frame".to_string()); }
     let then = d.scene.at_frame(f).ok_or("there is no such frame")?;
     if let Some((i, why)) = ids.iter().find_map(|i| then.bent_badly(*i).map(|w| (*i, w))) { return Err(format!("{} doesn't bend: {}", called(&d.scene, i), why)); }
-    let n = d.scene.keep_shapes(&ids, &then)?;
+    let grains: Vec<ObjectId> = ids.iter().filter(|i| d.scene.sprays(**i)).copied().collect();
+    for id in grains.iter() { d.scene.keep_grains(*id, &then)?; }
+    let n = d.scene.keep_shapes(&ids, &then)? + grains.len();
     if n == 0 { return Err("nothing of it was bent".to_string()); }
     Ok(format!("{} keep{} this shape now, and no physics bends {} any more", many(n), if n == 1 { "s" } else { "" }, if n == 1 { "it" } else { "them" }))
 }
@@ -427,6 +430,10 @@ fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
 }
 /// In a few words, or "" if it takes no part.
 pub fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
+    let (a, b) = (how(s, id, o), crate::spray::told(s, id, o));
+    if a.is_empty() || b.is_empty() { a + &b } else { format!("{}; {}", a, b) }
+}
+fn how(s: &Scene, id: ObjectId, o: &Object) -> String {
     if let Some(j) = &o.joint { return joint_told(s, id, j); }
     if let Some(w) = &o.field { return field_told(s, w); }
     if let Some(k) = o.bender() {

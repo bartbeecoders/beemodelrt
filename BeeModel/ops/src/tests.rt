@@ -4230,3 +4230,86 @@ fn keys_for_a_strength_are_worked_out_once() {
     m.run_text("key.insert what=Strength frame=40 value=1").unwrap(); m.work_out();
     assert!(m.scene().fallen_to() == Some(10));
 }
+
+#[test]
+fn particles_are_added_set_kept_and_taken_away() {
+    let mut m = Model::new();
+    m.run_text("time.set start=1 end=100 rate=25").unwrap();
+    let r = m.run_text("particles.add kind=Snow at=0,0,4 wide=6").unwrap();
+    assert!(r.contains("Snow sprays") && r.contains("floor"), "{}", r);
+    m.run_text("object.add kind=Plane name=Floor at=0,0,0 size=30,30,1").unwrap(); m.run_text("physics.add kind=Passive").unwrap(); m.work_out();
+    let id = |m: &Model, n: &str| m.scene().ids().iter().find(|i| m.scene().get(**i).map(|o| o.name == n) == Some(true)).copied().unwrap();
+    let snow = id(&m, "Snow");
+    // It snows already at the first frame, and lies on the floor.
+    let n = m.scene().motes(snow);
+    assert!(n > 50 && m.scene().shown(snow).count() >= n * 8, "{}", n);
+    let told = crate::physics_told(m.scene(), snow, m.scene().get(snow).unwrap());
+    assert!(told.contains("sprays particles") && told.contains("hits=Stay") && told.contains(&format!("{} are there", n)), "{}", told);
+    m.run_text("time.go to=100").unwrap(); m.work_out();
+    assert!(m.scene().motes(snow) > n);
+    // Values that can't be are refused, and nothing of them stays.
+    assert!(m.run_text("particles.set name=Snow count=200000").is_err() && m.run_text("particles.set name=Snow start=50 end=20").is_err() && m.run_text("particles.set name=Snow as=Snow").is_err());
+    let r = m.run_text("modifier.apply name=Snow"); assert!(r.is_err() && r.unwrap_err().contains("physics.keep"));
+    m.run_text("physics.keep name=Snow").unwrap(); m.work_out();
+    let o = m.scene().get(snow).unwrap();
+    assert!(o.modifiers.is_empty() && m.scene().mesh(o).count() > 1000);
+    m.run_text("edit.undo").unwrap(); m.work_out();
+    assert!(m.scene().get(snow).unwrap().modifiers.len() == 1 && m.scene().motes(snow) > n);
+    m.run_text("physics.remove name=Snow").unwrap(); m.work_out();
+    assert!(m.scene().shown(snow).count() == 1);
+}
+#[test]
+fn a_shape_sprays_in_a_colour_of_its_own() {
+    let mut m = Model::new();
+    m.run_text("select.all").unwrap(); m.run_text("object.delete").unwrap();
+    m.run_text("object.add kind=Cube name=Block color=0.2,0.2,0.2").unwrap();
+    m.run_text("particles.set count=50 start=1 end=1 life=0 color=1,0,0 glow=1,0.5,0").unwrap();
+    m.run_text("time.go to=5").unwrap(); m.work_out();
+    let id = m.scene().ids()[0];
+    let o = m.scene().get(id).unwrap();
+    assert!(o.slots() == 2 && o.color == [0.2, 0.2, 0.2] && o.look(1).color == [1.0, 0.0, 0.0] && o.look(1).paint.glow == [1.0, 0.5, 0.0]);
+    let s = m.scene().shown(id);
+    assert!(s.count() == 6 + 50 * 20 && (0..6).all(|f| s.part(f) == 0) && (6..s.count()).all(|f| s.part(f) == 1));
+    // Again: the same slot, another colour, and the rest as it was.
+    m.run_text("particles.set color=0,1,0").unwrap(); m.work_out();
+    let o = m.scene().get(id).unwrap();
+    assert!(o.slots() == 2 && o.look(1).color == [0.0, 1.0, 0.0] && m.scene().motes(id) == 50);
+    // As another object, with what that is made of.
+    m.run_text("object.add kind=Cone name=Dart color=0,0,1").unwrap();
+    m.run_text("particles.set name=Block as=Dart size=0.2").unwrap(); m.work_out();
+    let o = m.scene().get(id).unwrap();
+    assert!(o.look(1).color == [0.0, 0.0, 1.0] && m.scene().shown(id).count() == 6 + 50 * m.scene().shown(m.scene().ids()[1]).count());
+}
+#[test]
+fn leaves_have_a_leaf_and_go_with_the_wind_and_are_saved() {
+    let mut m = Model::new();
+    m.run_text("particles.add kind=Leaves at=0,0,5").unwrap(); m.work_out();
+    let find = |m: &Model, n: &str| m.scene().ids().iter().find(|i| m.scene().get(**i).map(|o| o.name == n) == Some(true)).copied().unwrap();
+    let (l, leaf) = (find(&m, "Leaves"), find(&m, "Leaf"));
+    assert!(!m.scene().get(leaf).unwrap().visible && m.scene().get(l).unwrap().modifiers[0].object == Some(leaf));
+    m.run_text("time.go to=30").unwrap(); m.work_out();
+    let far = |m: &Model| { let s = m.scene(); let k = s.place(s.get(l).unwrap()); let p = s.shown(l).points(); p.iter().map(|p| k.point(*p).x).sum::<f32>() / p.len() as f32 };
+    let was = far(&m);
+    let r = m.run_text("field.add kind=Wind strength=6").unwrap(); m.work_out();
+    assert!(!r.contains("could feel") && far(&m) > was + 0.5, "{} {}", far(&m), was);
+    let bytes = m.snapshot().write("");
+    let mut n = Model::new();
+    n.open(crate::Opened::read(&bytes).unwrap()); n.run_text("time.go to=30").unwrap(); n.work_out();
+    let k = find(&n, "Leaves");
+    assert!(n.scene().get(k).unwrap().modifiers[0].values == m.scene().get(l).unwrap().modifiers[0].values && n.scene().shown(k).points() == m.scene().shown(l).points());
+}
+
+#[test]
+fn particles_say_what_they_cannot_do() {
+    let mut m = Model::new();
+    m.run_text("time.set start=1 end=100").unwrap();
+    m.run_text("object.add kind=Sphere name=Duo").unwrap();
+    let r = m.run_text("particles.add kind=Snow name=P at=0,0,4 count=50000 as=Duo").unwrap();
+    assert!(r.contains("seen at a time"), "{}", r);
+    m.run_text("particles.add kind=Snow name=Late start=300").unwrap();
+    let o = m.scene().ids().iter().filter_map(|i| m.scene().get(*i)).find(|o| o.name == "Late").unwrap();
+    assert!(o.modifiers[0].values[1] == 300.0 && o.modifiers[0].values[2] > 390.0);
+    m.run_text("object.add kind=Plane name=Sheet at=0,0,3").unwrap(); m.run_text("particles.set count=50").unwrap();
+    let r = m.run_text("physics.cloth").unwrap();
+    assert!(r.contains("no particles any more"), "{}", r);
+}
