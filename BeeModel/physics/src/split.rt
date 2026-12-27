@@ -1,0 +1,386 @@
+//! What comes apart when it is hit hard enough: a pane, a vase, a wall of bricks. As long as it holds it is one thing with many
+//! parts, as quick and as firm as any. Before a hit is worked out it is seen what that breaks: so the ball that comes meets
+//! loose pieces and goes through, and doesn't bounce off something that is gone a moment later.
+use crate::touch::Hit;
+use crate::vector::{Quat, M3, V3};
+use crate::world::{Body, Form, Part, Thing, World};
+use std::collections::HashSet;
+
+/// Many that hold together.
+#[derive(Clone, Debug)]
+pub(crate) struct Glue {
+    /// So fast it may be hit, in metres a second, by something at least as heavy as the piece that it meets.
+    holds: f32,
+    /// What it is as a whole; nothing of that may be left.
+    whole: usize,
+    shards: Vec<Shard>,
+    /// Which of them touch, and a number by chance.
+    bonds: Vec<(u32, u32, f32)>,
+    /// The same at the start.
+    first: Vec<(usize, usize)>,
+}
+#[derive(Clone, Debug)]
+struct Shard {
+    /// The one that it is by itself; and that of which it is a part now.
+    body: usize, host: usize,
+    /// Its middle as it lay at the start, how heavy it is and how hard to turn, and its shapes around that.
+    mid: V3, mass: f32, spin: M3, parts: Vec<Part>, radius: f32, least: f32, round: bool,
+    /// It touches something that stays: with it, it stays too.
+    firm: bool,
+}
+/// One hit: the pieces that it meets, and how many come loose by it.
+#[derive(Clone, Debug)]
+struct Blow { on: Vec<usize>, many: f32 }
+/// Of those around a hit so many bonds go on holding, as a part of them all.
+const CLUMPS: f32 = 0.06;
+/// So much room is between two that broke apart, as a part of the smaller one.
+pub(crate) const ROOM: f32 = 0.1;
+
+fn plus(a: &M3, b: &M3) -> M3 { M3 { x: a.x.plus(b.x), y: a.y.plus(b.y), z: a.z.plus(b.z) } }
+/// How much harder it is to turn when it is so far from the middle.
+fn away(d: V3, m: f32) -> M3 { let s = d.dot(d); M3 { x: V3::new(s - d.x * d.x, -d.x * d.y, -d.x * d.z).times(m), y: V3::new(-d.x * d.y, s - d.y * d.y, -d.y * d.z).times(m), z: V3::new(-d.x * d.z, -d.y * d.z, s - d.z * d.z).times(m) } }
+/// Always the same for the same two.
+fn chance(a: u32, b: u32) -> f32 { let mut h = a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca6b); h ^= h >> 15; h = h.wrapping_mul(0x2c1b_3c6d); h ^= h >> 13; (h >> 8) as f32 / 16777216.0 }
+fn top(l: &mut Vec<u32>, i: u32) -> u32 { let mut i = i; while l[i as usize] != i { l[i as usize] = l[l[i as usize] as usize]; i = l[i as usize]; } i }
+
+impl World {
+    /// Puts in one thing that comes apart into these: where each is put, and its shapes as seen from there. `whole` says all
+    /// else; its own form doesn't count. The number of the whole, and those of the pieces.
+    pub fn glue(&mut self, whole: Thing, pieces: Vec<(V3, Vec<Form>)>, holds: f32) -> Option<(usize, Vec<usize>)> {
+        let volume = |f: &Form| match f { Form::Ball(_, r) => 4.18879 * r * r * r, Form::Hull(h) => h.weight().volume, _ => 0.0 };
+        let pieces: Vec<(V3, Vec<Form>, f32)> = pieces.into_iter().map(|(at, l)| { let v = l.iter().map(|f| volume(f)).sum::<f32>(); (at, l, v) }).collect();
+        let all: f32 = pieces.iter().map(|p| p.2).sum();
+        if !(all > 0.0) { return None; }
+        let moved = |f: &Form, by: V3| match f { Form::Ball(c, r) => Form::Ball(c.plus(by), *r), Form::Hull(h) => Form::Hull(h.clone().moved(by.times(-1.0))), f => f.clone() };
+        let form = Form::Many(pieces.iter().flat_map(|(at, l, _)| { let by = at.minus(whole.at); l.iter().map(|f| moved(f, by)).collect::<Vec<Form>>() }).collect());
+        let n = self.add(Thing { form, ..whole.clone() });
+        let which = self.glued.len() as u32;
+        let mut shards = Vec::new();
+        for (k, (at, l, v)) in pieces.into_iter().enumerate() {
+            let i = self.add(Thing { at, form: Form::Many(l), still: false, mass: (whole.mass * v / all).max(1.0e-6), ..whole.clone() });
+            let b = &mut self.bodies[i];
+            let mass = if b.light > 0.0 { 1.0 / b.light } else { whole.mass * 1.0e-6 };
+            shards.push(Shard { body: i, host: n, mid: b.x, mass, spin: M3 { x: b.heft.x.times(mass), y: b.heft.y.times(mass), z: b.heft.z.times(mass) }, parts: b.parts.clone(), radius: b.radius, least: b.least, round: b.round, firm: false });
+            // Until it comes loose it isn't there.
+            b.light = 0.0; b.ease = M3::ZERO; b.now = M3::ZERO; b.awake = false; b.bare = true;
+            b.shard = Some((which, k as u32));
+        }
+        self.compare();
+        let mut g = Glue { holds, whole: n, shards, bonds: Vec::new(), first: Vec::new() };
+        let turned = |s: &Shard| { let mut l = s.parts.clone(); for p in l.iter_mut() { p.lie(&Quat::NONE.matrix()); } l };
+        let lie: Vec<Vec<Part>> = g.shards.iter().map(|s| turned(s)).collect();
+        let boxes: Vec<crate::tree::Bounds> = g.shards.iter().zip(lie.iter()).map(|(s, l)| World::box_at(l, s.mid).grown(s.radius * 0.05)).collect();
+        let tree = crate::tree::Tree::new(&boxes);
+        let (mut near, mut tiles) = (Vec::new(), Vec::new());
+        for a in 0..g.shards.len() {
+            near.clear();
+            tree.near(&boxes[a], &mut near);
+            near.sort_unstable();
+            for b in near.iter().map(|b| *b as usize).filter(|b| *b > a) {
+                let (s, t) = (&g.shards[a], &g.shards[b]);
+                let gap = s.radius.min(t.radius) * 0.05;
+                if World::near_each(&lie[a], s.mid, &lie[b], t.mid, gap, &mut tiles) { g.bonds.push((a as u32, b as u32, chance(a as u32, b as u32))); }
+            }
+        }
+        g.first = g.bonds.iter().map(|b| (b.0 as usize, b.1 as usize)).collect();
+        self.glued.push(g);
+        Some((n, self.glued[which as usize].shards.iter().map(|s| s.body).collect()))
+    }
+    /// Once all is there: what stays holds on to what else stays, where it touches that; or if it touches nothing, by itself.
+    pub fn anchor(&mut self) {
+        let mut tiles = Vec::new();
+        for k in 0..self.glued.len() {
+            // What touches nothing of the others isn't held by them.
+            if self.bodies[self.glued[k].whole].moves() { self.split(k, &[]); continue; }
+            let g = &self.glued[k];
+            let own: HashSet<usize> = g.shards.iter().map(|s| s.body).chain([g.whole]).collect();
+            let others: Vec<(Vec<Part>, V3, crate::tree::Bounds)> = self.bodies.iter().enumerate().filter(|(i, b)| !b.moves() && !b.bare && !own.contains(i) && b.held.is_none()).map(|(_, b)| { let mut l = b.parts.clone(); for p in l.iter_mut() { p.lie(&b.q.matrix()); } let bounds = World::box_at(&l, b.x); (l, b.x, bounds) }).collect();
+            let firm: Vec<bool> = g.shards.iter().map(|s| {
+                let mut l = s.parts.clone();
+                for p in l.iter_mut() { p.lie(&Quat::NONE.matrix()); }
+                let gap = s.radius * 0.05;
+                let mine = World::box_at(&l, s.mid).grown(gap);
+                others.iter().any(|(o, x, b)| mine.meets(b) && World::near_each(&l, s.mid, o, *x, gap, &mut tiles))
+            }).collect();
+            let any = self.bodies[g.whole].held.is_none() && firm.iter().any(|f| *f);
+            for (s, f) in self.glued[k].shards.iter_mut().zip(firm.iter()) { s.firm = *f || !any; }
+        }
+    }
+    fn box_at(l: &[Part], x: V3) -> crate::tree::Bounds { l.iter().fold(crate::tree::Bounds::none(), |a, p| a.and(World::box_of(p, x))) }
+    /// Whether two that lie as they do at the start come so near to each other.
+    fn near_each(a: &[Part], x: V3, b: &[Part], y: V3, gap: f32, tiles: &mut Vec<u32>) -> bool {
+        let mut out: Vec<Hit> = Vec::new();
+        for p in a.iter() {
+            let mine = World::box_of(p, x).grown(gap);
+            for q in b.iter() {
+                if !mine.meets(&World::box_of(q, y)) { continue; }
+                out.clear();
+                World::meet(p, q, &Quat::NONE, y.plus(q.mid).minus(x).minus(p.mid), gap, &mut out, tiles);
+                if out.iter().any(|h| h.gap < gap) { return true; }
+            }
+        }
+        false
+    }
+    pub(crate) fn has_glued(&self) -> bool { !self.glued.is_empty() }
+    /// Whether that piece has come away from the whole.
+    pub fn is_loose(&self, i: usize) -> bool { match self.bodies[i].shard { Some((g, k)) => { let g = &self.glued[g as usize]; g.shards[k as usize].host != g.whole } None => false } }
+    /// Where a piece is that is a part of another one.
+    pub(crate) fn borrowed(&self, i: usize) -> Option<(V3, Quat)> {
+        let (g, k) = self.bodies[i].shard?;
+        let h = self.glued[g as usize].shards[k as usize].host;
+        if h == i { return None; }
+        let (b, own) = (&self.bodies[h], &self.bodies[i]);
+        Some((b.x.minus(b.q.matrix().of(b.start.plus(b.off).minus(own.start))), b.q))
+    }
+    /// The one that it is a part of now, or itself.
+    pub fn host(&self, i: usize) -> usize { match self.bodies[i].shard { Some((g, k)) => self.glued[g as usize].shards[k as usize].host, None => i } }
+    /// All that holds it together is gone.
+    pub fn burst(&mut self, whole: usize) {
+        for k in 0..self.glued.len() { if self.glued[k].whole == whole { let l = Blow { on: (0..self.glued[k].shards.len()).collect(), many: f32::MAX }; self.split(k, &[l]); } }
+    }
+    /// It is let go: what doesn't hold together falls apart now.
+    pub(crate) fn freed(&mut self, whole: usize) {
+        for k in 0..self.glued.len() { if self.glued[k].whole == whole { for s in self.glued[k].shards.iter_mut() { s.firm = false; } self.split(k, &[]); } }
+    }
+    /// What will be hit in this step, too hard for what holds it, comes loose. Whether something did.
+    pub(crate) fn crack(&mut self, dt: f32) -> bool {
+        let mut hits: Vec<(usize, usize, usize, Blow)> = Vec::new();
+        // What was stopped too hard by what itself was hit: that was seen only afterwards.
+        for (k, h, on, many) in self.shocks.drain(..) { hits.push((k, h, usize::MAX, Blow { on, many })); }
+        // It gets a little faster on the way.
+        let more = self.gravity.length() * dt * dt;
+        for c in self.contacts.iter() {
+            let speed = -c.speed;
+            // Only what gets there before the next look.
+            if !(speed > 0.0) || c.base + c.n.dot(c.rb.minus(c.ra)) > speed * dt * 1.05 + more { continue; }
+            for (me, other, r) in [(c.a as usize, c.b as usize, c.ra), (c.b as usize, c.a as usize, c.rb)].iter() {
+                let k = match self.glued.iter().position(|g| speed > g.holds && (g.whole == *me || g.shards.iter().any(|s| s.host == *me))) { Some(k) => k, None => continue };
+                let (g, b) = (&self.glued[k], &self.bodies[*me]);
+                let place = b.q.matrix().back(*r).plus(b.start).plus(b.off);
+                let n = match (0..g.shards.len()).filter(|i| g.shards[*i].host == *me).map(|i| (g.shards[i].off(place), i)).min_by(|a, b| a.0.total_cmp(&b.0)) { Some(n) => n.1, None => continue };
+                let light = |i: usize| self.bodies[i].light;
+                let one = g.shards[n].mass;
+                // As heavy as the lighter of the two, seen from both.
+                let heavy = 1.0 / (light(*me) + light(*other)).max(1.0e-12);
+                if speed * (1.0 / light(*other).max(1.0e-12) / one).min(1.0) <= g.holds { continue; }
+                let many = 0.5 * heavy / one * speed / g.holds;
+                match hits.iter_mut().find(|h| h.0 == k && h.1 == *me && h.2 == *other) { Some(h) => { h.3.on.push(n); h.3.many = h.3.many.max(many); } None => hits.push((k, *me, *other, Blow { on: vec![n], many })) }
+            }
+        }
+        self.pushed(dt, &mut hits);
+        let mut any = false;
+        for k in 0..self.glued.len() { let l: Vec<Blow> = hits.iter().filter(|h| h.0 == k).map(|h| h.3.clone()).collect(); if !l.is_empty() { any = self.split(k, &l) || any; } }
+        any
+    }
+    /// What goes by keys touches nothing that stays, as neither gives way: but it does break it, right where it comes.
+    fn pushed(&self, dt: f32, hits: &mut Vec<(usize, usize, usize, Blow)>) {
+        let led: Vec<usize> = (0..self.bodies.len()).filter(|i| { let b = &self.bodies[*i]; b.is_led() && !b.bare }).collect();
+        if led.is_empty() { return; }
+        let (mut out, mut tiles): (Vec<Hit>, Vec<u32>) = (Vec::new(), Vec::new());
+        for (k, g) in self.glued.iter().enumerate() {
+            let b = &self.bodies[g.whole];
+            if b.moves() || b.bare { continue; }
+            for o in led.iter().filter(|o| **o != g.whole && !self.rides.contains(&World::pair(**o, g.whole))) {
+                let c = &self.bodies[*o];
+                let way = self.reach(*o, dt) + self.reach(g.whole, dt);
+                for (n, s) in g.shards.iter().enumerate().filter(|s| s.1.host == g.whole) {
+                    let x = b.x.plus(b.q.matrix().of(s.mid.minus(b.start.plus(b.off))));
+                    let near = crate::tree::Bounds { low: x, high: x }.grown(s.radius + way);
+                    let theirs: Vec<&Part> = c.parts.iter().filter(|p| near.meets(&World::around(c, p))).collect();
+                    if theirs.is_empty() { continue; }
+                    let mut mine = s.parts.clone();
+                    for p in mine.iter_mut() { p.lie(&b.q.matrix()); }
+                    for p in mine.iter() { for q in theirs.iter() {
+                        out.clear();
+                        World::meet(p, q, &c.q, c.x.plus(q.now).minus(x).minus(p.now), way, &mut out, &mut tiles);
+                        for h in out.iter() {
+                            let at = x.plus(p.now).plus(h.at);
+                            let speed = -h.normal.dot(c.v.plus(c.w.cross(at.minus(c.x))).minus(b.v).minus(b.w.cross(at.minus(b.x))));
+                            if !(speed > g.holds) || h.gap > speed * dt { continue; }
+                            match hits.iter_mut().find(|h| h.0 == k && h.1 == g.whole && h.2 == *o) { Some(h) => h.3.on.push(n), None => hits.push((k, g.whole, *o, Blow { on: vec![n], many: 0.0 })) }
+                        }
+                    } }
+                }
+            }
+        }
+    }
+    /// How fast each goes that can still break.
+    pub(crate) fn whole_speeds(&self) -> Vec<(usize, usize, V3)> {
+        let mut out: Vec<(usize, usize, V3)> = Vec::new();
+        for (k, g) in self.glued.iter().enumerate() {
+            let mut l: Vec<usize> = g.shards.iter().map(|s| s.host).collect();
+            l.sort_unstable();
+            // Alone it can't break any more.
+            for h in l.chunk_by(|a, b| a == b).filter(|c| c.len() > 1) { let b = &self.bodies[h[0]]; if b.moves() && b.awake { out.push((k, h[0], b.v)); } }
+        }
+        out
+    }
+    /// What stands on a thing that is stopped hard is stopped as hard: that breaks it in the next step.
+    pub(crate) fn shaken(&mut self, was: &[(usize, usize, V3)]) {
+        for (k, h, v) in was.iter() {
+            let (g, b) = (&self.glued[*k], &self.bodies[*h]);
+            let by = b.v.minus(*v);
+            if !(by.length() > g.holds) { continue; }
+            let mut on: Vec<usize> = Vec::new();
+            for c in self.contacts.iter().filter(|c| c.most > 0.0) {
+                for (me, r) in [(c.a, c.ra), (c.b, c.rb)].iter() {
+                    if *me as usize != *h { continue; }
+                    let place = b.q.matrix().back(*r).plus(b.start).plus(b.off);
+                    if let Some(n) = (0..g.shards.len()).filter(|i| g.shards[*i].host == *h).map(|i| (g.shards[i].off(place), i)).min_by(|a, b| a.0.total_cmp(&b.0)) { on.push(n.1); }
+                }
+            }
+            let one = match on.first() { Some(n) => g.shards[*n].mass, None => continue };
+            let many = 0.5 / b.light.max(1.0e-12) / one * by.length() / g.holds;
+            self.shocks.push((*k, *h, on, many));
+            // Half of its speed goes on in the pieces, or they would stay on each other as if nothing was.
+            self.bodies[*h].v = self.bodies[*h].v.minus(by.times(0.5));
+        }
+    }
+    /// Breaks what these hits break, and makes one thing of each lot that still holds together.
+    fn split(&mut self, k: usize, hits: &[Blow]) -> bool {
+        let g = &mut self.glued[k];
+        let n = g.shards.len();
+        // The nearest first, as many as the hit is good for.
+        let holds = g.holds;
+        let mut beside: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (a, b, _) in g.bonds.iter() { beside[*a as usize].push(*b); beside[*b as usize].push(*a); }
+        let mut gone = vec![false; n];
+        for h in hits.iter() {
+            let mut ring = h.on.clone();
+            ring.sort_unstable();
+            ring.dedup();
+            let mut had = vec![false; n];
+            for i in ring.iter() { had[*i] = true; gone[*i] = true; }
+            let mut left = (h.many as usize).saturating_sub(ring.len());
+            while left > 0 && !ring.is_empty() {
+                let mut next: Vec<usize> = Vec::new();
+                for i in ring.iter() { for j in beside[*i].iter().map(|j| *j as usize) { if !had[j] { had[j] = true; next.push(j); } } }
+                // Those of one ring in the order of chance, and not of their numbers.
+                next.sort_by(|a, b| chance(*a as u32, 7).total_cmp(&chance(*b as u32, 7)).then(a.cmp(b)));
+                next.truncate(left);
+                left -= next.len();
+                for i in next.iter() { gone[*i] = true; }
+                ring = next;
+            }
+        }
+        // What is hit itself comes loose alone; around it a few stay together.
+        let alone = |i: usize| hits.iter().any(|h| h.many == f32::MAX || h.on.contains(&i));
+        g.bonds.retain(|(a, b, k)| { let (a, b) = (*a as usize, *b as usize); !gone[a] && !gone[b] || gone[a] && gone[b] && *k < CLUMPS && !alone(a) && !alone(b) });
+        for i in 0..n { if gone[i] { g.shards[i].firm = false; } }
+        // Which still hold together, in what each was a part of.
+        let mut up: Vec<u32> = (0..n as u32).collect();
+        for (a, b, _) in g.bonds.iter() { if g.shards[*a as usize].host == g.shards[*b as usize].host { let (a, b) = (top(&mut up, *a), top(&mut up, *b)); if a != b { up[a.max(b) as usize] = a.min(b); } } }
+        let mut hosts: Vec<usize> = g.shards.iter().map(|s| s.host).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        let mut changed: Vec<usize> = Vec::new();
+        let mut makes: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for h in hosts.into_iter() {
+            let mut lots: Vec<(u32, Vec<usize>)> = Vec::new();
+            for i in (0..n).filter(|i| g.shards[*i].host == h) { let t = top(&mut up, i as u32); match lots.iter_mut().find(|l| l.0 == t) { Some(l) => l.1.push(i), None => lots.push((t, vec![i])) } }
+            let still = !self.bodies[h].moves();
+            // What holds on to something stays, all of that as one; or else the heaviest goes on as what it was.
+            let mut stay: Vec<usize> = Vec::new();
+            if still { let (a, b): (Vec<_>, Vec<_>) = lots.into_iter().partition(|l| l.1.iter().any(|i| g.shards[*i].firm)); stay = a.into_iter().flat_map(|l| l.1).collect(); stay.sort_unstable(); lots = b; }
+            else { let heavy = |l: &Vec<usize>| l.iter().map(|i| g.shards[*i].mass).sum::<f32>(); let mut best = 0; for i in 1..lots.len() { if heavy(&lots[i].1) > heavy(&lots[best].1) { best = i; } }
+                // A piece that others hang on by its own number keeps that, or it would have none.
+                if let Some(i) = lots.iter().position(|l| l.1.iter().any(|i| g.shards[*i].body == h)) { best = i; }
+                 if !lots.is_empty() { stay = lots.remove(best).1; } }
+            if lots.is_empty() { continue; }
+            changed.push(h);
+            for (_, l) in lots.into_iter() {
+                // One that was the host of others takes them along no more.
+                let to = match l.iter().map(|i| g.shards[*i].body).find(|b| *b != h) { Some(b) => b, None => continue };
+                makes.push((h, to, l));
+            }
+            makes.push((h, h, stay));
+        }
+        if changed.is_empty() { return false; }
+        for (_, to, l) in makes.iter() { for i in l.iter() { g.shards[*i].host = *to; } }
+        let g = &self.glued[k];
+        // What fitted would jam: until they were apart once, there is some room between them, as dust falls out of a break.
+        let new: Vec<(u32, u32)> = { let had: HashSet<usize> = makes.iter().map(|m| m.1).collect(); let mut l = Vec::new(); let of = |i: usize| g.shards[i].host; for (a, b) in g.touching().iter() { let (a, b) = (of(*a), of(*b)); if a != b && (had.contains(&a) || had.contains(&b)) { l.push(World::pair(a, b)); } } l };
+        self.fresh.extend(new);
+        self.fresh.sort_unstable();
+        self.fresh.dedup();
+        let olds: Vec<(usize, Body)> = changed.iter().map(|h| (*h, self.bodies[*h].clone())).collect();
+        let old = |h: usize| olds.iter().find(|o| o.0 == h).map(|o| &o.1);
+        for (from, to, l) in makes.iter() {
+            let was = match old(*from) { Some(b) => b, None => continue };
+            if l.is_empty() { let b = &mut self.bodies[*to]; b.bare = true; b.held = None; b.v = V3::ZERO; b.w = V3::ZERO; continue; }
+            let these: Vec<&Shard> = l.iter().map(|i| &self.glued[k].shards[*i]).collect();
+            let mass: f32 = these.iter().map(|s| s.mass).sum();
+            let mid = these.iter().fold(V3::ZERO, |a, s| a.plus(s.mid.times(s.mass / mass)));
+            let spin = these.iter().fold(M3::ZERO, |a, s| plus(&plus(&a, &s.spin), &away(s.mid.minus(mid), s.mass)));
+            let parts: Vec<Part> = these.iter().flat_map(|s| { let by = s.mid.minus(mid); s.parts.iter().map(|p| Part { mid: p.mid.plus(by), ..p.clone() }).collect::<Vec<Part>>() }).collect();
+            let radius = these.iter().map(|s| s.mid.minus(mid).length() + s.radius).fold(0.0f32, |a, b| a.max(b));
+            let least = these.iter().map(|s| s.least).fold(f32::MAX, |a, b| a.min(b));
+            let round = these.len() == 1 && these[0].round;
+            // What it was a part of stays as firm as that was, if it goes on as that.
+            let stays = from == to && !was.moves();
+            let (light, ease) = (1.0 / mass, spin.inverse());
+            let by = mid.minus(was.start.plus(was.off));
+            self.shifts.push((*to, *from, by));
+            let r = was.q.matrix().of(by);
+            let b = &mut self.bodies[*to];
+            b.off = mid.minus(b.start);
+            b.x = was.x.plus(r); b.q = was.q; b.v = was.v.plus(was.w.cross(r)); b.w = was.w;
+            if stays { b.held = b.held.map(|_| (light, ease)); b.light = 0.0; b.ease = M3::ZERO; } else { b.light = light; b.ease = ease; b.awake = true; }
+            b.heft = M3 { x: spin.x.times(light), y: spin.y.times(light), z: spin.z.times(light) };
+            b.parts = parts; b.radius = radius; b.least = least; b.round = round; b.bare = false;
+            b.calm = 0.0; b.isle = u32::MAX; b.sides = None; b.borne = None; b.felt = false; b.guided = b.guided && stays;
+            b.ready();
+        }
+        // What held on to it holds on to the piece that was there; and what rested on it has to look anew.
+        for i in 0..self.ties.len() { for second in [false, true].iter() {
+            let (h, at) = self.ties[i].end(*second);
+            let was = match old(h) { Some(b) => b, None => continue };
+            let place = was.start.plus(was.off).plus(at);
+            let to = match self.shard_at(k, h, place, &makes) { Some(t) => t, None => continue };
+            let b = &self.bodies[to];
+            let at = place.minus(b.start.plus(b.off));
+            self.ties[i].put_end(*second, to, at);
+            let (a, b) = (self.ties[i].a, self.ties[i].b);
+            if !self.ties[i].j.meet { let p = World::pair(a, b); if let Err(k) = self.joined.binary_search(&p) { self.joined.insert(k, p); } }
+        } }
+        for (_, to, _) in makes.iter() { self.bodies[*to].ties = self.ties.iter().filter(|t| !t.broken && (t.a == *to || t.b == *to)).count() as u32; }
+        // What it carries goes on being in it for a moment.
+        let rides: Vec<(u32, u32)> = self.rides.iter().filter(|p| old(p.0 as usize).is_some() || old(p.1 as usize).is_some()).copied().collect();
+        for (a, b) in rides.into_iter() { for (from, to, l) in makes.iter() { if l.is_empty() || from == to { continue; } if a as usize == *from { self.rides.push(World::pair(*to, b as usize)); } if b as usize == *from { self.rides.push(World::pair(*to, a as usize)); } } }
+        // Grains that lie on it lie on that piece of it.
+        let mut stuck: Vec<(usize, usize, usize, V3)> = Vec::new();
+        for (s, spray) in self.sprays.iter().enumerate() { for (i, (b, p)) in spray.lying() {
+            let was = match old(b) { Some(b) => b, None => continue };
+            let place = was.start.plus(was.off).plus(p);
+            if let Some(to) = self.shard_at(k, b, place, &makes) { let n = &self.bodies[to]; stuck.push((s, i, to, place.minus(n.start.plus(n.off)))); }
+        } }
+        for (s, i, to, at) in stuck.into_iter() { self.sprays[s].lay(i, to, at); }
+        for s in self.sheets.iter_mut() { s.tips.retain(|t| !changed.contains(&t.on())); }
+        for s in 0..self.sheets.len() { for p in 0..self.sheets[s].pins.len() {
+            let pin = self.sheets[s].pins[p];
+            let was = match old(pin.body as usize) { Some(b) => b, None => continue };
+            let place = was.start.plus(was.off).plus(pin.local);
+            if let Some(to) = self.shard_at(k, pin.body as usize, place, &makes) { let b = &self.bodies[to]; let local = place.minus(b.start.plus(b.off)); let p = &mut self.sheets[s].pins[p]; p.body = to as u32; p.local = local; }
+        } }
+        let wake: Vec<u32> = self.contacts.iter().filter(|c| changed.contains(&(c.a as usize)) || changed.contains(&(c.b as usize))).flat_map(|c| [c.a, c.b]).filter(|i| { let b = &self.bodies[*i as usize]; b.moves() && !b.awake }).collect();
+        self.contacts.retain(|c| !changed.contains(&(c.a as usize)) && !changed.contains(&(c.b as usize)));
+        self.rouse(&wake);
+        self.compare();
+        true
+    }
+    /// Which of the new ones has what was at this place of an old one.
+    fn shard_at(&self, k: usize, from: usize, place: V3, makes: &[(usize, usize, Vec<usize>)]) -> Option<usize> {
+        let g = &self.glued[k];
+        makes.iter().filter(|m| m.0 == from).flat_map(|m| m.2.iter().map(move |i| (*i, m.1))).map(|(i, to)| (g.shards[i].off(place), to)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|b| b.1)
+    }
+}
+impl Glue {
+    /// Those that lay beside each other at the start, whether they still hold together or not.
+    fn touching(&self) -> &[(usize, usize)] { &self.first }
+}
+impl Shard {
+    /// How far a place is from it, as it lay at the start; less than 0 inside.
+    fn off(&self, p: V3) -> f32 {
+        self.parts.iter().map(|s| { let d = p.minus(self.mid).minus(s.mid); match &s.form { Form::Ball(_, r) => d.length() - r, Form::Hull(h) => h.faces.iter().map(|f| f.normal.dot(d) - f.far).fold(-f32::MAX, |a, b| a.max(b)), _ => f32::MAX } }).fold(f32::MAX, |a, b| a.min(b))
+    }
+}
