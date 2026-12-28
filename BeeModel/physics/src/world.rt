@@ -1,14 +1,18 @@
 //! All things together. Each frame is cut into steps: what touches is found once in each, and pushed apart in several
 //! smaller ones, softly, so that what is in each other comes apart without a jump and a tower stands still.
 use crate::ground::Ground;
+use crate::hands::{held, Job, Kept};
 use crate::drape::Meet;
 use crate::hull::Hull;
 use crate::joint::{Joint, Tie};
+use crate::near::Near;
 use crate::sheet::Sheet;
-use crate::touch::{ball_ground, ball_hull, balls, gathered, hull_ground, hulls, Hit, Turned};
-use crate::tree::{Bounds, Tree};
+use crate::touch::{ball_ground, ball_hull, balls, gathered, hull_ground, hulls, Hit, Turned, Work};
+use crate::tree::Bounds;
 use crate::vector::{v3, Quat, M3, V3};
-use std::sync::Arc;
+use crate::wide::{Vel, Went, Wide};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug)]
 pub enum Form { /** Its middle and its radius. */ Ball(V3, f32), Hull(Hull), /** Only for what isn't pushed. */ Ground(Arc<Ground>), /** Several balls and hulls that are one thing. */ Many(Vec<Form>) }
@@ -91,17 +95,66 @@ impl Body {
     fn is_ground(&self) -> bool { matches!(self.parts.first().map(|p| &p.form), Some(Form::Ground(_))) }
     pub fn moves(&self) -> bool { self.light > 0.0 } /** What rests is as firm as a wall, until it is woken. */ pub fn eased(&self) -> (f32, M3) { if self.awake { (self.light, self.now) } else { (0.0, M3::ZERO) } } pub fn is_led(&self) -> bool { !self.moves() && (self.grows || self.v != V3::ZERO || self.w != V3::ZERO) } }
 
+/// What pushing apart reads comes first, then what holds against sliding, then what is read once in a step.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Contact {
-    pub a: u32, pub b: u32, pub n: V3, t: V3, s: V3, pub ra: V3, pub rb: V3,
-    /// Where it is on the first one, as that lies at the beginning: by this it is found again in the next step.
-    local: V3, pub base: f32, mass: f32, slide: [f32; 4],
+    pub a: u32, pub b: u32, pub n: V3, pub ra: V3, pub rb: V3, pub mass: f32,
+    /// How far apart they are there, as they were moved last: worked out once after each move, and not in each pass.
+    pub gap: f32,
     /// How hard it pushed: apart, and against sliding.
-    pub push: f32, rub: [f32; 2], pub most: f32, pub speed: f32,
-    friction: f32, bounce: f32, slop: f32, firm: bool,
+    pub push: f32, pub most: f32, pub slop: f32, pub firm: bool,
+    pub t: V3, pub s: V3, pub slide: [f32; 4], pub rub: [f32; 2], pub friction: f32,
+    /// Where it is on the first one, as that lies at the beginning: by this it is found again in the next step.
+    local: V3, pub base: f32, pub speed: f32, bounce: f32,
 }
+impl Contact {
+    /// For the empty places of a lot.
+    pub const NONE: Contact = Contact { a: 0, b: 0, n: V3::ZERO, ra: V3::ZERO, rb: V3::ZERO, mass: 0.0, gap: 0.0, push: 0.0, most: 0.0, slop: 0.0, firm: false, t: V3::ZERO, s: V3::ZERO, slide: [0.0; 4], rub: [0.0; 2], friction: 0.0, local: V3::ZERO, base: 0.0, speed: 0.0, bounce: 0.0 };
+}
+/// What a push does to a thing while a step is solved, and no more. What rests or stays has no lightness here. How fast it
+/// goes and turns is beside it, in `vels`, and how far it went in `wents`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mover { pub light: f32, pub now: M3 }
+/// The threads that are kept: one lot of them for all the worlds of this program, and for one world at a time. So there
+/// are never more of them than the machine has room for, however many worlds there are and however often one is copied.
+static HANDS: Mutex<Kept<Touching>> = Mutex::new(Kept { hands: None, alone: false });
+/// Where pairs touch, found by many hands at once: each takes the next lot of them until none is left, and keeps what
+/// it found in its own. The things are moved in here for that, and out again. `make`: the hands make the contacts as
+/// well, with those of the last step in `old`.
+pub(crate) struct Touching { bodies: Vec<Body>, pairs: Vec<(u32, u32, bool)>, these: Vec<usize>, pull: f32, dt: f32, lot: usize, next: AtomicUsize, found: Vec<Mutex<Mine>>, old: Vec<Contact>, make: bool }
+impl Job for Touching {
+    fn run(&self, hand: usize, _hands: usize) {
+        if let Some(f) = self.found.get(hand) {
+            let mut mine = held(f);
+            let mine = &mut *mine;
+            loop {
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                let from = i.saturating_mul(self.lot);
+                if from >= self.these.len() { break; }
+                let these = &self.these[from..(from + self.lot).min(self.these.len())];
+                mine.lots.push((i, mine.hits.len(), if self.make { mine.flags.len() } else { mine.ends.len() }, mine.made.len()));
+                if self.make { World::make(&self.bodies, &self.pairs, these, self.pull, self.dt, &mut mine.work, &mut mine.one, &self.old, &mut mine.olds, &mut mine.made, &mut mine.flags); }
+                else { World::some(&self.bodies, &self.pairs, these, self.pull, self.dt, &mut mine.work, &mut mine.one, &mut mine.hits, &mut mine.ends); }
+            }
+        }
+    }
+}
+/// What one hand found. `lots`: of each lot it took, which it is and where its part begins in `hits`, in `ends` or
+/// `flags`, and in `made`. `hits`: where the pairs touch, one pair after the other. `ends`: where that of each pair
+/// ends. Or, if it makes the contacts as well: those in `made`, and in `flags` of each pair whether it touches (1) and
+/// whether one comes towards the other (2). And room to work in.
+pub(crate) struct Mine { lots: Vec<(usize, usize, usize, usize)>, hits: Vec<Hit>, ends: Vec<u32>, made: Vec<Contact>, flags: Vec<u8>, olds: Vec<Contact>, one: Vec<Hit>, work: Work }
+impl Mine { fn new() -> Mine { Mine { lots: Vec::new(), hits: Vec::new(), ends: Vec::new(), made: Vec::new(), flags: Vec::new(), olds: Vec::new(), one: Vec::new(), work: Work::new() } } }
+/// All that finding where things touch fills, kept from one step to the next: so nothing of it is asked for again and
+/// again. `each`: what each hand found. `lone`: the same for when one does it alone. `hits`, `ends`: all of it in the
+/// order of the pairs; or `made` and `flags`, if the hands made the contacts. `new`, `all`: room for the contacts. A
+/// world that is made after another begins with none of it.
+pub(crate) struct Finds { each: Vec<Mutex<Mine>>, lone: Mine, hits: Vec<Hit>, ends: Vec<u32>, made: Vec<Contact>, flags: Vec<u8>, new: Vec<Contact>, all: Vec<Contact> }
+impl Finds { fn new() -> Finds { Finds { each: Vec::new(), lone: Mine::new(), hits: Vec::new(), ends: Vec::new(), made: Vec::new(), flags: Vec::new(), new: Vec::new(), all: Vec::new() } } }
+impl Clone for Finds { fn clone(&self) -> Finds { Finds::new() } }
+impl std::fmt::Debug for Finds { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Finds") } }
 #[derive(Clone, Debug)]
-pub struct World { pub(crate) bodies: Vec<Body>, /** What bends. */ pub(crate) sheets: Vec<Sheet>, pub(crate) meets: Vec<Meet>, /** What sprays grains. */ pub(crate) sprays: Vec<crate::spray::Spray>, /** All that is liquid. */ pub(crate) pool: Option<crate::pool::Pool>, /** Steps that those went before the start. */ pub(crate) warm: usize, /** What blows and pulls. */ pub(crate) fields: crate::field::Fields, /** What comes apart. */ pub(crate) glued: Vec<crate::split::Glue>, /** What became a part of what in this step, and how far the middle of that is from the one before. */ pub(crate) shifts: Vec<(usize, usize, V3)>, /** What was stopped too hard: of which whole, which body, at which pieces, and how many come loose. */ pub(crate) shocks: Vec<(usize, usize, Vec<usize>, f32)>, pub(crate) contacts: Vec<Contact>, pub(crate) ties: Vec<Tie>, /** How often they are gone through: as often as one thing has joints. */ passes: usize, /** What holds what is held by the world. */ nail: Option<usize>, /** Those that a joint keeps from hitting each other, in order. */ pub(crate) joined: Vec<(u32, u32)>, /** Those that broke apart and weren't away from each other since. */ pub(crate) fresh: Vec<(u32, u32)>, /** What is carried by something that falls doesn't push that. */ pub(crate) rides: Vec<(u32, u32)>, pub gravity: V3, /** Something is much heavier than another. */ uneven: bool }
+pub struct World { pub(crate) bodies: Vec<Body>, /** What bends. */ pub(crate) sheets: Vec<Sheet>, pub(crate) meets: Vec<Meet>, /** What sprays grains. */ pub(crate) sprays: Vec<crate::spray::Spray>, /** All that is liquid. */ pub(crate) pool: Option<crate::pool::Pool>, /** Steps that those went before the start. */ pub(crate) warm: usize, /** What blows and pulls. */ pub(crate) fields: crate::field::Fields, /** What comes apart. */ pub(crate) glued: Vec<crate::split::Glue>, /** What became a part of what in this step, and how far the middle of that is from the one before. */ pub(crate) shifts: Vec<(usize, usize, V3)>, /** What was stopped too hard: of which whole, which body, at which pieces, and how many come loose. */ pub(crate) shocks: Vec<(usize, usize, Vec<usize>, f32)>, pub(crate) contacts: Vec<Contact>, pub(crate) ties: Vec<Tie>, /** How often they are gone through: as often as one thing has joints. */ passes: usize, /** What holds what is held by the world. */ nail: Option<usize>, /** Those that a joint keeps from hitting each other, in order. */ pub(crate) joined: Vec<(u32, u32)>, /** Those that broke apart and weren't away from each other since. */ pub(crate) fresh: Vec<(u32, u32)>, /** What is carried by something that falls doesn't push that. */ pub(crate) rides: Vec<(u32, u32)>, pub gravity: V3, /** Something is much heavier than another. */ uneven: bool, /** How long each kind of work took, in seconds. */ spent: [f64; WORKS], /** Of each thing, while a step is solved: what `Body` has of it waits. */ movers: Vec<Mover>, /** How fast each goes and turns; and one more at the end that nothing is. */ vels: Vec<Vel>, /** How far each went and turned in this step, and the same one more. */ wents: Vec<Went>, /** What part of its speed and of its spin each keeps in a small step, and whether it is awake. */ drags: Vec<(f32, f32, bool)>, /** The contacts in lots of eight and of four. */ wide: Wide, /** Each contact alone, as it was before there were lots: for what bends, and to hold the lots to. */ plain: bool, /** What finds those that may touch, and what it keeps from one step to the next. */ near: Near, /** How many of the threads that are kept it may use at most. */ most: usize, /** What finding where things touch fills, kept. */ finds: Finds }
 
 /// How often in a second what touches is found, at least; and in how many parts each of those steps is.
 const RATE: f32 = 120.0;
@@ -119,6 +172,10 @@ const GENTLE: f32 = 0.5;
 const FAST: f32 = 1000.0;
 /// So far it turns at most in a step: or what is thin would swing through a floor between two looks.
 const ROUND: f32 = 1.0;
+/// The kinds of work that a step is made of: how long each took is kept.
+pub const WORKS: usize = 10;
+pub const WORK_NAMES: [&str; WORKS] = ["turn", "near", "touch", "match", "solve", "move", "joints", "bounce", "rest", "lots"];
+fn lap(spent: &mut [f64; WORKS], t: &mut std::time::Instant, k: usize) { let n = std::time::Instant::now(); spent[k] += n.duration_since(*t).as_secs_f64(); *t = n; }
 
 /// How a contact gives way: by how much of a gap it takes back in a second, and how much softer that makes it.
 #[derive(Clone, Copy)]
@@ -126,8 +183,20 @@ pub(crate) struct Soft { pub rate: f32, pub mass: f32, pub keep: f32 }
 pub(crate) fn soft(hertz: f32, h: f32) -> Soft { let o = 6.2831853 * hertz; let a = 20.0 + h * o; let b = h * o * a; let c = 1.0 / (1.0 + b); Soft { rate: o / a, mass: b * c, keep: c } }
 
 impl World {
-    pub fn new(gravity: V3) -> World { World { bodies: Vec::new(), sheets: Vec::new(), meets: Vec::new(), sprays: Vec::new(), pool: None, warm: 0, fields: crate::field::Fields::new(), glued: Vec::new(), shifts: Vec::new(), shocks: Vec::new(), contacts: Vec::new(), ties: Vec::new(), passes: TIES, nail: None, joined: Vec::new(), fresh: Vec::new(), rides: Vec::new(), gravity, uneven: false } }
+    pub fn new(gravity: V3) -> World { World { bodies: Vec::new(), sheets: Vec::new(), meets: Vec::new(), sprays: Vec::new(), pool: None, warm: 0, fields: crate::field::Fields::new(), glued: Vec::new(), shifts: Vec::new(), shocks: Vec::new(), contacts: Vec::new(), ties: Vec::new(), passes: TIES, nail: None, joined: Vec::new(), fresh: Vec::new(), rides: Vec::new(), gravity, uneven: false, spent: [0.0; WORKS], movers: Vec::new(), vels: Vec::new(), wents: Vec::new(), drags: Vec::new(), wide: Wide::new(), plain: false, near: Near::new(), most: 16, finds: Finds::new() } }
     pub fn len(&self) -> usize { self.bodies.len() }
+    /// How many seconds each kind of work took since this was last asked, in the order of `WORK_NAMES`.
+    pub fn spent(&mut self) -> [f64; WORKS] { std::mem::replace(&mut self.spent, [0.0; WORKS]) }
+    /// Each contact alone, and not in lots of many at once: slower, and the same to the last bit.
+    pub fn one_by_one(&mut self, yes: bool) { self.plain = yes; }
+    /// How many threads it may use at most: 1 for none but the caller's. What comes out is the same with any number.
+    pub fn hands(&mut self, most: usize) { self.most = most.max(1); }
+    /// How many places there are in the lots since the start, and how many of them were taken.
+    pub fn packed(&self) -> (u64, u64) { (self.wide.room, self.wide.taken) }
+    /// How many lots there were since the start, and how many of them were gone through two at once.
+    pub fn paired(&self) -> (u64, u64) { (self.wide.lots, self.wide.twos) }
+    /// How many places there are where two things touch.
+    pub fn touching(&self) -> usize { self.contacts.len() }
     pub fn is_empty(&self) -> bool { self.bodies.is_empty() }
     pub fn add(&mut self, t: Thing) -> usize {
         let mass = t.mass.max(1.0e-6);
@@ -292,8 +361,11 @@ impl World {
         self.blown(dt);
         if !self.has_loose() && !self.bodies.iter().any(|b| b.awake || b.is_led()) { return; }
         let h = dt / PARTS as f32;
+        let mut t = std::time::Instant::now();
         for b in self.bodies.iter_mut() { if b.moves() && !b.awake { continue; } b.ready(); }
+        lap(&mut self.spent, &mut t, 0);
         self.find(dt);
+        t = std::time::Instant::now();
         // What breaks first is met in pieces; and those may break something in turn.
         if self.has_glued() { for _ in 0..4 { if !self.crack(dt) { break; } self.find(dt); } }
         let whole = if self.has_glued() { self.whole_speeds() } else { Vec::new() };
@@ -303,41 +375,70 @@ impl World {
         let hertz = 0.25 / h;
         let (weak, firm) = (soft(hertz, h), soft(hertz * 2.0, h));
         let tied = Tie::stiff(h);
+        let (fall, joined) = (self.gravity.times(h), !self.ties.is_empty());
+        // From here to the end of the parts, how fast things go is in `movers`: joints and what bends get it back first.
+        self.gather(h);
+        // What bends may wake a thing in the middle of a step: then the lots would no longer be right.
+        let four = !self.plain && !loose;
+        if four { self.wide.lay(&mut self.contacts, &self.movers, h, weak, firm); } else { self.weigh(); }
+        lap(&mut self.spent, &mut t, 9);
         for part in 0..PARTS {
-            for b in self.bodies.iter_mut() {
-                if !b.awake { continue; }
-                b.v = b.v.plus(self.gravity.times(h)).times((1.0 - b.drag).max(0.0).powf(h));
-                b.w = b.w.times((1.0 - b.spin_drag).max(0.0).powf(h));
-                let (v, w) = (b.v.length(), b.w.length());
-                if v > FAST { b.v = b.v.times(FAST / v); }
-                if w * dt > ROUND { b.w = b.w.times(ROUND / (w * dt)); }
+            // All that is awake: also what can't be pushed, if it was woken.
+            for (m, d) in self.vels.iter_mut().zip(self.drags.iter()) {
+                if !d.2 { continue; }
+                let (mut v, mut w) = (m.v().plus(fall).times(d.0), m.w().times(d.1));
+                let (fast, round) = (v.length(), w.length());
+                if fast > FAST { v = v.times(FAST / fast); }
+                if round * dt > ROUND { w = w.times(ROUND / (round * dt)); }
+                *m = Vel::of(v, w);
             }
             let was = if loose { self.poses() } else { Vec::new() };
-            self.warm();
-            for t in self.ties.iter_mut() { t.begin(&mut self.bodies); }
-            self.tie(h, Some(tied), part % 2 == 1);
-            self.solve(h, Some((weak, firm)), part % 2 == 1);
-            for b in self.bodies.iter_mut() {
+            lap(&mut self.spent, &mut t, 5);
+            if four { self.wide.warm(&mut self.vels); } else { self.warm(); }
+            lap(&mut self.spent, &mut t, 4);
+            if joined {
+                self.publish();
+                for t in self.ties.iter_mut() { t.begin(&mut self.bodies); }
+                self.tie(h, Some(tied), part % 2 == 1);
+                self.load();
+            }
+            lap(&mut self.spent, &mut t, 6);
+            self.solve(h, Some((weak, firm)), part % 2 == 1, part == 0, four);
+            lap(&mut self.spent, &mut t, 4);
+            for (i, b) in self.bodies.iter_mut().enumerate() {
                 if !b.awake && !b.is_led() { continue; }
+                if b.awake { let m = &self.vels[i]; b.v = m.v(); b.w = m.w(); }
                 b.gone = b.gone.plus(b.v.times(h));
                 b.turn(h);
                 // A ball touches with whatever is nearest, and not with the same place all along.
                 if !b.round { b.twist = b.q.after(b.from.undone()).matrix(); }
+                if b.awake { self.vels[i].put_w(b.w); }
+                self.wents[i] = Went::of(b.gone, &b.twist);
             }
-            if loose { self.bend(h, was); }
-            self.tie(h, None, part % 2 == 0);
-            self.solve(h, None, part % 2 == 0);
+            // What bends may move, turn and wake them.
+            if loose { self.bend(h, was); self.gather(h); }
+            lap(&mut self.spent, &mut t, 5);
+            if joined { self.tie(h, None, part % 2 == 0); self.load(); }
+            lap(&mut self.spent, &mut t, 6);
+            self.solve(h, None, part % 2 == 0, true, four);
+            lap(&mut self.spent, &mut t, 4);
             for t in self.ties.iter_mut() { t.count(); }
         }
+        if four { self.wide.tell(&mut self.contacts); }
+        self.publish();
         for t in self.ties.iter_mut() { if !t.broken { t.tear(dt); } }
+        lap(&mut self.spent, &mut t, 6);
         self.spring(dt);
         self.hold();
+        lap(&mut self.spent, &mut t, 7);
         // Whatever went wrong with one, it stays somewhere.
         for b in self.bodies.iter_mut() { if !b.v.is_finite() || !b.w.is_finite() || !b.gone.is_finite() { b.v = V3::ZERO; b.w = V3::ZERO; b.gone = V3::ZERO; b.q = b.from; } }
         for b in self.bodies.iter_mut() { b.x = b.x.plus(b.gone); b.gone = V3::ZERO; }
         if !whole.is_empty() { self.shaken(&whole); }
+        lap(&mut self.spent, &mut t, 5);
         self.rest(dt);
         if loose { self.settle(dt); }
+        lap(&mut self.spent, &mut t, 8);
     }
 
     fn tie(&mut self, h: f32, how: Option<Soft>, back: bool) {
@@ -393,38 +494,60 @@ impl World {
         }
     }
     /// How far it can get in so long, as far as that matters.
-    pub(crate) fn reach(&self, i: usize, dt: f32) -> f32 { let b = &self.bodies[i]; (b.v.length() + self.gravity.length() * dt * if b.awake { 1.0 } else { 0.0 }) * dt + (b.w.length() * b.radius * dt).min(b.radius * 0.5) }
+    pub(crate) fn reach(&self, i: usize, dt: f32) -> f32 { World::reach_of(&self.bodies[i], self.gravity.length(), dt) }
+    /// `pull`: how hard all is pulled down.
+    fn reach_of(b: &Body, pull: f32, dt: f32) -> f32 { (b.v.length() + pull * dt * if b.awake { 1.0 } else { 0.0 }) * dt + (b.w.length() * b.radius * dt).min(b.radius * 0.5) }
 
     /// Finds what touches, or will before the next step.
     fn find(&mut self, dt: f32) {
-        let all: Vec<Bounds> = (0..self.bodies.len()).map(|i| { let b = &self.bodies[i]; self.bounds(i).grown(self.reach(i, dt) + if b.moves() { b.least * 0.05 } else { 0.0 }) }).collect();
-        let tree = Tree::new(&all);
-        let mut pairs: Vec<(u32, u32, bool)> = Vec::new();
-        let mut near: Vec<u32> = Vec::new();
-        for i in 0..self.bodies.len() {
-            // Also those of what rests: it may be woken.
-            if !self.bodies[i].moves() || self.bodies[i].bare { continue; }
-            near.clear();
-            tree.near(&all[i], &mut near);
-            for j in near.iter() {
-                let j = *j as usize;
-                if i == j || self.bodies[j].bare || !all[i].meets(&all[j]) || self.bodies[j].moves() && j < i { continue; }
-                if self.is_joined(i, j) || !self.rides.is_empty() && self.rides.contains(&World::pair(i, j)) { continue; }
-                pairs.push((i as u32, j as u32, false));
-            }
-        }
-        pairs.sort_unstable();
-        let mut old = std::mem::replace(&mut self.contacts, Vec::new());
-        let mut new: Vec<Contact> = Vec::with_capacity(old.len() + 64);
+        let mut t = std::time::Instant::now();
+        let mut near = std::mem::replace(&mut self.near, Near::new());
+        near.all.clear(); near.kind.clear();
+        // Also what rests moves here: it may be woken.
+        for i in 0..self.bodies.len() { let b = &self.bodies[i]; near.all.push(self.bounds(i).grown(self.reach(i, dt) + if b.moves() { b.least * 0.05 } else { 0.0 })); near.kind.push(if b.bare { 0 } else if b.moves() { 2 } else { 1 }); }
+        let mut pairs = near.pairs();
+        self.near = near;
+        // Seldom: what a joint holds together, and what is carried.
+        if !self.joined.is_empty() || !self.rides.is_empty() { pairs.retain(|p| !self.is_joined(p.0 as usize, p.1 as usize) && !self.rides.contains(&World::pair(p.0 as usize, p.1 as usize))); }
+        lap(&mut self.spent, &mut t, 1);
+        let mut old = std::mem::take(&mut self.contacts);
+        let mut finds = std::mem::replace(&mut self.finds, Finds::new());
+        let mut new = std::mem::take(&mut finds.new);
+        new.clear();
+        let mut rounds = 0;
+        // Seldom, two that may touch are not as all others: then the contacts are made here, pair by pair, and not by the hands.
+        let usual = self.joined.is_empty() && self.fresh.is_empty() || !pairs.iter().any(|p| { let q = World::pair(p.0 as usize, p.1 as usize); self.joined.binary_search(&q).is_ok() || self.fresh.binary_search(&q).is_ok() });
         // What is held by something that moves moves too.
         let mut held: Vec<u32> = Vec::new();
         for t in self.ties.iter().filter(|t| !t.broken) { for (i, k) in [(t.a, t.b), (t.b, t.a)].iter() { let (a, b) = (&self.bodies[*i], &self.bodies[*k]); if a.moves() && !a.awake && (b.awake || b.is_led()) { held.push(*i as u32); } } }
         loop {
             let mut wake: Vec<u32> = std::mem::replace(&mut held, Vec::new());
             let to_do: Vec<usize> = (0..pairs.len()).filter(|k| { let p = &pairs[*k]; let (a, b) = (&self.bodies[p.0 as usize], &self.bodies[p.1 as usize]); !p.2 && (a.awake || b.awake || b.is_led()) }).collect();
-            let found = self.touches(&pairs, &to_do, dt);
-            for (k, hits) in to_do.iter().zip(found.into_iter()) {
-                let mut hits = hits;
+            lap(&mut self.spent, &mut t, 3);
+            let made = self.touches(&mut pairs, &to_do, dt, &mut finds, &mut old, usual);
+            rounds += 1;
+            lap(&mut self.spent, &mut t, 2);
+            if made {
+                // The hands made the contacts, in the order of the pairs: here only who is woken.
+                for (k, f) in to_do.iter().zip(finds.flags.iter()) {
+                    let p = &mut pairs[*k];
+                    p.2 = true;
+                    let (a, b) = (&self.bodies[p.0 as usize], &self.bodies[p.1 as usize]);
+                    if *f & 1 == 0 { if b.is_led() && !a.awake { wake.push(p.0); } continue; }
+                    let comes = *f & 2 != 0;
+                    let quick = |b: &Body| b.awake && b.calm == 0.0 && comes || b.is_led();
+                    if !a.awake && quick(b) { wake.push(p.0); }
+                    if b.moves() && !b.awake && quick(a) { wake.push(p.1); }
+                }
+                new.extend_from_slice(&finds.made);
+                if wake.is_empty() { break; }
+                self.rouse(&wake);
+                continue;
+            }
+            let (mut at, mut from) = (0, 0);
+            for (k, to) in to_do.iter().zip(finds.ends.iter()) {
+                let hits = &mut finds.hits[from..*to as usize];
+                from = *to as usize;
                 let p = &mut pairs[*k];
                 let (i, j) = (p.0 as usize, p.1 as usize);
                 p.2 = true;
@@ -437,112 +560,213 @@ impl World {
                 } }
                 let (a, b) = (&self.bodies[i], &self.bodies[j]);
                 if hits.is_empty() { if b.is_led() && !a.awake { wake.push(p.0); } continue; }
-                // Only what comes towards it wakes it: what lies beside it may roll on a little.
-                let slack = self.gravity.length() * dt * dt + a.least.min(b.least) * 0.002;
-                let comes = hits.iter().any(|k| {
-                    let (ra, rb) = (k.at.minus(k.normal.times(k.gap)), k.at.minus(b.x.minus(a.x)));
-                    let speed = -k.normal.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)));
-                    speed > SLOW * (a.radius.min(b.radius) * 4.0).min(1.0) && speed * dt + slack > k.gap
-                });
+                let comes = World::comes(a, b, hits, self.gravity.length(), dt);
                 let quick = |b: &Body| b.awake && b.calm == 0.0 && comes || b.is_led();
                 if !a.awake && quick(b) { wake.push(p.0); }
                 if b.moves() && !b.awake && quick(a) { wake.push(p.1); }
-                let first = old.partition_point(|c| (c.a, c.b) < (p.0, p.1));
-                let last = old.partition_point(|c| (c.a, c.b) <= (p.0, p.1));
-                for k in hits.iter() { new.push(self.contact(i, j, k, &mut old[first..last])); }
+                // Those that the two had in the last step: both lists are in order, so they are found by going on from the last.
+                while at < old.len() && (old[at].a, old[at].b) < (p.0, p.1) { at += 1; }
+                let first = at;
+                while at < old.len() && (old[at].a, old[at].b) == (p.0, p.1) { at += 1; }
+                let turn = a.q.matrix();
+                for k in hits.iter() { new.push(World::contact(a, b, p.0, p.1, &turn, k, &mut old[first..at])); }
             }
             if wake.is_empty() { break; }
             self.rouse(&wake);
         }
-        // What rests on what rests is as it was.
-        let had: Vec<(u32, u32)> = pairs.iter().filter(|p| !p.2).map(|p| (p.0, p.1)).collect();
-        for c in old.iter() { if had.binary_search(&(c.a, c.b)).is_ok() { new.push(*c); } }
-        new.sort_by_key(|c| (c.a, c.b));
+        // What rests on what rests is as it was. Those pairs are in order, and so are the contacts of the last step: so
+        // the two are gone through side by side. The new ones are in order too when nothing was woken: then the two rows
+        // go together as they come, which is what putting all of them in order gives, as no pair is in both.
+        let mut all = std::mem::take(&mut finds.all);
+        all.clear();
+        let (mut had, mut next) = (pairs.iter().filter(|p| !p.2).map(|p| (p.0, p.1)).peekable(), 0);
+        if had.peek().is_some() {
+            for c in old.iter() {
+                while let Some(p) = had.peek() { if *p < (c.a, c.b) { had.next(); } else { break; } }
+                match had.peek() { None => break, Some(p) => if *p != (c.a, c.b) { continue; } }
+                if rounds == 1 { while next < new.len() && (new[next].a, new[next].b) < (c.a, c.b) { all.push(new[next]); next += 1; } all.push(*c); } else { new.push(*c); }
+            }
+        }
+        if rounds == 1 && !all.is_empty() { all.extend_from_slice(&new[next..]); std::mem::swap(&mut all, &mut new); } else if rounds != 1 { new.sort_by_key(|c| (c.a, c.b)); }
+        old.clear();
+        if all.capacity() < old.capacity() { std::mem::swap(&mut all, &mut old); }
         self.contacts = new;
-        self.weigh();
+        finds.new = all;
+        finds.all = old;
+        self.finds = finds;
+        lap(&mut self.spent, &mut t, 3);
     }
-    /// Where each of these pairs touches. Many of them by several hands at once: what comes out is the same.
-    fn touches(&self, pairs: &[(u32, u32, bool)], these: &[usize], dt: f32) -> Vec<Vec<Hit>> {
-        let some = |these: &[usize]| -> Vec<Vec<Hit>> {
-            let mut near: Vec<u32> = Vec::new();
-            these.iter().map(|k| {
-                let (i, j) = (pairs[*k].0 as usize, pairs[*k].1 as usize);
-                let (a, b) = (&self.bodies[i], &self.bodies[j]);
-                // Where one end hits, the other comes down twice as fast.
-                let swing = if b.is_ground() { b.v.minus(a.v).length() * dt } else { 0.0 };
-                let margin = self.reach(i, dt) + self.reach(j, dt) + swing + a.least.min(b.least) * 0.05;
-                let mut hits = Vec::new();
-                self.touch(i, j, margin, &mut hits, &mut near);
-                hits
-            }).collect()
-        };
+    /// Where each of these pairs touches: all of it one after the other in `hits`, and in `ends` where that of each pair
+    /// ends. Many of them by several hands at once: what comes out is the same.
+    /// `make`: if hands do it, they make the contacts too, with those of the last step in `old`: then it says yes, and
+    /// they are in `made`, with what is known of each pair in `flags`.
+    fn touches(&mut self, pairs: &mut Vec<(u32, u32, bool)>, these: &[usize], dt: f32, finds: &mut Finds, old: &mut Vec<Contact>, make: bool) -> bool {
+        finds.hits.clear(); finds.ends.clear(); finds.made.clear(); finds.flags.clear();
+        let pull = self.gravity.length();
         let work: usize = these.iter().map(|k| { let (a, b) = (&self.bodies[pairs[*k].0 as usize], &self.bodies[pairs[*k].1 as usize]); 1 + a.parts.len() * b.parts.len() / 8 }).sum();
-        let hands = if work < 600 { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8).min(work / 300) };
-        if hands < 2 { return some(these); }
-        // In small lots, as some take much longer than others: whoever is done takes the next.
-        let lot = these.len() / (hands * 8) + 1;
-        let lots: Vec<&[usize]> = these.chunks(lot).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut all: Vec<(usize, Vec<Vec<Hit>>)> = std::thread::scope(|s| {
-            let (some, lots, next) = (&some, &lots, &next);
-            let t: Vec<_> = (0..hands).map(|_| s.spawn(move || { let mut l = Vec::new(); loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); match lots.get(i) { Some(k) => l.push((i, some(k))), None => return l } } })).collect();
-            t.into_iter().flat_map(|t| t.join().unwrap_or(Vec::new())).collect()
-        });
-        all.sort_by_key(|l| l.0);
-        all.into_iter().flat_map(|l| l.1).collect()
+        let most = if work < 240 { 1 } else { (work / 80).min(self.most) };
+        // The hands are for all worlds: one that finds them taken does it alone, and so does every one after a hand fell.
+        let mut kept = if most < 2 { None } else { HANDS.try_lock().ok() };
+        let hands = match kept.as_mut() { Some(k) => k.get(), None => None };
+        if let Some(hands) = hands {
+            let count = hands.count().min(most);
+            // In small lots, as some take much longer than others: whoever is done takes the next.
+            let lot = these.len() / (count * 8) + 1;
+            let lots = (these.len() + lot - 1) / lot;
+            let mut each = std::mem::take(&mut finds.each);
+            while each.len() < hands.count() { each.push(Mutex::new(Mine::new())); }
+            for f in each.iter() { let mut m = held(f); m.lots.clear(); m.hits.clear(); m.ends.clear(); m.made.clear(); m.flags.clear(); }
+            let job = Arc::new(Touching { bodies: std::mem::take(&mut self.bodies), pairs: std::mem::take(pairs), these: these.to_vec(), pull, dt, lot, next: AtomicUsize::new(0), found: each, old: if make { std::mem::take(old) } else { Vec::new() }, make });
+            let mut job = hands.run(job, count);
+            // A hand that fell may still be letting go of it: until then it can't be taken out.
+            loop {
+                if let Some(j) = Arc::get_mut(&mut job) {
+                    self.bodies = std::mem::take(&mut j.bodies);
+                    *pairs = std::mem::take(&mut j.pairs);
+                    finds.each = std::mem::take(&mut j.found);
+                    if make { *old = std::mem::take(&mut j.old); }
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            // Which hand has each lot, and where among its own: then they are put one after the other, in order.
+            let each: Vec<MutexGuard<'_, Mine>> = finds.each.iter().map(|f| held(f)).collect();
+            let mut at: Vec<(u32, u32)> = vec![(u32::MAX, 0); lots];
+            let mut seen = 0;
+            for (h, m) in each.iter().enumerate() { for (k, l) in m.lots.iter().enumerate() { if l.0 < lots && at[l.0].0 == u32::MAX { at[l.0] = (h as u32, k as u32); seen += 1; } } }
+            // All of it came back, each lot once: or else it is done again by one.
+            if hands.whole() && seen == lots {
+                for (h, k) in at.iter() {
+                    let m = &each[*h as usize];
+                    let (l, next) = (m.lots[*k as usize], m.lots.get(*k as usize + 1));
+                    if make {
+                        let to = next.map(|n| (n.2, n.3)).unwrap_or((m.flags.len(), m.made.len()));
+                        finds.flags.extend_from_slice(&m.flags[l.2..to.0]);
+                        finds.made.extend_from_slice(&m.made[l.3..to.1]);
+                        continue;
+                    }
+                    let to = next.map(|n| (n.1, n.2)).unwrap_or((m.hits.len(), m.ends.len()));
+                    let (first, there) = (finds.hits.len() as u32, l.1 as u32);
+                    finds.hits.extend_from_slice(&m.hits[l.1..to.0]);
+                    finds.ends.extend(m.ends[l.2..to.1].iter().map(|e| *e - there + first));
+                }
+                if make && finds.flags.len() == these.len() { return true; }
+                if !make && finds.ends.len() == these.len() { return false; }
+            }
+            finds.hits.clear(); finds.ends.clear(); finds.made.clear(); finds.flags.clear();
+        }
+        let lone = &mut finds.lone;
+        World::some(&self.bodies, pairs, these, pull, dt, &mut lone.work, &mut lone.one, &mut finds.hits, &mut finds.ends);
+        false
+    }
+    /// One of them comes towards the other where they touch. Only that wakes: what lies beside it may roll on a little.
+    fn comes(a: &Body, b: &Body, hits: &[Hit], pull: f32, dt: f32) -> bool {
+        let slack = pull * dt * dt + a.least.min(b.least) * 0.002;
+        hits.iter().any(|k| {
+            let (ra, rb) = (k.at.minus(k.normal.times(k.gap)), k.at.minus(b.x.minus(a.x)));
+            let speed = -k.normal.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)));
+            speed > SLOW * (a.radius.min(b.radius) * 4.0).min(1.0) && speed * dt + slack > k.gap
+        })
+    }
+    /// Where these pairs touch, and the contacts of that, as `find` makes them one pair after the other: put after what
+    /// `made` has, and of each pair what is known of it after what `flags` has. `old`: the contacts of the last step, in
+    /// order; `olds`: room for those of one pair, as one that is found again is not found a second time.
+    fn make(bodies: &[Body], pairs: &[(u32, u32, bool)], these: &[usize], pull: f32, dt: f32, w: &mut Work, one: &mut Vec<Hit>, old: &[Contact], olds: &mut Vec<Contact>, made: &mut Vec<Contact>, flags: &mut Vec<u8>) {
+        let mut at = match these.first() { Some(k) => { let p = pairs[*k]; old.partition_point(|c| (c.a, c.b) < (p.0, p.1)) } None => 0 };
+        for k in these.iter() {
+            let p = pairs[*k];
+            let (a, b) = (&bodies[p.0 as usize], &bodies[p.1 as usize]);
+            let swing = if b.is_ground() { b.v.minus(a.v).length() * dt } else { 0.0 };
+            let margin = World::reach_of(a, pull, dt) + World::reach_of(b, pull, dt) + swing + a.least.min(b.least) * 0.05;
+            one.clear();
+            World::touch(a, b, margin, one, w);
+            if one.is_empty() { flags.push(0); continue; }
+            flags.push(if World::comes(a, b, one, pull, dt) { 3 } else { 1 });
+            while at < old.len() && (old[at].a, old[at].b) < (p.0, p.1) { at += 1; }
+            let first = at;
+            while at < old.len() && (old[at].a, old[at].b) == (p.0, p.1) { at += 1; }
+            olds.clear();
+            olds.extend_from_slice(&old[first..at]);
+            let turn = a.q.matrix();
+            for h in one.iter() { made.push(World::contact(a, b, p.0, p.1, &turn, h, olds)); }
+        }
+    }
+    /// Where these pairs touch, one after the other: put after what `hits` and `ends` have.
+    fn some(bodies: &[Body], pairs: &[(u32, u32, bool)], these: &[usize], pull: f32, dt: f32, w: &mut Work, one: &mut Vec<Hit>, hits: &mut Vec<Hit>, ends: &mut Vec<u32>) {
+        for k in these.iter() {
+            let (a, b) = (&bodies[pairs[*k].0 as usize], &bodies[pairs[*k].1 as usize]);
+            // Where one end hits, the other comes down twice as fast.
+            let swing = if b.is_ground() { b.v.minus(a.v).length() * dt } else { 0.0 };
+            let margin = World::reach_of(a, pull, dt) + World::reach_of(b, pull, dt) + swing + a.least.min(b.least) * 0.05;
+            one.clear();
+            World::touch(a, b, margin, one, w);
+            hits.extend_from_slice(one);
+            ends.push(hits.len() as u32);
+        }
     }
     /// A joint that isn't broken keeps them from hitting each other.
     fn is_joined(&self, i: usize, j: usize) -> bool { !self.joined.is_empty() && self.joined.binary_search(&World::pair(i, j)).is_ok() && self.ties.iter().any(|t| !t.broken && !t.j.meet && (t.a == i && t.b == j || t.a == j && t.b == i)) }
-    fn touch(&self, i: usize, j: usize, margin: f32, out: &mut Vec<Hit>, near: &mut Vec<u32>) {
-        let (a, b) = (&self.bodies[i], &self.bodies[j]);
+    fn touch(a: &Body, b: &Body, margin: f32, out: &mut Vec<Hit>, w: &mut Work) {
         let d = b.x.minus(a.x);
-        if a.parts.len() == 1 && b.parts.len() == 1 { World::meet(&a.parts[0], &b.parts[0], &b.q, d, margin, out, near); return; }
-        let theirs: Vec<Bounds> = b.parts.iter().map(|p| World::around(b, p)).collect();
-        let mut one: Vec<Hit> = Vec::new();
+        if a.parts.len() == 1 && b.parts.len() == 1 { World::met(&a.parts[0], &b.parts[0], &b.q, d, margin, out, w); return; }
+        let (mut theirs, mut one) = (std::mem::take(&mut w.boxes), std::mem::take(&mut w.part));
+        theirs.clear();
+        theirs.extend(b.parts.iter().map(|p| World::around(b, p)));
         for p in a.parts.iter() {
             let mine = World::around(a, p).grown(margin);
             for (q, t) in b.parts.iter().zip(theirs.iter()) {
                 if !mine.meets(t) { continue; }
                 one.clear();
-                World::meet(p, q, &b.q, d.plus(q.now).minus(p.now), margin, &mut one, near);
+                World::met(p, q, &b.q, d.plus(q.now).minus(p.now), margin, &mut one, w);
                 out.extend(one.iter().map(|h| Hit { at: h.at.plus(p.now), ..*h }));
             }
         }
+        w.boxes = theirs;
+        w.part = one;
         // What lies on several of its parts lies on them as on one.
-        gathered(out, 0);
+        gathered(out, 0, w);
     }
     /// Two parts. `d`: from the middle of the first to that of the second.
     pub(crate) fn meet(a: &Part, b: &Part, turn: &Quat, d: V3, margin: f32, out: &mut Vec<Hit>, near: &mut Vec<u32>) {
+        let mut w = Work::new();
+        std::mem::swap(near, &mut w.tiles);
+        World::met(a, b, turn, d, margin, out, &mut w);
+        std::mem::swap(near, &mut w.tiles);
+    }
+    /// The same, with room to work in that is kept.
+    fn met(a: &Part, b: &Part, turn: &Quat, d: V3, margin: f32, out: &mut Vec<Hit>, w: &mut Work) {
         let slop = a.least.min(b.least) * 0.01;
         match (&a.form, &b.form) {
             (Form::Ball(_, r), Form::Ball(_, s)) => balls(*r, *s, d, margin, out),
-            (Form::Ball(_, r), Form::Hull(h)) => ball_hull(*r, h, &b.turned, d, margin, out),
-            (Form::Hull(h), Form::Ball(_, r)) => { ball_hull(*r, h, &a.turned, d.times(-1.0), margin, out); for k in out.iter_mut() { *k = Hit { normal: k.normal.times(-1.0), at: d.plus(k.normal.times(*r)), gap: k.gap }; } }
-            (Form::Hull(h), Form::Hull(k)) => hulls(h, &a.turned, k, &b.turned, d, margin, slop, out),
+            (Form::Ball(_, r), Form::Hull(h)) => ball_hull(*r, h, &b.turned, d, margin, out, w),
+            (Form::Hull(h), Form::Ball(_, r)) => { ball_hull(*r, h, &a.turned, d.times(-1.0), margin, out, w); for k in out.iter_mut() { *k = Hit { normal: k.normal.times(-1.0), at: d.plus(k.normal.times(*r)), gap: k.gap }; } }
+            (Form::Hull(h), Form::Hull(k)) => hulls(h, &a.turned, k, &b.turned, d, margin, slop, out, w),
             (_, Form::Ground(g)) => {
                 let m = turn.matrix();
                 let l = match &a.form { Form::Ball(_, r) => Bounds { low: V3::ZERO, high: V3::ZERO }.grown(*r), _ => a.turned.bounds };
                 let (mid, half) = (m.back(l.low.plus(l.high).times(0.5).minus(d)), l.high.minus(l.low).times(0.5));
                 let wide = |r: V3| r.x.abs() * half.x + r.y.abs() * half.y + r.z.abs() * half.z;
                 let half = v3(wide(m.x), wide(m.y), wide(m.z));
+                let mut near = std::mem::take(&mut w.tiles);
                 near.clear();
-                g.near(&Bounds { low: mid.minus(half), high: mid.plus(half) }.grown(margin), near);
+                g.near(&Bounds { low: mid.minus(half), high: mid.plus(half) }.grown(margin), &mut near);
                 near.sort_unstable();
-                match &a.form { Form::Ball(_, r) => ball_ground(*r, g, near, &m, d, margin, out), Form::Hull(h) => hull_ground(h, &a.turned, g, near, &m, d, margin, slop, out), _ => {} }
-                gathered(out, 0);
+                match &a.form { Form::Ball(_, r) => ball_ground(*r, g, &near, &m, d, margin, out), Form::Hull(h) => hull_ground(h, &a.turned, g, &near, &m, d, margin, slop, out, w), _ => {} }
+                w.tiles = near;
+                gathered(out, 0, w);
             }
             _ => {}
         }
     }
-    fn contact(&self, i: usize, j: usize, k: &Hit, old: &mut [Contact]) -> Contact {
-        let (a, b) = (&self.bodies[i], &self.bodies[j]);
+    /// `turn`: how the first is turned.
+    fn contact(a: &Body, b: &Body, i: u32, j: u32, turn: &M3, k: &Hit, old: &mut [Contact]) -> Contact {
         let n = k.normal;
         let (ra, rb) = (k.at.minus(n.times(k.gap)), k.at.minus(b.x.minus(a.x)));
         let (t, s) = { let t = n.aside(); (t, n.cross(t)) };
         let least = a.least.min(b.least);
-        let local = a.q.matrix().back(ra);
+        let local = turn.back(ra);
         let speed = n.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)));
-        let mut c = Contact { a: i as u32, b: j as u32, n, t, s, ra, rb, local, base: k.gap - n.dot(rb.minus(ra)), mass: 0.0, slide: [0.0; 4], push: 0.0, rub: [0.0; 2], most: 0.0, speed, friction: a.friction * b.friction, bounce: a.bounce * b.bounce, slop: (least * 0.01).min(0.002), firm: !b.moves() };
+        let mut c = Contact { a: i, b: j, n, t, s, ra, rb, local, base: k.gap - n.dot(rb.minus(ra)), gap: 0.0, mass: 0.0, slide: [0.0; 4], push: 0.0, rub: [0.0; 2], most: 0.0, speed, friction: a.friction * b.friction, bounce: a.bounce * b.bounce, slop: (least * 0.01).min(0.002), firm: !b.moves() };
         // The one that was there in the last step goes on pushing as it did.
         let mut best: Option<usize> = None;
         let mut far = least * least * 0.04;
@@ -563,52 +787,88 @@ impl World {
             c.slide = [ss * d, tt * d, -ts * d, 1.0 / (tt.max(ss) + ts.abs())];
         }
     }
+    /// What solving needs of each thing, side by side: so it doesn't go through all else that a thing has.
+    fn gather(&mut self, h: f32) {
+        self.movers.clear(); self.vels.clear(); self.wents.clear(); self.drags.clear();
+        let mut last: Option<((u32, u32), (f32, f32))> = None;
+        for b in self.bodies.iter() {
+            let (light, now) = b.eased();
+            self.movers.push(Mover { light, now });
+            self.vels.push(Vel::of(b.v, b.w));
+            self.wents.push(Went::of(b.gone, &b.twist));
+            // Most things lose as much of their speed as the one before: then it is not worked out again.
+            if !b.awake { self.drags.push((1.0, 1.0, false)); continue; }
+            let key = (b.drag.to_bits(), b.spin_drag.to_bits());
+            let keeps = match last { Some((k, l)) if k == key => l, _ => ((1.0 - b.drag).max(0.0).powf(h), (1.0 - b.spin_drag).max(0.0).powf(h)) };
+            last = Some((key, keeps));
+            self.drags.push((keeps.0, keeps.1, true));
+        }
+        // The one more that nothing is: the empty places of a lot name it.
+        self.vels.push(Vel::of(V3::ZERO, V3::ZERO));
+        self.wents.push(Went::of(V3::ZERO, &M3::ZERO));
+    }
+    /// How fast they go now is known to all again; and what others made of that, to solving.
+    fn publish(&mut self) { for (b, m) in self.bodies.iter_mut().zip(self.vels.iter()) { if b.awake { b.v = m.v(); b.w = m.w(); } } }
+    fn load(&mut self) { for (b, m) in self.bodies.iter().zip(self.vels.iter_mut()) { *m = Vel::of(b.v, b.w); } }
     fn warm(&mut self) {
         for c in self.contacts.iter() {
             if c.push == 0.0 && c.rub == [0.0; 2] { continue; }
             let f = c.n.times(c.push).plus(c.t.times(c.rub[0])).plus(c.s.times(c.rub[1]));
-            hit(&mut self.bodies, c, f);
+            strike(&mut self.vels, &self.movers, c, f);
         }
     }
     /// Against sliding first; but last when it settles: while it gives way, it pushes less than it does, and what slides
     /// must not go by that.
-    fn solve(&mut self, h: f32, how: Option<(Soft, Soft)>, back: bool) {
+    /// `moved`: things went on since the gaps were last worked out.
+    /// `four`: in lots of many at once, which gives the same.
+    fn solve(&mut self, h: f32, how: Option<(Soft, Soft)>, back: bool, moved: bool, four: bool) {
+        if four {
+            let gives = how.is_some();
+            if gives { self.wide.rub(&mut self.vels, back); }
+            self.wide.part(&mut self.vels, if moved { Some(&self.wents) } else { None }, gives, back, false);
+            if self.uneven { self.wide.part(&mut self.vels, None, gives, false, true); }
+            if !gives { self.wide.part(&mut self.vels, None, false, !back, false); self.wide.rub(&mut self.vels, back); }
+            return;
+        }
         if how.is_some() { self.rub(back); }
-        self.part(h, how, back);
+        self.part(h, how, back, moved);
         // What lies on something firm last: a light thing under a heavy one is pressed into that, and not through the floor.
         self.firm(h, how);
-        if how.is_none() { self.part(h, how, !back); self.rub(back); }
+        if how.is_none() { self.part(h, how, !back, false); self.rub(back); }
     }
     // From the last one to the first every other time: or else a tower leans to the side that is always first.
-    fn part(&mut self, h: f32, how: Option<(Soft, Soft)>, back: bool) { let n = self.contacts.len(); for i in 0..n { self.push(if back { n - 1 - i } else { i }, h, how); } }
-    fn firm(&mut self, h: f32, how: Option<(Soft, Soft)>) { if !self.uneven { return; } for i in 0..self.contacts.len() { if self.contacts[i].firm { self.push(i, h, how); } } }
-    fn push(&mut self, i: usize, h: f32, how: Option<(Soft, Soft)>) {
+    fn part(&mut self, h: f32, how: Option<(Soft, Soft)>, back: bool, moved: bool) { let n = self.contacts.len(); for i in 0..n { self.push(if back { n - 1 - i } else { i }, h, how, moved); } }
+    fn firm(&mut self, h: f32, how: Option<(Soft, Soft)>) { if !self.uneven { return; } for i in 0..self.contacts.len() { if self.contacts[i].firm { self.push(i, h, how, false); } } }
+    fn push(&mut self, i: usize, h: f32, how: Option<(Soft, Soft)>, moved: bool) {
         {
             let c = &mut self.contacts[i];
-            let (a, b) = (&self.bodies[c.a as usize], &self.bodies[c.b as usize]);
-            if c.mass == 0.0 || !a.awake && !b.awake { return; }
-            let gap = c.base + c.n.dot(b.gone.plus(b.twist.of(c.rb)).minus(a.gone).minus(a.twist.of(c.ra)));
+            if c.mass == 0.0 { return; }
+            if self.movers[c.a as usize].light == 0.0 && self.movers[c.b as usize].light == 0.0 { return; }
+            if moved { let (a, b) = (&self.wents[c.a as usize], &self.wents[c.b as usize]); c.gap = c.base + c.n.dot(b.gone().plus(b.twist().of(c.rb)).minus(a.gone()).minus(a.twist().of(c.ra))); }
+            let (a, b) = (&self.vels[c.a as usize], &self.vels[c.b as usize]);
+            let gap = c.gap;
             let (mut bias, mut mass, mut keep) = (0.0, 1.0, 0.0);
             if gap > 0.0 { bias = gap / h; } else if let Some((loose, firm)) = how { let s = if c.firm { firm } else { loose }; bias = (s.rate * (gap + c.slop).min(0.0)).max(-3.0); mass = s.mass; keep = s.keep; }
-            let speed = c.n.dot(b.v.plus(b.w.cross(c.rb)).minus(a.v).minus(a.w.cross(c.ra)));
+            let speed = c.n.dot(b.v().plus(b.w().cross(c.rb)).minus(a.v()).minus(a.w().cross(c.ra)));
             let new = (c.push - c.mass * mass * (speed + bias) - keep * c.push).max(0.0);
             let f = c.n.times(new - c.push);
             c.push = new;
             c.most = c.most.max(new);
-            hit(&mut self.bodies, c, f);
+            strike(&mut self.vels, &self.movers, c, f);
         }
     }
     fn rub(&mut self, back: bool) {
         let n = self.contacts.len();
         for i in 0..n {
             let c = &mut self.contacts[if back { n - 1 - i } else { i }];
-            let (a, b) = (&self.bodies[c.a as usize], &self.bodies[c.b as usize]);
-            if c.mass == 0.0 || !a.awake && !b.awake { continue; }
+            if c.mass == 0.0 { continue; }
+            if self.movers[c.a as usize].light == 0.0 && self.movers[c.b as usize].light == 0.0 { continue; }
+            let (a, b) = (&self.vels[c.a as usize], &self.vels[c.b as usize]);
             // What has let go rubs no more.
             let most = c.friction * c.push;
             let mut new = [0.0f32; 2];
             if most > 0.0 {
-                let d = b.v.plus(b.w.cross(c.rb)).minus(a.v).minus(a.w.cross(c.ra));
+                let d = b.v().plus(b.w().cross(c.rb)).minus(a.v()).minus(a.w().cross(c.ra));
                 let (x, y) = (d.dot(c.t), d.dot(c.s));
                 new = [c.rub[0] - (c.slide[0] * x + c.slide[2] * y), c.rub[1] - (c.slide[2] * x + c.slide[1] * y)];
                 if new[0] * new[0] + new[1] * new[1] > most * most {
@@ -620,7 +880,7 @@ impl World {
             }
             let f = c.t.times(new[0] - c.rub[0]).plus(c.s.times(new[1] - c.rub[1]));
             c.rub = new;
-            hit(&mut self.bodies, c, f);
+            strike(&mut self.vels, &self.movers, c, f);
         }
     }
     /// What came fast enough goes back as fast as it bounces.
@@ -691,6 +951,13 @@ impl World {
             if calm[t as usize] >= CALM { let b = &mut self.bodies[i]; b.awake = false; b.v = V3::ZERO; b.w = V3::ZERO; b.twist = Quat::NONE.matrix(); b.from = b.q; b.isle = t; }
         }
     }
+}
+/// The same while a step is solved. What has no lightness there rests or stays.
+fn strike(vels: &mut [Vel], movers: &[Mover], c: &Contact, f: V3) {
+    let (a, m) = (&movers[c.a as usize], &mut vels[c.a as usize]);
+    if a.light != 0.0 { *m = Vel::of(m.v().minus(f.times(a.light)), m.w().minus(a.now.of(c.ra.cross(f)))); }
+    let (b, m) = (&movers[c.b as usize], &mut vels[c.b as usize]);
+    if b.light != 0.0 { *m = Vel::of(m.v().plus(f.times(b.light)), m.w().plus(b.now.of(c.rb.cross(f)))); }
 }
 /// Pushes the two of a contact apart by so much.
 fn hit(bodies: &mut Vec<Body>, c: &Contact, f: V3) {

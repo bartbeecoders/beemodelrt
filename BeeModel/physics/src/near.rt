@@ -1,0 +1,180 @@
+//! Which of many boxes meet, of all things at once. Each lies in a cell of a grid by its lowest corner, and they are kept
+//! in the order of the cells: what one can meet then lies in five short runs after it. Only the boxes say what meets, so
+//! what comes out is the same as if each had been held against every other, whatever the cells are.
+use crate::tree::{Bounds, Tree};
+
+/// Along x, where those of a row lie one after another, a cell is so many times narrower.
+const FINE: u32 = 4;
+/// Half of how many cells there are along y and z: what is further out lies in the last one.
+const HALF: f32 = 524288.0;
+/// A key is the cell along z, then y, then x: so much is one cell further along y, and along z.
+const ROW: u64 = 1 << 24;
+const LAYER: u64 = 1 << 44;
+/// What is known of one next to its key: the cell of its highest corner along x, whether it reaches into the next cell
+/// along y and along z, whether it moves, and whether it is small enough to lie in the grid.
+const X: u32 = (1 << 24) - 1;
+const Y: u32 = 1 << 24;
+const Z: u32 = 1 << 25;
+const MOVES: u32 = 1 << 26;
+const SMALL: u32 = 1 << 27;
+/// More large ones than this are asked by a tree.
+const FEW: usize = 24;
+/// More boxes than this to look at for each, and most are much smaller than their cell: then cells are as wide as the
+/// smaller half is large. More than the second, and cells are of no use: then a tree of all is asked. For so many steps.
+const MANY: usize = 128;
+const FULL: usize = 400;
+const WAIT: u32 = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct Lot { key: u64, bounds: Bounds, i: u32, is: u32 }
+#[derive(Clone, Debug)]
+pub(crate) struct Near {
+    /// The box of each, and what it is: 0 if nothing meets it, 1 if it stays, 2 if it moves.
+    pub all: Vec<Bounds>, pub kind: Vec<u8>,
+    /// All of them in the order of their cells, as they lay in the last step: they are nearly in order still.
+    lots: Vec<Lot>, /** How wide a cell is. */ wide: f32,
+    /// How it is done now: with cells for nearly all, with cells for the smaller half, or with a tree; and for how long.
+    how: u32, wait: u32,
+    large: Vec<u32>, found: Vec<(u32, u32)>, half: Vec<(u32, u32)>, first: Vec<u32>, second: Vec<u32>,
+}
+
+/// The cell of a place along one line, of twice `half` cells, with room for `edge` more at both ends. What is further
+/// along is never in an earlier cell, however it is rounded: by that alone nothing that meets is missed.
+#[inline(always)]
+fn cell(v: f32, per: f32, half: f32, edge: f32) -> u32 { ((v * per + 0.37).max(edge - half).min(half - 1.0 - edge) + half) as u32 }
+/// How large something is, in steps of a quarter of its size at most.
+fn step(e: f32) -> usize { if e > 0.0 { (e.to_bits() >> 21) as usize } else { 0 } }
+/// Keeps two of which the boxes meet and one moves at least: the one that moves first, or the lower number of two that do.
+#[inline(always)]
+fn meet(a: &Lot, b: &Lot, found: &mut Vec<(u32, u32)>) {
+    let (p, q) = (&a.bounds, &b.bounds);
+    // As `Bounds::meets`, but all of it at once: which part fails first can't be guessed.
+    if !(((a.is | b.is) & MOVES != 0) & (p.low.x <= q.high.x) & (p.high.x >= q.low.x) & (p.low.y <= q.high.y) & (p.high.y >= q.low.y) & (p.low.z <= q.high.z) & (p.high.z >= q.low.z)) { return; }
+    found.push(if a.is & MOVES != 0 && (b.is & MOVES == 0 || a.i < b.i) { (a.i, b.i) } else { (b.i, a.i) });
+}
+
+impl Near {
+    pub fn new() -> Near { Near { all: Vec::new(), kind: Vec::new(), lots: Vec::new(), wide: 0.0, how: 0, wait: 0, large: Vec::new(), found: Vec::new(), half: Vec::new(), first: Vec::new(), second: Vec::new() } }
+    /// All pairs of which the boxes meet and one moves at least, in order. The one that moves is first; of two that move,
+    /// the one with the lower number.
+    pub fn pairs(&mut self) -> Vec<(u32, u32, bool)> {
+        let n = self.all.len();
+        // Now and then it is tried again with the widest cells.
+        if self.wait > 0 { self.wait -= 1; } else { self.how = 0; }
+        while self.how < 2 {
+            let seen = self.sweep(if self.how == 0 { 32 } else { 2 });
+            if seen <= FULL * n { if seen > MANY * n && self.how == 0 { self.how = 1; self.wait = WAIT; } break; }
+            self.how += 1;
+            self.wait = WAIT;
+        }
+        if self.how == 2 { return self.slowly(); }
+        // Into order: by the second of each, and from that by the first, each time to where so many others come before.
+        self.first.clear(); self.first.resize(n, 0);
+        self.second.clear(); self.second.resize(n, 0);
+        for p in self.found.iter() { self.first[p.0 as usize] += 1; self.second[p.1 as usize] += 1; }
+        let mut sum = 0;
+        for c in self.second.iter_mut() { let k = *c; *c = sum; sum += k; }
+        if self.half.len() < self.found.len() { self.half.resize(self.found.len(), (0, 0)); }
+        for p in self.found.iter() { let k = &mut self.second[p.1 as usize]; self.half[*k as usize] = *p; *k += 1; }
+        sum = 0;
+        for c in self.first.iter_mut() { let k = *c; *c = sum; sum += k; }
+        let mut out: Vec<(u32, u32, bool)> = vec![(0, 0, false); self.found.len()];
+        for p in self.half[..self.found.len()].iter() { let k = &mut self.first[p.0 as usize]; out[*k as usize] = (p.0, p.1, false); *k += 1; }
+        out
+    }
+    /// The same by a tree of all, as it was done before there were cells.
+    pub fn slowly(&self) -> Vec<(u32, u32, bool)> {
+        let tree = Tree::new(&self.all);
+        let (mut out, mut near): (Vec<(u32, u32, bool)>, Vec<u32>) = (Vec::new(), Vec::new());
+        for i in 0..self.all.len() {
+            if self.kind[i] != 2 { continue; }
+            near.clear();
+            tree.near(&self.all[i], &mut near);
+            for j in near.iter() { let j = *j as usize; if j != i && self.kind[j] != 0 && self.all[i].meets(&self.all[j]) && !(self.kind[j] == 2 && j < i) { out.push((i as u32, j as u32, false)); } }
+        }
+        out.sort_unstable();
+        out
+    }
+    /// Leaves in `found` all that meet, in no order, and says how many boxes it looked at: more than `FULL` for each, and
+    /// it gave up. All but one in so many of those that move fit in a cell.
+    fn sweep(&mut self, part: u32) -> usize {
+        let n = self.all.len();
+        self.found.clear();
+        // A cell is as wide as nearly all that move are large: the few that are much larger are not in the grid.
+        let mut sizes = [0u32; 1024];
+        let mut moving = 0u32;
+        for (b, k) in self.all.iter().zip(self.kind.iter()) { if *k == 2 { let d = b.high.minus(b.low); sizes[step(d.x.max(d.y).max(d.z))] += 1; moving += 1; } }
+        if moving == 0 { return 0; }
+        let mut most = 1023;
+        while most > 0 && sizes[most] == 0 { most -= 1; }
+        let (mut q, mut over) = (most, sizes[most]);
+        while q > 0 && over <= moving / part { q -= 1; over += sizes[q]; }
+        if q < most && sizes[q + 1] > 0 { q += 1; }
+        let wide = f32::from_bits((q as u32 + 1).min(1019) << 21).max(1.0e-6);
+        // Not a little smaller than it was: or all of them would lie in other cells.
+        if !(self.wide >= wide && self.wide <= wide * 1.3) { self.wide = wide; }
+        let (per, fine) = (1.0 / self.wide, FINE as f32 / self.wide);
+        if self.lots.len() > n { self.lots.clear(); }
+        for i in self.lots.len()..n { self.lots.push(Lot { key: 0, bounds: Bounds::none(), i: i as u32, is: 0 }); }
+        self.large.clear();
+        for l in self.lots.iter_mut() {
+            let (b, k) = (self.all[l.i as usize], self.kind[l.i as usize]);
+            let (lx, ly, lz) = (cell(b.low.x, fine, HALF * 16.0, FINE as f32), cell(b.low.y, per, HALF, 1.0), cell(b.low.z, per, HALF, 1.0));
+            let (hx, hy, hz) = (cell(b.high.x, fine, HALF * 16.0, FINE as f32), cell(b.high.y, per, HALF, 1.0), cell(b.high.z, per, HALF, 1.0));
+            // In the grid if it reaches into the next cell at most: then all that it meets are in the rows next to its own.
+            let small = k != 0 && hx <= lx + FINE && hy <= ly + 1 && hz <= lz + 1;
+            l.key = (lz as u64) << 44 | (ly as u64) << 24 | lx as u64;
+            l.bounds = b;
+            l.is = hx | if hy > ly { Y } else { 0 } | if hz > lz { Z } else { 0 } | if k == 2 { MOVES } else { 0 } | if small { SMALL } else { 0 };
+            if k != 0 && !small { self.large.push(l.i); }
+        }
+        // One by one to its place, which is near: but all at once if they lie all over.
+        let mut work = 0;
+        for k in 1..n {
+            if self.lots[k - 1].key <= self.lots[k].key { continue; }
+            let l = self.lots[k];
+            let mut j = k;
+            while j > 0 && self.lots[j - 1].key > l.key { self.lots[j] = self.lots[j - 1]; j -= 1; }
+            self.lots[j] = l;
+            work += k - j;
+            if work > 8 * n { self.lots.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.i.cmp(&b.i))); break; }
+        }
+        // One after the last, so that no run has to ask where the end is.
+        self.lots.push(Lot { key: u64::MAX, bounds: Bounds::none(), i: 0, is: 0 });
+        let (lots, found) = (&self.lots, &mut self.found);
+        // The rows that one can reach into, after its own: the next along y, and three in the next layer.
+        let rows = [(ROW, Y), (LAYER - ROW, Z), (LAYER, Z), (LAYER + ROW, Y | Z)];
+        let mut from = [0usize; 4];
+        let mut seen = 0;
+        for (k, a) in lots.iter().enumerate() {
+            if a.is & SMALL == 0 { continue; }
+            if seen > FULL * n { break; }
+            let (row, low, high) = (a.key & !(X as u64), (a.key & X as u64) - FINE as u64, (a.is & X) as u64);
+            for b in lots[k + 1..].iter() { if b.key > row + high { break; } seen += 1; if b.is & SMALL != 0 { meet(a, b, found); } }
+            for (r, f) in rows.iter().zip(from.iter_mut()) {
+                if a.is & r.1 != r.1 { continue; }
+                let (low, high) = (row + r.0 + low, row + r.0 + high);
+                while lots[*f].key < low { *f += 1; }
+                for b in lots[*f..].iter() { if b.key > high { break; } seen += 1; if b.is & SMALL != 0 { meet(a, b, found); } }
+            }
+        }
+        self.lots.pop();
+        if seen > FULL * n { return seen; }
+        // What is much larger than the others lies in too many cells: it is held against all, or a tree of them is asked.
+        let (lots, large) = (&self.lots, &self.large);
+        let of = |i: u32| Lot { key: 0, bounds: self.all[i as usize], i, is: if self.kind[i as usize] == 2 { MOVES } else { 0 } };
+        if large.len() <= FEW {
+            for (k, i) in large.iter().enumerate() {
+                let a = of(*i);
+                for b in lots.iter() { if b.is & SMALL != 0 { meet(&a, b, found); } }
+                for j in large[k + 1..].iter() { meet(&a, &of(*j), found); }
+            }
+        } else {
+            let tree = Tree::new(&large.iter().map(|i| self.all[*i as usize]).collect::<Vec<Bounds>>());
+            let mut near: Vec<u32> = Vec::new();
+            for a in lots.iter() { if a.is & SMALL == 0 { continue; } near.clear(); tree.near(&a.bounds, &mut near); for j in near.iter() { meet(a, &of(large[*j as usize]), found); } }
+            for (k, i) in large.iter().enumerate() { let a = of(*i); near.clear(); tree.near(&a.bounds, &mut near); for j in near.iter() { if *j as usize > k { meet(&a, &of(large[*j as usize]), found); } } }
+        }
+        seen
+    }
+}

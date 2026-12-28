@@ -1,0 +1,526 @@
+//! Pushing apart and holding against sliding, for eight pairs at once, or four.
+//!
+//! Two pairs that share no thing that moves feel nothing of each other within a pass: so they can be worked out side by
+//! side. Each pair is put in the first lot of eight that comes after every earlier pair with one of its things. Then the
+//! lots in order do to each pair exactly what the pairs one by one do from the first to the last, and the lots from the
+//! end what they do from the last to the first. Each of the eight is worked out as it would be alone, with the same sums
+//! in the same order: what comes out is the same to the last bit, and `tests::many_at_once_is_as_one_by_one` holds it to
+//! that.
+//!
+//! In a wall or a row, each pair waits for the one before it, and most lots stay half empty. A lot with four pairs or
+//! fewer is kept as four and worked out as four: that is half as much to read and to write. So there are two kinds of
+//! lot, `eight` and `four`, both made from one text below.
+//!
+//! Within a lot, each place of a pair waits for the place before it: the processor has room to work on more, and
+//! nothing to work on. So the lots are put in levels: a lot is one level after the last earlier lot with one of its
+//! things that move. Lots of one level share no such thing, so they may be gone through in any order, and two of them
+//! are gone through at once, a place of the one and then a place of the other: neither waits for the other, and each
+//! gets what it gets alone.
+use crate::lanes::{across, Eight, Eights, Four, Fours};
+use crate::vector::{v3, M3, V3};
+use crate::world::{Contact, Mover, Soft};
+
+/// How many pairs a lot has at most.
+const LANES: usize = 8;
+/// How many pairs are gone through at once at most: two lots of them.
+const WIDE: usize = 16;
+const NONE: u32 = u32::MAX;
+
+/// How fast a thing goes and turns: x, y, z and nothing, twice.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Vel { v: Four, w: Four }
+impl Vel {
+    pub fn of(v: V3, w: V3) -> Vel { Vel { v: Four::of([v.x, v.y, v.z, 0.0]), w: Four::of([w.x, w.y, w.z, 0.0]) } }
+    pub fn v(&self) -> V3 { let l = self.v.list(); v3(l[0], l[1], l[2]) }
+    pub fn w(&self) -> V3 { let l = self.w.list(); v3(l[0], l[1], l[2]) }
+    pub fn put_v(&mut self, v: V3) { self.v = Four::of([v.x, v.y, v.z, 0.0]); }
+    pub fn put_w(&mut self, w: V3) { self.w = Four::of([w.x, w.y, w.z, 0.0]); }
+}
+/// How far a thing went in this step, and turned: twelve numbers in three rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Went([Four; 3]);
+impl Went {
+    pub fn of(g: V3, t: &M3) -> Went { Went([Four::of([g.x, g.y, g.z, t.x.x]), Four::of([t.x.y, t.x.z, t.y.x, t.y.y]), Four::of([t.y.z, t.z.x, t.z.y, t.z.z])]) }
+    pub fn gone(&self) -> V3 { let l = self.0[0].list(); v3(l[0], l[1], l[2]) }
+    pub fn twist(&self) -> M3 { let (a, b, c) = (self.0[0].list(), self.0[1].list(), self.0[2].list()); M3 { x: v3(a[3], b[0], b[1]), y: v3(b[2], b[3], c[0]), z: v3(c[1], c[2], c[3]) } }
+}
+
+/// Some places of one pair, one after the other among the contacts: at most four. With no places it is the empty place
+/// of a lot, and its things are the one more after the last, that nothing is.
+#[derive(Clone, Copy, Debug)]
+struct Set { first: u32, count: u32, a: u32, b: u32 }
+
+/// How fast four things go, and turn: each of x, y and z for the four.
+#[inline(always)]
+fn fetch4(vels: &[Vel], i: [u32; 4]) -> ([Four; 4], [Four; 4]) {
+    let (p, q, r, s) = (vels[i[0] as usize], vels[i[1] as usize], vels[i[2] as usize], vels[i[3] as usize]);
+    (across(p.v, q.v, r.v, s.v), across(p.w, q.w, r.w, s.w))
+}
+/// And back. What doesn't move comes back as it was, however often it is among the four.
+#[inline(always)]
+fn store4(vels: &mut [Vel], i: [u32; 4], v: [Four; 3], w: [Four; 3]) {
+    let zero = Four::all(0.0);
+    let (v, w) = (across(v[0], v[1], v[2], zero), across(w[0], w[1], w[2], zero));
+    vels[i[0] as usize] = Vel { v: v[0], w: w[0] };
+    vels[i[1] as usize] = Vel { v: v[1], w: w[1] };
+    vels[i[2] as usize] = Vel { v: v[2], w: w[2] };
+    vels[i[3] as usize] = Vel { v: v[3], w: w[3] };
+}
+/// How far four things went, and turned: twelve numbers of each.
+#[inline(always)]
+fn went4(wents: &[Went], i: [u32; 4]) -> [Four; 12] {
+    let (p, q, r, s) = (wents[i[0] as usize].0, wents[i[1] as usize].0, wents[i[2] as usize].0, wents[i[3] as usize].0);
+    let (a, b, c) = (across(p[0], q[0], r[0], s[0]), across(p[1], q[1], r[1], s[1]), across(p[2], q[2], r[2], s[2]));
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3]]
+}
+
+/// A kind of lot: what it keeps, how it is made, and the passes over it. Written once and made twice from that, for
+/// eight at once and for four. Where it is made, it is said what `L` is (so many numbers side by side), what `M` (which
+/// of them), how many `N`, and how so many things are fetched and stored.
+macro_rules! lots { () => {
+    /// One place where each of the pairs of a lot touches. `live`: which of them have one here that is pushed;
+    /// `there`: which have one at all. `at`: where the live ones are among the contacts.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Spot {
+        n: Three, ra: Three, rb: Three, mass: L,
+        push: L, most: L,
+        /// From how far apart they are: how fast that has to change, how hard it pushes and how much of the push it
+        /// keeps while it gives way; and how fast as it settles.
+        bias: L, give: L, keep: L, hard: L,
+        live: M, there: M,
+        t: Three, s: Three, slide: [L; 4], friction: L, rub: [L; 2],
+        base: L, slop: L, gap: L,
+        at: [u32; N],
+    }
+    /// Pairs that share no thing that moves. `ma`, `mb`: which of them move. `firm`: which lie on something that doesn't.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Lot {
+        a: [u32; N], b: [u32; N], first: u32, count: u32,
+        la: L, lb: L, ea: Nine, eb: Nine, ma: M, mb: M,
+        firm: M, pub any_firm: bool,
+        /// How soft each is: see `Soft`.
+        rate: L, soft: L, kept: L,
+    }
+
+    #[inline(always)] fn plus(a: Three, b: Three) -> Three { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+    #[inline(always)] fn minus(a: Three, b: Three) -> Three { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+    #[inline(always)] fn times(a: Three, k: L) -> Three { [a[0] * k, a[1] * k, a[2] * k] }
+    #[inline(always)] fn dot(a: Three, b: Three) -> L { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+    #[inline(always)] fn cross(a: Three, b: Three) -> Three { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+    /// As `M3::of`: x.x, x.y, x.z, y.x and so on.
+    #[inline(always)] fn of(m: &Nine, v: Three) -> Three { [m[0] * v[0] + m[3] * v[1] + m[6] * v[2], m[1] * v[0] + m[4] * v[1] + m[7] * v[2], m[2] * v[0] + m[5] * v[1] + m[8] * v[2]] }
+    /// One number of each of the lot, side by side.
+    #[inline(always)] fn each<F: FnMut(usize) -> f32>(f: F) -> L { L::of(std::array::from_fn(f)) }
+    #[inline(always)] fn pick(which: M, yes: Three, no: Three) -> Three { [which.pick(yes[0], no[0]), which.pick(yes[1], no[1]), which.pick(yes[2], no[2])] }
+
+    /// Makes a lot of these sets, with its places. Each contact is told how hard its two are to push there, as
+    /// `World::weigh` works it out: with the same sums, for all of the lot at once. Gives how many places are taken.
+    pub(super) fn fill(lots: &mut Vec<Lot>, spots: &mut Vec<Spot>, sets: &[Set; N], contacts: &mut [Contact], movers: &[Mover], loose: Soft, firm: Soft) -> u64 {
+        let still = Mover { light: 0.0, now: M3::ZERO };
+        let (zero, one, tiny) = (L::all(0.0), L::all(1.0), L::all(1.0e-30));
+        let ms: [(&Mover, &Mover); N] = std::array::from_fn(|k| if sets[k].count == 0 { (&still, &still) } else { (&movers[sets[k].a as usize], &movers[sets[k].b as usize]) });
+        let count = sets.iter().map(|s| s.count).max().unwrap_or(0);
+        // What lies on something that doesn't move: as `firm` of its contacts.
+        let hard: [bool; N] = std::array::from_fn(|k| sets[k].count > 0 && contacts[sets[k].first as usize].firm);
+        let soft: [Soft; N] = std::array::from_fn(|k| if hard[k] { firm } else { loose });
+        let (la, lb) = (each(|k| ms[k].0.light), each(|k| ms[k].1.light));
+        let ea: Nine = [each(|k| ms[k].0.now.x.x), each(|k| ms[k].0.now.x.y), each(|k| ms[k].0.now.x.z), each(|k| ms[k].0.now.y.x), each(|k| ms[k].0.now.y.y), each(|k| ms[k].0.now.y.z), each(|k| ms[k].0.now.z.x), each(|k| ms[k].0.now.z.y), each(|k| ms[k].0.now.z.z)];
+        let eb: Nine = [each(|k| ms[k].1.now.x.x), each(|k| ms[k].1.now.x.y), each(|k| ms[k].1.now.x.z), each(|k| ms[k].1.now.y.x), each(|k| ms[k].1.now.y.y), each(|k| ms[k].1.now.y.z), each(|k| ms[k].1.now.z.x), each(|k| ms[k].1.now.z.y), each(|k| ms[k].1.now.z.z)];
+        lots.push(Lot {
+            a: std::array::from_fn(|k| sets[k].a), b: std::array::from_fn(|k| sets[k].b), first: spots.len() as u32, count,
+            la, lb, ea, eb,
+            ma: M::of(std::array::from_fn(|k| ms[k].0.light != 0.0)), mb: M::of(std::array::from_fn(|k| ms[k].1.light != 0.0)),
+            firm: M::of(hard), any_firm: hard.iter().any(|h| *h),
+            rate: L::of(std::array::from_fn(|k| soft[k].rate)), soft: L::of(std::array::from_fn(|k| soft[k].mass)), kept: L::of(std::array::from_fn(|k| soft[k].keep)),
+        });
+        let both = la + lb;
+        let mut taken = 0;
+        for j in 0..count {
+            let cs: [&Contact; N] = std::array::from_fn(|k| if j < sets[k].count { &contacts[(sets[k].first + j) as usize] } else { &Contact::NONE });
+            let there: [bool; N] = std::array::from_fn(|k| j < sets[k].count);
+            let (n, t, s, ra, rb): (Three, Three, Three, Three, Three) = ([each(|k| cs[k].n.x), each(|k| cs[k].n.y), each(|k| cs[k].n.z)], [each(|k| cs[k].t.x), each(|k| cs[k].t.y), each(|k| cs[k].t.z)], [each(|k| cs[k].s.x), each(|k| cs[k].s.y), each(|k| cs[k].s.z)], [each(|k| cs[k].ra.x), each(|k| cs[k].ra.y), each(|k| cs[k].ra.z)], [each(|k| cs[k].rb.x), each(|k| cs[k].rb.y), each(|k| cs[k].rb.z)]);
+            // How hard the two are to push there, along each of the three ways: nothing where there is no contact.
+            let (ran, rbn, rat, rbt, ras, rbs) = (cross(ra, n), cross(rb, n), cross(ra, t), cross(rb, t), cross(ra, s), cross(rb, s));
+            let (tt, ss, ts) = (both + (dot(rat, of(&ea, rat)) + dot(rbt, of(&eb, rbt))), both + (dot(ras, of(&ea, ras)) + dot(rbs, of(&eb, rbs))), dot(rat, of(&ea, ras)) + dot(rbt, of(&eb, rbs)));
+            let det = tt * ss - ts * ts;
+            let d = one / det.above(tiny).pick(det, tiny);
+            let here = M::of(there);
+            let mass = here.pick(one / (both + (dot(ran, of(&ea, ran)) + dot(rbn, of(&eb, rbn)))), zero);
+            // The larger of `tt` and `ss` as `max` has it: if one of them is no number, the other.
+            let slide = [here.pick(ss * d, zero), here.pick(tt * d, zero), here.pick(-ts * d, zero), here.pick(one / (tt.above(ss).not().and(ss.is(ss)).not().pick(tt, ss) + ts.size()), zero)];
+            let (m, sl) = (mass.list(), [slide[0].list(), slide[1].list(), slide[2].list(), slide[3].list()]);
+            let live: [bool; N] = std::array::from_fn(|k| there[k] && m[k] != 0.0);
+            spots.push(Spot {
+                n, ra, rb, mass,
+                push: each(|k| cs[k].push), most: each(|k| cs[k].most), bias: zero, give: zero, keep: zero, hard: zero,
+                live: M::of(live), there: here,
+                t, s, slide, friction: each(|k| cs[k].friction), rub: [each(|k| cs[k].rub[0]), each(|k| cs[k].rub[1])],
+                base: each(|k| cs[k].base), slop: each(|k| cs[k].slop), gap: each(|k| cs[k].gap),
+                at: std::array::from_fn(|k| if live[k] { sets[k].first + j } else { NONE }),
+            });
+            for k in 0..N { if there[k] { let c = &mut contacts[(sets[k].first + j) as usize]; c.mass = m[k]; c.slide = [sl[0][k], sl[1][k], sl[2][k], sl[3][k]]; taken += 1; } }
+        }
+        taken
+    }
+    /// What the contacts are told at the end: how hard each pushed, and held.
+    pub(super) fn tell(spots: &[Spot], contacts: &mut [Contact]) {
+        for p in spots.iter() {
+            let (push, most, x, y, gap) = (p.push.list(), p.most.list(), p.rub[0].list(), p.rub[1].list(), p.gap.list());
+            for k in 0..N { if p.at[k] != NONE { let c = &mut contacts[p.at[k] as usize]; c.push = push[k]; c.most = most[k]; c.rub = [x[k], y[k]]; c.gap = gap[k]; } }
+        }
+    }
+    /// The places of a lot.
+    #[inline(always)] fn of_lot<'a>(lot: &Lot, spots: &'a mut [Spot]) -> &'a mut [Spot] { &mut spots[lot.first as usize..(lot.first + lot.count) as usize] }
+
+    /// The places of two lots, of which the first was made first.
+    #[inline(always)]
+    fn of_two<'a>(a: &Lot, b: &Lot, spots: &'a mut [Spot]) -> (&'a mut [Spot], &'a mut [Spot]) {
+        let (low, high) = spots.split_at_mut(b.first as usize);
+        (&mut low[a.first as usize..(a.first + a.count) as usize], &mut high[..b.count as usize])
+    }
+    /// How fast the things of a lot go and turn while a pass is made over it: the first of each pair, and the second.
+    struct Speeds { av: Three, aw: Three, bv: Three, bw: Three }
+    /// Not put into the passes themselves: or else the compiler keeps what is fetched as it is fetched, half put
+    /// together, and puts it together again at each place, which takes longer than fetching it here.
+    #[inline(never)] fn begin(lot: &Lot, vels: &[Vel]) -> Speeds { let ((av, aw), (bv, bw)) = (fetch(vels, &lot.a), fetch(vels, &lot.b)); Speeds { av, aw, bv, bw } }
+    #[inline(always)] fn end(lot: &Lot, vels: &mut [Vel], s: &Speeds) { store(vels, &lot.a, s.av, s.aw); store(vels, &lot.b, s.bv, s.bw); }
+    /// A push at a place, on those of the lot that are `on`: the first of each pair goes back by it, the second on.
+    #[inline(always)]
+    fn shove(lot: &Lot, p: &Spot, s: &mut Speeds, f: Three, on: M) {
+        let (a, b) = (on.and(lot.ma), on.and(lot.mb));
+        (s.av, s.aw) = (pick(a, minus(s.av, times(f, lot.la)), s.av), pick(a, minus(s.aw, of(&lot.ea, cross(p.ra, f))), s.aw));
+        (s.bv, s.bw) = (pick(b, plus(s.bv, times(f, lot.lb)), s.bv), pick(b, plus(s.bw, of(&lot.eb, cross(p.rb, f))), s.bw));
+    }
+
+    /// As it pushed in the last step, it pushes at the start.
+    pub(super) fn warm(lot: &Lot, spots: &[Spot], vels: &mut [Vel]) {
+        let zero = L::all(0.0);
+        let mut s = begin(lot, vels);
+        for p in spots[lot.first as usize..(lot.first + lot.count) as usize].iter() {
+            let f = plus(plus(times(p.n, p.push), times(p.t, p.rub[0])), times(p.s, p.rub[1]));
+            let on = p.there.and(p.push.is(zero).and(p.rub[0].is(zero)).and(p.rub[1].is(zero)).not());
+            shove(lot, p, &mut s, f, on);
+        }
+        end(lot, vels, &s);
+    }
+    /// How far apart the pairs of a lot are now that things went on, and from that how each place pushes.
+    fn gaps(lot: &Lot, spots: &mut [Spot], wents: &[Went], h: f32) {
+        let (zero, one, h, least) = (L::all(0.0), L::all(1.0), L::all(h), L::all(-3.0));
+        let ((ag, at), (bg, bt)) = (went(wents, &lot.a), went(wents, &lot.b));
+        for p in spots.iter_mut() {
+            let gap = p.base + dot(p.n, minus(minus(plus(bg, of(&bt, p.rb)), ag), of(&at, p.ra)));
+            let (open, quick) = (gap.above(zero), gap / h);
+            let deep = gap + p.slop;
+            let slow = lot.rate * deep.below(zero).pick(deep, zero);
+            p.gap = gap;
+            p.hard = open.pick(quick, zero);
+            p.bias = open.pick(quick, slow.above(least).pick(slow, least));
+            p.give = p.mass * open.pick(one, lot.soft);
+            p.keep = open.pick(zero, lot.kept);
+        }
+    }
+    /// Apart, at one place: how hard it pushes after this. `gives`: softly, as in the first half of a part of a step.
+    #[inline(always)]
+    fn part_new(p: &Spot, s: &Speeds, gives: bool) -> L {
+        let zero = L::all(0.0);
+        let speed = dot(p.n, minus(minus(plus(s.bv, cross(s.bw, p.rb)), s.av), cross(s.aw, p.ra)));
+        let (bias, mass, keep) = if gives { (p.bias, p.give, p.keep) } else { (p.hard, p.mass, zero) };
+        let new = p.push - mass * (speed + bias) - keep * p.push;
+        new.above(zero).pick(new, zero)
+    }
+    /// And what that does to the two. `firm`: only what lies on something that doesn't move.
+    #[inline(always)]
+    fn part_put(lot: &Lot, p: &mut Spot, s: &mut Speeds, new: L, firm: bool) {
+        let f = times(p.n, new - p.push);
+        let on = if firm { p.live.and(lot.firm) } else { p.live };
+        p.push = on.pick(new, p.push);
+        p.most = on.and(new.above(p.most)).pick(new, p.most);
+        shove(lot, p, s, f, on);
+    }
+    #[inline(always)]
+    fn part_at(lot: &Lot, p: &mut Spot, s: &mut Speeds, gives: bool, firm: bool) { let new = part_new(p, s, gives); part_put(lot, p, s, new, firm); }
+    /// Against sliding, at one place: how hard it holds after this, along each of the two ways.
+    #[inline(always)]
+    fn rub_new(p: &Spot, s: &Speeds) -> (L, L) {
+        let zero = L::all(0.0);
+        let most = p.friction * p.push;
+        let d = minus(minus(plus(s.bv, cross(s.bw, p.rb)), s.av), cross(s.aw, p.ra));
+        let (x, y) = (dot(d, p.t), dot(d, p.s));
+        // As it holds; or as it slides, straight against the way it goes and no harder than it may.
+        let (hx, hy) = (p.rub[0] - (p.slide[0] * x + p.slide[2] * y), p.rub[1] - (p.slide[2] * x + p.slide[1] * y));
+        let slides = (hx * hx + hy * hy).above(most * most);
+        let (sx, sy) = (p.rub[0] - p.slide[3] * x, p.rub[1] - p.slide[3] * y);
+        let long = (sx * sx + sy * sy).root();
+        let (far, less) = (long.above(most), most / long);
+        let (sx, sy) = (far.pick(sx * less, sx), far.pick(sy * less, sy));
+        let holds = most.above(zero);
+        (holds.pick(slides.pick(sx, hx), zero), holds.pick(slides.pick(sy, hy), zero))
+    }
+    /// And what that does to the two.
+    #[inline(always)]
+    fn rub_put(lot: &Lot, p: &mut Spot, s: &mut Speeds, nx: L, ny: L) {
+        let f = plus(times(p.t, nx - p.rub[0]), times(p.s, ny - p.rub[1]));
+        let on = p.live;
+        p.rub = [on.pick(nx, p.rub[0]), on.pick(ny, p.rub[1])];
+        shove(lot, p, s, f, on);
+    }
+    #[inline(always)]
+    fn rub_at(lot: &Lot, p: &mut Spot, s: &mut Speeds) { let (nx, ny) = rub_new(p, s); rub_put(lot, p, s, nx, ny); }
+    /// Apart, over one lot. `wents`: things went on since it was last worked out how far apart they are.
+    fn part(lot: &Lot, spots: &mut [Spot], vels: &mut [Vel], wents: Option<&[Went]>, h: f32, gives: bool, back: bool, firm: bool) {
+        if let Some(wents) = wents { gaps(lot, spots, wents, h); }
+        let mut s = begin(lot, vels);
+        let m = spots.len();
+        for j in 0..m { part_at(lot, &mut spots[if back { m - 1 - j } else { j }], &mut s, gives, firm); }
+        end(lot, vels, &s);
+    }
+    /// Against sliding, over one lot.
+    fn rub(lot: &Lot, spots: &mut [Spot], vels: &mut [Vel], back: bool) {
+        let mut s = begin(lot, vels);
+        let m = spots.len();
+        for j in 0..m { rub_at(lot, &mut spots[if back { m - 1 - j } else { j }], &mut s); }
+        end(lot, vels, &s);
+    }
+    /// Apart, over one lot or over two of one level: `j` is NONE if there is no second.
+    pub(super) fn parts(lots: &[Lot], spots: &mut [Spot], i: u32, j: u32, vels: &mut [Vel], wents: Option<&[Went]>, h: f32, gives: bool, back: bool, firm: bool) {
+        let a = &lots[i as usize];
+        if j == NONE || firm {
+            if !firm || a.any_firm { part(a, of_lot(a, spots), vels, wents, h, gives, back, firm); }
+            if j != NONE { let b = &lots[j as usize]; if b.any_firm { part(b, of_lot(b, spots), vels, wents, h, gives, back, firm); } }
+            return;
+        }
+        let b = &lots[j as usize];
+        let (sa, sb) = of_two(a, b, spots);
+        if let Some(wents) = wents { gaps(a, sa, wents, h); gaps(b, sb, wents, h); }
+        let (mut s, mut t) = (begin(a, vels), begin(b, vels));
+        // A place of the one and a place of the other, step by step together: so neither waits for the other.
+        let (m, n) = (sa.len(), sb.len());
+        let both = m.min(n);
+        for k in 0..both {
+            let (p, q) = (&mut sa[if back { m - 1 - k } else { k }], &mut sb[if back { n - 1 - k } else { k }]);
+            let (x, y) = (part_new(p, &s, gives), part_new(q, &t, gives));
+            part_put(a, p, &mut s, x, false);
+            part_put(b, q, &mut t, y, false);
+        }
+        for k in both..m { part_at(a, &mut sa[if back { m - 1 - k } else { k }], &mut s, gives, false); }
+        for k in both..n { part_at(b, &mut sb[if back { n - 1 - k } else { k }], &mut t, gives, false); }
+        end(a, vels, &s);
+        end(b, vels, &t);
+    }
+    /// Against sliding, over one lot or two.
+    pub(super) fn rubs(lots: &[Lot], spots: &mut [Spot], i: u32, j: u32, vels: &mut [Vel], back: bool) {
+        let a = &lots[i as usize];
+        if j == NONE { rub(a, of_lot(a, spots), vels, back); return; }
+        let b = &lots[j as usize];
+        let (sa, sb) = of_two(a, b, spots);
+        let (mut s, mut t) = (begin(a, vels), begin(b, vels));
+        let (m, n) = (sa.len(), sb.len());
+        let both = m.min(n);
+        // A place of the one and a place of the other, step by step together.
+        for k in 0..both {
+            let (p, q) = (&mut sa[if back { m - 1 - k } else { k }], &mut sb[if back { n - 1 - k } else { k }]);
+            let (x, y) = (rub_new(p, &s), rub_new(q, &t));
+            rub_put(a, p, &mut s, x.0, x.1);
+            rub_put(b, q, &mut t, y.0, y.1);
+        }
+        for k in both..m { rub_at(a, &mut sa[if back { m - 1 - k } else { k }], &mut s); }
+        for k in both..n { rub_at(b, &mut sb[if back { n - 1 - k } else { k }], &mut t); }
+        end(a, vels, &s);
+        end(b, vels, &t);
+    }
+} }
+/// Eight at once: two fours side by side.
+mod eight {
+    use super::*;
+    type L = Eight;
+    type M = Eights;
+    type Three = [L; 3];
+    type Nine = [L; 9];
+    const N: usize = 8;
+    #[inline(always)]
+    fn fetch(vels: &[Vel], i: &[u32; N]) -> (Three, Three) {
+        let ((v, w), (x, y)) = (fetch4(vels, [i[0], i[1], i[2], i[3]]), fetch4(vels, [i[4], i[5], i[6], i[7]]));
+        ([Eight::join(v[0], x[0]), Eight::join(v[1], x[1]), Eight::join(v[2], x[2])], [Eight::join(w[0], y[0]), Eight::join(w[1], y[1]), Eight::join(w[2], y[2])])
+    }
+    #[inline(always)]
+    fn store(vels: &mut [Vel], i: &[u32; N], v: Three, w: Three) {
+        let ((a, b, c), (d, e, f)) = ((v[0].halves(), v[1].halves(), v[2].halves()), (w[0].halves(), w[1].halves(), w[2].halves()));
+        store4(vels, [i[0], i[1], i[2], i[3]], [a.0, b.0, c.0], [d.0, e.0, f.0]);
+        store4(vels, [i[4], i[5], i[6], i[7]], [a.1, b.1, c.1], [d.1, e.1, f.1]);
+    }
+    #[inline(always)]
+    fn went(wents: &[Went], i: &[u32; N]) -> (Three, Nine) {
+        let (l, h) = (went4(wents, [i[0], i[1], i[2], i[3]]), went4(wents, [i[4], i[5], i[6], i[7]]));
+        let j = |k: usize| Eight::join(l[k], h[k]);
+        ([j(0), j(1), j(2)], [j(3), j(4), j(5), j(6), j(7), j(8), j(9), j(10), j(11)])
+    }
+    lots!();
+}
+/// Four at once.
+mod four {
+    use super::*;
+    type L = Four;
+    type M = Fours;
+    type Three = [L; 3];
+    type Nine = [L; 9];
+    const N: usize = 4;
+    #[inline(always)] fn fetch(vels: &[Vel], i: &[u32; N]) -> (Three, Three) { let (v, w) = fetch4(vels, *i); ([v[0], v[1], v[2]], [w[0], w[1], w[2]]) }
+    #[inline(always)] fn store(vels: &mut [Vel], i: &[u32; N], v: Three, w: Three) { store4(vels, *i, v, w); }
+    #[inline(always)] fn went(wents: &[Went], i: &[u32; N]) -> (Three, Nine) { let l = went4(wents, *i); ([l[0], l[1], l[2]], [l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11]]) }
+    lots!();
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Wide {
+    /// What is gone through, in order.
+    order: Vec<Go>,
+    /// While the lots are made: of each, its level, its kind and which it is, as one number to put them in order by.
+    levels: Vec<u64>,
+    fours: Vec<four::Lot>, four_spots: Vec<four::Spot>, eights: Vec<eight::Lot>, eight_spots: Vec<eight::Spot>, h: f32,
+    /// While the lots are made: the first lot that each thing may be in next, the sets, which of them are in each lot,
+    /// and for each size of set its lots in order, with the next of them that has room.
+    next: Vec<u32>, sets: Vec<Set>, packs: Vec<[u32; WIDE]>, fills: Vec<u8>, mine: [Vec<u32>; 4], skip: [Vec<u32>; 4],
+    /// How many places there are in all the lots, and how many of those are taken: to see how well it packs. And how
+    /// many lots there were, and how many of them were gone through two at once.
+    pub room: u64, pub taken: u64, pub lots: u64, pub twos: u64,
+}
+
+/// What is gone through at once: one lot, or two of one kind and one level. `four`: of which kind. `first`, `second`: which
+/// of that kind, and NONE if there is no second.
+#[derive(Clone, Copy, Debug)]
+struct Go { four: bool, first: u32, second: u32 }
+
+/// The first of these that has room, from `p` on; or how many there are.
+fn roomy(skip: &mut Vec<u32>, p: usize) -> usize {
+    let mut r = p;
+    while r < skip.len() && skip[r] as usize != r { r = skip[r] as usize; }
+    let mut q = p;
+    while q < skip.len() && skip[q] as usize != q { let t = skip[q] as usize; skip[q] = r as u32; q = t; }
+    r
+}
+
+impl Wide {
+    pub fn new() -> Wide { Wide { order: Vec::new(), levels: Vec::new(), fours: Vec::new(), four_spots: Vec::new(), eights: Vec::new(), eight_spots: Vec::new(), h: 1.0, next: Vec::new(), sets: Vec::new(), packs: Vec::new(), fills: Vec::new(), mine: [Vec::new(), Vec::new(), Vec::new(), Vec::new()], skip: [Vec::new(), Vec::new(), Vec::new(), Vec::new()], room: 0, taken: 0, lots: 0, twos: 0 } }
+
+    /// Makes the lots of this step. `contacts`: those of each pair together, the pairs in order. Each is told how hard
+    /// its two are to push there.
+    pub fn lay(&mut self, contacts: &mut [Contact], movers: &[Mover], h: f32, loose: Soft, firm: Soft) {
+        self.order.clear(); self.fours.clear(); self.four_spots.clear(); self.eights.clear(); self.eight_spots.clear(); self.sets.clear(); self.packs.clear(); self.fills.clear();
+        for k in 0..4 { self.mine[k].clear(); self.skip[k].clear(); }
+        self.next.clear(); self.next.resize(movers.len(), 0);
+        self.h = h;
+        let mut i = 0;
+        while i < contacts.len() {
+            let (a, b) = (contacts[i].a, contacts[i].b);
+            let mut j = i + 1;
+            while j < contacts.len() && contacts[j].a == a && contacts[j].b == b { j += 1; }
+            let (ma, mb) = (movers[a as usize].light != 0.0, movers[b as usize].light != 0.0);
+            if ma || mb {
+                let mut k = i;
+                while k < j { let n = (j - k).min(4); self.place(Set { first: k as u32, count: n as u32, a, b }, ma, mb); k += n; }
+            } else { for c in contacts[i..j].iter_mut() { c.mass = 0.0; c.slide = [0.0; 4]; } }
+            i = j;
+        }
+        // Level by level. A lot is one level after the last earlier lot with one of its things that move: so lots of one
+        // level share none. Of one level first those of four, and of a kind first those with the most places.
+        self.levels.clear();
+        self.next.clear(); self.next.resize(movers.len(), 0);
+        for (i, (pack, fill)) in self.packs.iter().zip(self.fills.iter()).enumerate() {
+            let (mut level, mut rows) = (0, 0);
+            for k in pack[..*fill as usize].iter() { let s = &self.sets[*k as usize]; rows = rows.max(s.count); for b in [s.a, s.b] { if movers[b as usize].light != 0.0 { level = level.max(self.next[b as usize]); } } }
+            for k in pack[..*fill as usize].iter() { let s = &self.sets[*k as usize]; for b in [s.a, s.b] { if movers[b as usize].light != 0.0 { self.next[b as usize] = level + 1; } } }
+            self.levels.push(((level as u64) << 37) | (if *fill <= 4 { 0 } else if *fill <= 8 { 1 << 35 } else { 2 << 35 }) | ((4 - rows.min(4) as u64) << 32) | i as u64);
+        }
+        self.levels.sort_unstable();
+        let none = movers.len() as u32;
+        let empty = Set { first: 0, count: 0, a: none, b: none };
+        // The kind and level of the last lot, if it has no second yet.
+        let mut open = u64::MAX;
+        for key in self.levels.iter() {
+            let i = (*key & 0xffff_ffff) as usize;
+            let (pack, fill, kind) = (&self.packs[i], self.fills[i] as usize, *key >> 35);
+            let sets: [Set; WIDE] = std::array::from_fn(|k| if pack[k] == NONE { empty } else { self.sets[pack[k] as usize] });
+            let count = sets.iter().map(|s| s.count).max().unwrap_or(0) as u64;
+            if fill > LANES {
+                // So many that share nothing: two lots of eight, gone through at once.
+                let which = self.eights.len() as u32;
+                self.taken += eight::fill(&mut self.eights, &mut self.eight_spots, &std::array::from_fn(|k| sets[k]), contacts, movers, loose, firm);
+                self.taken += eight::fill(&mut self.eights, &mut self.eight_spots, &std::array::from_fn(|k| sets[LANES + k]), contacts, movers, loose, firm);
+                self.room += count * 16;
+                self.lots += 2;
+                self.twos += 2;
+                self.order.push(Go { four: false, first: which, second: which + 1 });
+                open = u64::MAX;
+                continue;
+            }
+            let four = fill <= 4;
+            let which = if four { self.fours.len() } else { self.eights.len() } as u32;
+            if four {
+                self.taken += four::fill(&mut self.fours, &mut self.four_spots, &[sets[0], sets[1], sets[2], sets[3]], contacts, movers, loose, firm);
+                self.room += count * 4;
+            } else {
+                self.taken += eight::fill(&mut self.eights, &mut self.eight_spots, &std::array::from_fn(|k| sets[k]), contacts, movers, loose, firm);
+                self.room += count * 8;
+            }
+            self.lots += 1;
+            match self.order.last_mut() {
+                Some(g) if open == kind => { g.second = which; open = u64::MAX; self.twos += 2; }
+                _ => { self.order.push(Go { four, first: which, second: NONE }); open = kind; }
+            }
+        }
+    }
+    /// Puts a set in the first lot for sets of its size that has room, after all that has one of its things.
+    fn place(&mut self, s: Set, ma: bool, mb: bool) {
+        let after = (if ma { self.next[s.a as usize] } else { 0 }).max(if mb { self.next[s.b as usize] } else { 0 });
+        let size = s.count as usize - 1;
+        let from = self.mine[size].partition_point(|l| *l < after);
+        let p = roomy(&mut self.skip[size], from);
+        if p == self.mine[size].len() {
+            self.mine[size].push(self.packs.len() as u32);
+            self.skip[size].push(p as u32);
+            self.packs.push([NONE; WIDE]);
+            self.fills.push(0);
+        }
+        let lot = self.mine[size][p] as usize;
+        self.packs[lot][self.fills[lot] as usize] = self.sets.len() as u32;
+        self.sets.push(s);
+        self.fills[lot] += 1;
+        if self.fills[lot] as usize == WIDE { self.skip[size][p] = p as u32 + 1; }
+        if ma { self.next[s.a as usize] = lot as u32 + 1; }
+        if mb { self.next[s.b as usize] = lot as u32 + 1; }
+    }
+    /// What the contacts are told at the end: how hard each pushed, and held.
+    pub fn tell(&self, contacts: &mut [Contact]) {
+        four::tell(&self.four_spots, contacts);
+        eight::tell(&self.eight_spots, contacts);
+    }
+
+    /// As it pushed in the last step, it pushes at the start.
+    pub fn warm(&mut self, vels: &mut [Vel]) {
+        for g in self.order.iter() {
+            for i in [g.first, g.second] {
+                if i == NONE { continue; }
+                if g.four { four::warm(&self.fours[i as usize], &self.four_spots, vels); } else { eight::warm(&self.eights[i as usize], &self.eight_spots, vels); }
+            }
+        }
+    }
+    /// Apart. `wents`: things went on since it was last worked out how far apart they are. `gives`: softly, as in the
+    /// first half of a part of a step. `firm`: only what lies on something that doesn't move, from the first to the last.
+    pub fn part(&mut self, vels: &mut [Vel], wents: Option<&[Went]>, gives: bool, back: bool, firm: bool) {
+        let n = self.order.len();
+        for k in 0..n {
+            let g = self.order[if back { n - 1 - k } else { k }];
+            if g.four { four::parts(&self.fours, &mut self.four_spots, g.first, g.second, vels, wents, self.h, gives, back, firm); }
+            else { eight::parts(&self.eights, &mut self.eight_spots, g.first, g.second, vels, wents, self.h, gives, back, firm); }
+        }
+    }
+    /// Against sliding.
+    pub fn rub(&mut self, vels: &mut [Vel], back: bool) {
+        let n = self.order.len();
+        for k in 0..n {
+            let g = self.order[if back { n - 1 - k } else { k }];
+            if g.four { four::rubs(&self.fours, &mut self.four_spots, g.first, g.second, vels, back); }
+            else { eight::rubs(&self.eights, &mut self.eight_spots, g.first, g.second, vels, back); }
+        }
+    }
+}
