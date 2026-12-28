@@ -1,0 +1,1451 @@
+//! Liquid: many drops that carry how fast it goes, and a net of cells in which that is made so that nowhere more flows in
+//! than out. The net is only there where drops are. It goes around bodies, also thin ones, and is pushed by them.
+use crate::spray::{box_of, strike, Was};
+use crate::tree::{Bounds, Tree};
+use crate::vector::{v3, M3, V3};
+use crate::world::{Body, Form, Part, World};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Where liquid comes from. Times are in seconds from the start.
+#[derive(Clone, Debug)]
+pub struct Liquid {
+    /// Triangles: of a closed shape that is full of it, or of a surface that it flows out of.
+    pub faces: Vec<[V3; 3]>,
+    /// Out of the surface, from when to when, and how fast; or the shape is full at the start.
+    pub pours: Option<(f32, f32, f32)>,
+    /// Those with the same number have one surface together.
+    pub part: usize,
+    /// How thick it is, in pascal seconds: water 0.001, oil 0.1, honey 10. The first of a part counts for all of it.
+    pub thick: f32,
+    pub seed: u32,
+}
+/// How it looks from outside: points, how fast those go, and faces of four corners.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skin { pub points: Vec<V3>, pub speeds: Vec<V3>, pub faces: Vec<[u32; 4]> }
+
+/// More drops than this there never are.
+pub const DROPS: usize = 2_000_000;
+/// So many cells from where it began, and it is gone.
+const FAR: f32 = 1000.0;
+/// So many blocks of cells at most: what lies strewn wider than that loses its loneliest drops.
+const BLOCKS: usize = 40_000;
+/// So many cells from the middle of the world at most: further out they can't be told apart.
+const OUT: f32 = 2.0e6;
+const NONE: u32 = u32::MAX;
+const BLOCK: usize = 512;
+/// So many drops there are in a full cell.
+const FULL: f32 = 8.0;
+/// How near a drop comes to what it hits, in cells.
+const ROUND: f32 = 0.1;
+
+#[derive(Clone, Copy, Debug)]
+struct Drop { at: V3, v: V3, /** How that differs around it: one row for each way. */ c: [V3; 3], part: u16 }
+#[derive(Clone, Debug)]
+struct Tap { liquid: Arc<Liquid>, sums: Vec<f32>, m: (M3, M3), at: (V3, V3), out: f64, next: u32 }
+#[derive(Clone, Debug)]
+pub(crate) struct Pool {
+    h: f32, drops: Vec<Drop>, /** Room for as many, so that it isn't asked for each time. */ spare: Vec<Drop>, taps: Vec<Tap>, /** Around all that it comes from. */ home: Bounds, time: f64, waits: f32, /** Since when it waits, in this time. */ since: f32, /** Why there is less of it than there should be. */ short: Option<&'static str>, fast: f32, calm: f32,
+    /// What stands still, block by block: that is looked for only once.
+    walls: Arc<HashMap<[i32; 3], Option<Arc<Wall>>>>, stands: Vec<(usize, V3, crate::Quat, usize)>,
+    /// How hard it pressed in the last step: about as hard it does in the next one.
+    press: Arc<(Net, Vec<f32>)>,
+    was: Vec<(V3, crate::vector::Quat)>,
+    skins: Vec<Arc<Skin>>, fresh: bool,
+}
+
+/// Many things in lots, by several hands; what comes out is in order.
+fn share<T: Send, F: Fn(usize, usize) -> Vec<T> + Sync>(n: usize, each: usize, some: F) -> Vec<T> {
+    let k = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16).min(n * each / 4000).min(n);
+    if k < 2 { return some(0, n); }
+    // Smaller lots than hands: some take much longer than others.
+    let lots = (k * 4).min(n);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut all: Vec<(usize, Vec<T>)> = std::thread::scope(|s| {
+        let (some, next) = (&some, &next);
+        let t: Vec<_> = (0..k).map(|_| s.spawn(move || { let mut l = Vec::new(); loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if i >= lots { return l; } l.push((i, some(i * n / lots, (i + 1) * n / lots))); } })).collect();
+        t.into_iter().flat_map(|t| t.join().unwrap_or(Vec::new())).collect()
+    });
+    all.sort_by_key(|l| l.0);
+    let mut out = Vec::with_capacity(all.iter().map(|l| l.1.len()).sum());
+    for (_, l) in all.iter_mut() { out.append(l); }
+    out
+}
+/// The same, but written where it belongs at once: lot `i` is what lies between `cuts[i]` and `cuts[i + 1]`.
+fn write<T: Send, F: Fn(usize, &mut [T]) + Sync>(out: &mut [T], cuts: &[usize], some: F) {
+    let mut lots = Vec::new();
+    let mut rest = out;
+    for (i, c) in cuts.windows(2).enumerate() { let (a, b) = rest.split_at_mut(c[1] - c[0]); lots.push((i, a)); rest = b; }
+    let k = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16).min(cuts.last().copied().unwrap_or(0) / 2000).min(lots.len());
+    if k < 2 { for (i, l) in lots.into_iter() { some(i, l); } return; }
+    let lots = std::sync::Mutex::new(lots.into_iter());
+    let next = || lots.lock().ok().and_then(|mut l| l.next());
+    std::thread::scope(|s| { for _ in 0..k { s.spawn(|| while let Some((i, l)) = next() { some(i, l); }); } });
+}
+/// Something about each of 64 lots of them, in order: as many whatever the computer is, as sums differ a little by how they are cut.
+fn each_lot<T: Sync, R: Send, F: Fn(&[T]) -> R + Sync>(l: &[T], some: F) -> Vec<R> { share(64, l.len() / 8, |a, b| (a..b).map(|i| some(&l[i * l.len() / 64..(i + 1) * l.len() / 64])).collect()) }
+fn roll(seed: u32, n: u32, k: u32) -> f32 {
+    let mut h = n.wrapping_mul(0x9e37_79b1) ^ seed.wrapping_mul(0x85eb_ca77) ^ k.wrapping_mul(0xc2b2_ae3d);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d); h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b); h ^= h >> 16;
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+/// Blocks of 8 by 8 by 8 cells, only those that are needed: from left to right, front to back, and up.
+#[derive(Clone, Debug)]
+struct Net { low: [i32; 3], n: [i32; 3], /** Empty if it is too wide for that: then they are looked for in `all`. */ map: Vec<u32>, all: Vec<[i32; 3]>, beside: Vec<[u32; 27]> }
+fn cell(p: V3, h: f32) -> [i32; 3] { [(p.x / h).floor() as i32, (p.y / h).floor() as i32, (p.z / h).floor() as i32] }
+fn local(x: i32, y: i32, z: i32) -> usize { ((x & 7) + (y & 7) * 8 + (z & 7) * 64) as usize }
+/// Which cell of its block it is.
+fn spot(i: usize) -> [i32; 3] { [(i & 7) as i32, (i >> 3 & 7) as i32, (i >> 6 & 7) as i32] }
+impl Net {
+    fn none() -> Net { Net { low: [0; 3], n: [0; 3], map: Vec::new(), all: Vec::new(), beside: Vec::new() } }
+    /// Around these cells, and so many cells more to each side.
+    fn around(cells: &[[i32; 3]], more: i32) -> Net {
+        let (mut low, mut high) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for c in cells.iter() { for k in 0..3 { low[k] = low[k].min(c[k]); high[k] = high[k].max(c[k]); } }
+        if cells.is_empty() { return Net::none(); }
+        for k in 0..3 { low[k] = ((low[k] - more) >> 3) - 1; high[k] = ((high[k] + more) >> 3) + 1; }
+        let n = [high[0] - low[0] + 1, high[1] - low[1] + 1, high[2] - low[2] + 1];
+        let room = n[0] as u64 * n[1] as u64 * n[2] as u64;
+        if room > 30_000_000 {
+            let mut all: Vec<[i32; 3]> = Vec::new();
+            let mut last = [i32::MAX; 3];
+            for c in cells.iter() { if *c == last { continue; } last = *c; for k in 0..8 { let b = [2, 1, 0].map(|a: usize| (c[a] + if k >> a & 1 == 0 { -more } else { more }) >> 3); if all.last() != Some(&b) { all.push(b); } } }
+            all.sort_unstable();
+            all.dedup();
+            return Net { low, n, map: Vec::new(), all: all.into_iter().map(|b| [b[2], b[1], b[0]]).collect(), beside: Vec::new() }.met();
+        }
+        let mut map = vec![NONE; room as usize];
+        let mut last = [i32::MAX; 3];
+        let mut inside = [i32::MAX; 3];
+        for c in cells.iter() {
+            if *c == last { continue; }
+            last = *c;
+            // Well inside a block there is only that one.
+            if c.iter().all(|c| (c & 7) >= more && (c & 7) + more < 8) {
+                let b = c.map(|c| c >> 3);
+                if b != inside { inside = b; map[((b[0] - low[0]) + ((b[1] - low[1]) + (b[2] - low[2]) * n[1]) * n[0]) as usize] = 0; }
+                continue;
+            }
+            for k in 0..8 {
+                let b = [0, 1, 2].map(|a| ((c[a] + if k >> a & 1 == 0 { -more } else { more }) >> 3) - low[a]);
+                map[(b[0] + (b[1] + b[2] * n[1]) * n[0]) as usize] = 0;
+            }
+        }
+        let mut all = Vec::new();
+        for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] { let i = (x + (y + z * n[1]) * n[0]) as usize; if map[i] == 0 { map[i] = all.len() as u32; all.push([x + low[0], y + low[1], z + low[2]]); } } } }
+        Net { low, n, map, all, beside: Vec::new() }.met()
+    }
+    /// With what is beside each.
+    fn met(mut self) -> Net {
+        let net = &self;
+        let l = net.all.iter().map(|b| { let mut l = [NONE; 27]; for (i, l) in l.iter_mut().enumerate() { let i = i as i32; *l = net.block([b[0] + i % 3 - 1, b[1] + i / 3 % 3 - 1, b[2] + i / 9 - 1]); } l }).collect();
+        self.beside = l;
+        self
+    }
+    fn block(&self, b: [i32; 3]) -> u32 {
+        let c = [b[0] - self.low[0], b[1] - self.low[1], b[2] - self.low[2]];
+        if (0..3).any(|k| c[k] < 0 || c[k] >= self.n[k]) { return NONE; }
+        if self.map.is_empty() { return self.all.binary_search_by(|a| (a[2], a[1], a[0]).cmp(&(b[2], b[1], b[0]))).map(|i| i as u32).unwrap_or(NONE); }
+        self.map[(c[0] + (c[1] + c[2] * self.n[1]) * self.n[0]) as usize]
+    }
+    fn find(&self, c: [i32; 3]) -> Option<usize> { let b = self.block([c[0] >> 3, c[1] >> 3, c[2] >> 3]); if b == NONE { None } else { Some(b as usize * BLOCK + local(c[0], c[1], c[2])) } }
+    /// A cell as seen from a block, up to eight outside of it.
+    fn at(&self, b: usize, x: i32, y: i32, z: i32) -> Option<usize> {
+        let k = self.beside[b][((x >> 3) + 1 + ((y >> 3) + 1) * 3 + ((z >> 3) + 1) * 9) as usize];
+        if k == NONE { None } else { Some(k as usize * BLOCK + local(x, y, z)) }
+    }
+}
+/// Which drops are in which cell: `order[from[c]..from[c + 1]]`.
+fn sorted(cells: &[[i32; 3]], net: &Net) -> (Vec<u32>, Vec<u32>) {
+    let keys: Vec<u32> = share(cells.len(), 4, |a, b| cells[a..b].iter().map(|c| net.find(*c).map(|i| i as u32).unwrap_or(NONE)).collect());
+    let mut from = vec![0u32; net.all.len() * BLOCK + 1];
+    for k in keys.iter() { if *k != NONE { from[*k as usize + 1] += 1; } }
+    for i in 1..from.len() { from[i] += from[i - 1]; }
+    let mut next = from.clone();
+    let mut order = vec![0u32; *from.last().unwrap_or(&0) as usize];
+    for (i, k) in keys.iter().enumerate() { if *k != NONE { let n = &mut next[*k as usize]; order[*n as usize] = i as u32; *n += 1; } }
+    (order, from)
+}
+
+/// What stands between a cell and the one before it, each way: a bit for each quarter of that side. And how fast that goes.
+#[derive(Clone, Debug)]
+struct Wall { shut: [[u8; BLOCK]; 3], speed: Option<Vec<[f32; 3]>>, /** What moves there, if that shuts it. */ who: Vec<[u32; 3]>, /** Something goes through the cell itself. */ cut: [bool; BLOCK], /** How many eighths of a cell belong to it: with what of others only it is open to. */ room: [u8; BLOCK] }
+const QUARTERS: [(f32, f32); 4] = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+
+/// Whether a way from `a` to `b` goes through what a part is, or into it.
+fn through(f: &Form, a: V3, b: V3, near: f32) -> bool {
+    match f {
+        Form::Ball(m, r) => { let _ = m; let w = b.minus(a); let t = (-a.dot(w) / w.dot(w).max(1.0e-30)).max(0.0).min(1.0); a.plus(w.times(t)).length() < *r }
+        Form::Hull(h) => {
+            let (mut enter, mut leave) = (0.0f32, 1.0f32);
+            for f in h.faces.iter() {
+                let (u, v) = (f.normal.dot(a) - f.far - near, f.normal.dot(b) - f.far - near);
+                if u > 0.0 && v > 0.0 { return false; }
+                if u > 0.0 { enter = enter.max(u / (u - v)); } else if v > 0.0 { leave = leave.min(u / (u - v)); }
+            }
+            enter <= leave
+        }
+        _ => false,
+    }
+}
+/// Whether a way goes through a triangle.
+fn pierces(c: &[V3; 3], n: V3, a: V3, b: V3, near: f32) -> bool {
+    let (u, v) = (n.dot(a.minus(c[0])), n.dot(b.minus(c[0])));
+    if u * v > 0.0 && u.abs().min(v.abs()) > near * 0.1 { return false; }
+    let p = a.plus(b.minus(a).times(if u != v { (u / (u - v)).max(0.0).min(1.0) } else { 0.5 }));
+    (0..3).all(|i| { let e = c[(i + 1) % 3].minus(c[i]); e.cross(p.minus(c[i])).dot(n) >= -near * e.length() })
+}
+/// Whether one can see from the one place to the other.
+fn clear(l: &[&Lies], a: V3, b: V3, near: f32, tiles: &mut Vec<u32>) -> bool {
+    let mine = Bounds::none().with(a).with(b).grown(near);
+    !l.iter().any(|k| {
+        if !k.bounds.meets(&mine) { return false; }
+        let (p, q) = (k.m.back(a.minus(k.x)), k.m.back(b.minus(k.x)));
+        match &k.part.form { Form::Ground(g) => { tiles.clear(); g.near(&Bounds::none().with(p).with(q).grown(near), tiles); tiles.iter().any(|t| { let t = &g.tiles[*t as usize]; pierces(&t.c, t.normal, p, q, near) }) } f => through(f, p, q, 0.0) }
+    })
+}
+/// Which cell a place belongs to: the nearest one whose middle it sees, or its own one.
+fn home_of(l: &[&Lies], p: V3, c: [i32; 3], h: f32, tiles: &mut Vec<u32>) -> [i32; 3] {
+    let of = |b: [i32; 3]| { let c = [c[0] + b[0], c[1] + b[1], c[2] + b[2]]; let m = v3(c[0] as f32 + 0.5, c[1] as f32 + 0.5, c[2] as f32 + 0.5).times(h); let d = m.minus(p); (d.dot(d), c, m) };
+    // Mostly it is its own.
+    let own = of([0, 0, 0]);
+    if clear(l, p, own.2, h * 1.0e-3, tiles) { return c; }
+    let mut all: Vec<(f32, [i32; 3], V3)> = (0..27).filter(|i| *i != 13).map(|i| of([i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1])).collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, c, m) in all.iter() { if clear(l, p, *m, h * 1.0e-3, tiles) { return *c; } }
+    c
+}
+/// A part and where it is.
+struct Lies<'a> { body: usize, part: &'a Part, x: V3, m: M3, bounds: Bounds }
+/// What these shut in a block.
+fn shut(b: [i32; 3], h: f32, l: &[&Lies], tiles: &mut Vec<u32>, speed: &dyn Fn(usize, V3) -> V3, goes: &dyn Fn(usize) -> bool, moves: bool) -> Option<Wall> {
+    let mut w = Wall { shut: [[0; BLOCK]; 3], speed: if moves { Some(vec![[0.0; 3]; BLOCK]) } else { None }, who: if moves { vec![[NONE; 3]; BLOCK] } else { Vec::new() }, cut: [false; BLOCK], room: [0; BLOCK] };
+    let mut any = false;
+    // Cells beside which there is something, also of the blocks around this one.
+    let mut close = [false; 1000];
+    let first = [b[0] * 8, b[1] * 8, b[2] * 8];
+    let low = v3(first[0] as f32, first[1] as f32, first[2] as f32).times(h);
+    let near = h * 1.0e-3;
+    // The cells of this block that a box reaches.
+    let reach = |k: &Bounds, a: usize| -> Option<([i32; 3], [i32; 3])> {
+        let (mut lo, mut hi) = ([0; 3], [0; 3]);
+        for i in 0..3 {
+            let (p, q) = ((k.low.get(i) - low.get(i)) / h, (k.high.get(i) - low.get(i)) / h);
+            let (p, q) = if i == a { (p - 0.51, q + 0.51) } else { (p - 0.76, q + 0.76) };
+            lo[i] = (p.max(-1.0).floor() as i32).max(0);
+            hi[i] = (q.max(-2.0).min(9.0).floor() as i32).min(7);
+            if lo[i] > hi[i] || p >= 8.0 { return None; }
+        }
+        Some((lo, hi))
+    };
+    for k in l.iter() {
+        // What moves says how fast a side goes, also where something stands behind it.
+        let stirs = goes(k.body);
+        let all: Vec<(Bounds, Option<[V3; 4]>)> = match &k.part.form {
+            Form::Ground(g) => {
+                tiles.clear();
+                let seen = (0..8).fold(Bounds::none(), |s, i| s.with(k.m.back(low.plus(v3(if i & 1 == 0 { -h } else { 9.0 * h }, if i & 2 == 0 { -h } else { 9.0 * h }, if i & 4 == 0 { -h } else { 9.0 * h })).minus(k.x))));
+                g.near(&seen, tiles);
+                tiles.iter().map(|t| { let t = &g.tiles[*t as usize]; let c = t.c.map(|c| k.x.plus(k.m.of(c))); (Bounds::none().with(c[0]).with(c[1]).with(c[2]), Some([c[0], c[1], c[2], k.m.of(t.normal)])) }).collect()
+            }
+            _ => vec![(k.bounds, None)],
+        };
+        for (bounds, tile) in all.iter() { for a in 0..3 {
+            if a == 0 {
+                let of = |v: f32, by: f32, i: usize| ((v - low.get(i)) / h + by).max(-3.0).min(12.0).floor() as i32;
+                let (p, q) = ([0, 1, 2].map(|i| of(bounds.low.get(i), -0.01, i).max(-1)), [0, 1, 2].map(|i| of(bounds.high.get(i), 0.01, i).min(8)));
+                for z in p[2]..=q[2] { for y in p[1]..=q[1] { for x in p[0]..=q[0] { close[(x + 1 + (y + 1) * 10 + (z + 1) * 100) as usize] = true; any = true; } } }
+            }
+            let (lo, hi) = match reach(bounds, a) { Some(r) => r, None => continue };
+            let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+            let axis = |i: usize, by: f32| v3(if i == 0 { by } else { 0.0 }, if i == 1 { by } else { 0.0 }, if i == 2 { by } else { 0.0 });
+            // The sides of a triangle, seen along the way: so for a whole block they are worked out only once.
+            let flat = tile.as_ref().map(|t| {
+                let n = t[3].get(a);
+                let turn = if n < 0.0 { -1.0 } else { 1.0 };
+                let sides = [0, 1, 2].map(|i| { let (p, q) = (t[i], t[(i + 1) % 3]); let (x, y) = ((q.get(u) - p.get(u)) * turn, (q.get(v) - p.get(v)) * turn); let long = (x * x + y * y).sqrt().max(1.0e-30); (p.get(u), p.get(v), x / long, y / long) });
+                (n, sides, t[0], t[3])
+            });
+            if let Some((n, ..)) = &flat { if n.abs() < 1.0e-6 { continue; } }
+            for z in lo[2]..=hi[2] { for y in lo[1]..=hi[1] { for x in lo[0]..=hi[0] {
+                let i = local(x, y, z);
+                if w.shut[a][i] == 15 && !moves { continue; }
+                let mid = low.plus(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5).times(h));
+                let mut bits = 0u8;
+                for (q, (du, dv)) in QUARTERS.iter().enumerate() {
+                    let to = mid.plus(axis(u, du * h)).plus(axis(v, dv * h));
+                    let on = match &flat {
+                        Some((n, sides, c, normal)) => {
+                            let inside = sides.iter().all(|s| s.2 * (to.get(v) - s.1) - s.3 * (to.get(u) - s.0) >= -near);
+                            inside && { let d = normal.dot(to.minus(*c)) / n; d >= -near && d <= h + near }
+                        }
+                        None => { let l = |p: V3| k.m.back(p.minus(k.x)); through(&k.part.form, l(to.minus(axis(a, h))), l(to), near) }
+                    };
+                    if on { bits |= 1 << q; }
+                }
+                if bits == 0 { continue; }
+                any = true;
+                w.shut[a][i] |= bits;
+                if let (Some(s), true) = (&mut w.speed, stirs) { s[i][a] = speed(k.body, mid.minus(axis(a, 0.5 * h))).get(a); w.who[i][a] = k.body as u32; }
+            } } }
+        } }
+    }
+    if !any { return None; }
+    for z in -1..9i32 { for y in -1..9i32 { for x in -1..9i32 {
+        let me = [first[0] + x, first[1] + y, first[2] + z];
+        let own = (x | y | z) & !7 == 0;
+        let mid = v3(me[0] as f32 + 0.5, me[1] as f32 + 0.5, me[2] as f32 + 0.5).times(h);
+        let corner = |k: i32, by: f32| mid.plus(v3(if k & 1 == 0 { -by } else { by }, if k & 2 == 0 { -by } else { by }, if k & 4 == 0 { -by } else { by }).times(h));
+        if !close[(x + 1 + (y + 1) * 10 + (z + 1) * 100) as usize] || (0..8).all(|k| clear(l, mid, corner(k, 0.5), near, tiles)) { if own { w.room[local(x, y, z)] += 8; } continue; }
+        if own { w.cut[local(x, y, z)] = true; }
+        for k in 0..8 {
+            let p = corner(k, 0.25);
+            if l.iter().any(|l| l.bounds.meets(&Bounds { low: p, high: p }) && holds(l, p)) { continue; }
+            let c = home_of(l, p, me, h, tiles);
+            let c = [c[0] - first[0], c[1] - first[1], c[2] - first[2]];
+            if (c[0] | c[1] | c[2]) & !7 == 0 { w.room[local(c[0], c[1], c[2])] += 1; }
+        }
+    } } }
+    // Two of which the middles don't see each other are apart: also if there is a way around at the side,
+    // or something slips between the four ways that were tried.
+    for a in 0..3 { for i in 0..BLOCK {
+        let s = spot(i);
+        let seen = |x: i32, y: i32, z: i32| close[(x + 1 + (y + 1) * 10 + (z + 1) * 100) as usize];
+        let e = |k: usize| if a == k { 1 } else { 0 };
+        if w.shut[a][i] == 15 || !(seen(s[0], s[1], s[2]) || seen(s[0] - e(0), s[1] - e(1), s[2] - e(2))) { continue; }
+        let mid = v3((first[0] + s[0]) as f32 + 0.5, (first[1] + s[1]) as f32 + 0.5, (first[2] + s[2]) as f32 + 0.5).times(h);
+        let back = v3(if a == 0 { h } else { 0.0 }, if a == 1 { h } else { 0.0 }, if a == 2 { h } else { 0.0 });
+        if clear(l, mid.minus(back), mid, near, tiles) { continue; }
+        w.shut[a][i] = 15;
+        if let Some(s) = &mut w.speed { for k in l.iter() { if goes(k.body) && !clear(&[*k], mid.minus(back), mid, near, tiles) { s[i][a] = speed(k.body, mid.minus(back.times(0.5))).get(a); w.who[i][a] = k.body as u32; } } }
+    } }
+    Some(w)
+}
+
+/// How fast it goes through the low side of each cell, each way; how much that is known by; and how full the cell is.
+#[derive(Clone)]
+struct Flow { v: [[f32; BLOCK]; 3], w: [[f32; BLOCK]; 3], full: [f32; BLOCK] }
+fn part_of(v: V3) -> ([i32; 3], [f32; 3]) { let f = [v.x.floor(), v.y.floor(), v.z.floor()]; ([f[0] as i32, f[1] as i32, f[2] as i32], [v.x - f[0], v.y - f[1], v.z - f[2]]) }
+/// Where sides that way have their middle, from the corner of their cell.
+fn middle(a: usize) -> V3 { v3(if a == 0 { 0.0 } else { 0.5 }, if a == 1 { 0.0 } else { 0.5 }, if a == 2 { 0.0 } else { 0.5 }) }
+
+impl World {
+    /// Something liquid, in cells of that size; of several the smallest counts. Its number. It lies as `m` and `at` say.
+    pub fn pour_from(&mut self, l: Liquid, size: f32, m: M3, at: V3) -> usize {
+        let mut sum = 0.0;
+        let sums = l.faces.iter().map(|f| { let p = f.map(|p| m.of(p)); sum += p[1].minus(p[0]).cross(p[2].minus(p[0])).length() * 0.5; sum }).collect();
+        let p = self.pool.get_or_insert(Pool { h: size, drops: Vec::new(), spare: Vec::new(), taps: Vec::new(), home: Bounds::none(), time: 0.0, waits: 0.0, since: 0.0, short: None, fast: 0.0, calm: 0.0, walls: Arc::new(HashMap::new()), stands: Vec::new(), press: Arc::new((Net::none(), Vec::new())), was: Vec::new(), skins: Vec::new(), fresh: false });
+        p.h = p.h.min(size);
+        p.taps.push(Tap { liquid: Arc::new(l), sums, m: (m, m), at: (at, at), out: 0.0, next: 0 });
+        p.taps.len() - 1
+    }
+    /// How the one of that number lies at the end of the time that goes by next.
+    pub fn aim_tap(&mut self, i: usize, m: M3, at: V3) { if let Some(t) = self.pool.as_mut().and_then(|p| p.taps.get_mut(i)) { t.m.1 = m; t.at.1 = at; } }
+    /// Once all bodies are there: what is full at the start gets its drops, but not where something else is. How many each got.
+    pub fn fill(&mut self) -> Vec<Result<usize, &'static str>> {
+        let mut p = match self.pool.take() { Some(p) => p, None => return Vec::new() };
+        p.was = self.stood();
+        let old = Was::since(self, &p.was);
+        let l = self.lying(p.h);
+        let boxes: Vec<Bounds> = l.iter().map(|l| l.bounds).collect();
+        let tree = Tree::new(&boxes);
+        let mut said = Vec::new();
+        for t in 0..p.taps.len() {
+            let tap = &p.taps[t];
+            let faces: Vec<[V3; 3]> = tap.liquid.faces.iter().map(|f| f.map(|c| tap.m.0.of(c).plus(tap.at.0))).collect();
+            let of = faces.iter().flat_map(|f| f.iter()).fold(Bounds::none(), |b, p| b.with(*p));
+            if !faces.is_empty() && !(out_there(of.low, p.h) && out_there(of.high, p.h)) { said.push(Err("it is too far from the middle of the world for drops so small")); continue; }
+            if !faces.is_empty() { p.home = p.home.with(of.low).with(of.high); }
+            if tap.liquid.pours.is_some() { said.push(Ok(0)); continue; }
+            let part = tap.liquid.part as u16;
+            match full(&faces, p.h * 0.5, tap.liquid.seed, DROPS - p.drops.len()) {
+                Ok(at) => {
+                    let had = at.len();
+                    let some: Vec<Drop> = share(at.len(), 8, |a, b| {
+                        let (mut near, mut tiles) = (Vec::new(), Vec::new());
+                        at[a..b].iter().filter_map(|(q, by)| {
+                            near.clear();
+                            tree.near(&Bounds { low: *q, high: *q }, &mut near);
+                            if near.iter().any(|k| holds(&l[*k as usize], *q)) { return None; }
+                            // Not quite in rows, but not through a wall.
+                            Some(slid(Drop { at: *q, v: V3::ZERO, c: [V3::ZERO; 3], part }, *by, 1.0, p.h * ROUND, self, &old, &l, &boxes, &tree, &mut near, &mut tiles))
+                        }).collect()
+                    });
+                    said.push(if had == 0 { Err("it is thinner than its drops: make those smaller") } else if some.is_empty() { Err("it lies wholly inside something solid. What it is in has to be hollow, as a bowl: a Solidify modifier makes it so") } else { Ok(some.len()) });
+                    p.drops.extend(some);
+                }
+                Err(w) => said.push(Err(w)),
+            }
+        }
+        drop(l);
+        self.pool = Some(p);
+        said
+    }
+    /// Why there is less of the liquid than there should be, if that is so.
+    pub fn liquid_short(&self) -> Option<&'static str> { self.pool.as_ref().and_then(|p| p.short) }
+    /// How many drops there are of that part.
+    pub fn drops(&self, part: usize) -> usize { self.pool.as_ref().map(|p| p.drops.iter().filter(|d| d.part as usize == part).count()).unwrap_or(0) }
+    /// Its surface, as it is now; the same one while it lies still.
+    pub fn skin(&mut self, part: usize) -> Arc<Skin> {
+        let none = || Arc::new(Skin { points: Vec::new(), speeds: Vec::new(), faces: Vec::new() });
+        let mut p = match self.pool.take() { Some(p) => p, None => return none() };
+        if !p.fresh {
+            let n = p.taps.iter().map(|t| t.liquid.part + 1).max().unwrap_or(0);
+            let l = self.lying(p.h);
+            let boxes: Vec<Bounds> = l.iter().map(|l| l.bounds).collect();
+            let tree = Tree::new(&boxes);
+            let new: Vec<Arc<Skin>> = (0..n).map(|k| Arc::new(p.skinned(k as u16, &l, &tree))).collect();
+            drop(l);
+            p.skins = new;
+            p.fresh = true;
+        }
+        let s = p.skins.get(part).cloned();
+        self.pool = Some(p);
+        s.unwrap_or_else(none)
+    }
+    /// What the liquid goes around: not what is smaller than its cells, that only goes along.
+    fn lying(&self, h: f32) -> Vec<Lies<'_>> {
+        let mut l = Vec::new();
+        for (i, b) in self.bodies.iter().enumerate() {
+            if b.bare || is_small(b, h) { continue; }
+            let m = b.q.matrix();
+            for p in b.parts.iter() { let x = b.x.plus(m.of(p.mid)); l.push(Lies { body: i, part: p, x, m, bounds: box_of(&p.form, x, &m) }); }
+        }
+        l
+    }
+    /// After each step of the others. It takes longer ones itself, if it doesn't go too fast for that.
+    pub(crate) fn flow(&mut self, dt: f32, k: f32, end: f32) {
+        let mut p = match self.pool.take() { Some(p) => p, None => return };
+        if p.waits == 0.0 { p.since = k; }
+        p.waits += dt;
+        let most = (2.5 * p.h / (p.fast + self.gravity.length() * p.waits).max(1.0e-6)).min(1.0 / 40.0);
+        if p.waits + dt > most || end >= 1.0 - 1.0e-6 {
+            let dt = p.waits;
+            p.waits = 0.0;
+            // What runs through many cells at a time goes in smaller steps, and the others are where they were on the way.
+            let n = ((dt / most).ceil() as usize).max(1).min(8);
+            self.stands_firm(p.h);
+            let from = p.was.clone();
+            let to = if n > 1 { self.stood() } else { Vec::new() };
+            for i in 1..=n {
+                let part = i as f32 / n as f32;
+                if n > 1 { for (b, (a, z)) in self.bodies.iter_mut().zip(from.iter().zip(to.iter())) { if a.0 != z.0 || a.1 != z.1 { b.x = if i == n { z.0 } else { a.0.plus(z.0.minus(a.0).times(part)) }; b.q = if i == n { z.1 } else { a.1.between(z.1, part) }; } } }
+                let at = |s: f32| p.since + (end - p.since) * s;
+                let (k, e) = (at((i - 1) as f32 / n as f32), at(part));
+                let l = p.step(self, dt / n as f32, k, e);
+                self.buoyed(&l, dt / n as f32, p.h);
+            }
+        }
+        self.pool = Some(p);
+    }
+    /// What stands on something that stays, and hardly moves, is as firm as that for the liquid. Or else a bucket that isn't
+    /// heavy would seem to fall together with its water, and that would press on nothing.
+    fn stands_firm(&mut self, h: f32) {
+        let hard = self.gravity.length();
+        for b in self.bodies.iter_mut() { b.firm = false; }
+        if !(hard > 0.0) { return; }
+        let (slow, down) = (0.3 * (hard * h).sqrt(), self.gravity.times(1.0 / hard));
+        for _ in 0..8 {
+            let mut more = Vec::new();
+            for c in self.contacts.iter() {
+                if !(c.push > 0.0) { continue; }
+                for (a, b, n) in [(c.a, c.b, c.n), (c.b, c.a, c.n.times(-1.0))].iter() {
+                    let (a, b) = (&self.bodies[*a as usize], &self.bodies[*b as usize]);
+                    if a.moves() && a.awake && !a.firm && !b.is_led() && (!b.moves() || !b.awake || b.firm) && n.dot(down) > 0.5 && a.v.length() + a.w.length() * a.radius < slow { more.push(if std::ptr::eq(a, &self.bodies[c.a as usize]) { c.a } else { c.b }); }
+                }
+            }
+            if more.is_empty() { break; }
+            for i in more.into_iter() { self.bodies[i as usize].firm = true; }
+        }
+    }
+    /// What is loose is pushed; and what rests only wakes if that is another push than it was.
+    fn buoyed(&mut self, l: &[Push], dt: f32, tired: f32) {
+        let mut all: Vec<Push> = Vec::new();
+        for p in l.iter() { match all.iter_mut().find(|a| a.body == p.body) { Some(a) => { a.v = a.v.plus(p.v); a.w = a.w.plus(p.w); } None => all.push(*p) } }
+        let mut wake: Vec<u32> = Vec::new();
+        for p in all.iter() {
+            if !p.v.is_finite() || !p.w.is_finite() { continue; }
+            let b = &mut self.bodies[p.body];
+            if b.awake {
+                b.v = b.v.plus(p.v); b.w = b.w.plus(p.w); b.wet = None;
+                // What only bobs a little tires, as the water does.
+                let k = b.v.length() + b.w.length() * b.radius;
+                let slow = 0.15 * (self.gravity.length() * tired).sqrt();
+                if !b.firm && k < slow { let k = 1.0 / (1.0 + 3.0 * dt * (1.0 - k / slow)); b.v = b.v.times(k); b.w = b.w.times(k); }
+                continue;
+            }
+            let now = p.v.plus(p.w.times(b.radius)).times(1.0 / dt);
+            match b.wet { None => b.wet = Some(now), Some(was) => if now.minus(was).length() > 0.1 * self.gravity.length() + 0.05 { b.wet = None; wake.push(p.body as u32); } }
+        }
+        if !wake.is_empty() { self.rouse(&wake); }
+    }
+    /// The way of the taps for this time is done.
+    pub(crate) fn flowed(&mut self) { if let Some(p) = &mut self.pool { for t in p.taps.iter_mut() { t.m.0 = t.m.1; t.at.0 = t.at.1; } } }
+}
+/// Whether cells of that size can still be told apart there.
+fn out_there(p: V3, h: f32) -> bool { p.x.abs().max(p.y.abs()).max(p.z.abs()) / h < OUT }
+/// Whether a place is inside something solid.
+fn holds(l: &Lies, p: V3) -> bool {
+    let q = l.m.back(p.minus(l.x));
+    match &l.part.form {
+        Form::Ball(_, r) => q.length() < *r,
+        Form::Hull(h) => h.faces.iter().all(|f| f.normal.dot(q) < f.far),
+        Form::Ground(g) => {
+            let b = g.bounds();
+            if !b.meets(&Bounds { low: q, high: q }) || g.tiles.iter().any(|t| t.beside.iter().any(|b| b.is_none())) { return false; }
+            let mut near = Vec::new();
+            g.near(&Bounds { low: q, high: v3(q.x, q.y, b.high.z) }, &mut near);
+            let q = q.plus(v3(1.0e-5, 0.7e-5, 0.0));
+            near.iter().filter(|i| crosses(&g.tiles[**i as usize].c, q.x, q.y).map(|z| z.0 > q.z) == Some(true)).count() % 2 == 1
+        }
+        Form::Many(_) => false,
+    }
+}
+/// How high a line straight up goes through a triangle, and whether that looks up there.
+fn crosses(c: &[V3; 3], x: f32, y: f32) -> Option<(f32, bool)> {
+    let side = |a: V3, b: V3| (b.x as f64 - a.x as f64) * (y as f64 - a.y as f64) - (b.y as f64 - a.y as f64) * (x as f64 - a.x as f64);
+    let (u, v, w) = (side(c[1], c[2]), side(c[2], c[0]), side(c[0], c[1]));
+    if !(u >= 0.0 && v >= 0.0 && w >= 0.0 || u <= 0.0 && v <= 0.0 && w <= 0.0) { return None; }
+    let all = u + v + w;
+    if all == 0.0 { return None; }
+    Some((((u * c[0].z as f64 + v * c[1].z as f64 + w * c[2].z as f64) / all) as f32, all > 0.0))
+}
+/// Places inside a closed shape, one in each cell of that size.
+fn full(faces: &[[V3; 3]], s: f32, seed: u32, most: usize) -> Result<Vec<(V3, V3)>, &'static str> {
+    let b = faces.iter().flat_map(|f| f.iter()).fold(Bounds::none(), |b, p| b.with(*p));
+    let of = |v: f32| (v / s).floor();
+    if !(b.low.x <= b.high.x) { return Err("it has no faces"); }
+    let (lx, ly, nx, ny) = (of(b.low.x), of(b.low.y), of(b.high.x) - of(b.low.x) + 1.0, of(b.high.y) - of(b.low.y) + 1.0);
+    if !(nx * ny < 16.0e6) || !((b.high.z - b.low.z) / s < 1.0e6) { return Err("it would be too many drops: make them larger"); }
+    let (nx, ny) = (nx as usize, ny as usize);
+    // Not quite in the middle of the cells: there the edges of what stands straight often are.
+    let mid = |l: f32, i: usize| (l + i as f32 + 0.5003) * s;
+    let mut cuts: Vec<(u32, f32, bool)> = Vec::new();
+    for f in faces.iter() {
+        let (lo, hi) = (f[0].least(f[1]).least(f[2]), f[0].most(f[1]).most(f[2]));
+        let span = |lo: f32, hi: f32, l: f32, n: usize| ((of(lo) - l - 1.0).max(0.0) as usize, ((of(hi) - l + 1.0).max(0.0) as usize).min(n - 1));
+        let ((x0, x1), (y0, y1)) = (span(lo.x, hi.x, lx, nx), span(lo.y, hi.y, ly, ny));
+        for y in y0..=y1 { for x in x0..=x1 { if let Some((z, up)) = crosses(f, mid(lx, x), mid(ly, y)) { cuts.push(((x + y * nx) as u32, z, up)); } } }
+        if cuts.len() > 40_000_000 { return Err("it would be too many drops: make them larger"); }
+    }
+    cuts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut out = Vec::new();
+    for c in cuts.chunk_by(|a, b| a.0 == b.0) {
+        let (x, y) = (c[0].0 as usize % nx, c[0].0 as usize / nx);
+        let mut deep = 0i32;
+        for w in c.windows(2) {
+            deep += if w[0].2 { -1 } else { 1 };
+            // An edge between two triangles counts for both.
+            if deep == 0 { continue; }
+            let (a, b) = ((w[0].1 / s - 0.5).ceil(), (w[1].1 / s - 0.5).ceil());
+            let n = (b - a).max(0.0) as usize;
+            if out.len() + n > most { return Err("it would be too many drops: make them larger"); }
+            for i in 0..n {
+                let k = out.len() as u32;
+                let j = |c: u32| (roll(seed, k, c) - 0.5) * 0.5 * s;
+                out.push((v3(mid(lx, x), mid(ly, y), (a + i as f32 + 0.5) * s), v3(j(1), j(2), j(3))));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How fast a place on a body goes. What is pushed by the liquid goes as fast as it is now, and what is led as far as it went.
+fn goes_at(w: &World, old: &[Was], i: usize, p: V3, dt: f32) -> V3 {
+    let (b, o) = (&w.bodies[i], &old[i]);
+    if b.firm { return V3::ZERO; }
+    if b.moves() { return if b.awake { b.v.plus(b.w.cross(p.minus(b.x))) } else { V3::ZERO }; }
+    if !o.moves { return V3::ZERO; }
+    p.minus(o.x.plus(o.q.matrix().of(b.q.matrix().back(p.minus(b.x))))).times(1.0 / dt)
+}
+/// How soft it is for the liquid: not at all if it stands firmly on something.
+fn soft_for(b: &Body) -> (f32, M3) { if b.firm { (0.0, M3::ZERO) } else { b.eased() } }
+fn is_small(b: &Body, h: f32) -> bool { b.moves() && b.radius < 1.3 * h }
+/// How much of it is under a level, and the middle of that. `up`: which way that is seen.
+fn sunk(w: &World, i: usize, up: V3, level: f32) -> (f32, V3) {
+    let b = &w.bodies[i];
+    let m = b.q.matrix();
+    let (mut all, mut at) = (0.0f32, V3::ZERO);
+    for p in b.parts.iter() {
+        let x = b.x.plus(m.of(p.mid));
+        let volume = match &p.form { Form::Ball(_, r) => 4.18879 * r * r * r, Form::Hull(h) => h.weight().volume, _ => continue };
+        let l = Lies { body: i, part: p, x, m, bounds: box_of(&p.form, x, &m) };
+        let size = l.bounds.high.minus(l.bounds.low).times(1.0 / 6.0);
+        let deep = size.x * up.x.abs() + size.y * up.y.abs() + size.z * up.z.abs();
+        let (mut n, mut under, mut mid) = (0.0f32, 0.0f32, V3::ZERO);
+        for k in 0..216usize {
+            let q = l.bounds.low.plus(v3(size.x * ((k % 6) as f32 + 0.5), size.y * ((k / 6 % 6) as f32 + 0.5), size.z * ((k / 36) as f32 + 0.5)));
+            if !holds(&l, q) { continue; }
+            n += 1.0;
+            let part = ((level - q.dot(up)) / deep.max(1.0e-9) + 0.5).max(0.0).min(1.0);
+            under += part;
+            mid = mid.plus(q.times(part));
+        }
+        if !(under > 0.0) { continue; }
+        let v = volume * under / n;
+        all += v;
+        at = at.plus(mid.times(v / under));
+    }
+    if all > 0.0 { (all, at.times(1.0 / all)) } else { (0.0, V3::ZERO) }
+}
+/// So many kilograms a cubic metre of it has.
+const HEAVY: f32 = 1000.0;
+/// What is less thick than this flows as if it weren't: the drops are too big to show it.
+const THIN: f32 = 0.01;
+/// How much of its speed a layer without any depth would lose in a second.
+const DRAG: f32 = 5.0;
+/// And how much of it for each cell that it goes.
+const BED: f32 = 0.2;
+/// What the liquid does to a body: how much faster it goes and spins by that. For one that rests: as if it didn't.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Push { pub body: usize, pub v: V3, pub w: V3 }
+/// A side of a cell that a loose body shuts: which row pushes there, on which of those bodies, and what comes of that.
+struct Hold { row: u32, body: u32, way: V3, spin: V3 }
+
+impl Pool {
+    /// What came loose was where the whole had it.
+    pub fn shift(&mut self, to: usize, from: usize, by: V3) { if let Some((x, q)) = self.was.get(from).copied() { if let Some(w) = self.was.get_mut(to) { *w = (x.plus(q.matrix().of(by)), q); } } }
+    /// Those that come out of the taps in this step.
+    fn bear(&mut self, dt: f32, k: f32, end: f32) {
+        let now = self.time as f32;
+        let mut new: Vec<Drop> = Vec::new();
+        let room = DROPS.saturating_sub(self.drops.len());
+        for t in self.taps.iter_mut() {
+            let l = t.liquid.clone();
+            let (first, last, speed) = match l.pours { Some(p) => p, None => continue };
+            let (a, b) = ((now - dt).max(first), now.min(last));
+            let sum = match t.sums.last() { Some(s) if *s > 0.0 => *s, _ => continue };
+            if !(b > a) || !(speed > 0.0) { continue; }
+            t.out += sum as f64 * speed as f64 * (b - a) as f64 * FULL as f64 / (self.h as f64).powi(3);
+            let one = |a: V3, b: V3, k: f32| a.plus(b.minus(a).times(k));
+            let lies = |k: f32| (M3 { x: one(t.m.0.x, t.m.1.x, k), y: one(t.m.0.y, t.m.1.y, k), z: one(t.m.0.z, t.m.1.z, k) }, one(t.at.0, t.at.1, k));
+            let ((m0, x0), (m1, x1)) = (lies(k), lies(end));
+            let over = m1.x.cross(m1.y).dot(m1.z) < 0.0;
+            let n = (t.out as usize).min(room.saturating_sub(new.len()));
+            if (n as f64) < t.out.floor() { self.short = Some("it has as many drops as there can be: make them larger, or let less of it out"); }
+            t.out -= t.out.floor();
+            for i in 0..n {
+                let id = t.next;
+                t.next = t.next.wrapping_add(1);
+                // Spread evenly over the surface, and over the time.
+                let pick = (i as f32 + roll(l.seed, id, 1)) / n as f32 * sum;
+                let f = &l.faces[t.sums.partition_point(|s| *s <= pick).min(l.faces.len() - 1)];
+                let (mut u, mut v) = (roll(l.seed, id, 2), roll(l.seed, id, 3));
+                if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v; }
+                let p = f[0].plus(f[1].minus(f[0]).times(u)).plus(f[2].minus(f[0]).times(v));
+                let w = f.map(|p| m1.of(p));
+                let out = w[1].minus(w[0]).cross(w[2].minus(w[0])).unit().times(if over { -1.0 } else { 1.0 });
+                let (from, to) = (m0.of(p).plus(x0), m1.of(p).plus(x1));
+                let v = out.times(speed).plus(to.minus(from).times(1.0 / dt));
+                new.push(Drop { at: to.plus(out.times(speed * (b - a) * roll(l.seed, id, 4) + 1.0e-4)), v, c: [V3::ZERO; 3], part: l.part as u16 });
+            }
+        }
+        // Where a tap goes is a place that it comes from.
+        for d in new.iter() { if d.at.is_finite() { self.home = self.home.with(d.at); } }
+        self.drops.append(&mut new);
+    }
+    fn step(&mut self, w: &World, dt: f32, k: f32, end: f32) -> Vec<Push> {
+        self.time += dt as f64;
+        let had = self.drops.len();
+        self.bear(dt, k, end);
+        let h = self.h;
+        let old = Was::since(w, &self.was);
+        self.was = w.stood();
+        if self.drops.is_empty() { self.fresh = self.fresh && had == 0; return Vec::new(); }
+        // What lies still goes on doing so, until something moves.
+        let stirs = self.drops.len() != had || w.fields.pulls() || old.iter().any(|o| o.moves);
+        if stirs { self.calm = 0.0; } else if self.calm > 1.0 { return Vec::new(); }
+        self.fresh = false;
+        let home = self.home.grown(FAR * h);
+        let far = |p: V3| !(home.meets(&Bounds { low: p, high: p }) && out_there(p, h));
+        if each_lot(&self.drops, |l: &[Drop]| l.iter().any(|d| far(d.at) || !d.v.is_finite())).contains(&true) { self.drops.retain(|d| !far(d.at) && d.v.is_finite()); }
+        if w.fields.pulls() { let l: Vec<V3> = share(self.drops.len(), 8, |a, b| self.drops[a..b].iter().map(|d| w.fields.force(d.at, None)).collect()); for (d, f) in self.drops.iter_mut().zip(l.iter()) { d.v = d.v.plus(f.times(dt)); } }
+
+        // Each in its cell; and those that are near each other also beside each other here.
+        let mut cells: Vec<[i32; 3]> = share(self.drops.len(), 1, |a, b| self.drops[a..b].iter().map(|d| cell(d.at, h)).collect());
+        let mut net = Net::around(&cells, 2);
+        let mut few = 1u32;
+        while net.all.len() > BLOCKS && few < 1 << 20 {
+            // Those that are alone in their block go first.
+            self.short = Some("it lies strewn so wide that its loneliest drops are left out: make them larger, or keep it in something");
+            let mut n = vec![0u32; net.all.len()];
+            let of: Vec<u32> = cells.iter().map(|c| net.block([c[0] >> 3, c[1] >> 3, c[2] >> 3])).collect();
+            for b in of.iter() { if *b != NONE { n[*b as usize] += 1; } }
+            let mut stay = of.iter().map(|b| *b != NONE && n[*b as usize] > few);
+            self.drops.retain(|_| stay.next() == Some(true));
+            cells = self.drops.iter().map(|d| cell(d.at, h)).collect();
+            net = Net::around(&cells, 2);
+            few *= 2;
+        }
+        if self.drops.is_empty() { return Vec::new(); }
+        let (order, from) = sorted(&cells, &net);
+        let mut all_drops = std::mem::take(&mut self.spare);
+        all_drops.resize(order.len(), Drop { at: V3::ZERO, v: V3::ZERO, c: [V3::ZERO; 3], part: 0 });
+        let lots: Vec<usize> = (0..=64).map(|i| i * order.len() / 64).collect();
+        write(&mut all_drops, &lots, |i, out| for (o, k) in out.iter_mut().zip(order[lots[i]..].iter()) { *o = self.drops[*k as usize]; });
+        let mut moved = std::mem::take(&mut self.drops);
+        moved.truncate(all_drops.len());
+        let blocks = net.all.len();
+        let drops = &all_drops;
+
+        // What the drops do together at each side of each cell.
+        let mut flow: Vec<Flow> = share(blocks, 2000, |a, b| (a..b).map(|b| gathered(drops, &from, &net, b, h)).collect());
+        let walls = self.shut_in(w, &net, &old, dt);
+        // Also where no drop says it, but one belongs.
+        for _ in 0..2 { flow = share(blocks, 2000, |a, b| (a..b).map(|b| spread(&flow, &net, b)).collect()); }
+        // Where something goes through a cell a drop may belong to the one beside it.
+        let l = w.lying(h);
+        let boxes: Vec<Bounds> = l.iter().map(|l| l.bounds).collect();
+        let tree = Tree::new(&boxes);
+        let homes: Vec<u32> = share(blocks, 400, |a, b| {
+            let (mut out, mut near, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
+            for b in a..b { for i in 0..BLOCK {
+                let c = b * BLOCK + i;
+                let some = &drops[from[c] as usize..from[c + 1] as usize];
+                if !matches!(&walls[b], Some(w) if w.cut[i]) { out.extend(some.iter().map(|_| c as u32)); continue; }
+                let (o, s) = (net.all[b], spot(i));
+                let me = [o[0] * 8 + s[0], o[1] * 8 + s[1], o[2] * 8 + s[2]];
+                let of = Bounds { low: v3(me[0] as f32 - 1.0, me[1] as f32 - 1.0, me[2] as f32 - 1.0).times(h), high: v3(me[0] as f32 + 2.0, me[1] as f32 + 2.0, me[2] as f32 + 2.0).times(h) };
+                near.clear();
+                tree.near(&of, &mut near);
+                let k: Vec<&Lies> = near.iter().map(|i| &l[*i as usize]).filter(|l| l.bounds.meets(&of)).collect();
+                out.extend(some.iter().map(|d| { let t = home_of(&k, d.at, me, h, &mut tiles); net.at(b, t[0] - o[0] * 8, t[1] - o[1] * 8, t[2] - o[2] * 8).unwrap_or(c) as u32 }));
+            } }
+            out
+        });
+        let mut count = vec![0u32; blocks * BLOCK];
+        for i in homes.iter() { count[*i as usize] += 1; }
+        let mut push = if self.taps.iter().any(|t| t.liquid.thick > THIN) { self.thicken(&net, drops, &from, &mut flow, &walls, w, &old, dt) } else { Vec::new() };
+        // What is thick is held by walls, but its weight still presses: so that comes after.
+        let g = [w.gravity.x * dt, w.gravity.y * dt, w.gravity.z * dt];
+        for f in flow.iter_mut() { for a in 0..3 { if g[a] != 0.0 { for i in 0..BLOCK { if f.w[a][i] > 0.0 { f.v[a][i] += g[a]; } } } } }
+        let apart = self.solve(&net, &count, &mut flow, &walls, w, dt, &mut push);
+        self.carried(&net, &count, &flow, w, dt, &mut push);
+        for _ in 0..2 { flow = share(blocks, 2000, |a, b| (a..b).map(|b| spread(&flow, &net, b)).collect()); }
+
+        // A thin layer on something solid is held back by that, the more the thinner it is: it stays a puddle.
+        let slows: Vec<f32> = share(blocks, 100, |x, y| (x..y).flat_map(|b| {
+            let near = walls[b].is_some() || net.beside[b].iter().any(|k| *k != NONE && walls[*k as usize].is_some());
+            let (net, count, walls) = (&net, &count, &walls);
+            (0..BLOCK).map(move |i| {
+                let c = b * BLOCK + i;
+                if !near || count[c] == 0 { return 0.0; }
+                let s = spot(i);
+                let shut = |j: usize, a: usize| matches!(&walls[j / BLOCK], Some(w) if w.shut[a][j % BLOCK] != 0);
+                let mut thin = 0.0f32;
+                for a in 0..3 {
+                    let (mut p, mut q) = (s, s);
+                    p[a] -= 1; q[a] += 1;
+                    let (p, q) = (net.at(b, p[0], p[1], p[2]), net.at(b, q[0], q[1], q[2]));
+                    let after = q.map(|q| shut(q, a)) == Some(true);
+                    let before = shut(c, a);
+                    if before == after { continue; }
+                    let more = if before { q } else { p }.map(|j| count[j]).unwrap_or(0);
+                    thin = thin.max(1.0 - (count[c] + more) as f32 / FULL);
+                }
+                thin * thin
+            })
+        }).collect());
+
+        // Drops go along with that, around what is there.
+        let boxes: Vec<Bounds> = l.iter().map(|l| { let (b, o) = (&w.bodies[l.body], &old[l.body]); l.bounds.grown(if o.moves { b.x.minus(o.x).length() + (o.q.speed_to(b.q, 1.0).length() * 1.2 + 1.0e-3).min(2.0) * b.radius } else { 0.0 }) }).collect();
+        let tree = Tree::new(&boxes);
+        // Far from all that is solid nothing has to be looked for.
+        let beside: Vec<bool> = (0..blocks).map(|b| net.beside[b].iter().any(|k| *k != NONE && walls[*k as usize].is_some())).collect();
+        // Lots of about as many drops, of whole blocks.
+        let mut lots = vec![0usize];
+        for b in 0..blocks { if from[(b + 1) * BLOCK] as usize >= from[lots[lots.len() - 1] * BLOCK] as usize + drops.len() / 64 + 1 || b + 1 == blocks { lots.push(b + 1); } }
+        let cuts: Vec<usize> = lots.iter().map(|b| from[b * BLOCK] as usize).collect();
+        write(&mut moved, &cuts, |i, out| {
+            let (mut out, mut near, mut tiles) = (out.iter_mut(), Vec::new(), Vec::new());
+            for b in lots[i]..lots[i + 1] {
+                let o = net.all[b];
+                let low = v3((o[0] * 8) as f32, (o[1] * 8) as f32, (o[2] * 8) as f32);
+                for d in drops[from[b * BLOCK] as usize..from[(b + 1) * BLOCK] as usize].iter() {
+                    let mut d = *d;
+                    let (v, c) = sampled(&flow, &net, b, d.at.times(1.0 / h).minus(low), d.v);
+                    let me = cell(d.at, h);
+                    let thin = slows[b * BLOCK + local(me[0], me[1], me[2])];
+                    let v = if thin > 0.0 { v.times(1.0 / (1.0 + thin * (DRAG + BED * v.length() / h) * dt)) } else { v };
+                    d.v = v;
+                    d.c = c.map(|c| c.times(1.0 / h));
+                    let half = d.at.plus(v.times(dt * 0.5));
+                    let (way, _) = sampled(&flow, &net, b, half.times(1.0 / h).minus(low), v);
+                    let way = way.plus(sampled(&apart, &net, b, d.at.times(1.0 / h).minus(low), V3::ZERO).0);
+                    if beside[b] { d = slid(d, way, dt, h * ROUND, w, &old, &l, &boxes, &tree, &mut near, &mut tiles); } else { d.at = d.at.plus(way.times(dt)); }
+                    if let Some(o) = out.next() { *o = d; }
+                }
+            }
+        });
+        if each_lot(&moved, |l: &[Drop]| l.iter().any(|d| !d.at.is_finite() || !d.v.is_finite())).contains(&true) { moved.retain(|d| d.at.is_finite() && d.v.is_finite()); }
+        self.drops = moved;
+        // A few that fall alone don't make the steps of all others short: what they hit is found anyway.
+        let quick = each_lot(&self.drops, |l: &[Drop]| l.iter().fold((0.0f64, 0.0f32), |a, d| { let v = d.v.dot(d.v); (a.0 + v as f64, a.1.max(v)) }));
+        let all = quick.iter().map(|q| q.0).sum::<f64>() / self.drops.len().max(1) as f64;
+        let most = quick.iter().fold(0.0f32, |a, q| a.max(q.1)).sqrt();
+        let many = share(blocks, 500, |a, b| (a * BLOCK..b * BLOCK).map(|c| { let l = &drops[from[c] as usize..from[c + 1] as usize]; if l.len() < 3 { 0.0 } else { l.iter().fold(0.0f32, |a, d| a.max(d.v.dot(d.v))) } }).collect()).into_iter().fold(0.0f32, |a: f32, b: f32| a.max(b)).sqrt();
+        self.fast = many.max(most * 0.25);
+        // Slow is: as fast as something is after falling a small part of a cell.
+        // What is thick creeps on for long.
+        let slow = (w.gravity.length() * h).sqrt() / (1.0 + self.taps.iter().map(|t| t.liquid.thick).fold(0.0f32, |a, b| a.max(b)).min(0.5) * 20.0);
+        let all = (all as f32).sqrt();
+        if all < 0.001 + 0.035 * slow && most < 0.002 + 0.3 * slow { self.calm += dt; } else { self.calm = 0.0; }
+        // What moves only a little tires, as the drops themselves are too big to.
+        let tired = if slow > 0.0 { 1.5 * (1.0 - all / (0.12 * slow)).max(0.0) } else { 0.0 } + 4.0 * self.calm;
+        if tired > 0.0 { let k = 1.0 - (tired * dt).min(0.5); let n = self.drops.len(); let cuts: Vec<usize> = (0..=64).map(|i| i * n / 64).collect(); write(&mut self.drops, &cuts, |_, l| for d in l.iter_mut() { d.v = d.v.times(k); d.c = d.c.map(|c| c.times(k)); }); }
+        drop(l);
+        all_drops.clear();
+        self.spare = all_drops;
+        push
+    }
+    /// What is solid in each block.
+    fn shut_in(&mut self, w: &World, net: &Net, old: &[Was], dt: f32) -> Vec<Option<Arc<Wall>>> {
+        let h = self.h;
+        let l = w.lying(h);
+        let stays = |i: usize| { let b = &w.bodies[i]; !b.moves() && !b.is_led() && !old[i].moves };
+        let n: Vec<(usize, V3, crate::Quat, usize)> = (0..w.bodies.len()).filter(|i| stays(*i) && !w.bodies[*i].bare).map(|i| { let b = &w.bodies[i]; (i, b.x, b.q, b.parts.len()) }).collect();
+        if n != self.stands { self.stands = n; self.walls = Arc::new(HashMap::new()); }
+        let (still, moving): (Vec<&Lies>, Vec<&Lies>) = l.iter().partition(|l| stays(l.body));
+        let of = |b: [i32; 3]| Bounds { low: v3((b[0] * 8) as f32, (b[1] * 8) as f32, (b[2] * 8) as f32).times(h), high: v3((b[0] * 8 + 8) as f32, (b[1] * 8 + 8) as f32, (b[2] * 8 + 8) as f32).times(h) }.grown(h);
+        let new: Vec<[i32; 3]> = net.all.iter().filter(|b| !self.walls.contains_key(*b)).copied().collect();
+        let boxes: Vec<Bounds> = still.iter().map(|l| l.bounds).collect();
+        let tree = Tree::new(&boxes);
+        let made: Vec<Option<Arc<Wall>>> = share(new.len(), 2000, |a, b| {
+            let (mut near, mut tiles) = (Vec::new(), Vec::new());
+            new[a..b].iter().map(|b| { near.clear(); let of = of(*b); tree.near(&of, &mut near); near.sort_unstable(); let l: Vec<&Lies> = near.iter().map(|i| still[*i as usize]).filter(|l| l.bounds.meets(&of)).collect(); if l.is_empty() { None } else { shut(*b, h, &l, &mut tiles, &|_, _| V3::ZERO, &|_| false, false).map(Arc::new) } }).collect()
+        });
+        if !new.is_empty() { let m = Arc::make_mut(&mut self.walls); for (b, w) in new.into_iter().zip(made.into_iter()) { m.insert(b, w); } }
+        let walls: &HashMap<_, _> = &self.walls;
+        let speed = |i: usize, p: V3| goes_at(w, old, i, p, dt);
+        share(net.all.len(), 200, |a, b| {
+            let (mut tiles, mut near) = (Vec::new(), Vec::new());
+            net.all[a..b].iter().map(|b| {
+                let s = walls.get(b).cloned().flatten();
+                let of = of(*b);
+                let l: Vec<&Lies> = moving.iter().filter(|l| l.bounds.meets(&of)).copied().collect();
+                if l.is_empty() { return s; }
+                // With what stands still there: which cell something belongs to follows from all of it.
+                near.clear();
+                tree.near(&of, &mut near);
+                near.sort_unstable();
+                let mut all: Vec<&Lies> = near.iter().map(|i| still[*i as usize]).filter(|l| l.bounds.meets(&of)).collect();
+                all.extend(l);
+                shut(*b, h, &all, &mut tiles, &speed, &|i| !stays(i), true).map(Arc::new)
+            }).collect()
+        })
+    }
+    /// What is smaller than the cells: it floats or sinks, and goes along.
+    fn carried(&self, net: &Net, count: &[u32], flow: &[Flow], w: &World, dt: f32, push: &mut Vec<Push>) {
+        let (h, hard) = (self.h, w.gravity.length());
+        let up = if hard > 0.0 { w.gravity.times(-1.0 / hard) } else { V3::ZERO };
+        let thick = self.taps.iter().map(|t| t.liquid.thick).fold(0.0f32, |a, b| a.max(b));
+        for (i, b) in w.bodies.iter().enumerate() {
+            if b.bare || !is_small(b, h) || !b.x.is_finite() || !self.home.grown(FAR * h).meets(&Bounds { low: b.x, high: b.x }) { continue; }
+            let low = b.x.minus(up.times(b.radius * 0.6));
+            let wet = |p: V3| net.find(cell(p, h)).filter(|c| count[*c] > 0);
+            let c = match wet(low) { Some(c) => c, None => continue };
+            // Up to where there is water above it.
+            let mut top = low;
+            for _ in 0..4 { let p = top.plus(up.times(h)); if wet(p).is_none() { break; } top = p; }
+            let full = wet(top).map(|c| (flow[c / BLOCK].full[c % BLOCK] / FULL).min(1.0)).unwrap_or(1.0);
+            let k = cell(top, h);
+            let level = v3(k[0] as f32 + 0.5, k[1] as f32 + 0.5, k[2] as f32 + 0.5).times(h).dot(up) + (full - 0.5) * h;
+            let (volume, _) = if hard > 0.0 { sunk(w, i, up, level) } else { sunk(w, i, v3(0.0, 0.0, 1.0), f32::MAX) };
+            if !(volume > 0.0) { continue; }
+            let o = net.all[c / BLOCK];
+            let (goes, _) = sampled(flow, net, c / BLOCK, b.x.times(1.0 / h).minus(v3((o[0] * 8) as f32, (o[1] * 8) as f32, (o[2] * 8) as f32)), b.v);
+            let mass = 1.0 / b.light;
+            let own = mass + 0.5 * HEAVY * volume;
+            let lift = up.times(hard * dt * (1.0 + (HEAVY * volume - mass) / own));
+            let by = goes.minus(b.v);
+            let size = volume.cbrt();
+            let drag = (0.5 * HEAVY * size * size * by.length() + 10.0 * thick * size) / own * dt;
+            let hold = (drag * 0.3 + 10.0 * thick * size / own * dt).min(1.0e6);
+            push.push(Push { body: i, v: lift.plus(by.times(drag / (1.0 + drag))), w: b.w.times(-hold / (1.0 + hold)) });
+        }
+    }
+    /// What is thick drags along what is beside it, and sticks to what is solid. Gives what it does to what is loose.
+    #[allow(clippy::too_many_arguments)]
+    fn thicken(&self, net: &Net, drops: &[Drop], from: &[u32], flow: &mut [Flow], walls: &[Option<Arc<Wall>>], w: &World, old: &[Was], dt: f32) -> Vec<Push> {
+        let (h, blocks) = (self.h, net.all.len());
+        let mut of: Vec<Option<f32>> = Vec::new();
+        for t in self.taps.iter() { let k = t.liquid.part; while of.len() <= k { of.push(None); } if of[k].is_none() { of[k] = Some(t.liquid.thick.max(0.0)); } }
+        // In each cell: so much goes over to the next one in this step.
+        let k = dt / (h * h * HEAVY);
+        let thick: Vec<f32> = share(blocks, 300, |a, b| (a * BLOCK..b * BLOCK).map(|c| { let l = &drops[from[c] as usize..from[c + 1] as usize]; if l.is_empty() { -1.0 } else { l.iter().map(|d| of.get(d.part as usize).copied().flatten().unwrap_or(0.0)).sum::<f32>() / l.len() as f32 * k } }).collect());
+        let part = |i: usize, a: usize| match &walls[i / BLOCK] { Some(w) => w.shut[a][i % BLOCK].count_ones() as f32 * 0.25, None => 0.0 };
+        struct Side { c: u32, to: [u32; 6], by: [f32; 6], sum: f32 }
+        type Drag = (u32, V3, V3, f32);
+        let ways: Vec<(Vec<(u32, f32)>, Vec<Drag>)> = share(3, 8000, |x, y| (x..y).map(|a| {
+            let mut number = vec![NONE; blocks * BLOCK];
+            let mut own: Vec<u32> = Vec::new();
+            let mut mine: Vec<f32> = Vec::new();
+            for b in 0..blocks { for i in 0..BLOCK {
+                let c = b * BLOCK + i;
+                if !(flow[b].w[a][i] > 0.0) || part(c, a) >= 1.0 { continue; }
+                let mut t = spot(i);
+                t[a] -= 1;
+                let (p, q) = (thick[c], net.at(b, t[0], t[1], t[2]).map(|j| thick[j]).unwrap_or(-1.0));
+                if p < 0.0 && q < 0.0 { continue; }
+                number[c] = own.len() as u32;
+                own.push(c as u32);
+                mine.push(if p < 0.0 { q } else if q < 0.0 { p } else { (p + q) * 0.5 });
+            } }
+            let mut more: Vec<f32> = own.iter().map(|c| flow[*c as usize / BLOCK].v[a][*c as usize % BLOCK]).collect();
+            let mut drag: Vec<Drag> = Vec::new();
+            let axis = |k: usize, by: f32| v3(if k == 0 { by } else { 0.0 }, if k == 1 { by } else { 0.0 }, if k == 2 { by } else { 0.0 });
+            let mut touch: Vec<(usize, u32, V3, f32, f32)> = Vec::new();
+            let sides: Vec<Side> = own.iter().enumerate().map(|(n, c)| {
+                let (c, b) = (*c as usize, *c as usize / BLOCK);
+                let (s, o) = (spot(c % BLOCK), net.all[b]);
+                let at = v3((o[0] * 8 + s[0]) as f32 + 0.5, (o[1] * 8 + s[1]) as f32 + 0.5, (o[2] * 8 + s[2]) as f32 + 0.5).minus(axis(a, 0.5)).times(h);
+                let mut r = Side { c: c as u32, to: [NONE; 6], by: [0.0; 6], sum: 1.0 };
+                let mut wall = |r: &mut Side, j: usize, e: usize, k: f32, at: V3| {
+                    let who = walls[j / BLOCK].as_ref().and_then(|w| w.who.get(j % BLOCK)).map(|w| w[e]).unwrap_or(NONE);
+                    let v = if who == NONE { 0.0 } else { { let b = &w.bodies[who as usize]; goes_at(w, old, who as usize, at, dt).minus(if b.moves() && b.awake && !b.firm { w.gravity.times(dt) } else { V3::ZERO }).get(a) } };
+                    r.sum += k;
+                    more[n] += k * v;
+                    if who != NONE && w.bodies[who as usize].moves() { touch.push((n, who, at, k, v)); }
+                };
+                for e in 0..3 { for (d, by) in [-1, 1].iter().enumerate() {
+                    let mut t = s;
+                    t[e] += by;
+                    let next = match net.at(b, t[0], t[1], t[2]) { Some(j) => j, None => continue };
+                    let other = number[next];
+                    if e == a {
+                        if other == NONE { if part(next, a) >= 1.0 { wall(&mut r, next, a, mine[n], at.plus(axis(a, *by as f32 * h))); } continue; }
+                        r.to[e * 2 + d] = other; r.by[e * 2 + d] = (mine[n] + mine[other as usize]) * 0.5; r.sum += r.by[e * 2 + d];
+                        continue;
+                    }
+                    // Between the two there can be a wall, half as far away.
+                    let gate = if *by == 1 { t } else { s };
+                    let mut before = gate;
+                    before[a] -= 1;
+                    let gates = [net.at(b, gate[0], gate[1], gate[2]), net.at(b, before[0], before[1], before[2])];
+                    let shut = gates.iter().map(|g| g.map(|g| part(g, e)).unwrap_or(0.0)).sum::<f32>() * 0.5;
+                    if shut > 0.0 { if let Some(g) = gates.iter().flatten().find(|g| part(**g, e) > 0.0) { wall(&mut r, *g, e, mine[n] * 2.0 * shut, at.plus(axis(e, *by as f32 * h * 0.5))); } }
+                    if other != NONE && shut < 1.0 { let k = (mine[n] + mine[other as usize]) * 0.5 * (1.0 - shut); r.to[e * 2 + d] = other; r.by[e * 2 + d] = k; r.sum += k; }
+                } }
+                r
+            }).collect();
+            let some = |r: &Side, v: &[f32]| (0..6).map(|i| if r.to[i] == NONE { 0.0 } else { r.by[i] * v[r.to[i] as usize] }).sum::<f32>();
+            let mut v: Vec<f32> = sides.iter().map(|r| flow[r.c as usize / BLOCK].v[a][r.c as usize % BLOCK]).collect();
+            let mut r: Vec<f32> = sides.iter().enumerate().map(|(i, s)| more[i] - s.sum * v[i] + some(s, &v)).collect();
+            let near = |r: &[f32]| -> Vec<f32> { r.iter().zip(sides.iter()).map(|(r, s)| r / s.sum).collect() };
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();
+            let mut z = near(&r);
+            let mut p = z.clone();
+            let mut rho = dot(&r, &z);
+            for _ in 0..300 {
+                if !(z.iter().fold(0.0f32, |m, z| m.max(z.abs())) > 1.0e-4) { break; }
+                let q: Vec<f32> = sides.iter().enumerate().map(|(i, s)| s.sum * p[i] - some(s, &p)).collect();
+                let pq = dot(&p, &q);
+                if !(pq > 0.0) { break; }
+                let k = (rho / pq) as f32;
+                for i in 0..v.len() { v[i] += k * p[i]; r[i] -= k * q[i]; }
+                z = near(&r);
+                let new = dot(&r, &z);
+                let k = (new / rho) as f32;
+                rho = new;
+                for i in 0..v.len() { p[i] = z[i] + k * p[i]; }
+            }
+            for (n, who, at, k, was) in touch.into_iter() { let f = k * HEAVY * h * h * h; drag.push((who, axis(a, (v[n] - was) * f), at, f)); }
+            (sides.iter().map(|s| s.c).zip(v).collect(), drag)
+        }).collect());
+        let mut out: Vec<(u32, V3, V3, f32)> = Vec::new();
+        for (a, (l, drag)) in ways.into_iter().enumerate() {
+            for (c, v) in l.into_iter() { if v.is_finite() { flow[c as usize / BLOCK].v[a][c as usize % BLOCK] = v; } }
+            for (who, f, at, k) in drag.into_iter() {
+                let i = out.iter().position(|o| o.0 == who).unwrap_or_else(|| { out.push((who, V3::ZERO, V3::ZERO, 0.0)); out.len() - 1 });
+                let o = &mut out[i];
+                o.1 = o.1.plus(f); o.2 = o.2.plus(at.minus(w.bodies[who as usize].x).cross(f)); o.3 += k;
+            }
+        }
+        // It never makes a light one faster than itself.
+        out.into_iter().map(|(who, f, t, k)| { let b = &w.bodies[who as usize]; let less = 1.0 / (1.0 + k * b.light); Push { body: who as usize, v: f.times(b.light * less), w: b.now.of(t).times(less) } }).collect()
+    }
+    /// It presses so hard in each cell that as much flows out as in. Gives how those that came too close go apart: that
+    /// moves the drops, but they don't go on with it, so that it never makes them livelier.
+    fn solve(&mut self, net: &Net, count: &[u32], flow: &mut [Flow], walls: &[Option<Arc<Wall>>], w: &World, dt: f32, push: &mut Vec<Push>) -> Vec<Flow> {
+        let h = self.h;
+        let open = |i: usize, a: usize| match &walls[i / BLOCK] { Some(w) => 1.0 - w.shut[a][i % BLOCK].count_ones() as f32 * 0.25, None => 1.0 };
+        let solid = |i: usize, a: usize| walls[i / BLOCK].as_ref().and_then(|w| w.speed.as_ref()).map(|s| s[i % BLOCK][a]).unwrap_or(0.0);
+        let blocks = net.all.len();
+        let wet = |i: usize| count[i] > 0;
+        let step = |a: usize, s: [i32; 3], by: i32| { let mut s = s; s[a] += by; s };
+        // A hole of one cell is none.
+        let kind: Vec<bool> = share(blocks, 1000, |a, b| {
+            let mut l = Vec::with_capacity((b - a) * BLOCK);
+            for b in a..b { for i in 0..BLOCK {
+                if wet(b * BLOCK + i) { l.push(true); continue; }
+                let s = spot(i);
+                let n = (0..3).map(|a| { let mut n = 0; for by in [-1, 1].iter() { let t = step(a, s, *by); if let Some(j) = net.at(b, t[0], t[1], t[2]) { if wet(j) { n += 1; } } } n }).sum::<i32>();
+                l.push(n >= 5);
+            } }
+            l
+        });
+        let mut number = vec![NONE; blocks * BLOCK];
+        let mut all: Vec<u32> = Vec::new();
+        for (i, k) in kind.iter().enumerate() { if *k { number[i] = all.len() as u32; all.push(i as u32); } }
+        // Of each: those before and after it, how open the way there is; how much is open in all; and how much more flows out than in.
+        #[derive(Clone, Copy)]
+        struct Row { low: [u32; 3], high: [u32; 3], to: [f32; 3], sum: f32, more: f32, close: f32, was: f32, /** Where it ends beside this one, before and after it: how much steeper the pressure falls there. */ air: [f32; 6] }
+        let old = self.press.clone();
+        // The surface is where cells are half full: there it presses no more, and not in the middle of the next cell.
+        let filled = |i: usize| {
+            let (b, s) = (i / BLOCK, spot(i % BLOCK));
+            let mut less = 1.0f32;
+            if walls[b].is_some() || s.contains(&7) { for a in 0..3 { less *= 1.0 - (1.0 - open(i, a)) * 0.125; let t = step(a, s, 1); if let Some(j) = net.at(b, t[0], t[1], t[2]) { less *= 1.0 - (1.0 - open(j, a)) * 0.125; } } }
+            flow[b].full[i % BLOCK] / FULL / less
+        };
+        let steep = |i: usize, j: Option<usize>| { let (a, b) = (filled(i), j.map(|j| filled(j)).unwrap_or(0.0).min(0.5)); if a <= 0.5 { 5.0 } else { ((a - b) / (a - 0.5)).max(1.0).min(5.0) } };
+        let rows: Vec<Row> = share(all.len(), 60, |x, y| all[x..y].iter().map(|c| {
+            let (i, b) = (*c as usize, *c as usize / BLOCK);
+            let s = spot(i % BLOCK);
+            let mut r = Row { low: [NONE; 3], high: [NONE; 3], to: [0.0; 3], sum: 0.0, more: 0.0, close: 0.0, was: 0.0, air: [1.0; 6] };
+            let (mut inner, mut less) = (true, 1.0f32);
+            for a in 0..3 {
+                let v = |j: usize, k: f32| k * flow[j / BLOCK].v[a][j % BLOCK] + (1.0 - k) * solid(j, a);
+                let k = open(i, a);
+                r.sum += k; r.more -= v(i, k);
+                less *= 1.0 - (1.0 - k) * 0.125;
+                let t = step(a, s, -1);
+                match net.at(b, t[0], t[1], t[2]) { Some(j) if number[j] != NONE => { if k > 0.0 { r.low[a] = number[j]; } } j => if k > 0.0 { inner = false; r.air[a * 2] = steep(i, j); r.sum += k * (r.air[a * 2] - 1.0); } }
+                let t = step(a, s, 1);
+                if let Some(j) = net.at(b, t[0], t[1], t[2]) { let k = open(j, a); r.sum += k; r.more += v(j, k); less *= 1.0 - (1.0 - k) * 0.125; if number[j] != NONE { if k > 0.0 { r.high[a] = number[j]; r.to[a] = k; } } else if k > 0.0 { inner = false; r.air[a * 2 + 1] = steep(i, Some(j)); r.sum += k * (r.air[a * 2 + 1] - 1.0); } } else { r.sum += 1.0; inner = false; }
+            }
+            // Where drops have come too close they go apart again, and inside where there are too few they come closer.
+            let by = match &walls[b] {
+                // What something goes through counts those that belong to it, as roughly as that is.
+                Some(w) if w.cut[i % BLOCK] || w.room[i % BLOCK] != 8 => { let room = w.room[i % BLOCK].max(1) as f32; let full = count[i] as f32 / room - 1.0; if full > 0.0 { full.min(3.0) } else if inner && room >= 4.0 { full.max(-0.5) } else { 0.0 } }
+                // Beside a wall there are none on the other side of that.
+                _ => { let full = flow[b].full[i % BLOCK] / FULL / less - 1.0; if full > 0.0 { full.min(3.0) } else if inner { full.max(-0.5) } else { 0.0 } }
+            };
+            r.close = -by * h * (0.2 / dt).min(16.0);
+            let o = net.all[b];
+            r.was = old.0.find([o[0] * 8 + s[0], o[1] * 8 + s[1], o[2] * 8 + s[2]]).map(|j| old.1[j]).unwrap_or(0.0);
+            r
+        }).collect());
+        let n = rows.len();
+        // What is loose gives way at once: as much as the liquid pushes it, that much less it has to flow around it.
+        let mut loose: Vec<usize> = Vec::new();
+        let mut holds: Vec<Hold> = Vec::new();
+        for (k, c) in all.iter().enumerate() {
+            let (c, b) = (*c as usize, *c as usize / BLOCK);
+            if !(rows[k].sum > 0.0) || (0..27).all(|j| match net.beside[b][j] { NONE => true, j => walls[j as usize].as_ref().map(|w| w.who.is_empty()) != Some(false) }) { continue; }
+            let (s, o) = (spot(c % BLOCK), net.all[b]);
+            for a in 0..3 { for by in [0, 1].iter() {
+                let t = step(a, s, *by);
+                let j = match net.at(b, t[0], t[1], t[2]) { Some(j) => j, None => continue };
+                let q = match &walls[j / BLOCK] { Some(q) if !q.who.is_empty() => q, _ => continue };
+                let (who, part) = (q.who[j % BLOCK][a], 1.0 - open(j, a));
+                if who == NONE || part == 0.0 || !w.bodies[who as usize].moves() { continue; }
+                let at = v3((o[0] * 8 + t[0]) as f32 + 0.5, (o[1] * 8 + t[1]) as f32 + 0.5, (o[2] * 8 + t[2]) as f32 + 0.5).minus(v3(if a == 0 { 0.5 } else { 0.0 }, if a == 1 { 0.5 } else { 0.0 }, if a == 2 { 0.5 } else { 0.0 })).times(h);
+                let e = if *by == 1 { part } else { -part };
+                let way = v3(if a == 0 { e } else { 0.0 }, if a == 1 { e } else { 0.0 }, if a == 2 { e } else { 0.0 });
+                let body = loose.iter().position(|l| *l == who as usize).unwrap_or_else(|| { loose.push(who as usize); loose.len() - 1 });
+                holds.push(Hold { row: k as u32, body: body as u32, way, spin: at.minus(w.bodies[who as usize].x).cross(way) });
+            } }
+        }
+        let mass = HEAVY * h * h * h;
+        let ease: Vec<(f32, M3)> = loose.iter().map(|b| soft_for(&w.bodies[*b])).collect();
+        let pushes = |p: &[f32]| -> Vec<(V3, V3)> {
+            let mut l = vec![(V3::ZERO, V3::ZERO); loose.len()];
+            for k in holds.iter() { let (f, l) = (p[k.row as usize] * mass, &mut l[k.body as usize]); l.0 = l.0.plus(k.way.times(f)); l.1 = l.1.plus(k.spin.times(f)); }
+            l
+        };
+        let some = |l: &[f32], i: u32| if i == NONE { 0.0 } else { l[i as usize] };
+        // The way back to the cells before one is as open as theirs to it.
+        let back = |r: &Row, a: usize| if r.low[a] == NONE { 0.0 } else { rows[r.low[a] as usize].to[a] };
+        // About the answer, by going through all cells once up and once down.
+        let mut near = vec![0.0f32; n];
+        for (i, r) in rows.iter().enumerate() {
+            if !(r.sum > 0.0) { continue; }
+            let sum = r.sum * 1.00001 + 1.0e-5;
+            let mut e = sum;
+            for a in 0..3 {
+                if r.low[a] == NONE { continue; }
+                let j = r.low[a] as usize;
+                let (t, p) = (rows[j].to, near[j]);
+                e -= (t[a] * p) * (t[a] * p) + 0.97 * t[a] * (t[(a + 1) % 3] + t[(a + 2) % 3]) * p * p;
+            }
+            if e < 0.25 * sum { e = sum; }
+            near[i] = 1.0 / e.sqrt();
+        }
+        let guess = |r: &[f32], z: &mut [f32]| {
+            for (i, o) in rows.iter().enumerate() { let mut t = r[i]; for a in 0..3 { if o.low[a] != NONE { let j = o.low[a] as usize; t += rows[j].to[a] * near[j] * z[j]; } } z[i] = t * near[i]; }
+            for i in (0..rows.len()).rev() { let o = &rows[i]; let mut t = z[i]; for a in 0..3 { if o.high[a] != NONE { t += o.to[a] * near[i] * z[o.high[a] as usize]; } } z[i] = t * near[i]; }
+        };
+        let press = |p: &[f32], out: &mut [f32], gives: bool| { for (i, r) in rows.iter().enumerate() { let mut t = (r.sum * 1.00001 + 1.0e-5) * p[i]; for a in 0..3 { t -= back(r, a) * some(p, r.low[a]) + r.to[a] * some(p, r.high[a]); } out[i] = t; }
+            if !gives || holds.is_empty() { return; }
+            let l: Vec<(V3, V3)> = pushes(p).into_iter().zip(ease.iter()).map(|(f, e)| (f.0.times(e.0), e.1.of(f.1))).collect();
+            for k in holds.iter() { let l = &l[k.body as usize]; out[k.row as usize] += k.way.dot(l.0) + k.spin.dot(l.1); }
+        };
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();
+        let most = |a: &[f32]| a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let answer = |more: &dyn Fn(&Row) -> f32, was: &dyn Fn(&Row) -> f32, enough: f32, gives: bool| {
+        let mut p: Vec<f32> = rows.iter().map(|r| if r.sum > 0.0 { was(r) } else { 0.0 }).collect();
+        let mut q = vec![0.0f32; n];
+        press(&p, &mut q, gives);
+        let mut r: Vec<f32> = rows.iter().zip(q.iter()).map(|(o, q)| if o.sum > 0.0 { -more(o) - q } else { 0.0 }).collect();
+        if most(&r) > enough {
+            let mut z = vec![0.0f32; n];
+            guess(&r, &mut z);
+            let mut s = z.clone();
+            let mut rho = dot(&z, &r);
+            for _ in 0..400 {
+                press(&s, &mut q, gives);
+                let sq = dot(&s, &q);
+                if !(sq > 0.0) { break; }
+                let k = (rho / sq) as f32;
+                for i in 0..n { p[i] += k * s[i]; r[i] -= k * q[i]; }
+                if most(&r) <= enough { break; }
+                guess(&r, &mut z);
+                let new = dot(&z, &r);
+                let k = (new / rho) as f32;
+                rho = new;
+                for i in 0..n { s[i] = z[i] + k * s[i]; }
+            }
+        }
+        if !p.iter().all(|p| p.is_finite()) { p = vec![0.0; n]; }
+        p
+        };
+        // The two have nothing to do with each other.
+        let (p, apart) = std::thread::scope(|s| {
+            let t = if n > 1000 { Some(s.spawn(|| answer(&|r| r.close, &|_| 0.0, 3.0e-3 * h / dt, false))) } else { None };
+            let p = answer(&|r| r.more, &|r| r.was, 2.0e-4 * h / dt, true);
+            (p, t.and_then(|t| t.join().ok()).unwrap_or_else(|| answer(&|r| r.close, &|_| 0.0, 3.0e-3 * h / dt, false)))
+        });
+        let hard = w.gravity.length();
+        let up = if hard > 0.0 { w.gravity.times(-1.0 / hard) } else { V3::ZERO };
+        let done = pushes(&p);
+        // Cells are rough: what they say of how hard still water pushes it is put right by how much of it is under water.
+        let a = if up.x.abs() > up.y.abs().max(up.z.abs()) { 0 } else if up.y.abs() > up.z.abs() { 1 } else { 2 };
+        let by = if up.get(a) > 0.0 { 1 } else { -1 };
+        let mid = |c: usize| { let (s, o) = (spot(c % BLOCK), net.all[c / BLOCK]); v3((o[0] * 8 + s[0]) as f32 + 0.5, (o[1] * 8 + s[1]) as f32 + 0.5, (o[2] * 8 + s[2]) as f32 + 0.5).times(h) };
+        let level = |c: usize| -> Option<f32> {
+            let mut c = c;
+            for _ in 0..4000 {
+                let t = step(a, spot(c % BLOCK), by);
+                let next = net.at(c / BLOCK, t[0], t[1], t[2]);
+                let gate = if by > 0 { next } else { Some(c) };
+                if gate.map(|g| open(g, a) < 1.0) == Some(true) { return None; }
+                match next { Some(j) if number[j] != NONE => c = j, _ => return Some(mid(c).dot(up) + (filled(c).max(0.0).min(1.0) - 0.5) * h) }
+            }
+            None
+        };
+        let thick = self.taps.iter().map(|t| t.liquid.thick).fold(0.0f32, |a, b| a.max(b));
+        for (k, (i, f)) in loose.iter().zip(done.into_iter()).enumerate() {
+            // What rests isn't moved, but says how hard it is pushed.
+            let b = &w.bodies[*i];
+            let (l, m) = (b.light, b.now);
+            let (mut v, mut spin) = (f.0.times(l), m.of(f.1));
+            let of: Vec<&Hold> = holds.iter().filter(|o| o.body as usize == k).collect();
+            let mut tops: Vec<f32> = of.iter().step_by(of.len() / 64 + 1).filter_map(|o| level(all[o.row as usize] as usize)).collect();
+            tops.sort_by(|a, b| a.total_cmp(b));
+            // Something hollow can have water in it, or air. Only if it stands on the bottom it is told what it is made of.
+            let whole = b.parts.len() == 1;
+            let around = || of.iter().map(|o| { let r = mid(all[o.row as usize] as usize).minus(b.x); o.way.dot(r.minus(up.times(r.dot(up)))) }).sum::<f32>() < 0.0;
+            if hard > 0.0 && !tops.is_empty() && (whole || b.firm && around()) {
+                let top = tops[tops.len() / 2];
+                let (volume, at) = sunk(w, *i, up, top);
+                let (mut still, mut turn) = (V3::ZERO, V3::ZERO);
+                for o in of.iter() { let p = HEAVY * hard * (top - mid(all[o.row as usize] as usize).dot(up)).max(0.0) * h * h * dt; still = still.plus(o.way.times(p)); turn = turn.plus(o.spin.times(p)); }
+                let lift = up.times(HEAVY * hard * volume * dt);
+                let (more, turns) = (lift.minus(still), at.minus(b.x).cross(lift).minus(turn));
+                if b.firm || whole && still.dot(up) < 0.3 * lift.dot(up) && lift.dot(up) * l > hard * dt {
+                    // On the bottom, or so near to it that the cells don't know of water under it. It has to take the water around it along.
+                    let less = 1.0 / (1.0 + 0.5 * HEAVY * volume * l);
+                    let own = up.times(hard * dt);
+                    v = own.plus(v.plus(more.times(l)).minus(own).times(less));
+                    spin = spin.plus(m.of(turns)).times(less);
+                } else {
+                    // What is light can't go faster than the water beside it; and what is thick presses otherwise than still water.
+                    let less = 1.0 / (1.0 + HEAVY * (0.5 * volume - 1.0 / (HEAVY * l)).max(hard * volume.max(0.0).cbrt().powi(2) * dt * dt) * l) / (1.0 + thick / (0.3 * HEAVY * h * (hard * h).sqrt()));
+                    v = v.plus(more.times(l * less));
+                    spin = spin.plus(m.of(turns).times(less));
+                }
+            }
+            // What it stands on carries the rest: only which way it is pushed matters, or else it is pressed into that.
+            let most = 10.0 * hard * dt;
+            let less = if b.firm && v.length() > most { most / v.length() } else { 1.0 };
+            push.push(Push { body: *i, v: v.times(less), w: spin.times(less) });
+        }
+        // That pushes what flows between two cells; and only there it is known how fast it goes.
+        let pushed = |p: &[f32], from: f32| -> Vec<Flow> { share(blocks, 2000, |x, y| (x..y).map(|b| {
+            let mut f = Flow { v: [[0.0; BLOCK]; 3], w: [[0.0; BLOCK]; 3], full: flow[b].full };
+            for i in 0..BLOCK {
+                let c = b * BLOCK + i;
+                let s = spot(i);
+                let me = number[c];
+                for a in 0..3 {
+                    let t = step(a, s, -1);
+                    let other = net.at(b, t[0], t[1], t[2]).map(|j| number[j]).unwrap_or(NONE);
+                    if me == NONE && other == NONE || !(open(c, a) > 0.0) { continue; }
+                    let edge = |n: u32, k: usize| if me != NONE && other != NONE { 1.0 } else { rows[n as usize].air[k] };
+                    f.v[a][i] = flow[b].v[a][i] * from - if me == NONE { 0.0 } else { p[me as usize] * edge(me, a * 2) } + if other == NONE { 0.0 } else { p[other as usize] * edge(other, a * 2 + 1) };
+                    f.w[a][i] = 1.0;
+                }
+            }
+            f
+        }).collect()) };
+        let (new, apart) = (pushed(&p, 1.0), pushed(&apart, 0.0));
+        flow.clone_from_slice(&new);
+        let mut kept = vec![0.0f32; blocks * BLOCK];
+        for (c, p) in all.iter().zip(p.iter()) { kept[*c as usize] = *p; }
+        self.press = Arc::new((net.clone(), kept));
+        apart
+    }
+}
+/// What the drops in and around a block say of how fast it goes there.
+fn gathered(drops: &[Drop], from: &[u32], net: &Net, b: usize, h: f32) -> Flow {
+    let mut f = Flow { v: [[0.0; BLOCK]; 3], w: [[0.0; BLOCK]; 3], full: [0.0; BLOCK] };
+    let o = net.all[b];
+    let low = v3((o[0] * 8) as f32, (o[1] * 8) as f32, (o[2] * 8) as f32);
+    let mut one = |d: &Drop| {
+        let p = d.at.times(1.0 / h).minus(low);
+        for a in 0..4 {
+            let q = if a < 3 { p.minus(middle(a)) } else { p.minus(v3(0.5, 0.5, 0.5)) };
+            let (i, k) = part_of(q);
+            for n in 0..8 {
+                let (x, y, z) = (i[0] + (n & 1), i[1] + (n >> 1 & 1), i[2] + (n >> 2 & 1));
+                if (x | y | z) & !7 != 0 { continue; }
+                let far = [(n & 1) as f32 - k[0], (n >> 1 & 1) as f32 - k[1], (n >> 2 & 1) as f32 - k[2]];
+                let w = (1.0 - far[0].abs()) * (1.0 - far[1].abs()) * (1.0 - far[2].abs());
+                let c = local(x, y, z);
+                if a == 3 { f.full[c] += w; continue; }
+                f.w[a][c] += w;
+                f.v[a][c] += w * (d.v.get(a) + (d.c[a].x * far[0] + d.c[a].y * far[1] + d.c[a].z * far[2]) * h);
+            }
+        }
+    };
+    for z in -1..9 { for y in -1..9 { for x in -1..9 {
+        let c = match net.at(b, x, y, z) { Some(c) => c, None => continue };
+        for d in drops[from[c] as usize..from[c + 1] as usize].iter() { one(d); }
+    } } }
+    for a in 0..3 { for i in 0..BLOCK { if f.w[a][i] > 1.0e-6 { f.v[a][i] /= f.w[a][i]; } else { f.w[a][i] = 0.0; f.v[a][i] = 0.0; } } }
+    f
+}
+/// Where it isn't known how fast it goes: as beside that.
+fn spread(flow: &[Flow], net: &Net, b: usize) -> Flow {
+    let mut f = flow[b].clone();
+    for a in 0..3 { for i in 0..BLOCK {
+        if flow[b].w[a][i] > 0.0 { continue; }
+        let s = spot(i);
+        let (mut sum, mut n) = (0.0, 0.0);
+        // Mostly all around it is in the same block.
+        if s.iter().all(|s| *s > 0 && *s < 7) {
+            let (v, w) = (&flow[b].v[a], &flow[b].w[a]);
+            for j in [i - 1, i + 1, i - 8, i + 8, i - 64, i + 64].iter() { if w[*j] > 0.0 { sum += v[*j]; n += 1.0; } }
+            if n > 0.0 { f.v[a][i] = sum / n; f.w[a][i] = 1.0; }
+            continue;
+        }
+        for k in 0..3 { for by in [-1, 1].iter() {
+            let mut t = s;
+            t[k] += by;
+            if let Some(j) = net.at(b, t[0], t[1], t[2]) { let o = &flow[j / BLOCK]; if o.w[a][j % BLOCK] > 0.0 { sum += o.v[a][j % BLOCK]; n += 1.0; } }
+        } }
+        if n > 0.0 { f.v[a][i] = sum / n; f.w[a][i] = 1.0; }
+    } }
+    f
+}
+/// How fast it goes at a place, seen from a block and in cells, and how that differs around it.
+fn sampled(flow: &[Flow], net: &Net, b: usize, p: V3, own: V3) -> (V3, [V3; 3]) {
+    let (mut v, mut c) = ([own.x, own.y, own.z], [V3::ZERO; 3]);
+    if !(p.x > -7.0 && p.y > -7.0 && p.z > -7.0 && p.x < 14.0 && p.y < 14.0 && p.z < 14.0) { return (own, c); }
+    for a in 0..3 {
+        let (i, k) = part_of(p.minus(middle(a)));
+        let (mut sum, mut all) = (0.0f32, 0.0f32);
+        let (mut l, mut d) = ([0.0f32; 8], [V3::ZERO; 8]);
+        for n in 0..8i32 {
+            let bit = [n & 1, n >> 1 & 1, n >> 2 & 1];
+            let j = match net.at(b, i[0] + bit[0], i[1] + bit[1], i[2] + bit[2]) { Some(j) => j, None => continue };
+            let f = &flow[j / BLOCK];
+            if !(f.w[a][j % BLOCK] > 0.0) { continue; }
+            let w = [0, 1, 2].map(|e| if bit[e] == 1 { k[e] } else { 1.0 - k[e] });
+            let s = [0, 1, 2].map(|e| if bit[e] == 1 { 1.0f32 } else { -1.0 });
+            let one = w[0] * w[1] * w[2];
+            let u = f.v[a][j % BLOCK];
+            sum += one * u; all += one;
+            l[n as usize] = u; d[n as usize] = v3(s[0] * w[1] * w[2], w[0] * s[1] * w[2], w[0] * w[1] * s[2]);
+        }
+        if all > 1.0e-4 {
+            v[a] = sum / all;
+            // What isn't known counts as the middle: that tilts nothing.
+            for n in 0..8 { if d[n] != V3::ZERO { c[a] = c[a].plus(d[n].times(l[n] - v[a])); } }
+        }
+    }
+    (v3(v[0], v[1], v[2]), c)
+}
+/// A drop goes its way, and along what is in that.
+#[allow(clippy::too_many_arguments)]
+fn slid(d: Drop, way: V3, dt: f32, r: f32, w: &World, old: &[Was], l: &[Lies], boxes: &[Bounds], tree: &Tree, near: &mut Vec<u32>, tiles: &mut Vec<u32>) -> Drop {
+    let mut d = d;
+    let (mut p, mut left, mut way) = (d.at, 1.0f32, way.times(dt));
+    let mut last = V3::ZERO;
+    for look in 0..5 {
+        let q = p.plus(way.times(left));
+        let mine = Bounds::none().with(p).with(q).grown(r * 1.01);
+        near.clear();
+        tree.near(&mine, near);
+        let mut best: Option<(f32, V3, f32, usize)> = None;
+        for k in near.iter() {
+            if !boxes[*k as usize].meets(&mine) { continue; }
+            let i = &l[*k as usize];
+            let (b, o) = (&w.bodies[i.body], &old[i.body]);
+            let ((x, m), (y, n)) = (o.at(b, 1.0 - left), (b.x, i.m));
+            if let Some((t, side, back)) = strike(&i.part.form, m.back(p.minus(x)).minus(i.part.mid), n.back(q.minus(y)).minus(i.part.mid), r, tiles) { if best.map(|b| t < b.0) != Some(false) { best = Some((t, side, back, i.body)); } }
+        }
+        let (t, side, back, i) = match best { Some(b) => b, None => { p = q; break; } };
+        let (b, o) = (&w.bodies[i], &old[i]);
+        left *= 1.0 - t;
+        let (x, m) = o.at(b, 1.0 - left);
+        let n = m.of(side);
+        p = p.plus(q.minus(p).times(t)).plus(n.times(back));
+        // As fast as what it hit goes there, in this step.
+        let along = if o.moves { let q = m.back(p.minus(x)); let (x0, m0) = o.at(b, 0.0); b.x.plus(b.q.matrix().of(q)).minus(x0.plus(m0.of(q))) } else { V3::ZERO };
+        let hard = n.dot(way.minus(along));
+        if hard < 0.0 { way = way.minus(n.times(hard)); }
+        let hard = n.dot(d.v.minus(along.times(1.0 / dt)));
+        if hard < 0.0 { d.v = d.v.minus(n.times(hard)); }
+        // In a corner it goes along that, and not into the other side again.
+        if look > 0 && n.dot(last) < 0.9 { let e = n.cross(last); let k = e.dot(e); way = if k > 1.0e-6 && !o.moves { e.times(e.dot(way) / k) } else { along }; }
+        last = n;
+        if look == 4 { break; }
+    }
+    d.at = p;
+    d
+}
+
+impl Pool {
+    /// The surface around the drops of a part. Not through what is solid.
+    fn skinned(&self, part: u16, l: &[Lies], tree: &Tree) -> Skin {
+        let none = Skin { points: Vec::new(), speeds: Vec::new(), faces: Vec::new() };
+        // Twice as fine as the cells: that is how far apart the drops are.
+        let g = self.h * 0.5;
+        let drops: Vec<Drop> = self.drops.iter().filter(|d| d.part == part).copied().collect();
+        if drops.is_empty() { return none; }
+        let cells: Vec<[i32; 3]> = drops.iter().map(|d| cell(d.at, g)).collect();
+        let net = Net::around(&cells, 4);
+        let (order, from) = sorted(&cells, &net);
+        let drops: Vec<Drop> = order.iter().map(|i| drops[*i as usize]).collect();
+        let blocks = net.all.len();
+        let (wide, thick) = (2.4f32, 0.88f32);
+        // How far each place is from the middle of the drops around it: less than 0 inside.
+        let one = |b: usize| -> [f32; BLOCK] {
+            let (mut sum, mut at) = ([0.0f32; BLOCK], [V3::ZERO; BLOCK]);
+            let o = net.all[b];
+            let low = v3((o[0] * 8) as f32, (o[1] * 8) as f32, (o[2] * 8) as f32);
+            for z in -3..11 { for y in -3..11 { for x in -3..11 {
+                let c = match net.at(b, x, y, z) { Some(c) => c, None => continue };
+                for d in drops[from[c] as usize..from[c + 1] as usize].iter() {
+                    let p = d.at.times(1.0 / g).minus(low);
+                    let lo = |v: f32| ((v - wide).ceil() as i32).max(0);
+                    let hi = |v: f32| ((v + wide).floor() as i32).min(7);
+                    for z in lo(p.z)..=hi(p.z) { for y in lo(p.y)..=hi(p.y) { for x in lo(p.x)..=hi(p.x) {
+                        let e = p.minus(v3(x as f32, y as f32, z as f32));
+                        let k = 1.0 - e.dot(e) / (wide * wide);
+                        if k > 0.0 { let k = k * k * k; let i = local(x, y, z); sum[i] += k; at[i] = at[i].plus(e.times(k)); }
+                    } } }
+                }
+            } } }
+            let mut f = [wide - thick; BLOCK];
+            for i in 0..BLOCK { if sum[i] > 1.0e-6 { f[i] = at[i].times(1.0 / sum[i]).length() - thick; } }
+            f
+        };
+        let field: Vec<[f32; BLOCK]> = share(blocks, 4000, |a, b| (a..b).map(|b| one(b)).collect());
+        let value = |f: &[[f32; BLOCK]], b: usize, x: i32, y: i32, z: i32| net.at(b, x, y, z).map(|i| f[i / BLOCK][i % BLOCK]).unwrap_or(wide - thick);
+        // A little smoother, one way after the other.
+        let mut field = field;
+        for a in 0..3 { field = share(blocks, 1500, |x, y| (x..y).map(|b| { let mut f = [0.0; BLOCK]; for (i, f) in f.iter_mut().enumerate() { let s = spot(i); let by = |k: i32| { let mut s = s; s[a] += k; value(&field, b, s[0], s[1], s[2]) }; *f = 0.5 * by(0) + 0.25 * (by(-1) + by(1)); } f }).collect()); }
+        // A point in each cell that it goes through, and a face around each edge.
+        let points: Vec<Vec<(u16, V3)>> = share(blocks, 1500, |x, y| (x..y).map(|b| {
+            let mut l = Vec::new();
+            for i in 0..BLOCK {
+                let s = spot(i);
+                let mut v = [0.0f32; 8];
+                for (n, v) in v.iter_mut().enumerate() { let n = n as i32; *v = value(&field, b, s[0] + (n & 1), s[1] + (n >> 1 & 1), s[2] + (n >> 2 & 1)); }
+                let inside = v.iter().filter(|v| **v < 0.0).count();
+                if inside == 0 || inside == 8 { continue; }
+                let (mut sum, mut n) = (V3::ZERO, 0.0);
+                for p in 0..8usize { for a in 0..3 {
+                    let q = p | 1 << a;
+                    if q == p || (v[p] < 0.0) == (v[q] < 0.0) { continue; }
+                    let t = v[p] / (v[p] - v[q]);
+                    let c = |k: usize| if a == k { t } else { (p >> k & 1) as f32 };
+                    sum = sum.plus(v3(c(0), c(1), c(2))); n += 1.0;
+                } }
+                let o = net.all[b];
+                l.push((i as u16, v3((o[0] * 8 + s[0]) as f32, (o[1] * 8 + s[1]) as f32, (o[2] * 8 + s[2]) as f32).plus(sum.times(1.0 / n)).times(g)));
+            }
+            l
+        }).collect());
+        let mut number = vec![NONE; blocks * BLOCK];
+        let mut all: Vec<V3> = Vec::new();
+        for (b, l) in points.iter().enumerate() { for (i, p) in l.iter() { number[b * BLOCK + *i as usize] = all.len() as u32; all.push(*p); } }
+        let faces: Vec<[u32; 4]> = share(blocks, 1500, |x, y| {
+            let mut out = Vec::new();
+            for b in x..y { for i in 0..BLOCK {
+                let s = spot(i);
+                let v = field[b][i];
+                for a in 0..3 {
+                    let mut t = s;
+                    t[a] += 1;
+                    let w = value(&field, b, t[0], t[1], t[2]);
+                    if (v < 0.0) == (w < 0.0) { continue; }
+                    let (e, f) = ((a + 1) % 3, (a + 2) % 3);
+                    let of = |i: i32, j: i32| { let mut t = s; t[e] -= i; t[f] -= j; net.at(b, t[0], t[1], t[2]).map(|k| number[k]).unwrap_or(NONE) };
+                    let q = [of(1, 1), of(0, 1), of(0, 0), of(1, 0)];
+                    if q.contains(&NONE) { continue; }
+                    out.push(if v < 0.0 { q } else { [q[3], q[2], q[1], q[0]] });
+                }
+            } }
+            out
+        });
+        // Bumps go, but not how much there is of it: once a little in, and then a little out.
+        let mut beside = vec![(V3::ZERO, 0.0f32); all.len()];
+        for by in [0.5f32, -0.52, 0.5, -0.52].iter() {
+            for s in beside.iter_mut() { *s = (V3::ZERO, 0.0); }
+            for f in faces.iter() { for k in 0..4 { let (a, b) = (f[k] as usize, f[(k + 1) % 4] as usize); beside[a].0 = beside[a].0.plus(all[b]); beside[a].1 += 1.0; beside[b].0 = beside[b].0.plus(all[a]); beside[b].1 += 1.0; } }
+            for (p, s) in all.iter_mut().zip(beside.iter()) { if s.1 > 0.0 { *p = p.plus(s.0.times(1.0 / s.1).minus(*p).times(*by)); } }
+        }
+        // As fast as the nearest drop; and it ends where something solid is between the two.
+        let ends: Vec<(V3, V3)> = share(all.len(), 40, |a, b| {
+            let (mut near, mut tiles) = (Vec::new(), Vec::new());
+            all[a..b].iter().map(|p| {
+                let c = cell(*p, g);
+                let mut best: Option<(f32, &Drop)> = None;
+                for z in -2..=2 { for y in -2..=2 { for x in -2..=2 {
+                    let i = match net.find([c[0] + x, c[1] + y, c[2] + z]) { Some(i) => i, None => continue };
+                    for d in drops[from[i] as usize..from[i + 1] as usize].iter() { let e = d.at.minus(*p); let e = e.dot(e); if best.as_ref().map(|b| e < b.0) != Some(false) { best = Some((e, d)); } }
+                } } }
+                let d = match best { Some(b) => b.1, None => return (*p, V3::ZERO) };
+                let mut p = *p;
+                let tight = g * 0.02;
+                let mine = Bounds::none().with(p).with(d.at).grown(tight);
+                near.clear();
+                tree.near(&mine, &mut near);
+                for k in near.iter() {
+                    let k = &l[*k as usize];
+                    if !k.bounds.meets(&mine) { continue; }
+                    let of = |p: V3| k.m.back(p.minus(k.x));
+                    let (from, to) = (of(d.at), of(p));
+                    // Straight back onto what it went into: so it lies flat against that.
+                    if let Some((_, side, _)) = strike(&k.part.form, from, to, tight, &mut tiles) {
+                        let deep = match &k.part.form {
+                            Form::Ball(_, r) => r + tight - to.length(),
+                            Form::Hull(h) => h.faces.iter().map(|f| f.normal.dot(to) - f.far - tight).fold(f32::MIN, |a, b| a.max(b)) * -1.0,
+                            Form::Ground(t) => { let mut most = 0.0f32; for i in tiles.iter() { let t = &t.tiles[*i as usize]; let d = side.dot(to.minus(t.c[0])); if t.normal.dot(side).abs() > 0.999 && side.dot(from.minus(t.c[0])) >= 0.0 && d < tight { most = most.max(tight - d); } } most }
+                            Form::Many(_) => 0.0,
+                        };
+                        p = p.plus(k.m.of(side).times(deep.max(0.0).min(g * 3.0)));
+                    }
+                }
+                (p, d.v)
+            }).collect()
+        });
+        let (points, speeds) = ends.into_iter().unzip();
+        Skin { points, speeds, faces }
+    }
+}

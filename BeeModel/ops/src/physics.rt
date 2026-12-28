@@ -38,6 +38,7 @@ pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let ids = whose(d, g)?;
     let falls = g.text("kind").map(|k| k == "Active");
     if let Some(i) = ids.iter().find(|i| d.scene.bends(**i)) { return Err(format!("{} is {}: physics.remove first makes it hard again", called(&d.scene, *i), if is_cloth(&d.scene, *i) { "cloth" } else { "soft" })); }
+    if let Some(i) = ids.iter().find(|i| d.scene.liquid(**i).and_then(|k| d.scene.get(**i).map(|o| !o.modifiers[k].pours())) == Some(true)) { return Err(format!("{} is liquid, so it flows and is no solid thing: physics.remove first makes it hard again", called(&d.scene, *i))); }
     for id in ids.iter() {
         let mut r = d.scene.get(*id).and_then(|o| o.rigid).unwrap_or(Rigid::new(falls.unwrap_or(true)));
         if let Some(f) = falls { r.falls = f; }
@@ -76,7 +77,7 @@ pub(crate) fn shatter(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String>
         let o = match d.scene.get(*id) { Some(o) => o, None => continue };
         let name = o.name.clone();
         if d.scene.bends(*id) { return Err(format!("{} is cloth or soft: that doesn't break. physics.keep makes a shape of it first", name)); }
-        if o.sprayer().is_some() { return Err(format!("{} sprays particles: remove those first, or break something else", name)); }
+        if o.sprayer().is_some() { return Err(format!("{} sprays particles or is liquid: remove that first, or break something else", name)); }
         if o.rigid.map(|r| r.shape == Rigids::Children) == Some(true) || d.scene.part_of(*id).is_some() { return Err(format!("{} has parts, or is one: those hold together and break already, at what breaks says (physics.set). To cut it another way undo that first", name)); }
         if d.scene.ids().iter().any(|i| i != id && d.scene.get(*i).map(|o| o.modifiers.iter().any(|m| m.object == Some(*id))) == Some(true)) { return Err(format!("a modifier of something else needs the shape of {}: apply that first", name)); }
         let mut r = o.rigid.unwrap_or(Rigid::new(true));
@@ -165,23 +166,29 @@ fn bend(d: &mut Doc, g: &Given, kind: &str, args: &[Arg]) -> Result<String, Stri
         if m.place("hold").map(|i| m.values[i] > 0.0) == Some(true) && own == 0 { out.push(format!("{} has no such points to hold it at", called(&d.scene, *id))); }
         if own + other > 0 && ids.len() == 1 { out.push(format!("{} of its points are held", own + other)); }
     }
-    if ids.iter().any(|i| d.scene.get(*i).map(|o| o.modifiers.iter().any(|m| m.on && m.is_spray())) == Some(true)) { out.push("it sprays no particles any more: cloth and soft things can't".to_string()); }
+    if ids.iter().any(|i| d.scene.get(*i).map(|o| o.modifiers.iter().any(|m| m.on && m.is_spray())) == Some(true)) { out.push("it sprays and pours nothing any more: cloth and soft things can't".to_string()); }
     if !held && d.scene.rigids().is_empty() { out.push("nothing is there to fall on yet: make a floor passive with physics.add".to_string()); }
     Ok(out.join(". ").replace(". it is", ". It is").replace(". nothing", ". Nothing"))
 }
 pub(crate) fn keep(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let ids: Vec<ObjectId> = whose(d, g)?.into_iter().filter(|i| d.scene.bends(*i) || d.scene.sprays(*i)).collect();
-    if ids.is_empty() { return Err("it is neither cloth nor soft, and sprays nothing".to_string()); }
+    if ids.is_empty() { return Err("it is neither cloth, soft nor liquid, and sprays nothing".to_string()); }
     if d.scene.editing().map(|e| ids.contains(&e)) == Some(true) { return Err("leave edit mode first".to_string()); }
     let u = d.scene.setup();
     let f = g.number("frame").unwrap_or(d.scene.frame());
     if !(f >= u.start as f32 && f <= u.end as f32) { return Err(format!("the film goes from frame {} to {}: time.set makes it longer", u.start, u.end)); }
     if f == u.start as f32 && ids.iter().any(|i| d.scene.bends(*i)) { return Err("at the first frame it is as it was: go to a later one first, or say which with frame".to_string()); }
     let then = d.scene.at_frame(f).ok_or("there is no such frame")?;
-    if let Some((i, why)) = ids.iter().find_map(|i| then.bent_badly(*i).map(|w| (*i, w))) { return Err(format!("{} doesn't bend: {}", called(&d.scene, i), why)); }
+    if let Some((i, why)) = ids.iter().find_map(|i| then.bent_badly(*i).map(|w| (*i, w))) { return Err(format!("{} {}: {}", called(&d.scene, i), if d.scene.bends(i) { "doesn't bend" } else { "takes no part" }, why)); }
     let grains: Vec<ObjectId> = ids.iter().filter(|i| d.scene.sprays(**i)).copied().collect();
-    for id in grains.iter() { d.scene.keep_grains(*id, &then)?; }
-    let n = d.scene.keep_shapes(&ids, &then)? + grains.len();
+    // What is part of a liquid that is kept as well goes with that: its surface is there.
+    let with: Vec<ObjectId> = grains.iter().filter(|i| then.sea(**i).is_none() && d.scene.sea_of(**i).map(|s| s != **i && grains.contains(&s)) == Ok(true)).copied().collect();
+    // What pours into one that is kept goes on by itself.
+    let into: Vec<(ObjectId, usize)> = d.scene.all_spraying().into_iter().filter(|i| !grains.contains(i)).filter_map(|i| { let k = d.scene.liquid(i)?; let s = d.scene.get(i)?.modifiers[k].object?; if grains.contains(&s) { Some((i, k)) } else { None } }).collect();
+    for id in grains.iter() { if !with.contains(id) { d.scene.keep_grains(*id, &then)?; } }
+    for id in with.iter() { if let Some(k) = d.scene.liquid(*id) { if let Some(o) = d.scene.edit(*id) { o.modify().remove(k); } } }
+    for (i, k) in into.into_iter() { if let Some(o) = d.scene.edit(i) { o.modify()[k].object = None; } }
+    let n = d.scene.keep_shapes(&ids, &then)? + grains.len() - with.len();
     if n == 0 { return Err("nothing of it was bent".to_string()); }
     Ok(format!("{} keep{} this shape now, and no physics bends {} any more", many(n), if n == 1 { "s" } else { "" }, if n == 1 { "it" } else { "them" }))
 }
@@ -466,7 +473,7 @@ fn joint_told(s: &Scene, id: ObjectId, j: &Joint) -> String {
 }
 /// In a few words, or "" if it takes no part.
 pub fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
-    let (a, b) = (how(s, id, o), crate::spray::told(s, id, o));
+    let (a, b) = (how(s, id, o), crate::spray::told(s, id, o) + &crate::liquid::told(s, id, o));
     if a.is_empty() || b.is_empty() { a + &b } else { format!("{}; {}", a, b) }
 }
 fn how(s: &Scene, id: ObjectId, o: &Object) -> String {

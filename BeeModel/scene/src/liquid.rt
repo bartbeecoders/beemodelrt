@@ -1,0 +1,207 @@
+//! Liquid: an object with that modifier is full of it, or lets it flow out of its surface, when the film plays. What is
+//! seen then is the surface of the liquid, and not the object. Several can be one liquid, as a tap and the water it falls in.
+use crate::fall::to;
+use crate::math::{Mat4, Vec3};
+use crate::mesh::{Faces, Mesh};
+use crate::modify::Modifier;
+use crate::scene::{ObjectId, Scene};
+use crate::spray::{parts, Cloud};
+use bee_physics::{Liquid, Skin, World};
+use std::sync::Arc;
+
+pub const FLOWS: &[&str] = &["Is full of it", "Pours it"];
+
+/// The surface at a frame, by how many seconds it has gone on since, and how many drops are in it.
+#[derive(Clone, Debug)]
+pub(crate) struct Sea { pub skin: Arc<Skin>, pub by: f32, pub drops: usize }
+
+impl Modifier {
+    pub fn is_liquid(&self) -> bool { self.name() == "Liquid" }
+    /// It flows out of its surface; or else it is there from the start.
+    pub fn pours(&self) -> bool { self.get("how") >= 0.5 }
+}
+impl Scene {
+    /// Which of its modifiers makes it liquid, if that does anything.
+    pub fn liquid(&self, id: ObjectId) -> Option<usize> { self.get(id).and_then(|o| o.sprayer().filter(|k| o.modifiers[*k].is_liquid())) }
+    /// The one that shows the surface of all that is one liquid with it: often itself.
+    pub fn sea_of(&self, id: ObjectId) -> Result<ObjectId, &'static str> {
+        let mut at = id;
+        for _ in 0..64 {
+            let on = match self.get(at).and_then(|o| self.liquid(at).map(|k| o.modifiers[k].object)) { Some(on) => on, None => return Err("the other object isn't liquid") };
+            if at != id && !self.sprays(at) { return Err("the liquid that it is part of is hidden"); }
+            match on.filter(|i| self.get(*i).is_some()) { Some(i) => at = i, None => return Ok(at) }
+        }
+        Err("they are part of each other in a circle")
+    }
+    /// Puts one in the world, once all else is there. This scene shows it as it is full, or as it flows out of it.
+    pub(crate) fn pour(&self, w: &mut World, id: ObjectId, k: &Modifier, part: usize, thick: f32, start: f32, lies: &Mat4) -> Result<usize, &'static str> {
+        let mesh = self.shown(id);
+        if mesh.count() == 0 { return Err("it has no faces"); }
+        if !k.pours() && !mesh.is_closed() { return Err("it has holes, so nothing can be in it: close them, or let it pour"); }
+        let rate = self.setup().rate.max(1.0e-3);
+        let (mut faces, mut cut) = (Vec::new(), Vec::new());
+        for f in 0..mesh.count() { let c = mesh.face(f); mesh.cut(f, &mut cut); for t in cut.iter() { faces.push(t.map(|i| to(mesh.points()[c[i as usize] as usize]))); } }
+        let when = |n: &str| (k.get(n) - start) / rate;
+        let pours = if k.pours() { Some((when("start"), when("end").max(when("start")), k.get("speed"))) } else { None };
+        let (m, at) = parts(lies);
+        Ok(w.pour_from(Liquid { faces, pours, part, thick, seed: k.get("seed") as u32 }, k.get("fine"), m, at))
+    }
+    /// Why there is less of it than there should be, if that is so.
+    pub fn liquid_short(&self, id: ObjectId) -> Option<&'static str> { self.falls.short(id) }
+    /// It has a surface of its own now, with so many drops in it. `None`: it takes no part, or is part of another one.
+    pub fn sea(&self, id: ObjectId) -> Option<usize> { self.falls.cloud(id).and_then(|c| c.0.sea.as_ref().map(|s| s.drops)) }
+}
+/// What it shows: that surface, in the space of its object.
+pub(crate) fn poured(m: &Mesh, k: &Modifier, cloud: Option<&Cloud>) -> (Mesh, Option<String>) {
+    let keep = k.is("keep");
+    let base = || if keep { m.clone() } else { Mesh::empty() };
+    // Before anything is known of it, it is what is full.
+    let c = match cloud { Some(c) => c, None => return (if k.pours() { base() } else { m.clone() }, None) };
+    let s = match &c.sea { Some(s) if !s.skin.faces.is_empty() => s, _ => return (base(), None) };
+    let back = match c.place.inverse() { Some(b) => b, None => return (base(), Some("its size is 0".to_string())) };
+    let x = |i: usize| back.direction(Vec3::axis(i));
+    let over = x(0).cross(x(1)).dot(x(2)) < 0.0;
+    let mut out = Mesh::empty();
+    out.points = Arc::new(s.skin.points.iter().zip(s.skin.speeds.iter()).map(|(p, v)| { let p = p.plus(v.times(s.by)); back.point(Vec3::new(p.x, p.y, p.z)) }).collect());
+    out.faces = Arc::new(Faces { starts: (0..=s.skin.faces.len() as u32).map(|i| i * 4).collect(), corners: s.skin.faces.iter().flat_map(|f| if over { [f[3], f[2], f[1], f[0]] } else { *f }).collect() });
+    let slot = (k.get("slot") as usize).saturating_sub(1).min(u16::MAX as usize) as u16;
+    let slots = vec![slot; out.count()];
+    let first = base();
+    if first.count() == 0 { return (if slot > 0 { out.with_parts(Some(slots)) } else { out }, None); }
+    let old: Vec<u16> = (0..first.count()).map(|f| first.part(f)).collect();
+    match Mesh::joined(&[(first, old), (out, slots)]) { Some(m) => (m, None), None => (m.clone(), Some("that would be too much".to_string())) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Object, Rigid};
+    fn add(s: &mut Scene, name: &str, m: Mesh) -> ObjectId { let m = s.add_mesh(m); s.add(Object::new(name, m)) }
+    fn liquid(set: &[(&str, f32)]) -> Modifier { let mut m = Modifier::new("Liquid").unwrap(); for (n, v) in set.iter() { let i = m.place(n).unwrap(); m.values[i] = *v; } m }
+    /// A tank of two metres, open above, and a block of water of one metre in its corner.
+    fn scene(set: &[(&str, f32)]) -> (Scene, ObjectId, ObjectId) {
+        let mut s = Scene::new();
+        let tank = add(&mut s, "Tank", Mesh::cube(2.0));
+        let mut m = s.mesh(s.get(tank).unwrap()).clone();
+        let top = (0..m.count()).find(|f| m.face(*f).iter().all(|i| m.points()[*i as usize].z > 0.9)).unwrap();
+        let mut faces: Vec<Vec<u32>> = (0..m.count()).filter(|f| *f != top).map(|f| m.face(f).to_vec()).collect();
+        let mut starts = vec![0u32];
+        for f in faces.iter() { starts.push(starts[starts.len() - 1] + f.len() as u32); }
+        m = Mesh::from_parts(m.points().to_vec(), starts, faces.drain(..).flatten().collect()).unwrap();
+        let m = s.add_mesh(m);
+        s.give_mesh(tank, m);
+        let o = s.edit(tank).unwrap();
+        o.at = Vec3::new(0.0, 0.0, 1.0);
+        o.rigid = Some(Rigid::new(false));
+        let w = add(&mut s, "Water", Mesh::cube(1.0));
+        let o = s.edit(w).unwrap();
+        o.at = Vec3::new(-0.5, -0.5, 0.5);
+        o.modify().push(liquid(&[("fine", 0.12)]));
+        for (n, v) in set.iter() { let i = o.modifiers[0].place(n).unwrap(); o.modify()[0].values[i] = *v; }
+        s.edit_setup(|u| { u.start = 1; u.end = 250; });
+        s.commit("");
+        (s, tank, w)
+    }
+    fn go(s: &mut Scene, f: f32) { s.set_frame(f); s.finish(); }
+    fn seen(s: &Scene, id: ObjectId) -> Vec<Vec3> { let m = s.place(s.get(id).unwrap()); s.shown(id).points().iter().map(|p| m.point(*p)).collect() }
+    fn volume(s: &Scene, id: ObjectId) -> f32 { s.shown(id).volume() * s.place(s.get(id).unwrap()).volume() }
+    fn high(s: &Scene, id: ObjectId) -> f32 { seen(s, id).iter().map(|p| p.z).fold(-9.0f32, |a, b| a.max(b)) }
+
+    #[test]
+    fn water_falls_over_and_fills_the_tank() {
+        let (mut s, _, w) = scene(&[]);
+        s.finish();
+        // Already at the first frame its surface is seen, as large as it was.
+        assert!(s.shown(w).count() > 200 && s.shown(w).is_closed() && (volume(&s, w) - 1.0).abs() < 0.06, "{} {}", s.shown(w).count(), volume(&s, w));
+        go(&mut s, 200.0);
+        let v = volume(&s, w);
+        assert!((v - 1.0).abs() < 0.08 && high(&s, w) < 0.45 && s.is_unseen(w), "{} {}", v, high(&s, w));
+        assert!(seen(&s, w).iter().all(|p| p.x.abs() < 1.001 && p.y.abs() < 1.001 && p.z > -0.001));
+        // Nothing of it is saved, and at the start it is as it was.
+        go(&mut s, 1.0);
+        assert!(s.mesh(s.get(w).unwrap()).count() == 6 && high(&s, w) > 0.9);
+    }
+    #[test]
+    fn it_is_the_same_from_a_mirrored_one() {
+        let (mut s, _, w) = scene(&[]);
+        s.edit(w).unwrap().scale = Vec3::new(-1.0, 0.5, 1.0);
+        s.commit("");
+        go(&mut s, 12.0);
+        assert!(s.shown(w).volume() > 0.0 && (volume(&s, w).abs() - 0.5).abs() < 0.08, "{}", volume(&s, w));
+    }
+    #[test]
+    fn a_tap_pours_into_it_and_they_are_one() {
+        let (mut s, _, w) = scene(&[]);
+        let t = add(&mut s, "Tap", Mesh::plane(0.3));
+        let o = s.edit(t).unwrap();
+        o.at = Vec3::new(0.5, 0.5, 1.8);
+        o.turn = Vec3::new(180.0, 0.0, 0.0);
+        let mut m = liquid(&[("how", 1.0), ("fine", 0.12), ("end", 49.0), ("speed", 1.0)]);
+        m.object = Some(w);
+        o.modify().push(m);
+        s.commit("");
+        s.finish();
+        assert!(s.sea_of(t) == Ok(w) && s.sprays_badly(t).is_none() && s.shown(t).count() == 0);
+        let before = s.sea(w).unwrap();
+        go(&mut s, 200.0);
+        // 0.3 by 0.3, two seconds long, a metre a second.
+        assert!(s.shown(t).count() == 0 && s.sea(t).is_none() && s.sea(w).unwrap() > before, "{:?}", s.sea(w));
+        assert!((volume(&s, w) - 1.18).abs() < 0.09, "{}", volume(&s, w));
+        // Each alone has its own surface.
+        s.edit(t).unwrap().modify()[0].object = None;
+        s.commit("");
+        go(&mut s, 60.0);
+        assert!(s.shown(t).count() > 100 && s.shown(w).count() > 100);
+    }
+    #[test]
+    fn what_cannot_be_liquid_says_why() {
+        let (mut s, tank, w) = scene(&[]);
+        let m = Modifier { object: Some(tank), ..liquid(&[]) };
+        s.edit(w).unwrap().modify()[0] = m;
+        s.commit("");
+        go(&mut s, 3.0);
+        assert!(s.sprays_badly(w).is_some(), "it is part of a tank");
+        let plane = s.add_mesh(Mesh::plane(1.0));
+        s.give_mesh(w, plane);
+        s.edit(w).unwrap().modify()[0].object = None;
+        s.commit("");
+        s.finish();
+        assert!(s.sprays_badly(w).map(|w| w.contains("holes")) == Some(true) && s.shown(w).count() == 1);
+        // In a circle.
+        let (mut s, _, w) = scene(&[]);
+        let v = add(&mut s, "Other", Mesh::cube(0.5));
+        s.edit(v).unwrap().modify().push(Modifier { object: Some(w), ..liquid(&[]) });
+        s.edit(w).unwrap().modify()[0].object = Some(v);
+        s.commit("");
+        go(&mut s, 3.0);
+        assert!(s.sprays_badly(w).map(|w| w.contains("circle")) == Some(true));
+    }
+    #[test]
+    fn between_two_frames_it_is_between() {
+        let (mut s, _, w) = scene(&[]);
+        let mut at = Vec::new();
+        for f in [8.0f32, 8.25, 8.5, 8.75, 9.0].iter() { go(&mut s, *f); let l = seen(&s, w); at.push(l.iter().map(|p| p.x).sum::<f32>() / l.len() as f32); }
+        assert!(at.windows(2).all(|a| a[1] > a[0] - 1.0e-3) && at[4] - at[0] > 0.005, "{:?}", at);
+    }
+    #[test]
+    fn it_becomes_a_mesh() {
+        let (mut s, _, w) = scene(&[]);
+        let then = s.at_frame(30.0).unwrap();
+        s.keep_grains(w, &then).unwrap();
+        s.commit("");
+        s.finish();
+        assert!(s.get(w).unwrap().modifiers.is_empty() && s.shown(w).count() > 200 && (volume(&s, w) - 1.0).abs() < 0.12, "{} {}", s.shown(w).count(), volume(&s, w));
+    }
+    #[test]
+    fn a_change_of_how_it_looks_works_nothing_out_again() {
+        let (mut s, _, w) = scene(&[]);
+        go(&mut s, 20.0);
+        let i = s.get(w).unwrap().modifiers[0].place("slot").unwrap();
+        s.edit(w).unwrap().modify()[0].values[i] = 1.0;
+        s.edit(w).unwrap().modify().push(Modifier::new("Smooth by angle").unwrap());
+        s.commit("");
+        s.set_frame(2.0);
+        s.finish();
+        assert!(s.fallen_to() == Some(20));
+    }
+}
