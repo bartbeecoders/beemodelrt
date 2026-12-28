@@ -98,6 +98,11 @@ struct Run {
     /// `None`: that frame was left out to make room, and is seen by those around it.
     grains: Vec<Option<Vec<Flock>>>,
     flown: usize,
+    /// Those that are liquid, how many surfaces they have together, and those frame by frame with how many drops are in each.
+    pours: Vec<Pourer>,
+    seas: usize,
+    skins: Vec<Option<Vec<(Arc<bee_physics::Skin>, usize)>>>,
+    wet: usize,
     /// Bytes of those.
     size: usize,
     /// Those that should bend but can't, and why.
@@ -108,6 +113,9 @@ struct Run {
 /// One that sprays: its number in the world, and what it goes along with if that falls.
 #[derive(Clone, Copy)]
 struct Sprayer { id: ObjectId, n: usize, on: Option<(ObjectId, usize)> }
+/// One that is liquid: its number in the world, whether it moves, and which surface it has. `own`: that is seen with it.
+#[derive(Clone, Copy)]
+struct Pourer { id: ObjectId, n: usize, on: Option<(ObjectId, usize)>, part: usize, own: bool }
 /// What a joint goes along with: nothing, one of those that fall, or of those that are led.
 #[derive(Clone, Copy)]
 enum Along { World, Falling(usize), Led(usize) }
@@ -124,12 +132,19 @@ impl Run {
         for g in self.grains.iter().filter_map(|g| g.as_ref()) { sum += g.iter().enumerate().map(|(i, g)| g.more_than(old.and_then(|o| o.get(i)))).sum::<usize>(); old = Some(g); }
         self.flown = sum;
     }
-    /// The frames before and after one that have grains.
-    fn around(&self, i: usize, part: f32) -> (usize, usize) {
-        let has = |k: &usize| self.grains.get(*k).map(|g| g.is_some()) == Some(true);
+    /// The same for surfaces.
+    fn dry_out(&mut self) {
+        let (mut nth, last) = (0, self.skins.len().saturating_sub(1));
+        for (i, g) in self.skins.iter_mut().enumerate() { if g.is_some() { if nth % 2 == 1 && i < last { *g = None; } nth += 1; } }
+        let mut had = HashSet::new();
+        self.wet = self.skins.iter().flatten().flatten().filter(|s| had.insert(Arc::as_ptr(&s.0) as usize)).map(|s| size_of_skin(&s.0)).sum();
+    }
+    /// The frames before and after one that have something in such a list.
+    fn around<T>(all: &[Option<T>], i: usize, part: f32) -> (usize, usize) {
+        let has = |k: &usize| all.get(*k).map(|g| g.is_some()) == Some(true);
         let a = (0..=i).rev().find(|k| has(k)).unwrap_or(0);
         if a == i && part == 0.0 { return (a, a); }
-        (a, (i + 1..self.grains.len()).find(|k| has(k)).unwrap_or(a))
+        (a, (i + 1..all.len()).find(|k| has(k)).unwrap_or(a))
     }
     /// Remembers how all that bends is now.
     fn keep(&mut self) {
@@ -144,8 +159,17 @@ impl Run {
         self.flown += g.iter().enumerate().map(|(i, g)| g.more_than(old.and_then(|o| o.get(i)))).sum::<usize>();
         self.grains.push(Some(g));
         if self.flown > FLOWN { self.thin_out(); }
+        let mut l = Vec::with_capacity(self.seas);
+        for i in 0..self.seas {
+            let s = self.world.skin(i);
+            if self.skins.last().and_then(|o| o.as_ref()).and_then(|o| o.get(i)).map(|o| Arc::ptr_eq(&o.0, &s)) != Some(true) { self.wet += size_of_skin(&s); }
+            l.push((s, self.world.drops(i)));
+        }
+        self.skins.push(Some(l));
+        if self.wet > FLOWN { self.dry_out(); }
     }
 }
+fn size_of_skin(s: &bee_physics::Skin) -> usize { s.points.len() * 24 + s.faces.len() * 16 }
 #[derive(Clone)]
 pub(crate) struct Falls {
     run: Option<Arc<Run>>,
@@ -171,6 +195,7 @@ impl Falls { pub fn new() -> Falls { Falls { run: None, now: Arc::new(HashMap::n
     pub fn put_cloud(&mut self, id: ObjectId, m: Motes) { Arc::make_mut(&mut self.clouds).insert(id, m); }
     /// The same also while a command works.
     pub fn now_bent(&self, id: ObjectId) -> Option<Fold> { self.folds.get(&id).map(|f| f.fold.clone()) }
+    pub fn short(&self, id: ObjectId) -> Option<&'static str> { let r = self.run.as_ref()?; if r.pours.iter().any(|p| p.id == id) { r.world.liquid_short() } else { None } }
     pub fn trouble(&self, id: ObjectId) -> Option<&'static str> { self.run.as_ref()?.trouble.iter().find(|t| t.0 == id).map(|t| t.1) }
 }
 
@@ -279,6 +304,22 @@ fn form_in(mesh: &crate::Mesh, m: &Mat4, r: &Rigid, most: usize, cuts: &Cuts) ->
         // Without dents it is the same, and nothing can get inside it.
         _ => { if mesh.count() <= 200 && mesh.is_closed() { if let Some(h) = Hull::around(&points) { let (a, b) = (h.weight().volume, (mesh.volume() * m.volume()).abs()); if (a - b).abs() < a * 1.0e-3 { return Some(Form::Hull(h)); } } } ground() }
     }
+}
+
+/// Seen from the world, what was seen from the middle of something that falls.
+fn stands(w: &World, on: Option<usize>, l: Mat4) -> Mat4 {
+    let (p, q) = match on { Some(k) => w.place(k), None => return l };
+    let at = to(origin(&l));
+    carried(&l, p.plus(q.matrix().of(at)), q)
+}
+/// As `Scene::sea_of`, of those that take part.
+fn sea_of(all: &[(ObjectId, crate::Modifier)], id: ObjectId) -> Result<ObjectId, &'static str> {
+    let mut at = id;
+    for _ in 0..64 {
+        let k = match all.iter().find(|a| a.0 == at) { Some(a) if a.1.is_liquid() => a.1, _ => return Err("what it should be part of isn't liquid, or is hidden") };
+        match k.object { Some(i) => at = i, None => return Ok(at) }
+    }
+    Err("they are part of each other in a circle")
 }
 
 impl Scene {
@@ -489,7 +530,7 @@ impl Scene {
     fn begin(&self, key: u64, all: &[ObjectId], bent: &[(ObjectId, crate::Modifier)], sprays: &[(ObjectId, crate::Modifier)]) -> Run {
         let s = self.setup();
         let g = s.gravity;
-        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new(), bent: Vec::new(), shapes: Vec::new(), sprays: Vec::new(), grains: Vec::new(), flown: 0, size: 0, trouble: Vec::new(), brittle: Vec::new() };
+        let mut r = Run { key, start: s.start, world: World::new(V3::new(g[0], g[1], g[2])), falling: Vec::new(), led: Vec::new(), ties: Vec::new(), broke: Vec::new(), frames: Vec::new(), late: Vec::new(), bent: Vec::new(), shapes: Vec::new(), sprays: Vec::new(), grains: Vec::new(), flown: 0, pours: Vec::new(), seas: 0, skins: Vec::new(), wet: 0, size: 0, trouble: Vec::new(), brittle: Vec::new() };
         let mut bodies: HashMap<ObjectId, (usize, Mat4)> = HashMap::new();
         for id in all.iter() {
             let o = match self.get(*id) { Some(o) => o, None => continue };
@@ -580,12 +621,24 @@ impl Scene {
         r.frames.push(Arc::new(r.falling.iter().map(|f| r.world.place(f.1)).collect()));
         let blows = self.blowing(&r, s.start as f32);
         r.world.blow(blows);
+        let mut seas: Vec<ObjectId> = Vec::new();
         for (id, k) in sprays.iter() {
             let on = [*id].iter().chain(self.above(*id).iter()).find_map(|i| { let i = self.root_of(*i); r.falling.iter().find(|f| f.0 == i).map(|f| (i, f.1)) });
             let lies = match self.lies(&r, *id, on, s.start as f32) { Some(l) => l, None => continue };
+            if k.is_liquid() {
+                let sea = match sea_of(sprays, *id) { Ok(s) => s, Err(why) => { r.trouble.push((*id, why)); continue; } };
+                let part = seas.iter().position(|s| *s == sea).unwrap_or_else(|| { seas.push(sea); seas.len() - 1 });
+                let lies = stands(&r.world, on.map(|o| o.1), lies);
+                match self.pour(&mut r.world, *id, k, part, sprays.iter().find(|a| a.0 == sea).map(|a| a.1.get("thick")).unwrap_or(0.0), s.start as f32, &lies) { Ok(n) => r.pours.push(Pourer { id: *id, n, on, part, own: sea == *id }), Err(why) => r.trouble.push((*id, why)) }
+                continue;
+            }
             let own = [*id].iter().chain(self.above(*id).iter()).find_map(|i| bodies.get(&self.root_of(*i))).map(|b| b.0);
             match self.spray(&mut r.world, *id, k, s.start as f32, on.map(|o| o.1), own, &lies) { Ok(n) => r.sprays.push(Sprayer { id: *id, n, on }), Err(why) => r.trouble.push((*id, why)) }
         }
+        r.seas = seas.len();
+        // If the one that the others are part of can't take part, the surface is seen with the first that does.
+        for k in 0..r.seas { if !r.pours.iter().any(|p| p.part == k && p.own) { if let Some(p) = r.pours.iter_mut().find(|p| p.part == k) { p.own = true; } } }
+        for (p, f) in r.pours.clone().iter().zip(r.world.fill().iter()) { if let Err(why) = f { r.trouble.push((p.id, why)); } }
         r
     }
     /// Lets everything fall up to the frame that is shown, for no longer than `most`. `true` when it is there. While something
@@ -617,7 +670,7 @@ impl Scene {
                 let then = self.at_first(&need, s.start as f32);
                 then.cut_first(&all, None);
                 let l: Vec<(ObjectId, crate::Modifier)> = benders.iter().filter_map(|i| { let o = self.get(*i)?; Some((*i, o.modifiers[o.bender()?])) }).collect();
-                let g: Vec<(ObjectId, crate::Modifier)> = sprayers.iter().filter_map(|i| { let o = self.get(*i)?; Some((*i, o.modifiers[o.sprayer()?])) }).collect();
+                let g: Vec<(ObjectId, crate::Modifier)> = sprayers.iter().filter_map(|i| { let o = self.get(*i)?; let mut m = o.modifiers[o.sprayer()?]; if m.object.map(|i| self.get(i).is_none()) == Some(true) { m.object = None; } Some((*i, m)) }).collect();
                 then.begin(key, &all, &l, &g)
             } else { self.begin(key, &all, &[], &[]) };
             self.falls.run = Some(Arc::new(run));
@@ -640,8 +693,10 @@ impl Scene {
             let puts: Vec<(usize, V3, Quat)> = run.late.iter().filter(|l| f > l.1 && f - 1.0 <= l.1).filter_map(|l| { let (id, n, m) = run.led.iter().find(|r| r.1 == l.0)?; let now = self.along(&run, *id, *n, f - 1.0)?; Some((*n, to(origin(&now)), twist(m, &now))) }).collect();
             let blows = self.blowing(&run, f);
             let aims: Vec<(usize, Mat4)> = run.sprays.iter().filter_map(|s| self.lies(&run, s.id, s.on, f).map(|l| (s.n, l))).collect();
+            let pours: Vec<(usize, Mat4)> = run.pours.iter().filter_map(|s| self.lies(&run, s.id, s.on, f).map(|l| (s.n, stands(&run.world, s.on.map(|o| o.1), l)))).collect();
             let r = Arc::make_mut(&mut run);
             r.world.blow(blows);
+            for (n, l) in pours.iter() { let (m, at) = crate::spray::parts(l); r.world.aim_tap(*n, m, at); }
             for (n, l) in aims.iter() { let (m, at) = crate::spray::parts(l); r.world.aim(*n, m, at); }
             // What it holds goes along with its size too: so a curtain is drawn.
             let grown: Vec<(usize, M3)> = if r.bent.is_empty() { Vec::new() } else { r.led.iter().filter_map(|(id, n, m)| {
@@ -691,25 +746,33 @@ impl Scene {
                     now.insert(*id, carried(place, p.plus(q.matrix().of(to(origin(place).minus(origin(m))))), q));
                 }
             }
-            let mut motes: Vec<(ObjectId, (u64, u32), Vec<Mote>)> = Vec::new();
+            let mut motes: Vec<(ObjectId, (u64, u32), Vec<Mote>, Option<crate::liquid::Sea>)> = Vec::new();
             if need > 1 || early {
                 let t = (frame - start as f32).max(0.0).min((run.frames.len() - 1) as f32);
-                let (a, b) = run.around(t.floor() as usize, t - t.floor());
+                let (a, b) = Run::around(&run.skins, t.floor() as usize, t - t.floor());
+                // Between two frames each goes on from the nearer one: they needn't have the same points.
+                let (near, by) = if b > a && t - a as f32 > (b - a) as f32 * 0.5 { (b, (t - b as f32) / rate) } else { (a, (t - a as f32) / rate) };
+                for p in run.pours.iter() {
+                    if run.trouble.iter().any(|t| t.0 == p.id) && !run.pours.iter().any(|q| q.id != p.id && q.part == p.part && !run.trouble.iter().any(|t| t.0 == q.id)) { continue; }
+                    let sea = if p.own { run.skins.get(near).and_then(|s| s.as_ref()).and_then(|s| s.get(p.part)).map(|s| crate::liquid::Sea { skin: s.0.clone(), by, drops: s.1 }) } else { None };
+                    motes.push((p.id, (run.key, t.to_bits()), Vec::new(), sea));
+                }
+                let (a, b) = Run::around(&run.grains, t.floor() as usize, t - t.floor());
                 let (part, long) = if b > a { ((t - a as f32) / (b - a) as f32, (b - a) as f32) } else { (0.0, 1.0) };
                 for (k, s) in run.sprays.iter().enumerate() {
                     let of = (run.key, t.to_bits());
                     let src = run.world.source(s.n);
                     let l = |i: usize| run.grains.get(i).and_then(|g| g.as_ref()).and_then(|g| g.get(k)).map(|f| f.all()).unwrap_or(Vec::new());
-                    motes.push((s.id, of, crate::spray::motes_at(&src, &l(a), &if part > 0.0 { l(b) } else { Vec::new() }, part, t / rate, long / rate)));
+                    motes.push((s.id, of, crate::spray::motes_at(&src, &l(a), &if part > 0.0 { l(b) } else { Vec::new() }, part, t / rate, long / rate), None));
                 }
             }
             self.falls.run = Some(run);
             self.ride_as(now);
             let mut clouds = HashMap::new();
-            for (id, key, l) in motes.into_iter() {
+            for (id, key, l, sea) in motes.into_iter() {
                 let place = match self.get(id) { Some(o) => self.place(o), None => continue };
                 if let Some(c) = self.falls.clouds.get(&id) { if c.0.key == key && c.0.place == place { clouds.insert(id, c.clone()); continue; } }
-                clouds.insert(id, Motes(Arc::new(Cloud { key, motes: l, place })));
+                clouds.insert(id, Motes(Arc::new(Cloud { key, motes: l, place, sea })));
             }
             self.spray_as(clouds);
             // Seen from where each of those is by now. What was so before stays the same one, or its modifiers would be worked out again.

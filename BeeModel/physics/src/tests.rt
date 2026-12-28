@@ -1654,3 +1654,242 @@ fn a_splinter_on_its_point_doesnt_sink() {
         }
     } }
 }
+
+const STRAIGHT: M3 = M3 { x: V3 { x: 1.0, y: 0.0, z: 0.0 }, y: V3 { x: 0.0, y: 1.0, z: 0.0 }, z: V3 { x: 0.0, y: 0.0, z: 1.0 } };
+fn fixed(form: Form) -> Thing { Thing { at: V3::ZERO, form, still: true, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.0, spin_drag: 0.0 } }
+/// The faces of a block from one corner to the other, that look outward.
+fn sides(a: V3, b: V3) -> Vec<[V3; 3]> {
+    let p = |i: u32| v3(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z });
+    [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]].iter().flat_map(|q| vec![[p(q[0]), p(q[1]), p(q[2])], [p(q[0]), p(q[2]), p(q[3])]]).collect()
+}
+fn sheet_of(l: &[[V3; 3]]) -> Form { let p: Vec<V3> = l.iter().flat_map(|t| t.iter()).copied().collect(); Form::Ground(std::sync::Arc::new(Ground::new(&p, &(0..p.len() as u32).collect::<Vec<u32>>()).unwrap())) }
+/// A tray without a lid, of sheets that have no thickness at all.
+fn tray(x: f32, y: f32, z: f32) -> Form { sheet_of(&sides(v3(-x, -y, 0.0), v3(x, y, z)).into_iter().filter(|t| !t.iter().all(|p| p.z == z)).collect::<Vec<_>>()) }
+fn some_liquid(faces: Vec<[V3; 3]>) -> crate::Liquid { crate::Liquid { faces, pours: None, part: 0, thick: 0.0, seed: 1 } }
+fn volume(s: &crate::Skin) -> f32 { s.faces.iter().map(|f| { let p = f.map(|i| s.points[i as usize]); (p[0].dot(p[1].cross(p[2])) + p[0].dot(p[2].cross(p[3]))) / 6.0 }).sum() }
+fn span(s: &crate::Skin) -> (V3, V3) { s.points.iter().fold((v3(9.0e9, 9.0e9, 9.0e9), v3(-9.0e9, -9.0e9, -9.0e9)), |(a, b), p| (a.least(*p), b.most(*p))) }
+
+#[test]
+fn liquid_spreads_in_a_thin_tray_and_comes_to_rest() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(tray(1.0, 0.5, 3.0)));
+    w.pour_from(some_liquid(sides(v3(-1.0, -0.5, 0.0), v3(-0.2, 0.5, 0.6))), 0.08, STRAIGHT, V3::ZERO);
+    let n = w.fill()[0].unwrap();
+    assert!((n as f32 - 0.48 / 0.000064).abs() < 200.0, "{}", n);
+    let s = w.skin(0);
+    assert!((volume(&s) - 0.48).abs() < 0.03, "{}", volume(&s));
+    for _ in 0..240 { w.go(1.0 / 24.0, &[]); assert!(w.drops(0) == n); }
+    let s = w.skin(0);
+    let (low, high) = span(&s);
+    // As much as there was, flat, and none of it through the sheets.
+    assert!((volume(&s) - 0.48).abs() < 0.04, "{}", volume(&s));
+    assert!(low.z > -1.0e-3 && high.z > 0.2 && high.z < 0.33 && low.x > -1.001 && high.x < 1.001 && low.y > -0.501 && high.y < 0.501, "{:?} {:?}", low, high);
+    for _ in 0..480 { w.go(1.0 / 24.0, &[]); }
+    let s = w.skin(0);
+    w.go(1.0 / 24.0, &[]);
+    let t = w.skin(0);
+    assert!(std::sync::Arc::ptr_eq(&s, &t), "it never comes to rest: {:?}", span(&t));
+}
+#[test]
+fn liquid_runs_down_a_slope_and_is_the_same_each_time() {
+    let run = || {
+        let mut w = World::new(v3(0.0, 0.0, -9.81));
+        // One in five down along x, and no walls.
+        w.add(fixed(sheet_of(&[[v3(-15.0, -9.0, 3.0), v3(9.0, -9.0, -1.8), v3(9.0, 9.0, -1.8)], [v3(-15.0, -9.0, 3.0), v3(9.0, 9.0, -1.8), v3(-15.0, 9.0, 3.0)]])));
+        w.pour_from(some_liquid(sides(v3(-6.0, -0.3, 1.25), v3(-5.4, 0.3, 1.7))), 0.08, STRAIGHT, V3::ZERO);
+        w.fill();
+        for _ in 0..36 { w.go(1.0 / 24.0, &[]); }
+        let s = w.skin(0);
+        assert!(s.points.iter().all(|p| p.z > -0.2 * p.x - 2.0e-3));
+        // A thing that slides would go 2.1 m, and so thin a layer is held back.
+        let far = s.points.iter().map(|p| p.x).sum::<f32>() / s.points.len() as f32 + 5.7;
+        assert!((0.6..2.1).contains(&far), "{}", far);
+        s
+    };
+    let (a, b) = (run(), run());
+    let mid = a.points.iter().fold(0.0, |s, p| s + p.x) / a.points.len() as f32;
+    // Without friction it would be 1.6 metres farther.
+    assert!(mid > -5.0 && mid < -3.4, "{}", mid);
+    assert!(a == b);
+}
+#[test]
+fn a_tap_pours_as_much_as_it_says_and_a_bowl_holds_it() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    // A round bowl of one sheet: a quarter of the way up a ball of 1 metre.
+    let p = |i: usize, k: usize| { let (a, b) = (i as f32 * 0.2618, k as f32 * 0.2618); v3(a.sin() * b.cos(), a.sin() * b.sin(), 1.0 - a.cos()) };
+    let mut l = Vec::new();
+    for i in 0..5 { for k in 0..24 { let q = [p(i, k), p(i + 1, k), p(i + 1, k + 1), p(i, k + 1)]; if i > 0 { l.push([q[0], q[1], q[2]]); l.push([q[0], q[2], q[3]]); } else { l.push([q[0], q[1], q[2]]); } } }
+    w.add(fixed(sheet_of(&l)));
+    let d = 0.1;
+    w.pour_from(crate::Liquid { faces: vec![[v3(-d, -d, 1.2), v3(-d, d, 1.2), v3(d, d, 1.2)], [v3(-d, -d, 1.2), v3(d, d, 1.2), v3(d, -d, 1.2)]], pours: Some((0.0, 2.0, 1.5)), part: 0, thick: 0.0, seed: 1 }, 0.06, STRAIGHT, V3::ZERO);
+    assert!(w.fill() == vec![Ok(0)] && w.skin(0).points.is_empty());
+    for _ in 0..24 { w.go(1.0 / 24.0, &[]); }
+    let half = w.drops(0);
+    for _ in 0..120 { w.go(1.0 / 24.0, &[]); }
+    // 0.04 square metres, 1.5 metres a second, for 2 seconds.
+    let all = 0.12 * 8.0 / 0.000216;
+    assert!((half as f32 - all * 0.5).abs() < 60.0 && (w.drops(0) as f32 - all).abs() < 60.0, "{} {} {}", half, w.drops(0), all);
+    let s = w.skin(0);
+    assert!(s.points.iter().all(|p| v3(p.x, p.y, p.z - 1.0).length() < 1.002) && (volume(&s) - 0.12).abs() < 0.02, "{}", volume(&s));
+}
+#[test]
+fn what_moves_pushes_liquid_along() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(tray(1.0, 0.4, 1.5)));
+    let paddle = w.add(Thing { at: v3(-1.1, 0.0, 0.7), ..fixed(block(0.15, 0.9, 1.4)) });
+    w.pour_from(some_liquid(sides(v3(-1.0, -0.4, 0.0), v3(1.0, 0.4, 0.3))), 0.08, STRAIGHT, V3::ZERO);
+    let n = w.fill()[0].unwrap();
+    for i in 0..48 { w.go(1.0 / 24.0, &[(paddle, v3(-1.1 + (i + 1) as f32 / 48.0, 0.0, 0.7), Quat::NONE)]); }
+    let s = w.skin(0);
+    // All of it is in what is left, and so it stands higher.
+    assert!(w.drops(0) == n && span(&s).0.x > -0.1, "{} {:?}", w.drops(0), span(&s));
+    assert!((volume(&s) - 0.48).abs() < 0.06, "{}", volume(&s));
+}
+#[test]
+fn liquid_isnt_inside_what_is_solid_and_says_so() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(sheet_of(&sides(v3(-1.0, -1.0, 0.0), v3(1.0, 1.0, 1.0)))));
+    w.add(Thing { at: v3(0.0, 0.0, 1.5), ..fixed(Form::Ball(V3::ZERO, 0.4)) });
+    w.pour_from(some_liquid(sides(v3(-0.5, -0.5, 0.2), v3(0.5, 0.5, 0.8))), 0.1, STRAIGHT, V3::ZERO);
+    w.pour_from(crate::Liquid { part: 1, ..some_liquid(sides(v3(-0.5, -0.5, 1.0), v3(0.5, 0.5, 2.0))) }, 0.1, STRAIGHT, V3::ZERO);
+    let l = w.fill();
+    assert!(l[0].is_err() && l[1].unwrap() > 5300 && l[1].unwrap() < 6100, "{:?}", l);
+    assert!(w.drops(0) == 0 && w.drops(1) == l[1].unwrap());
+}
+
+#[test]
+fn liquid_keeps_its_size_in_a_slanting_box_of_sheets() {
+    // A sheet that slants slips between the middles of cells: there it once pressed liquid together to half.
+    let m = Quat::NONE.turned(v3(0.0, 1.0, 0.0), 20.0f32.to_radians()).unit().matrix();
+    let turned = |l: Vec<[V3; 3]>| -> Vec<[V3; 3]> { l.into_iter().map(|t| t.map(|p| m.of(p))).collect() };
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(sheet_of(&turned(sides(v3(-0.5, -0.5, 0.0), v3(0.5, 0.5, 2.0)).into_iter().filter(|t| !t.iter().all(|p| p.z == 2.0)).collect()))));
+    w.pour_from(some_liquid(turned(sides(v3(-0.5, -0.5, 0.0), v3(0.5, 0.5, 0.4)))), 0.07, STRAIGHT, V3::ZERO);
+    let n = *w.fill()[0].as_ref().unwrap();
+    for _ in 0..120 { w.go(1.0 / 24.0, &[]); }
+    let v = volume(&w.skin(0));
+    assert!(w.drops(0) == n && (v - 0.4).abs() < 0.02, "{} of {} {}", w.drops(0), n, v);
+}
+
+/// A tank of two metres, a metre deep, and a block of half a metre that is let go above it: where that is after so many seconds.
+fn afloat(dense: f32, thick: f32, seconds: usize) -> (World, usize) {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(tray(1.0, 1.0, 3.0)));
+    let b = w.add(Thing { mass: dense * 0.125, ..thing(v3(0.03, 0.02, 1.4), block(0.5, 0.5, 0.5)) });
+    w.pour_from(crate::Liquid { thick, ..some_liquid(sides(v3(-1.0, -1.0, 0.0), v3(1.0, 1.0, 1.0))) }, 0.1, STRAIGHT, V3::ZERO);
+    w.fill();
+    for _ in 0..seconds * 24 { w.go(1.0 / 24.0, &[]); }
+    (w, b)
+}
+#[test]
+fn what_is_light_floats_and_what_is_heavy_sinks() {
+    let high = |d: f32| { let (w, b) = afloat(d, 0.0, 6); w.place(b).0.z };
+    let (cork, wood, stone) = (high(10.0), high(500.0), high(2500.0));
+    // One lies on it, one half in it, and one on the bottom.
+    assert!((cork - 1.25).abs() < 0.12 && wood < cork - 0.05 && (wood - 1.02).abs() < 0.07 && (stone - 0.25).abs() < 0.02, "{} {} {}", cork, wood, stone);
+}
+#[test]
+fn in_what_is_thick_it_sinks_slowly() {
+    let high = |t: f32| { let (w, b) = afloat(2500.0, t, 1); w.place(b).0.z };
+    let (water, honey, tar) = (high(0.0), high(10.0), high(1000.0));
+    assert!(water < 0.3 && honey < 0.5 && tar > 0.5 && tar < 1.3, "{} {} {}", water, honey, tar);
+}
+#[test]
+fn what_is_thick_flows_slowly() {
+    let far = |t: f32| {
+        let mut w = World::new(v3(0.0, 0.0, -9.81));
+        w.add(fixed(tray(2.0, 2.0, 3.0)));
+        w.pour_from(crate::Liquid { thick: t, ..some_liquid(sides(v3(-0.4, -0.4, 0.0), v3(0.4, 0.4, 0.8))) }, 0.08, STRAIGHT, V3::ZERO);
+        w.fill();
+        for _ in 0..12 { w.go(1.0 / 24.0, &[]); }
+        let s = w.skin(0);
+        assert!((volume(&s) - 0.512).abs() < 0.06, "{}", volume(&s));
+        span(&s).1.x
+    };
+    let (water, honey, tar) = (far(0.0), far(100.0), far(3000.0));
+    assert!(water > 1.3 && (0.8..1.2).contains(&honey) && tar < 0.65, "{} {} {}", water, honey, tar);
+}
+
+#[test]
+fn wind_far_away_lets_liquid_rest_and_two_far_tanks_both_stay_full() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(tray(0.5, 0.5, 1.0)));
+    w.add(Thing { at: v3(200.0, 0.0, 0.0), ..fixed(tray(0.5, 0.5, 1.0)) });
+    for (part, x) in [(0, 0.0), (1, 200.0)].iter() { w.pour_from(crate::Liquid { part: *part, ..some_liquid(sides(v3(x - 0.5, -0.5, 0.0), v3(x + 0.5, 0.5, 0.3))) }, 0.1, STRAIGHT, V3::ZERO); }
+    w.blow(vec![Field { at: v3(0.0, 90.0, 0.0), reach: 1.0, ..field(Blow::Wind, 5.0) }]);
+    w.fill();
+    for _ in 0..360 { w.go(1.0 / 24.0, &[]); }
+    let s = w.skin(1);
+    w.go(1.0 / 24.0, &[]);
+    assert!(std::sync::Arc::ptr_eq(&s, &w.skin(1)), "it never rests");
+    assert!(w.drops(0) == w.drops(1) && (volume(&s) - 0.3).abs() < 0.05, "{} {} {}", w.drops(0), w.drops(1), volume(&s));
+}
+#[test]
+fn a_tap_that_moves_gives_its_speed() {
+    let mut w = World::new(V3::ZERO);
+    let d = 0.1;
+    let t = w.pour_from(crate::Liquid { pours: Some((0.0, 1.0, 0.5)), ..some_liquid(vec![[v3(-d, -d, 0.0), v3(-d, d, 0.0), v3(d, d, 0.0)], [v3(-d, -d, 0.0), v3(d, d, 0.0), v3(d, -d, 0.0)]]) }, 0.05, STRAIGHT, V3::ZERO);
+    w.fill();
+    for i in 1..=12 { w.aim_tap(t, STRAIGHT, v3(i as f32 * 2.0 / 24.0, 0.0, 0.0)); w.go(1.0 / 24.0, &[]); }
+    let s = w.skin(0);
+    let v = s.speeds.iter().map(|v| v.x).sum::<f32>() / s.speeds.len() as f32;
+    assert!((v - 2.0).abs() < 0.15, "{}", v);
+}
+#[test]
+fn a_puddle_stays_a_puddle_and_a_jet_fills_a_glass() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(sheet_of(&[[v3(-20.0, -20.0, 0.0), v3(20.0, -20.0, 0.0), v3(20.0, 20.0, 0.0)], [v3(-20.0, -20.0, 0.0), v3(20.0, 20.0, 0.0), v3(-20.0, 20.0, 0.0)]])));
+    w.pour_from(some_liquid(sides(v3(-0.5, -0.5, 0.0), v3(0.5, 0.5, 1.0))), 0.1, STRAIGHT, V3::ZERO);
+    w.fill();
+    for _ in 0..120 { w.go(1.0 / 24.0, &[]); }
+    let s = w.skin(0);
+    assert!((volume(&s) - 1.0).abs() < 0.15 && span(&s).1.x < 6.0, "{} {:?}", volume(&s), span(&s));
+    // Seven centimetres wide, and it falls in at more than five cells in a step of the others.
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(tray(0.035, 0.035, 0.2)));
+    let d = 0.0066;
+    w.pour_from(crate::Liquid { pours: Some((0.0, 9.0, 0.6)), ..some_liquid(vec![[v3(-d, -d, 0.16), v3(-d, d, 0.16), v3(d, d, 0.16)], [v3(-d, -d, 0.16), v3(d, d, 0.16), v3(d, -d, 0.16)]]) }, 0.004, STRAIGHT, V3::ZERO);
+    w.fill();
+    for _ in 0..60 { w.go(1.0 / 24.0, &[]); }
+    let (is, want) = (volume(&w.skin(0)), 4.0 * d * d * 0.6 * 2.5);
+    assert!((is / want - 1.0).abs() < 0.12, "{} of {}", is, want);
+}
+#[test]
+fn what_lies_on_the_bottom_comes_up_if_it_is_light() {
+    let high = |dense: f32| {
+        let mut w = World::new(v3(0.0, 0.0, -9.81));
+        w.add(fixed(tray(1.0, 1.0, 3.0)));
+        let b = w.add(Thing { mass: dense * 0.125, ..thing(v3(0.03, 0.02, 0.25), block(0.5, 0.5, 0.5)) });
+        w.pour_from(some_liquid(sides(v3(-1.0, -1.0, 0.0), v3(1.0, 1.0, 1.0))), 0.1, STRAIGHT, V3::ZERO);
+        w.fill();
+        for _ in 0..120 { w.go(1.0 / 24.0, &[]); }
+        w.place(b).0.z
+    };
+    let (light, heavy) = (high(100.0), high(2500.0));
+    assert!(light > 1.0 && light < 1.35 && (heavy - 0.25).abs() < 0.02, "{} {}", light, heavy);
+}
+#[test]
+fn a_light_bucket_holds_its_water() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(block(10.0, 10.0, 1.0)));
+    // One metre wide, five kilograms, and a hundred times as much in it.
+    let side = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| { let p: Vec<V3> = (0..8).map(|i| v3(if i & 1 == 0 { x0 } else { x1 }, if i & 2 == 0 { y0 } else { y1 }, if i & 4 == 0 { z0 } else { z1 })).collect(); Form::Hull(Hull::around(&p).unwrap()) };
+    let k = 0.55;
+    let b = w.add(Thing { mass: 5.0, ..thing(v3(0.0, 0.0, 0.55), Form::Many(vec![side(-k, -k, -0.05, k, k, 0.0), side(-k, -k, 0.0, -0.5, k, 0.8), side(0.5, -k, 0.0, k, k, 0.8), side(-0.5, -k, 0.0, 0.5, -0.5, 0.8), side(-0.5, 0.5, 0.0, 0.5, k, 0.8)])) });
+    w.pour_from(some_liquid(sides(v3(-0.5, -0.5, 0.55), v3(0.5, 0.5, 1.05))), 0.1, STRAIGHT, V3::ZERO);
+    w.fill();
+    for _ in 0..72 { w.go(1.0 / 24.0, &[]); }
+    let v = volume(&w.skin(0));
+    let (x, q) = w.place(b);
+    assert!((v - 0.5).abs() < 0.05 && q.matrix().z.z > 0.99 && (x.z - 0.55).abs() < 0.02, "{} {:?}", v, x);
+}
+#[test]
+fn what_is_smaller_than_the_cells_sinks_or_floats_too() {
+    let mut w = World::new(v3(0.0, 0.0, -9.81));
+    w.add(fixed(tray(0.5, 0.5, 2.0)));
+    let l: Vec<usize> = (0..16).map(|i| w.add(Thing { mass: if i % 2 == 0 { 2500.0 } else { 300.0 } * 0.000125, ..thing(v3((i % 4) as f32 * 0.2 - 0.3, (i / 4) as f32 * 0.2 - 0.3, 1.2), block(0.05, 0.05, 0.05)) })).collect();
+    w.pour_from(some_liquid(sides(v3(-0.5, -0.5, 0.0), v3(0.5, 0.5, 1.0))), 0.1, STRAIGHT, V3::ZERO);
+    w.fill();
+    for _ in 0..96 { w.go(1.0 / 24.0, &[]); }
+    for (i, b) in l.iter().enumerate() { let z = w.place(*b).0.z; assert!(if i % 2 == 0 { z < 0.1 } else { (0.9..1.15).contains(&z) }, "{}: {}", i, z); }
+}

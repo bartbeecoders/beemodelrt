@@ -1,0 +1,203 @@
+//! The commands for liquid: water that lies in something, and taps that pour it.
+use crate::model::{Doc, Eye};
+use crate::table::{coloured, good_name, many, named, some};
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{Mesh, Modifier, Names, Object, ObjectId, Paint, Scene, Vec3, FLOWS, STACK};
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+pub const LIQUIDS: &[&str] = &["Water", "Tap"];
+/// What it is made of: how thick that is, its colour, and how much that bends light.
+const STUFFS: &[&str] = &["Water", "Oil", "Honey"];
+fn stuff(name: &str) -> (f32, [f32; 3], f32) { match name { "Oil" => (0.1, [0.95, 0.85, 0.45], 1.47), "Honey" => (10.0, [0.95, 0.62, 0.15], 1.5), _ => (0.0, [0.86, 0.95, 0.98], 1.33) } }
+const HOW: Arg = arg("how", Kind::OneOf(FLOWS), "whether the shape is full of it at the start, or it pours out of the faces");
+const FINE: Arg = arg("fine", Kind::Number, "how small what it does can be, in metres; without it a 24th of how large it is. Half of it looks finer, and takes about ten times as long");
+const OF: Arg = arg("of", Kind::OneOf(STUFFS), "what it is: that says how thick it is, and its colour");
+const THICK: Arg = arg("thick", Kind::Number, "how hard it is to stir, in pascal seconds: water 0, oil 0.1, honey 10, tar 1000");
+const START: Arg = arg("start", Kind::Whole, "the frame at which it begins to pour");
+const END: Arg = arg("end", Kind::Whole, "the frame at which that ends");
+const SPEED: Arg = arg("speed", Kind::Number, "metres a second, out of the faces of what pours");
+const INTO: Arg = arg("into", Kind::Text, "the name of another liquid that it is one with: they flow together either way, but then have one surface and one material. Empty: its own");
+const COLOR: Arg = arg("color", Kind::Vector, "its colour: red, green and blue from 0 to 1");
+const KEEP: Arg = arg("keep", Kind::Flag, "whether the object itself is seen too, and not only the liquid");
+const SEED: Arg = arg("seed", Kind::Whole, "another number: the same, but by other chances");
+pub(crate) const ADD_ARGS: &[Arg] = &[arg("kind", Kind::OneOf(LIQUIDS), "Water: a block of it, that falls apart when the film plays; Tap: a round opening that pours down"), arg("at", Kind::Vector, "the middle of it"),
+    arg("size", Kind::Vector, "how long the block of water is along X, Y and Z, in metres"), arg("wide", Kind::Number, "how wide the opening of the tap is, in metres"), arg("name", Kind::Text, "what it is called"), OF, THICK, FINE, START, END, SPEED, INTO, COLOR, SEED];
+pub(crate) const ARGS: &[Arg] = &[arg("name", Kind::Text, "which object; without it what is selected"), HOW, OF, THICK, FINE, START, END, SPEED, INTO, COLOR, KEEP, SEED];
+
+fn put(m: &mut Modifier, name: &str, v: f32) { if let Some(i) = m.place(name) { m.values[i] = v; } }
+fn at(m: &Modifier, n: &str) -> f32 { m.place(n).map(|i| m.values[i]).unwrap_or(0.0) }
+fn new() -> Modifier { Modifier::new("Liquid").unwrap_or(Modifier { kind: 0, on: true, drawn: true, values: [0.0; bee_scene::ROOM], object: None, held: None }) }
+/// To two figures.
+fn round(v: f32) -> f32 { let k = 10.0f32.powf(v.max(1.0e-6).log10().floor() - 1.0); ((v / k).round() * k).max(0.001).min(100.0) }
+/// How fine it is if nothing is said: as the others are, or by how long its sides are in the world.
+fn fine(s: &Scene, but: Option<ObjectId>, l: [f32; 3], pours: bool) -> f32 {
+    let others = s.ids().iter().filter(|i| Some(**i) != but && s.sprays(**i)).filter_map(|i| { let o = s.get(*i)?; Some(at(&o.modifiers[s.liquid(*i)?], "fine")) }).fold(f32::MAX, |a, b| a.min(b));
+    if others < f32::MAX { return others; }
+    let mut l = l;
+    l.sort_by(|a, b| b.total_cmp(a));
+    // A tap needs a few drops across; and what is thin a few through it.
+    round(if pours { l[1].max(l[0] * 0.05) / 5.0 } else { (l[0] / 24.0).min(l[2].max(l[0] * 0.02) / 3.0) })
+}
+fn sides(s: &Scene, id: ObjectId) -> [f32; 3] {
+    let o = match s.get(id) { Some(o) => o, None => return [1.0; 3] };
+    let (m, mesh) = (s.place(o), s.mesh(o));
+    let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in mesh.points().iter() { let p = m.point(*p); for i in 0..3 { low[i] = low[i].min(p.get(i)); high[i] = high[i].max(p.get(i)); } }
+    [0, 1, 2].map(|i| (high[i] - low[i]).max(0.0))
+}
+fn values(m: &mut Modifier, g: &Given) -> Result<(), String> {
+    let long = at(m, "end") - at(m, "start");
+    if let Some(s) = g.text("of") { put(m, "thick", stuff(s).0); }
+    for a in ARGS.iter().filter(|a| !["name", "into", "of", "color"].contains(&a.name)) {
+        let v = match a.name { "how" => g.text("how").and_then(|h| FLOWS.iter().position(|n| *n == h)).map(|i| i as f32), _ => g.number(a.name).or(g.whole(a.name).map(|v| v as f32)).or(g.flag(a.name).map(|f| f as u8 as f32)) };
+        let (v, p) = match (v, m.params().iter().find(|p| p.name == a.name)) { (Some(v), Some(p)) => (v, p), _ => continue };
+        if !(v >= p.low && v <= p.high) { return Err(format!("{} should be from {} to {}", p.name, p.low, p.high)); }
+        put(m, p.name, v);
+    }
+    if g.whole("end").is_none() && at(m, "end") < at(m, "start") { let to = (at(m, "start") + long).min(1.0e6); put(m, "end", to); }
+    if at(m, "end") < at(m, "start") { return Err(format!("it can't end before it begins: start is {} and end {}", at(m, "start"), at(m, "end"))); }
+    Ok(())
+}
+/// A full one of that volume, so thin: whether its drops are neither too many nor too big for it.
+fn fits(m: &Modifier, volume: f32, thin: f32) -> Result<(), String> {
+    if m.pours() { return Ok(()); }
+    let f = at(m, "fine").max(1.0e-6);
+    let n = volume.max(0.0) as f64 * 8.0 / (f as f64).powi(3);
+    let most = bee_scene::DROPS as f64;
+    if n > most { return Err(format!("that would be {:.0} million drops, and there can be {:.0}: fine={} or more", (n / 1.0e6).max(2.0).min(1.0e9), most / 1.0e6, up((volume as f64 * 8.0 / most).cbrt() as f32))); }
+    if thin > 0.0 && f > thin * 1.5 { return Err(format!("it is only {} m thick, and that is less than its drops: fine={} or less", round(thin), round(thin / 3.0))); }
+    Ok(())
+}
+/// To two figures, and not less.
+fn up(v: f32) -> f32 { let k = 10.0f32.powf(v.max(1.0e-6).log10().floor() - 1.0); ((v / k * 1.02).ceil() * k).max(0.001) }
+/// Which other liquid it is one with.
+fn into(d: &Doc, g: &Given, id: Option<ObjectId>, m: &mut Modifier) -> Result<(), String> {
+    let n = match g.text("into") { Some("") => { m.object = None; return Ok(()); } Some(n) => n, None => return Ok(()) };
+    let o = named(&d.scene, n)?;
+    if Some(o) == id { m.object = None; return Ok(()); }
+    if d.scene.liquid(o).is_none() { return Err(format!("{} isn't liquid", n)); }
+    let sea = d.scene.sea_of(o).map_err(|w| format!("{}: {}", n, w))?;
+    if Some(sea) == id { return Err(format!("{} is part of this one already", n)); }
+    m.object = Some(sea);
+    Ok(())
+}
+fn water(o: &mut Object, of: &str) {
+    let (_, color, ior) = stuff(of);
+    o.color = color;
+    o.roughness = 0.02;
+    o.metallic = 0.0;
+    o.smooth = true;
+    o.paint = Paint { glass: 1.0, ior, ..Paint::new() };
+}
+/// Something new that is liquid.
+pub(crate) fn add(d: &mut Doc, e: &Eye, g: &Given) -> Result<String, String> {
+    let tap = g.text("kind") == Some("Tap");
+    let wide = if tap { let w = g.number("wide").unwrap_or(0.2); [w, w, 0.0] } else { g.vector("size").unwrap_or([1.0; 3]) };
+    if !(if tap { &wide[..1] } else { &wide[..] }).iter().all(|w| *w >= 0.001 && *w <= 1.0e4) { return Err(format!("{} is from 0.001 to 10000 metres", if tap { "wide" } else { "size" })); }
+    for (n, is) in [("size", tap), ("wide", !tap), ("start", !tap), ("end", !tap), ("speed", !tap)].iter() {
+        if *is && (g.vector(n).is_some() || g.number(n).is_some() || g.whole(n).is_some()) { return Err(if tap { format!("a tap has no {}: say how wide it is", n) } else { format!("a block of water has no {}: that is for a Tap", n) }); }
+    }
+    let wanted = g.text("name").unwrap_or(if tap { "Tap" } else { "Water" });
+    good_name(wanted)?;
+    let mut m = new();
+    let u = d.scene.setup();
+    put(&mut m, "how", tap as u8 as f32);
+    put(&mut m, "start", u.start as f32);
+    put(&mut m, "end", u.end as f32);
+    put(&mut m, "speed", 1.5);
+    put(&mut m, "fine", fine(&d.scene, None, if tap { [wide[0], wide[0], 0.0] } else { wide }, tap));
+    values(&mut m, g)?;
+    fits(&m, wide[0] * wide[1] * wide[2], wide[0].min(wide[1]).min(wide[2]))?;
+    into(d, g, None, &mut m)?;
+    let mesh = d.scene.add_mesh(if tap { round_plate() } else { Mesh::cube(1.0) });
+    let mut o = Object::new(&Names::of(&d.scene).take(wanted), mesh);
+    water(&mut o, g.text("of").unwrap_or(""));
+    if let Some(c) = coloured(g)? { o.color = c; }
+    let t = e.camera.target;
+    o.at = g.vector("at").map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::new(t.x, t.y, if tap { t.z.max(0.0) + 1.5 } else { t.z.max(0.0) + wide[2] * 0.5 }));
+    o.scale = if tap { Vec3::new(wide[0], wide[0], 1.0) } else { Vec3::new(wide[0], wide[1], wide[2]) };
+    if !o.is_sound() { return Err("it can't be so far away".to_string()); }
+    let name = o.name.clone();
+    o.modify().push(m);
+    let id = d.scene.add(o);
+    d.scene.select_only(&[id]);
+    Ok(format!("{} {} when it plays{}", name, if tap { "pours" } else { "flows" }, floor(&d.scene)))
+}
+/// A round plate, one metre wide, that looks down.
+fn round_plate() -> Mesh {
+    let n = 16u32;
+    let p = (0..n).map(|i| { let a = i as f32 / n as f32 * 6.2831853; Vec3::new(a.cos() * 0.5, a.sin() * 0.5, 0.0) }).collect();
+    Mesh::from_parts(p, vec![0, n], (0..n).rev().collect()).unwrap_or(Mesh::plane(1.0))
+}
+fn floor(s: &Scene) -> &'static str { if s.rigids().is_empty() { ". Nothing is there to hold it yet: make a floor, or a bowl, Passive with physics.add" } else { "" } }
+/// What is selected is liquid, or is it otherwise.
+pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = match g.text("name") { Some(n) => vec![named(&d.scene, n)?], None => some(&d.scene)? };
+    let ids: Vec<ObjectId> = ids.into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
+    if ids.is_empty() { return Err("only shapes can be liquid: select one".to_string()); }
+    let called = |s: &Scene, i: ObjectId| s.get(i).map(|o| o.name.clone()).unwrap_or(String::new());
+    if let Some(i) = ids.iter().find(|i| d.scene.bends(**i)) { return Err(format!("{} is cloth or soft: that can't be liquid too", called(&d.scene, *i))); }
+    if let Some(i) = ids.iter().find(|i| d.scene.sprays(**i) && d.scene.liquid(**i).is_none()) { return Err(format!("{} sprays particles: remove those first", called(&d.scene, *i))); }
+    let mut said = Vec::new();
+    for id in ids.iter() {
+        let (had, old, n, closed, falls) = match d.scene.get(*id) { Some(o) => { let k = o.modifiers.iter().position(|m| m.is_liquid()); (k, k.map(|k| o.modifiers[k]), o.modifiers.len(), d.scene.shown(*id).is_closed(), o.rigid.is_some()) } None => continue };
+        if had.is_none() && n >= STACK { return Err(format!("{} modifiers at most", STACK)); }
+        let mut m = match old { Some(m) => m, None => {
+            let mut m = new();
+            let u = d.scene.setup();
+            // What is open can't be full.
+            let pours = match g.text("how") { Some(h) => h == FLOWS[1], None => !closed };
+            put(&mut m, "how", pours as u8 as f32);
+            put(&mut m, "start", u.start as f32);
+            put(&mut m, "end", u.end as f32);
+            put(&mut m, "fine", fine(&d.scene, Some(*id), sides(&d.scene, *id), pours));
+            put(&mut m, "keep", pours as u8 as f32);
+            m
+        } };
+        m.on = true; m.drawn = true;
+        values(&mut m, g)?;
+        into(d, g, Some(*id), &mut m)?;
+        if at(&m, "how") < 0.5 && !closed && old.is_none() { return Err(format!("{} has holes, so nothing can be in it: close them, or say how=\"{}\"", called(&d.scene, *id), FLOWS[1])); }
+        if let Some(o) = d.scene.get(*id) { let l = sides(&d.scene, *id); fits(&m, (d.scene.mesh(o).volume() * d.scene.place(o).volume()).abs(), l[0].min(l[1]).min(l[2]))?; }
+        // What is full of it is no solid thing any more.
+        let solid = falls && at(&m, "how") < 0.5;
+        let color = coloured(g)?;
+        if let Some(o) = d.scene.edit(*id) {
+            if solid { o.rigid = None; }
+            let l = o.modify();
+            match had { Some(k) => l[k] = m, None => { bee_scene::put_in(l, m); } }
+            if had.is_none() || color.is_some() || g.text("of").is_some() {
+                // If it is seen itself too, the liquid has a material behind its own.
+                let mut w = Object::new("", bee_scene::MeshId::none());
+                water(&mut w, g.text("of").unwrap_or(""));
+                let slot = at(&m, "slot") as usize;
+                if had.is_some() && g.text("of").is_none() { w.put_look(0, o.look(slot.saturating_sub(1).min(o.slots() - 1)).kept()); }
+                if let Some(c) = color { w.color = c; }
+                let look = w.look(0).kept();
+                if at(&m, "keep") >= 0.5 && slot < 2 {
+                    if o.slots() >= bee_scene::SLOTS { return Err(format!("{} materials at most", bee_scene::SLOTS)); }
+                    std::sync::Arc::make_mut(&mut o.more).push(look);
+                    let n = o.slots() as f32;
+                    if let Some(k) = o.sprayer() { put(&mut o.modify()[k], "slot", n); }
+                } else { o.put_look(slot.saturating_sub(1).min(o.slots() - 1), look); if at(&m, "keep") < 0.5 { o.smooth = true; } }
+            }
+        }
+        if g.number("thick").is_some() || g.text("of").is_some() { if let Some(o) = m.object.and_then(|i| d.scene.get(i)) { said.push(format!("It is part of {}, and as thick as that", o.name)); } }
+        if solid { said.push(format!("{} is no solid thing any more", called(&d.scene, *id))); }
+    }
+    let first = format!("{} {} when it plays{}", many(ids.len()), if ids.len() == 1 { "flows" } else { "flow" }, floor(&d.scene));
+    Ok([first].iter().chain(said.iter()).cloned().collect::<Vec<String>>().join(". "))
+}
+/// In a few words, or "" if it isn't liquid.
+pub(crate) fn told(s: &Scene, id: ObjectId, o: &Object) -> String {
+    let k = match s.liquid(id) { Some(k) => k, None => return String::new() };
+    let m = &o.modifiers[k];
+    let mut out = format!("{}, by its modifier {}: fine={}", if m.pours() { "pours liquid" } else { "is full of liquid" }, k + 1, at(m, "fine"));
+    if at(m, "thick") > 0.0 { out.push_str(&format!(" thick={}", at(m, "thick"))); }
+    if m.pours() { out.push_str(&format!(" start={} end={} speed={}", at(m, "start"), at(m, "end"), at(m, "speed"))); }
+    if let Some(l) = m.object.and_then(|i| s.get(i)) { out.push_str(&format!(" into=\"{}\"", l.name)); }
+    if let Some(w) = s.sprays_badly(id) { out.push_str(&format!("; takes no part: {}", w)); }
+    else if let Some(n) = s.sea(id) { out.push_str(&format!("; {} drops at this frame, whose surface is seen{}", n, if at(m, "keep") >= 0.5 { " with the object" } else { " in place of the object" })); }
+    if let Some(w) = s.liquid_short(id) { out.push_str(&format!("; not all of it is there: {}", w)); }
+    out
+}
