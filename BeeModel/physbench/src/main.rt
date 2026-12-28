@@ -1,0 +1,322 @@
+#![dialect(Rust)]
+//! How long it takes things to fall, slide and collide, without a scene or a window: ./run.sh physbench
+//! Each case is ten seconds of 24 frames. A case also gives a number of where all things ended: as long as that is the
+//! same, nothing has changed in how they fall.
+//!
+//!   physbench [PART OF A NAME]... [--reps N] [--frames N] [--shakes N]
+//!
+//! `--shakes N` runs each case N more times, each with its own small push to every thing. A heap goes to rest when its
+//! last ball stops, and when that is hangs on the last bit of every sum: so two builds that round differently can only
+//! be laid side by side over many such runs, and not by one.
+//!
+//! The cases whose names begin with "guard" are not for time: they have joints, cloth, wind and things that break, which
+//! share their steps with all the rest. They run only when asked for by name, as in `physbench guard`.
+use bee_physics::{Blow, Cloth, Field, Form, Ground, Hold, Hull, Jelly, Joint, Quat, Thing, World, M3, V3, WORKS, WORK_NAMES};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// The same numbers each time.
+struct Any(u32);
+impl Any {
+    fn next(&mut self) -> f32 { self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223); (self.0 >> 8) as f32 / 16777216.0 }
+    fn turn(&mut self) -> Quat { Quat { x: self.next() - 0.5, y: self.next() - 0.5, z: self.next() - 0.5, w: self.next() - 0.5 }.unit() }
+}
+
+fn v(x: f32, y: f32, z: f32) -> V3 { V3::new(x, y, z) }
+fn hull(p: &[V3]) -> Form { Form::Hull(Hull::around(p).unwrap()) }
+fn turned(p: &[V3], q: Quat) -> Vec<V3> { let m = q.matrix(); p.iter().map(|p| m.of(*p)).collect() }
+fn about_z(angle: f32) -> Quat { Quat { x: 0.0, y: 0.0, z: (angle * 0.5).sin(), w: (angle * 0.5).cos() } }
+fn about_y(angle: f32) -> Quat { Quat { x: 0.0, y: (angle * 0.5).sin(), z: 0.0, w: (angle * 0.5).cos() } }
+fn block_points(x: f32, y: f32, z: f32) -> Vec<V3> { (0..8).map(|i| v(if i & 1 == 0 { -x } else { x }, if i & 2 == 0 { -y } else { y }, if i & 4 == 0 { -z } else { z }).times(0.5)).collect() }
+fn block(x: f32, y: f32, z: f32) -> Form { hull(&block_points(x, y, z)) }
+fn cylinder_points(r: f32, h: f32, n: usize) -> Vec<V3> { (0..n * 2).map(|i| { let a = (i / 2) as f32 * 6.2831853 / n as f32; v(a.cos() * r, a.sin() * r, if i % 2 == 0 { -h * 0.5 } else { h * 0.5 }) }).collect() }
+fn cone_points(r: f32, h: f32, n: usize) -> Vec<V3> { let mut p: Vec<V3> = (0..n).map(|i| { let a = i as f32 * 6.2831853 / n as f32; v(a.cos() * r, a.sin() * r, -h * 0.5) }).collect(); p.push(v(0.0, 0.0, h * 0.5)); p }
+fn lump_points(any: &mut Any, size: f32) -> Vec<V3> { (0..24).map(|_| v(any.next() - 0.5, any.next() - 0.5, any.next() - 0.5).times(size)).collect() }
+/// A surface of so many squares each way, each in two triangles.
+fn mesh(n: u32, wide: f32, high: &dyn Fn(f32, f32) -> f32) -> Form {
+    let mut p = Vec::new();
+    for y in 0..=n { for x in 0..=n { let (a, b) = ((x as f32 / n as f32 - 0.5) * wide, (y as f32 / n as f32 - 0.5) * wide); p.push(v(a, b, high(a, b))); } }
+    let mut c = Vec::new();
+    for y in 0..n { for x in 0..n { let a = y * (n + 1) + x; c.extend_from_slice(&[a, a + 1, a + n + 2, a, a + n + 2, a + n + 1]); } }
+    Form::Ground(Arc::new(Ground::new(&p, &c).unwrap()))
+}
+fn thing(at: V3, form: Form) -> Thing { Thing { at, form, still: false, mass: 1.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1 } }
+fn still(at: V3, form: Form) -> Thing { Thing { still: true, ..thing(at, form) } }
+fn world() -> World { World::new(v(0.0, 0.0, -9.81)) }
+fn flat(wide: f32) -> Form { mesh(1, wide, &|_, _| 0.0) }
+/// One of five kinds of toys, turned any way.
+fn toy(i: usize, any: &mut Any, size: f32) -> Form {
+    let q = any.turn();
+    match i % 5 {
+        0 => Form::Ball(V3::ZERO, size * (0.25 + any.next() * 0.25)),
+        1 => hull(&turned(&block_points(size * (0.4 + any.next() * 0.6), size * (0.4 + any.next() * 0.6), size * (0.4 + any.next() * 0.6)), q)),
+        2 => hull(&turned(&lump_points(any, size), q)),
+        3 => hull(&turned(&cylinder_points(size * 0.35, size * 0.7, 12), q)),
+        _ => hull(&turned(&cone_points(size * 0.45, size * 0.9, 12), q)),
+    }
+}
+
+/// Cubes and balls that fall in a heap on a flat floor: what `./run.sh bench` has, and the plan.
+fn heap(n: usize) -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(100.0)));
+    for i in 0..n { w.add(thing(v((i % 10) as f32 * 1.1 + (i / 100) as f32 * 0.07, (i / 10 % 10) as f32 * 1.1, (i / 100) as f32 * 1.1 + 1.0), if i % 4 == 0 { Form::Ball(V3::ZERO, 0.5) } else { block(1.0, 1.0, 1.0) })); }
+    w
+}
+/// Toys of all kinds that fall into a pen of four walls, on a floor of tiles.
+fn pen(n: usize) -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, mesh(20, 40.0, &|_, _| 0.0)));
+    for (x, y) in [(6.5f32, 0.0f32), (-6.5, 0.0), (0.0, 6.5), (0.0, -6.5)].iter() { w.add(still(v(*x, *y, 3.0), if *x != 0.0 { block(1.0, 14.0, 6.0) } else { block(14.0, 1.0, 6.0) })); }
+    let mut any = Any(5);
+    for i in 0..n {
+        let (cell, layer) = (i % 36, i / 36);
+        let at = v((cell % 6) as f32 * 1.7 - 4.25 + any.next() * 0.4 - 0.2, (cell / 6) as f32 * 1.7 - 4.25 + any.next() * 0.4 - 0.2, 1.0 + layer as f32 * 1.1 + any.next() * 0.2);
+        let form = toy(i, &mut any, 1.0);
+        w.add(thing(at, form));
+    }
+    w
+}
+/// A wall of bricks, and three heavy balls that roll down ramps into it.
+fn wall(wide: usize, high: usize) -> World {
+    let mut w = world();
+    w.add(Thing { friction: 0.7, bounce: 0.6, ..still(V3::ZERO, flat(80.0)) });
+    for row in 0..high { for c in 0..wide {
+        let at = v(3.0, c as f32 - wide as f32 * 0.5 + if row % 2 == 1 { 0.3 } else { 0.0 }, 0.245 + row as f32 * 0.485);
+        w.add(Thing { friction: 0.8, ..thing(at, block(0.5, 0.96, 0.48)) });
+    } }
+    for k in 0..3 {
+        let y = (k as f32 - 1.0) * wide as f32 * 0.3 - 0.35;
+        w.add(Thing { friction: 0.6, ..still(v(-4.2, y, 1.45), hull(&turned(&block_points(7.0, 2.2, 0.2), about_y(24.0f32.to_radians())))) });
+        w.add(Thing { mass: 25.0, ..thing(v(-6.6, y, 3.5 + k as f32 * 0.4), Form::Ball(V3::ZERO, 0.65)) });
+    }
+    w
+}
+/// Dominoes along a spiral, and a ball against the first.
+fn dominoes(n: usize) -> World {
+    let mut w = world();
+    w.add(Thing { friction: 0.7, ..still(V3::ZERO, flat(120.0)) });
+    let mut a = 0.0f32;
+    for _ in 0..n {
+        let r = 4.0 + 0.16 * a;
+        w.add(Thing { friction: 0.6, ..thing(v(r * a.cos(), r * a.sin(), 0.45), hull(&turned(&block_points(0.12, 0.5, 0.9), about_z(a + 1.5707963)))) });
+        a += 0.5 / r;
+    }
+    let ball = w.add(Thing { mass: 2.0, ..thing(v(4.0, -1.0, 0.9), Form::Ball(V3::ZERO, 0.2)) });
+    w.shove(ball, v(0.0, 4.0, 0.0), V3::ZERO);
+    w
+}
+/// How high the hillside is: a slope into a valley with bumps, and a rim around it.
+fn hill(x: f32, y: f32) -> f32 { if x.abs() > 14.0 || y.abs() > 14.0 { 4.0 } else { 0.3 * y.max(0.0) + 0.012 * x * x + 0.06 * (1.3 * x).sin() * (1.1 * y).cos() } }
+/// Toys that slide and roll down a hillside of 7,200 triangles.
+fn slope(n: usize) -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, mesh(60, 30.0, &hill)));
+    let mut any = Any(11);
+    for i in 0..n {
+        let (cell, layer) = (i % 126, i / 126);
+        let (x, y) = ((cell % 14) as f32 * 1.1 - 7.15, (cell / 14) as f32 * 1.0 + 4.5);
+        let form = toy(i, &mut any, 0.8);
+        w.add(thing(v(x, y, hill(x, y) + 1.0 + layer as f32 * 1.0), form));
+    }
+    w
+}
+/// Toys that fall into a bowl of 4,608 triangles.
+fn bowl(n: usize) -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, mesh(48, 16.0, &|x, y| (0.12 * (x * x + y * y)).min(4.0))));
+    let mut any = Any(23);
+    for i in 0..n {
+        let (cell, layer) = (i % 25, i / 25);
+        let (x, y) = ((cell % 5) as f32 * 1.0 - 2.0 + any.next() * 0.2, (cell / 5) as f32 * 1.0 - 2.0 + any.next() * 0.2);
+        let form = toy(i, &mut any, 0.7);
+        w.add(thing(v(x, y, 3.0 + layer as f32 * 1.0), form));
+    }
+    w
+}
+/// A pyramid of boxes that comes to rest, and a heavy ball that rolls into it after three seconds.
+fn pyramid(base: usize) -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(120.0)));
+    for row in 0..base { for i in 0..base - row { w.add(thing(v((i as f32 - (base - row) as f32 * 0.5) * 1.02, 0.0, 0.5 + row as f32 * 1.0), block(1.0, 1.0, 1.0))); } }
+    let ball = w.add(Thing { mass: 30.0, drag: 0.0, ..thing(v(-0.5, -30.0, 1.0), Form::Ball(V3::ZERO, 1.0)) });
+    w.shove(ball, v(0.0, 10.0, 0.0), v(-10.0, 0.0, 0.0));
+    w
+}
+/// Towers of cubes that only have to stand.
+fn towers(side: usize, high: usize) -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(120.0)));
+    for t in 0..side * side { for k in 0..high { w.add(thing(v((t % side) as f32 * 2.5, (t / side) as f32 * 2.5, 0.4 + k as f32 * 0.8), block(0.8, 0.8, 0.8))); } }
+    w
+}
+
+/// A sheet of so many squares each way.
+fn sheet(n: u32, wide: f32, at: &dyn Fn(f32, f32) -> V3) -> Cloth {
+    let (mut points, mut starts, mut corners) = (Vec::new(), vec![0], Vec::new());
+    for y in 0..=n { for x in 0..=n { points.push(at((x as f32 / n as f32 - 0.5) * wide, (y as f32 / n as f32 - 0.5) * wide)); } }
+    for y in 0..n { for x in 0..n { let a = y * (n + 1) + x; corners.extend_from_slice(&[a, a + 1, a + n + 2, a + n + 1]); starts.push(corners.len() as u32); } }
+    Cloth { points, starts, corners, mass: 0.3, stretch: 0.0, fold: 0.04, air: 1.0, friction: 1.0, thick: 0.005, meets: false }
+}
+/// A box in squares, soft.
+fn soft(n: u32, wide: f32, at: V3) -> Jelly {
+    let (mut points, mut starts, mut corners) = (Vec::new(), vec![0u32], Vec::new());
+    for side in 0..6 {
+        let first = points.len() as u32;
+        for j in 0..=n { for i in 0..=n {
+            let (a, b, h) = ((i as f32 / n as f32 - 0.5) * wide, (j as f32 / n as f32 - 0.5) * wide, wide * 0.5);
+            points.push(at.plus(match side { 0 => v(a, b, h), 1 => v(b, a, -h), 2 => v(a, -h, b), 3 => v(b, h, a), 4 => v(h, a, b), _ => v(-h, b, a) }));
+        } }
+        for j in 0..n { for i in 0..n { let a = first + j * (n + 1) + i; corners.extend_from_slice(&[a, a + 1, a + n + 2, a + n + 1]); starts.push(corners.len() as u32); } }
+    }
+    Jelly { points, starts, corners, axes: Quat::NONE.matrix(), mass: 1.0, firm: 0.5, damp: 0.2, friction: 1.0, thick: 0.005, cells: 8 }
+}
+fn joint(hold: Hold, who: usize, on: Option<usize>, at: V3) -> Joint { Joint { hold, who, on, at, axes: Quat::NONE.matrix(), to: V3::ZERO, length: 1.0, limits: None, speed: 0.0, force: 0.0, breaks: 0.0, meet: false } }
+/// Bridges of links with things that fall on them, one of them loose at an end; and a heavy ball on a chain.
+fn guard_links() -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(60.0)));
+    let lying = M3 { x: v(0.0, 0.0, 1.0), y: v(1.0, 0.0, 0.0), z: v(0.0, 1.0, 0.0) };
+    for c in 0..3 {
+        let y = c as f32 * 1.5;
+        let l: Vec<usize> = (0..20).map(|i| w.add(thing(v(i as f32 * 0.5, y, 3.0), block(0.45, 0.2, 0.1)))).collect();
+        for i in 0..20 { w.join(Joint { axes: lying, ..joint(Hold::Hinge, l[i], if i == 0 { None } else { Some(l[i - 1]) }, v(i as f32 * 0.5 - 0.25, y, 3.0)) }); }
+        if c != 1 { w.join(Joint { axes: lying, ..joint(Hold::Hinge, l[19], None, v(9.75, y, 3.0)) }); }
+        for k in 0..6 { w.add(thing(v(1.0 + k as f32 * 1.4, y, 4.0 + k as f32 * 0.5), if k % 2 == 0 { Form::Ball(V3::ZERO, 0.2) } else { block(0.3, 0.3, 0.3) })); }
+    }
+    let l: Vec<usize> = (0..10).map(|i| w.add(thing(v(-3.0, 0.0, 6.75 - 0.5 * i as f32), block(0.1, 0.1, 0.45)))).collect();
+    for i in 0..10 { w.join(joint(Hold::Point, l[i], if i == 0 { None } else { Some(l[i - 1]) }, v(-3.0, 0.0, 7.0 - 0.5 * i as f32))); }
+    let b = w.add(Thing { mass: 20.0, ..thing(v(-3.0, 0.0, 1.5), Form::Ball(V3::ZERO, 0.5)) });
+    w.join(joint(Hold::Point, b, Some(l[9]), v(-3.0, 0.0, 2.0)));
+    w.shove(b, v(3.0, 0.0, 0.0), V3::ZERO);
+    w
+}
+/// A cloth over two boxes with things that fall on it, a curtain that a ball is thrown at, and jelly under a box.
+fn guard_cloth() -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(30.0)));
+    w.add(thing(v(0.0, 0.0, 0.5), block(1.0, 1.0, 1.0)));
+    w.add(thing(v(0.9, 0.2, 0.3), block(0.6, 0.6, 0.6)));
+    w.drape(&Cloth { meets: true, ..sheet(30, 2.4, &|x, y| v(x + 0.01, y, 1.1)) });
+    for k in 0..4 { w.add(thing(v(-0.4 + k as f32 * 0.3, 0.1 * k as f32, 1.6 + k as f32 * 0.4), if k % 2 == 0 { Form::Ball(V3::ZERO, 0.15) } else { block(0.25, 0.25, 0.25) })); }
+    if let Some(s) = w.drape(&sheet(20, 2.0, &|x, y| v(x + 4.0, 0.0, y + 1.0))) { let hand = w.hand(v(4.0, 0.0, 2.0)); w.hang(s, &(20 * 21..21 * 21).collect::<Vec<u32>>(), hand); }
+    let b = w.add(thing(v(4.0, -2.0, 1.2), Form::Ball(V3::ZERO, 0.2)));
+    w.shove(b, v(0.0, 6.0, 1.0), V3::ZERO);
+    w.jelly(&soft(5, 0.6, v(-3.0, 0.0, 0.4)));
+    w.add(thing(v(-3.0, 0.05, 1.2), block(0.3, 0.3, 0.3)));
+    w
+}
+/// Light things in wind and in a whirl, and some that are pulled to a place.
+fn guard_wind() -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(60.0)));
+    let mut any = Any(3);
+    for i in 0..40 { let form = toy(i, &mut any, 0.5); w.add(Thing { mass: 0.2, ..thing(v((i % 8) as f32 * 0.9 - 3.0, (i / 8) as f32 * 0.9 - 2.0, 0.4 + (i % 3) as f32 * 0.5), form) }); }
+    let field = |kind: Blow, strength: f32| Field { kind, at: V3::ZERO, way: v(1.0, 0.0, 0.0), strength, gusts: 0.0, grain: 1.0, reach: 0.0, width: 0.0, inward: 0.0, lift: 0.0, falls: 0.0, not: None };
+    w.blow(vec![Field { gusts: 0.5, ..field(Blow::Wind, 5.0) }, Field { at: v(2.0, 0.0, 0.0), way: v(0.0, 0.0, 1.0), reach: 6.0, inward: 0.5, lift: 0.3, ..field(Blow::Whirl, 4.0) }, Field { at: v(-2.0, 3.0, 1.0), reach: 4.0, ..field(Blow::Force, -3.0) }]);
+    w
+}
+/// A wall that stands and one that falls, both glued of blocks, and a ball through the first.
+fn guard_break() -> World {
+    let mut w = world();
+    w.add(still(V3::ZERO, flat(60.0)));
+    let half = v(0.25, 0.1, 0.25);
+    let blocks = |wide: i32, high: i32, by: V3| -> Vec<(V3, Vec<Form>)> { (0..wide * high).map(|i| (v((i % wide) as f32 * 0.5 - wide as f32 * 0.25 + 0.25, 0.0, (i / wide) as f32 * 0.5 + 0.25).plus(by), vec![block(half.x * 2.0, half.y * 2.0, half.z * 2.0)])).collect() };
+    let whole = |still: bool| Thing { at: V3::ZERO, form: Form::Many(Vec::new()), still, mass: 40.0, friction: 0.5, bounce: 0.0, drag: 0.04, spin_drag: 0.1 };
+    w.glue(whole(true), blocks(8, 6, V3::ZERO), 2.0);
+    w.glue(whole(false), blocks(4, 4, v(6.0, 0.0, 3.0)), 2.0);
+    let b = w.add(Thing { mass: 5.0, drag: 0.0, ..thing(v(0.1, -3.0, 1.6), Form::Ball(V3::ZERO, 0.25)) });
+    w.anchor();
+    w.shove(b, v(0.0, 12.0, 0.0), V3::ZERO);
+    w
+}
+
+struct Done { total: f64, frames: Vec<f64>, spent: [f64; WORKS], touching: f64, sum: u64, deep: f32, awake: usize, low: f32, high: f32, bad: usize }
+/// Where all of them are, as one number.
+fn sum_of(w: &World) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for i in 0..w.len() { let (p, q) = w.place(i); for f in [p.x, p.y, p.z, q.x, q.y, q.z, q.w].iter() { h = (h ^ f.to_bits() as u64).wrapping_mul(0x100000001b3); } }
+    for s in 0..w.sheets() { for p in w.surface(s).iter() { for f in [p.x, p.y, p.z].iter() { h = (h ^ f.to_bits() as u64).wrapping_mul(0x100000001b3); } } }
+    h
+}
+fn go(make: &dyn Fn() -> World, frames: usize, shake: u32) -> Done {
+    let mut w = make();
+    if std::env::var("PHYSBENCH_PLAIN").is_ok() { w.one_by_one(true); }
+    if let Some(k) = std::env::var("PHYSBENCH_HANDS").ok().and_then(|k| k.parse::<usize>().ok()) { w.hands(k); }
+    // Or all of them a little, each its own way: then nothing stands exactly above anything else any more.
+    if shake > 0 { let mut any = Any(shake.wrapping_mul(7919).wrapping_add(17)); for i in 0..w.len() { if w.moves(i) { let (x, y) = (any.next() - 0.5, any.next() - 0.5); w.shove(i, v(x * 0.02, y * 0.02, 0.0), V3::ZERO); } } }
+    let mut all = Vec::with_capacity(frames);
+    let start = Instant::now();
+    let mut touching = 0.0f64;
+    for _ in 0..frames { let t = Instant::now(); w.go(1.0 / 24.0, &[]); all.push(t.elapsed().as_secs_f64() * 1000.0); touching += w.touching() as f64 / frames as f64; }
+    let total = start.elapsed().as_secs_f64() * 1000.0;
+    let spent = w.spent();
+    // Where all is at the end, to lay beside what another build makes of it.
+    if let Ok(to) = std::env::var("PHYSBENCH_PLACES") { let l: Vec<String> = (0..w.len()).map(|i| { let (p, q) = w.place(i); format!("{} {} {} {} {} {} {} {}", p.x, p.y, p.z, q.x, q.y, q.z, q.w, if w.rests(i) { 0 } else { 1 }) }).collect(); let _ = std::fs::write(to, l.join("\n")); }
+    if std::env::var("PHYSBENCH_PARTS").is_ok() { let (room, taken) = w.packed(); if room > 0 { let (lots, twos) = w.paired(); println!("    in lots: {:.0}% of the places taken; {:.0}% of the lots two at once", taken as f64 * 100.0 / room as f64, twos as f64 * 100.0 / lots.max(1) as f64); } }
+    let moving: Vec<usize> = (0..w.len()).filter(|i| w.moves(*i)).collect();
+    let (mut low, mut high, mut bad) = (f32::MAX, -f32::MAX, 0);
+    for i in moving.iter() { let p = w.place(*i).0; if !p.is_finite() { bad += 1; continue; } low = low.min(p.z); high = high.max(p.z); }
+    if std::env::var("PHYSBENCH_LOW").is_ok() { for i in moving.iter() { let p = w.place(*i).0; if p.z < 0.0 { println!("  under the floor: {} at {:.2} {:.2} {:.2}, speed {:?}", i, p.x, p.y, p.z, w.speed(*i).0); } } }
+    Done { total, frames: all, spent, touching, sum: sum_of(&w), deep: w.depth(), awake: moving.iter().filter(|i| !w.rests(**i)).count(), low, high, bad }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mut reps, mut frames, mut shakes, mut only): (usize, usize, u32, Vec<String>) = (1, 240, 0, Vec::new());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--reps" && i + 1 < args.len() { reps = args[i + 1].parse().unwrap_or(1).max(1); i += 2; }
+        else if args[i] == "--frames" && i + 1 < args.len() { frames = args[i + 1].parse().unwrap_or(240).max(1); i += 2; }
+        else if args[i] == "--shakes" && i + 1 < args.len() { shakes = args[i + 1].parse().unwrap_or(0); i += 2; }
+        else { only.push(args[i].clone()); i += 1; }
+    }
+    let cases: Vec<(&str, Box<dyn Fn() -> World>)> = vec![
+        ("heap 500", Box::new(|| heap(500))),
+        ("heap 2000", Box::new(|| heap(2000))),
+        ("pen 600", Box::new(|| pen(600))),
+        ("wall 192", Box::new(|| wall(16, 12))),
+        ("dominoes 300", Box::new(|| dominoes(300))),
+        ("slope 378", Box::new(|| slope(378))),
+        ("bowl 300", Box::new(|| bowl(300))),
+        ("pyramid 465", Box::new(|| pyramid(30))),
+        ("towers 432", Box::new(|| towers(6, 12))),
+        ("guard links", Box::new(|| guard_links())),
+        ("guard cloth", Box::new(|| guard_cloth())),
+        ("guard wind", Box::new(|| guard_wind())),
+        ("guard break", Box::new(|| guard_break())),
+    ];
+    println!("{:<14} {:>6} {:>10} {:>8} {:>8} {:>8}  {:>6} {:>7} {:>7} {:>7}  {}", "case", "things", "total ms", "mean", "median", "worst", "awake", "deep", "low", "high", "where");
+    for (name, make) in cases.iter() {
+        if !only.is_empty() && !only.iter().any(|o| name.contains(o.as_str())) || only.is_empty() && name.starts_with("guard") { continue; }
+        let frames = if name.starts_with("guard") && frames == 240 { 96 } else { frames };
+        let things = make().len();
+        let mut best: Option<Done> = None;
+        let mut same = true;
+        for _ in 0..reps {
+            let d = go(make.as_ref(), frames, 0);
+            if let Some(b) = &best { if b.sum != d.sum { same = false; } }
+            if best.as_ref().map(|b| d.total < b.total) != Some(false) { best = Some(d); }
+        }
+        let mut d = best.unwrap();
+        d.frames.sort_by(|a, b| a.total_cmp(b));
+        let (median, worst) = (d.frames[d.frames.len() / 2], d.frames[d.frames.len() - 1]);
+        println!("{:<14} {:>6} {:>10.1} {:>8.3} {:>8.3} {:>8.3}  {:>6} {:>7.4} {:>7.3} {:>7.3}  {:016x}{}{}", name, things, d.total, d.total / frames as f64, median, worst, d.awake, d.deep, d.low, d.high, d.sum, if same { "" } else { "  NOT THE SAME EACH TIME" }, if d.bad > 0 { "  SOME ARE NOWHERE" } else { "" });
+        let parts: Vec<String> = (0..WORKS).map(|k| format!("{} {:.0}%", WORK_NAMES[k], d.spent[k] * 100000.0 / d.total)).collect();
+        if std::env::var("PHYSBENCH_PARTS").is_ok() { println!("    {:.0} places touch; {}", d.touching, parts.join(", ")); }
+        // The same shaken: how long each way took at best, and its middle frame.
+        let mut shaken: Vec<(f64, f64, usize)> = Vec::new();
+        for k in 1..=shakes {
+            let mut best: Option<Done> = None;
+            for _ in 0..reps { let d = go(make.as_ref(), frames, k); if best.as_ref().map(|b| d.total < b.total) != Some(false) { best = Some(d); } }
+            let mut d = best.unwrap();
+            d.frames.sort_by(|a, b| a.total_cmp(b));
+            shaken.push((d.total, d.frames[d.frames.len() / 2], d.awake));
+        }
+        let each = |f: &dyn Fn(&(f64, f64, usize)) -> f64| shaken.iter().map(|s| f(s)).sum::<f64>() / shaken.len().max(1) as f64;
+        let (all, middle) = (each(&|s| s.0), each(&|s| s.1));
+        if shakes > 0 { println!("    shaken {} ways: {:.1} ms each ({:.1} to {:.1}), {:.3} the middle frame, {:.0} awake at the end", shakes, all, shaken.iter().map(|s| s.0).fold(f64::MAX, f64::min), shaken.iter().map(|s| s.0).fold(0.0, f64::max), middle, each(&|s| s.2 as f64)); }
+        let spent: Vec<String> = (0..WORKS).map(|k| format!("\"{}\":{:.2}", WORK_NAMES[k], d.spent[k] * 1000.0)).collect();
+        println!("#json {{\"case\":\"{}\",\"things\":{},\"frames\":{},\"total_ms\":{:.2},\"mean_ms\":{:.4},\"median_ms\":{:.4},\"worst_ms\":{:.4},\"awake\":{},\"deep\":{:.5},\"low\":{:.4},\"high\":{:.4},\"sum\":\"{:016x}\",\"same\":{},\"touching\":{:.0},\"shakes\":{},\"shaken_ms\":{:.2},\"shaken_median_ms\":{:.4},\"spent_ms\":{{{}}}}}", name, things, frames, d.total, d.total / frames as f64, median, worst, d.awake, d.deep, d.low, d.high, d.sum, same, d.touching, shakes, all, middle, spent.join(","));
+    }
+}

@@ -1,0 +1,152 @@
+//! Hands that stay from one step to the next.
+//!
+//! To start a thread takes about as long as a small heap takes to find where it touches: so the threads are started
+//! once and kept. One that is kept can't borrow what the caller has, as it lives longer than any call. So a job is a
+//! value in an `Arc` that holds all it needs: the caller moves that in, and takes it out again when the job comes back,
+//! as then nobody else holds it. What the hands write, each writes behind a lock of its own that nobody waits for.
+//!
+//! A hand that has nothing to do looks for work a short while, and then sleeps until it is woken. The caller is a hand
+//! too, and doesn't wait for one that hasn't started when all is done: so a sleeper costs nothing but its own waking.
+//! Only as many are woken as a job is for: whichever they are, as a hand takes any copy of the job that is left.
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+/// What all hands do at once. It has to see to it itself that each does another part: by a count that all share.
+/// One thread may be two of the hands, one after the other: so nothing may count on a thread of its own for each.
+pub(crate) trait Job: Send + Sync + 'static {
+    /// `hand` is below `hands`. The caller is the last of them.
+    fn run(&self, hand: usize, hands: usize);
+}
+
+/// So many millionths of a second a hand looks for work before it sleeps: about as long as it is from one kind of work
+/// in a step to the next.
+const AWAKE: u128 = 150;
+
+/// On a line of the cache of its own: what one thread writes here doesn't slow those that read beside it.
+#[repr(align(64))]
+struct Apart<T>(T);
+
+/// The lock, also after a hand fell with it: what it guards is whole after each statement here.
+pub(crate) fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { match m.lock() { Ok(g) => g, Err(e) => e.into_inner() } }
+
+struct Shared<J: Job> {
+    /// How many jobs were handed out: a hand that has seen another number may have work.
+    epoch: Apart<AtomicU32>,
+    /// Copies of the job that were handed out and aren't done or taken back.
+    left: Apart<AtomicU32>,
+    /// Hands that sleep, or are about to.
+    asleep: Apart<AtomicU32>,
+    quit: AtomicBool,
+    /// A hand fell: what it was to do is missing, and it is gone.
+    fell: AtomicBool,
+    /// A copy of the job for each hand that it is for. A hand takes its own first: then no two wait for one lock.
+    jobs: Vec<Apart<Mutex<Option<Arc<J>>>>>,
+    gate: Mutex<()>,
+    wake: Condvar,
+    end: Mutex<()>,
+    done: Condvar,
+}
+impl<J: Job> Shared<J> {
+    fn one_done(&self) { if self.left.0.fetch_sub(1, Ordering::AcqRel) == 1 { let _held = held(&self.end); self.done.notify_one(); } }
+}
+/// Says that a hand is done with its copy, also when it falls in the middle of it: or else the caller would wait for ever.
+struct Doing<'a, J: Job>(&'a Shared<J>);
+impl<'a, J: Job> Drop for Doing<'a, J> {
+    fn drop(&mut self) { if std::thread::panicking() { self.0.fell.store(true, Ordering::Release); } self.0.one_done(); }
+}
+
+pub(crate) struct Hands<J: Job> { shared: Arc<Shared<J>>, threads: Vec<JoinHandle<()>> }
+
+fn work<J: Job>(shared: Arc<Shared<J>>, me: usize) {
+    let mut seen = 0u32;
+    // Since when it looks for work and finds none.
+    let mut since: Option<Instant> = None;
+    loop {
+        let mut spins = 0u32;
+        loop {
+            let now = shared.epoch.0.load(Ordering::Acquire);
+            if now != seen { seen = now; break; }
+            spins += 1;
+            if spins % 64 != 0 { std::hint::spin_loop(); continue; }
+            let start = *since.get_or_insert_with(Instant::now);
+            if start.elapsed().as_micros() < AWAKE { continue; }
+            let mut gate = held(&shared.gate);
+            shared.asleep.0.fetch_add(1, Ordering::SeqCst);
+            while shared.epoch.0.load(Ordering::SeqCst) == seen { gate = match shared.wake.wait(gate) { Ok(g) => g, Err(e) => e.into_inner() }; }
+            shared.asleep.0.fetch_sub(1, Ordering::SeqCst);
+        }
+        if shared.quit.load(Ordering::Acquire) { return; }
+        let n = shared.jobs.len();
+        let job = (0..n).find_map(|k| held(&shared.jobs[(me + k) % n].0).take());
+        // Its copy of the job is gone before it says so: then the caller can be the only owner again. One that was woken
+        // and found none left sleeps again at once, as it has looked long enough before.
+        if let Some(job) = job { let doing = Doing(&shared); job.run(me, n + 1); drop(job); drop(doing); since = None; }
+    }
+}
+
+impl<J: Job> Hands<J> {
+    /// So many in all, with the caller.
+    pub fn new(hands: usize) -> Hands<J> {
+        let others = hands.max(1) - 1;
+        let shared = Arc::new(Shared { epoch: Apart(AtomicU32::new(0)), left: Apart(AtomicU32::new(0)), asleep: Apart(AtomicU32::new(0)), quit: AtomicBool::new(false), fell: AtomicBool::new(false), jobs: (0..others).map(|_| Apart(Mutex::new(None))).collect(), gate: Mutex::new(()), wake: Condvar::new(), end: Mutex::new(()), done: Condvar::new() });
+        let threads = (0..others).map(|i| { let s = shared.clone(); std::thread::spawn(move || work(s, i)) }).collect();
+        Hands { shared, threads }
+    }
+    pub fn count(&self) -> usize { self.threads.len() + 1 }
+    /// None fell so far. After that nothing that came back from them can be relied on, and there are fewer.
+    pub fn whole(&self) -> bool { !self.shared.fell.load(Ordering::Acquire) }
+    /// There is work for so many of them. Those that are awake see that by themselves: of the sleepers only as many are
+    /// woken as are needed besides.
+    fn start(&self, n: usize) {
+        self.shared.epoch.0.fetch_add(1, Ordering::SeqCst);
+        let asleep = self.shared.asleep.0.load(Ordering::SeqCst) as usize;
+        if asleep == 0 { return; }
+        let awake = self.threads.len().saturating_sub(asleep);
+        let _held = held(&self.shared.gate);
+        if n >= self.threads.len() { self.shared.wake.notify_all(); } else { for _ in 0..n.saturating_sub(awake).min(asleep) { self.shared.wake.notify_one(); } }
+    }
+    /// The caller and so many others at most run it; it comes back when all that started are done, and then no other
+    /// holds it. One job at a time.
+    pub fn run(&mut self, job: Arc<J>, hands: usize) -> Arc<J> {
+        let n = self.threads.len().min(hands.max(1) - 1);
+        self.shared.left.0.store(n as u32, Ordering::Release);
+        for slot in self.shared.jobs.iter().take(n) { *held(&slot.0) = Some(job.clone()); }
+        if n > 0 { self.start(n); }
+        job.run(self.threads.len(), self.threads.len() + 1);
+        // What no hand has started yet is not needed anymore.
+        for slot in self.shared.jobs.iter().take(n) { let back = held(&slot.0).take(); if back.is_some() { self.shared.left.0.fetch_sub(1, Ordering::AcqRel); } }
+        let mut spins = 0u32;
+        while self.shared.left.0.load(Ordering::Acquire) != 0 {
+            spins += 1;
+            if spins < 20000 { std::hint::spin_loop(); continue; }
+            let mut end = held(&self.shared.end);
+            while self.shared.left.0.load(Ordering::Acquire) != 0 { end = match self.shared.done.wait(end) { Ok(g) => g, Err(e) => e.into_inner() }; }
+        }
+        job
+    }
+}
+
+impl<J: Job> Drop for Hands<J> {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Release);
+        self.start(usize::MAX);
+        for h in self.threads.drain(..) { let _ = h.join(); }
+    }
+}
+
+/// The hands that are kept: made when they are first needed. `alone`: this machine has room for one only, or they
+/// aren't to be relied on: asked once.
+pub(crate) struct Kept<J: Job> { pub hands: Option<Hands<J>>, pub alone: bool }
+impl<J: Job> Kept<J> {
+    /// As many as this machine has room for, at most 16; or none.
+    pub fn get(&mut self) -> Option<&mut Hands<J>> {
+        if self.hands.is_none() && !self.alone {
+            let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+            if all < 2 { self.alone = true; return None; }
+            self.hands = Some(Hands::new(all));
+        }
+        match self.hands.as_mut() { Some(h) if h.whole() => Some(h), _ => None }
+    }
+}

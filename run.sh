@@ -43,6 +43,7 @@
 #   ./run.sh rust            the proved crates with plain rustc, to keep that way out open
 #   ./run.sh prove           prove every crate that has no foreign code
 #   ./run.sh bench           how long changes to a mesh of a million triangles take
+#   ./run.sh physbench       how long things take to fall, slide and collide, in nine cases (Docs/performance.html)
 #   ./run.sh shot OUT.png    BeeModel without a window, drawn into a file
 # Anything after the first word goes to the program, as in: ./run.sh app --do "click Add; click Torus; dump"
 set -euo pipefail
@@ -77,6 +78,7 @@ case "$what" in
     test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //physics:test //scene:test //render:test //ops:test & b=$!; wait $a; wait $b ;;
     prove) bazel_in BeeUi build //calc:bee_calc //commands:bee_commands //mcp:bee_mcp //wire:bee_wire //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //physics:bee_physics //scene:bee_scene //render:bee_render //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_commands bee_mcp bee_text bee_ui bee_physics bee_scene bee_render bee_ops, and bee_wire, bee_files and bee_exchange, which also never panic" ;;
     bench) bazel_in BeeModel build //bench; exec BeeModel/bazel-bin/bench/bench ;;
+    physbench) bazel_in BeeModel build //physbench; exec BeeModel/bazel-bin/physbench/physbench "$@" ;;
     rust)
         tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         libs=()
@@ -98,5 +100,5 @@ case "$what" in
         bazel_in BeeModel build //app:beemodel
         BeeModel/bazel-bin/app/beemodel --do "click Add; click Torus; shot $tmp" "$@"
         magick "$tmp" "$out" ;;
-    *) sed -n '2,41p' "$0"; exit 2 ;;
+    *) sed -n '2,42p' "$0"; exit 2 ;;
 esac
