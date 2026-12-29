@@ -19,9 +19,11 @@ unsafe extern "C" {
     safe fn bee_trace_scene(which: u32, things: &[u32], matters: &[f32], lamps: &[f32], numbers: &[f32], nets: &[u32], how: &[f32]) -> i32;
     safe fn bee_trace_sky(which: u32, dots: &[u8], w: u32, h: u32, light: i32, parts: &[f32], rows: &[f32]) -> i32;
     safe fn bee_trace_views(views: &[f32], bath: &[f32], denoise: u32) -> i32;
-    safe fn bee_trace_picture(camera: &[f32], w: u32, h: u32) -> i32;
+    safe fn bee_trace_picture(camera: &[f32], w: u32, h: u32, clean: u32, noise: f32) -> i32;
     safe fn bee_trace_goes(out: &mut [u32]);
     safe fn bee_trace_ask();
+    safe fn bee_trace_keep(on: u32);
+    safe fn bee_trace_owes() -> u32;
     safe fn bee_trace_read(out: &mut [f32], from: u64, samples: &mut [u32]) -> i32;
     safe fn bee_trace_state(out: &mut [u32]);
     safe fn bee_view_picture(slot: u32, w: u32, h: u32, rgba: &[u8]) -> i32;
@@ -356,27 +358,34 @@ impl View {
         let through = scene.camera().filter(|c| scene.get(*c).map(|o| o.lens().is_some()) == Some(true));
         let mut c = lookout(scene, view, through, set.aspect(), &p.all, false).to_vec();
         c.extend_from_slice(&[focus(scene, view, through), nearest(scene, through), 0.0, 0.0]);
-        if !self.send(1, scene, &p) || bee_trace_picture(&c, set.width, set.height) == 0 { self.picture_end(); return None; }
+        if !self.send(1, scene, &p) || bee_trace_picture(&c, set.width, set.height, set.denoise as u32, set.noise) == 0 { self.picture_end(); return None; }
         self.traced.held.sort();
         self.traced.held.dedup();
         Some((p.lit, p.triangles))
     }
     /// How many samples it has; `None` if it can't go on.
     pub fn picture_goes(&self) -> Option<u32> { let mut s = [0u32; 3]; bee_trace_goes(&mut s); if s[2] != 0 { None } else { Some(s[0]) } }
+    /// Pictures of one size follow each other from now on, as the frames of a film do: each takes over the room on the GPU of the
+    /// one before it, which takes long to make. Without that it is given back when a picture ends.
+    pub fn picture_keeps(&mut self, on: bool) { if self.traced.can != 0 { bee_trace_keep(on as u32); } }
     /// Asks for what there is of it, which is there a few frames later.
     pub fn picture_ask(&self) { bee_trace_ask(); }
     pub fn picture_is_read(&self) -> bool { let mut s = [0u32; 4]; bee_trace_goes(&mut s); s[3] != 0 }
+    /// How many numbers a pixel there are to take then. 4: the light of all rays, and how many those were. 8, of a picture that is
+    /// complete and whose grain the GPU took out: the same, then four for the light without its grain. 16, of one whose grain is
+    /// still to go out: eight for each half of the rays. `Making::feed` takes each of them.
+    pub fn picture_numbers(&self) -> usize { let mut s = [0u32; 5]; bee_trace_goes(&mut s); match s[4] { 4 => 4, 8 => 8, _ => 16 } }
     /// The next piece of what was asked for, as much as a frame has time for: `out` is as long as all of it, `from` is how much is
     /// there. Gives how much there is now, and how many samples each half has.
     pub fn picture_take(&self, out: &mut [f32], from: usize) -> Option<(usize, (u32, u32))> {
-        let to = (from + (1 << 22)).min(out.len());
+        let to = (from + (1 << 23)).min(out.len());
         let mut s = [0u32; 2];
         if bee_trace_read(&mut out[from..to], from as u64, &mut s) == 0 { return None; }
         Some((to, (s[0], s[1])))
     }
     pub fn picture_end(&mut self) {
         if self.traced.can == 0 { return; }
-        let _ = bee_trace_picture(&[], 0, 0);
+        let _ = bee_trace_picture(&[], 0, 0, 0, 0.0);
         let _ = bee_trace_sky(1, &[], 0, 0, 0, &[], &[]);
         self.traced.held.clear();
         self.traced.held_pictures.clear();
@@ -545,7 +554,7 @@ impl View {
         out
     }
     /// There is more to show than the last frame did, so another should follow.
-    pub fn unfinished(&self) -> bool { self.retries > 0 || self.tracing() }
+    pub fn unfinished(&self) -> bool { self.retries > 0 || self.tracing() || bee_trace_owes() != 0 }
     fn forget(&mut self, stamp: u64, smooth: bool, part: u32, slot: u32) {
         let is = match self.find.get(&(stamp, smooth, part)) { Some(s) => *s == slot, None => false };
         if is { self.find.remove(&(stamp, smooth, part)); }

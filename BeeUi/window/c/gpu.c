@@ -140,7 +140,7 @@ static bool resize(void) {
 
 int32_t bee_image(uint32_t which, const uint8_t *rgb, size_t n, uint32_t w, uint32_t h);
 bool gpu_open(void) {
-    const char *ie[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME}, *de[4]; uint32_t den = 0;
+    const char *ie[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME}, *de[8]; uint32_t den = 0;
     const char *layer = "VK_LAYER_KHRONOS_validation"; uint32_t layers = 0;
     if (getenv("BEE_VALIDATE")) { VkLayerProperties l[64]; uint32_t n = 64; vkEnumerateInstanceLayerProperties(&n, l); for (uint32_t i = 0; i < n; i++) if (!strcmp(l[i].layerName, layer)) layers = 1; if (!layers) fprintf(stderr, "beeui: BEE_VALIDATE is set, but the validation layer isn't installed\n"); }
     TRY(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "BeeUi", .apiVersion = VK_API_VERSION_1_3}, .enabledLayerCount = layers, .ppEnabledLayerNames = &layer, .enabledExtensionCount = bee_headless ? 0 : 2, .ppEnabledExtensionNames = ie}, 0, &inst));
@@ -172,14 +172,18 @@ bool gpu_open(void) {
     float one = 1;
     // What content may use, wherever the GPU has it: bee_gpu() says what was turned on.
     VkPhysicalDeviceFeatures have; vkGetPhysicalDeviceFeatures(phys, &have);
-    VkPhysicalDeviceFeatures want_features = {.robustBufferAccess = VK_TRUE, .multiDrawIndirect = have.multiDrawIndirect, .drawIndirectFirstInstance = have.drawIndirectFirstInstance, .geometryShader = have.geometryShader, .wideLines = have.wideLines};
+    VkPhysicalDeviceFeatures want_features = {.robustBufferAccess = VK_TRUE, .multiDrawIndirect = have.multiDrawIndirect, .drawIndirectFirstInstance = have.drawIndirectFirstInstance, .geometryShader = have.geometryShader, .wideLines = have.wideLines, .shaderFloat64 = have.shaderFloat64};
     gpu.features = want_features;
     if (!bee_headless) de[den++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     // Ray hardware, where there is any.
     const char *re[3] = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME}; int found = 0;
     uint32_t en = 0; vkEnumerateDeviceExtensionProperties(phys, 0, &en, 0);
     VkExtensionProperties *ep = calloc(en + 1, sizeof *ep);
-    if (ep && vkEnumerateDeviceExtensionProperties(phys, 0, &en, ep) >= 0) for (uint32_t i = 0; i < en; i++) for (int k = 0; k < 3; k++) found += !strcmp(ep[i].extensionName, re[k]);
+    bool piped = false;
+    if (ep && vkEnumerateDeviceExtensionProperties(phys, 0, &en, ep) >= 0) for (uint32_t i = 0; i < en; i++) {
+        for (int k = 0; k < 3; k++) found += !strcmp(ep[i].extensionName, re[k]);
+        piped = piped || !strcmp(ep[i].extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    }
     free(ep);
     VkPhysicalDeviceRayQueryFeaturesKHR rq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR as = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &rq};
@@ -191,6 +195,14 @@ bool gpu_open(void) {
         as = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &rq, .accelerationStructure = VK_TRUE};
     }
     if (gpu.rays) for (int k = 0; k < 3; k++) de[den++] = re[k];
+    // And pipelines for shaders that follow rays, where it has them.
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    if (gpu.rays && piped) {
+        vkGetPhysicalDeviceFeatures2(phys, &(VkPhysicalDeviceFeatures2){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &rp});
+        gpu.ray_pipes = rp.rayTracingPipeline;
+        rp = (VkPhysicalDeviceRayTracingPipelineFeaturesKHR){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, .rayTracingPipeline = VK_TRUE};
+    }
+    if (gpu.ray_pipes) { de[den++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME; rq.pNext = &rp; }
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = gpu.rays ? &as : 0, .bufferDeviceAddress = gpu.rays, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE, .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE};
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE, .shaderDemoteToHelperInvocation = VK_TRUE, .pNext = &f12};
     TRY(vkCreateDevice(phys, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &one}, .enabledExtensionCount = den, .ppEnabledExtensionNames = de, .pEnabledFeatures = &want_features}, 0, &dev));

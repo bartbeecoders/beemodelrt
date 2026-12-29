@@ -27,10 +27,14 @@ pub struct Picture { pub w: u32, pub h: u32, pub rgb: Vec<u8> }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Progress { pub rays: u32, pub of: u32, pub seconds: f32, pub done: bool, /** The grain is being taken out. */ pub cleaning: bool, pub ready: bool, /** Without a light of its own the scene got some. */ pub lit: bool, pub triangles: usize, /** How many objects have other modifiers than while working, and how many of them are less fine than they should be, for lack of room. */ pub others: (usize, usize) }
 
-struct Shared { film: Exposed, stop: AtomicBool, over: AtomicBool, ready: AtomicBool, lit: AtomicBool, triangles: AtomicUsize, others: AtomicUsize, lowered: AtomicUsize, tiles: AtomicU64, of: u32, millis: AtomicU64, how: Mutex<(Tone, bool)>, /** See `Making::finer`. */ finer: Mutex<Option<Finer>>, /** Whether the grain goes out at the end. */ denoise: bool, cleaning: AtomicBool, /** Little enough grain is left before all rays were there. */ enough: AtomicBool, /** It was stopped before all of it was there. */ short: AtomicBool, /** For a GPU: the scene, once it is ready to be taken; what that sends; and how many rays it is at. */ handed: Mutex<Handed>, fed: Mutex<Option<Fed>>, picture: Mutex<Option<Picture>>, /** How often a picture was asked for; and which asking the last one answered. */ asked: AtomicU64, answered: Mutex<u64>, noise: f32 }
+struct Shared { film: Exposed, stop: AtomicBool, over: AtomicBool, ready: AtomicBool, lit: AtomicBool, triangles: AtomicUsize, others: AtomicUsize, lowered: AtomicUsize, tiles: AtomicU64, of: u32, millis: AtomicU64, how: Mutex<(Tone, bool)>, /** See `Making::finer`. */ finer: Mutex<Option<Finer>>, /** Whether the grain goes out at the end. */ denoise: bool, cleaning: AtomicBool, /** Little enough grain is left before all rays were there. */ enough: AtomicBool, /** It was stopped before all of it was there. */ short: AtomicBool, /** For a GPU: the scene, once it is ready to be taken; what that sends; and how many rays it is at. */ handed: Mutex<Handed>, fed: Mutex<Option<Fed>>, picture: Mutex<Option<Arc<Picture>>>, /** How often a picture was asked for; and which asking the last one answered. */ asked: AtomicU64, answered: Mutex<u64>, noise: f32, /** No more light comes, as all of it is there or it was stopped, and the grain is out if that was to be: only how it looks may still come. */ whole: AtomicBool, /** The last look at it and how that was developed, if it is all of the picture: see `Kept::develop`. */ full: Mutex<Option<(Tone, bool, Arc<Picture>)>> }
 /// Who works at it: this one's threads, or somebody else, who is asked first and may say no.
 enum Handed { No, Ready(Scene, Camera), Taken, Refused }
-/// Eight numbers a pixel for each half of the rays, as trace.glsl has them: the light of all rays, their number, and packed what is there.
+/// What a GPU has of a picture, in one of three forms, which are told apart by how long they are. Four numbers a pixel: the
+/// light of all rays, and how many those were. Twice that, of a picture that is complete and whose grain the GPU took
+/// out itself: the same, then four numbers a pixel for the light without its grain. Or sixteen, of a picture whose grain is
+/// still to go out: eight a pixel for each half of the rays, as trace.glsl has them: the light, how many rays, and
+/// packed what is there.
 struct Fed { grains: Vec<f32>, rays: (u32, u32), last: bool }
 /// A picture that is being made on other threads. Dropping it ends that.
 pub struct Making { shared: Arc<Shared>, began: Instant }
@@ -52,8 +56,9 @@ impl Exposed {
         }
         out
     }
-    /// Takes the grain out. Needs a few rays for each pixel.
+    /// Takes the grain out, if that isn't done. Needs a few rays for each pixel.
     fn clean(&self, threads: usize, stop: &AtomicBool) {
+        if self.is_clean() { return; }
         let n = self.w * self.h;
         let mut g = Grainy { w: self.w, h: self.h, half: [vec![Vec3::zero(); n], vec![Vec3::zero(); n]], rays: vec![(1.0, 1.0); n], base: vec![Vec3::zero(); n], looks: vec![Vec3::zero(); n] };
         for i in 0..self.tiles.len() {
@@ -73,35 +78,65 @@ impl Exposed {
         }
         if let Some(c) = clean(&g, threads, stop) { if let Ok(mut to) = self.clean.lock() { *to = Some(c); } }
     }
-    /// Takes what a GPU has done so far, in place of what there was. `true`: it has little grain left.
+    /// Takes what a GPU has done so far, in place of what there was, in one of the forms of `Fed`. `true`: it has little
+    /// grain left, as far as that is to be seen here: of the short forms the GPU has seen to it.
     fn take(&self, f: &Fed, noise: f32) -> bool {
         let n = self.w * self.h;
-        if f.grains.len() != n * 16 { return false; }
+        let (short, cleaned) = (f.grains.len() == n * 4 || f.grains.len() == n * 8, f.grains.len() == n * 8);
+        if !short && f.grains.len() != n * 16 { return false; }
         let next = AtomicUsize::new(0);
         let rough = AtomicBool::new(false);
-        std::thread::scope(|s| { for _ in 0..8 { s.spawn(|| loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= self.tiles.len() { break; }
-            let (x, y, w, h) = self.place(i);
-            let mut new = Tile { sum: Vec::with_capacity(w * h), rays: f.rays.0 + f.rays.1, half: Vec::with_capacity(w * h), half_rays: f.rays.1, calm: false, base: Vec::with_capacity(w * h), looks: Vec::with_capacity(w * h) };
-            for r in 0..h { for c in 0..w {
-                let k = ((y + r) * self.w + x + c) * 8;
-                let mut sums = [Vec3::zero(); 3];
-                for (at, rays) in [(k, f.rays.0), (n * 8 + k, f.rays.1)].iter() {
-                    if *rays == 0 { continue; }
-                    let g = &f.grains[*at..*at + 8];
-                    let l = Vec3::new(g[0], g[1], g[2]);
-                    if *at != k { new.half.push(l); }
-                    let ((a, b), (c, z), (p, q)) = (halves(g[4]), halves(g[5]), halves(g[6]));
-                    for (s, v) in sums.iter_mut().zip([l, Vec3::new(a, b, c).times(*rays as f32), Vec3::new(p, q, z).times(*rays as f32)].iter()) { *s = s.plus(*v); }
+        let mut clean = if cleaned { vec![Vec3::zero(); n] } else { Vec::new() };
+        let rows: Vec<Mutex<&mut [Vec3]>> = clean.chunks_mut(self.w * TILE).map(|r| Mutex::new(r)).collect();
+        let across = (self.w + TILE - 1) / TILE;
+        let down = self.tiles.len() / across.max(1);
+        // A row of tiles for each.
+        std::thread::scope(|s| { for _ in 0..down.min(8) { s.spawn(|| loop {
+            let j = next.fetch_add(1, Ordering::Relaxed);
+            if j >= down { break; }
+            for i in j * across..(j + 1) * across {
+                let (x, y, w, h) = self.place(i);
+                // How many rays it had is the same for every pixel of a tile, but not for every tile: the GPU leaves calm ones be.
+                let first = (y * self.w + x) * if short { 4 } else { 8 };
+                // A half that no ray was sent for yet holds nothing of this picture: what is there isn't looked at.
+                let had = |at: usize, any: u32| if any == 0 { 0 } else { f.grains[at + 3].max(0.0).min(16777216.0) as u32 };
+                let rays = if short { (had(first, 1), 0) } else { (had(first, f.rays.0), had(n * 8 + first, f.rays.1)) };
+                let mut new = Tile { sum: Vec::with_capacity(w * h), rays: rays.0 + rays.1, half: Vec::new(), half_rays: rays.1, calm: false, base: Vec::new(), looks: Vec::new() };
+                if short {
+                    for r in 0..h { let k = ((y + r) * self.w + x) * 4; for g in f.grains[k..k + w * 4].chunks_exact(4) { new.sum.push(Vec3::new(g[0], g[1], g[2])); } }
+                } else {
+                    for r in 0..h { for c in 0..w {
+                        let k = ((y + r) * self.w + x + c) * 8;
+                        let mut sums = [Vec3::zero(); 3];
+                        for (at, rays) in [(k, rays.0), (n * 8 + k, rays.1)].iter() {
+                            if *rays == 0 { continue; }
+                            let g = &f.grains[*at..*at + 8];
+                            let l = Vec3::new(g[0], g[1], g[2]);
+                            if *at != k { new.half.push(l); }
+                            let ((a, b), (c, z), (p, q)) = (halves(g[4]), halves(g[5]), halves(g[6]));
+                            for (s, v) in sums.iter_mut().zip([l, Vec3::new(a, b, c).times(*rays as f32), Vec3::new(p, q, z).times(*rays as f32)].iter()) { *s = s.plus(*v); }
+                        }
+                        new.sum.push(sums[0]); new.base.push(sums[1]); new.looks.push(sums[2]);
+                    } }
+                    if noise <= 0.0 || new.grain(w, h) >= noise { rough.store(true, Ordering::Relaxed); }
                 }
-                new.sum.push(sums[0]); new.base.push(sums[1]); new.looks.push(sums[2]);
-            } }
-            if noise <= 0.0 || new.grain(w, h) >= noise { rough.store(true, Ordering::Relaxed); }
-            if let Ok(mut t) = self.tiles[i].lock() { *t = new; }
+                if let Ok(mut t) = self.tiles[i].lock() { *t = new; }
+            }
+            if cleaned { if let Ok(mut row) = rows[j].lock() { let from = (n + j * TILE * self.w) * 4; for (to, g) in row.iter_mut().zip(f.grains[from..].chunks_exact(4)) { *to = Vec3::new(g[0], g[1], g[2]); } } }
         }); } });
-        !rough.load(Ordering::Relaxed)
+        drop(rows);
+        if cleaned { if let Ok(mut to) = self.clean.lock() { *to = Some(clean); } }
+        !short && !rough.load(Ordering::Relaxed)
     }
+    /// How much of `of` rays for every pixel was never asked for, because tiles were calm before: 0 to 1.
+    fn spared(&self, of: u32) -> f64 {
+        let (mut had, mut all) = (0u64, 0u64);
+        for t in self.tiles.iter() { if let Ok(t) = t.lock() { had += t.rays.min(of) as u64; all += of as u64; } }
+        if all == 0 { 0.0 } else { 1.0 - had as f64 / all as f64 }
+    }
+    /// How many rays the tile had that had most.
+    fn most(&self) -> u32 { let mut n = 0; for t in self.tiles.iter() { if let Ok(t) = t.lock() { n = n.max(t.rays); } } n }
+    fn is_clean(&self) -> bool { match self.clean.lock() { Ok(c) => c.is_some(), Err(_) => false } }
     /// `cleaned`: without its grain, if that is there.
     pub fn develop(&self, tone: &Tone, cleaned: bool) -> Picture {
         let clean = if cleaned { self.clean.lock().ok() } else { None };
@@ -113,7 +148,7 @@ impl Exposed {
         let across = (self.w + TILE - 1) / TILE;
         // A row of tiles for each.
         let rows: Vec<Mutex<&mut [u8]>> = rgb.chunks_mut(wide).map(|r| Mutex::new(r)).collect();
-        std::thread::scope(|s| { for _ in 0..rows.len().min(8) { s.spawn(|| loop {
+        std::thread::scope(|s| { for _ in 0..rows.len().min(16) { s.spawn(|| loop {
             let j = next.fetch_add(1, Ordering::Relaxed);
             if j >= rows.len() { break; }
             if let Ok(mut row) = rows[j].lock() { for i in j * across..(j + 1) * across {
@@ -172,11 +207,12 @@ impl Making {
     pub fn start(scene: Scene, view: Camera, ask: bool, threads: usize, known: Finer, wake: fn()) -> Making {
         let set = scene.setup().clone();
         let (w, h) = (set.width as usize, set.height as usize);
-        let shared = Arc::new(Shared { film: Exposed::new(w, h), stop: AtomicBool::new(false), over: AtomicBool::new(false), ready: AtomicBool::new(false), lit: AtomicBool::new(false), triangles: AtomicUsize::new(0), others: AtomicUsize::new(0), lowered: AtomicUsize::new(0), tiles: AtomicU64::new(0), of: set.samples, millis: AtomicU64::new(0), how: Mutex::new((set.tone.clone(), set.denoise)), denoise: set.denoise, cleaning: AtomicBool::new(false), enough: AtomicBool::new(false), short: AtomicBool::new(false), handed: Mutex::new(Handed::No), finer: Mutex::new(None), fed: Mutex::new(None), picture: Mutex::new(None), asked: AtomicU64::new(0), answered: Mutex::new(0), noise: set.noise });
+        let shared = Arc::new(Shared { film: Exposed::new(w, h), stop: AtomicBool::new(false), over: AtomicBool::new(false), ready: AtomicBool::new(false), lit: AtomicBool::new(false), triangles: AtomicUsize::new(0), others: AtomicUsize::new(0), lowered: AtomicUsize::new(0), tiles: AtomicU64::new(0), of: set.samples, millis: AtomicU64::new(0), how: Mutex::new((set.tone.clone(), set.denoise)), denoise: set.denoise, cleaning: AtomicBool::new(false), enough: AtomicBool::new(false), short: AtomicBool::new(false), handed: Mutex::new(Handed::No), finer: Mutex::new(None), fed: Mutex::new(None), picture: Mutex::new(None), asked: AtomicU64::new(0), answered: Mutex::new(0), noise: set.noise, whole: AtomicBool::new(false), full: Mutex::new(None) });
         let began = Instant::now();
         let s = shared.clone();
         std::thread::spawn(move || {
             let mut scene = scene;
+            let mut handed = false;
             // One at a time: who starts again and again would need the memory for all of them.
             let stage = {
                 let _one = PREPARING.lock();
@@ -193,11 +229,13 @@ impl Making {
                         if s.stop.load(Ordering::SeqCst) { break false; }
                         match s.handed.lock() { Ok(h) => match &*h { Handed::Taken => break true, Handed::Refused => break false, _ => {} }, Err(_) => break false }
                     };
-                    if took { drop(scene); s.fetch(began, wake); return; }
+                    handed = took;
                 }
-                if s.stop.load(Ordering::SeqCst) { None } else { Stage::of(&scene, &view, set.aspect(), &s.stop) }
+                if handed || s.stop.load(Ordering::SeqCst) { None } else { Stage::of(&scene, &view, set.aspect(), &s.stop) }
             };
             drop(scene);
+            // A GPU works at it. Nothing is held meanwhile: the next picture of a film gets ready while this one is looked at.
+            if handed { s.fetch(began, wake); return; }
             let stage = match stage { Some(g) => g, None => { s.over.store(true, Ordering::SeqCst); wake(); return; } };
             s.lit.store(stage.lit, Ordering::SeqCst);
             s.triangles.store(stage.triangles, Ordering::SeqCst);
@@ -240,6 +278,13 @@ impl Making {
     pub fn stop(&self) { self.shared.stop.store(true, Ordering::SeqCst); }
     /// It goes on no more: all is there, or it was stopped.
     pub fn is_over(&self) -> bool { self.shared.over.load(Ordering::SeqCst) }
+    /// Whether the picture itself is there, which is a little sooner: only how it looks in a window may still come. `false`:
+    /// it was stopped before that. `None`: not yet. `kept` can develop it from then on.
+    pub fn whole(&self) -> Option<bool> {
+        let s = &self.shared;
+        if !s.whole.load(Ordering::SeqCst) && !self.is_over() { return None; }
+        Some(!s.short.load(Ordering::SeqCst) && (s.tiles.load(Ordering::Relaxed) >= s.film.tiles.len() as u64 * s.of as u64 || s.enough.load(Ordering::SeqCst)))
+    }
     pub fn progress(&self) -> Progress {
         let s = &self.shared;
         let n = s.film.tiles.len() as u64;
@@ -248,7 +293,7 @@ impl Making {
         Progress { rays: (done / n.max(1)) as u32, of: s.of, seconds: s.millis.load(Ordering::Relaxed) as f32 / 1000.0, cleaning: s.cleaning.load(Ordering::SeqCst), done: self.is_over() && !s.short.load(Ordering::SeqCst) && (done >= n * s.of as u64 || s.enough.load(Ordering::SeqCst)), ready: s.ready.load(Ordering::SeqCst), lit: s.lit.load(Ordering::SeqCst), triangles: s.triangles.load(Ordering::SeqCst), others: (s.others.load(Ordering::SeqCst), s.lowered.load(Ordering::SeqCst)) }
     }
     /// What there is to see, if that is new.
-    pub fn picture(&self) -> Option<Picture> { match self.shared.picture.lock() { Ok(mut p) => p.take(), Err(_) => None } }
+    pub fn picture(&self) -> Option<Arc<Picture>> { match self.shared.picture.lock() { Ok(mut p) => p.take(), Err(_) => None } }
     /// To develop it on another thread, also once this is gone.
     pub fn kept(&self) -> Kept { Kept(self.shared.clone()) }
     /// What objects show in pictures, once that is worked out: the next picture may use it again. It is given once.
@@ -262,12 +307,26 @@ impl Making {
     }
 }
 pub struct Kept(Arc<Shared>);
-impl Kept { pub fn develop(&self, tone: &Tone, cleaned: bool) -> Picture { self.0.film.develop(tone, cleaned) } }
+impl Kept {
+    /// All of it, for a screen. The last look at a picture that is complete is that already, if it was developed in this
+    /// way and is no smaller: then that is waited for and given, and nothing is worked out twice.
+    pub fn develop(&self, tone: &Tone, cleaned: bool) -> Arc<Picture> {
+        if self.0.whole.load(Ordering::SeqCst) { if let Ok(_look) = self.0.answered.lock() {
+            if let Ok(f) = self.0.full.lock() { if let Some((t, c, p)) = f.as_ref() { if t == tone && *c == cleaned { return p.clone(); } } }
+        } }
+        Arc::new(self.0.film.develop(tone, cleaned))
+    }
+}
 impl Shared {
     /// All rays are in.
     fn end(&self, began: Instant, threads: usize, wake: fn()) {
         self.millis.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
-        if self.denoise && !self.stop.load(Ordering::SeqCst) {
+        // For measuring: BEEMODEL_TIMES=1.
+        if std::env::var("BEEMODEL_TIMES").is_ok() {
+            // What a picture that was stopped didn't get is not what calm tiles went without.
+            if self.stop.load(Ordering::SeqCst) { eprintln!("traced: {:.3} s; stopped", began.elapsed().as_secs_f32()); } else { eprintln!("traced: {:.3} s; calm tiles went without {:.1} % of the samples", began.elapsed().as_secs_f32(), self.film.spared(self.of) * 100.0); }
+        }
+        if self.denoise && !self.stop.load(Ordering::SeqCst) && !self.film.is_clean() {
             self.cleaning.store(true, Ordering::SeqCst);
             wake();
             self.film.clean(threads, &self.stop);
@@ -275,7 +334,7 @@ impl Shared {
             self.millis.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
         if self.denoise && self.stop.load(Ordering::SeqCst) { self.short.store(true, Ordering::SeqCst); }
-        self.renew();
+        self.look(Some(wake));
         self.over.store(true, Ordering::SeqCst);
         wake();
     }
@@ -289,6 +348,10 @@ impl Shared {
                 let calm = self.film.take(&f, self.noise) && f.rays.0 + f.rays.1 >= SURE * 2;
                 self.tiles.store((f.rays.0 + f.rays.1).min(self.of) as u64 * self.film.tiles.len() as u64, Ordering::Relaxed);
                 if calm && !f.last { self.enough.store(true, Ordering::SeqCst); }
+                // A GPU that left every tile be before the last ray ends the picture itself: then it is clear enough too, with
+                // as many rays as the tile that got most.
+                let most = self.film.most();
+                if f.last && most >= SURE && most < self.of { self.tiles.store(most as u64 * self.film.tiles.len() as u64, Ordering::Relaxed); self.enough.store(true, Ordering::SeqCst); }
                 if f.last || calm { break; }
                 self.renew();
                 wake();
@@ -299,14 +362,20 @@ impl Shared {
         let n = match std::thread::available_parallelism() { Ok(n) => n.get().saturating_sub(1).max(1), Err(_) => 4 };
         self.end(began, n, wake);
     }
-    fn renew(&self) {
+    fn renew(&self) { self.look(None); }
+    /// Makes of it what a window shows. `last`: all the light is there, which is said as soon as nobody else can come
+    /// between: who wants the picture itself is woken, and gets this look if it will do: see `Kept::develop`.
+    fn look(&self, last: Option<fn()>) {
         let me = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         // One at a time, and the last one says how it is.
-        let mut answered = match self.answered.lock() { Ok(a) => a, Err(_) => return };
+        let answered = self.answered.lock();
+        if let Some(wake) = last { self.whole.store(true, Ordering::SeqCst); wake(); }
+        let mut answered = match answered { Ok(a) => a, Err(_) => return };
         if *answered >= me { return; }
         let now = self.asked.load(Ordering::SeqCst);
         let (t, c) = match self.how.lock() { Ok(h) => h.clone(), Err(_) => return };
-        let p = self.film.glance(&t, c);
+        let p = Arc::new(self.film.glance(&t, c));
+        if last.is_some() && p.w as usize == self.film.w && p.h as usize == self.film.h { if let Ok(mut f) = self.full.lock() { *f = Some((t, c, p.clone())); } }
         if let Ok(mut o) = self.picture.lock() { *o = Some(p); }
         *answered = now;
     }

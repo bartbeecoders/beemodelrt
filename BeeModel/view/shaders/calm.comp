@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "trace.glsl"
+// Which tiles of a picture have little grain left: `Tile::grain` of render/src/film.rt, from how much the two halves of
+// the rays differ at the worst 8 by 8 pixels of a tile of 32 by 32. Such a tile gets no more rays: trace.comp looks here.
+// A group of threads for a tile, a thread for each of its 16 blocks.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(push_constant) uniform Push { uvec2 grains, marks; uint wide, high, across; float noise; } go;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Marks { uint v[]; };
+#define DARK uintBitsToFloat(0x3ca3d70au) // 0.02, as the processor has it
+#define SURE 32.0 // not before each pixel has had so many rays
+shared float worst[16];
+
+void main() {
+    const uvec2 tile = gl_WorkGroupID.xy;
+    const uint t = tile.y * go.across + tile.x, n = go.wide * go.high;
+    Marks marks = Marks(go.marks);
+    const bool calm = marks.v[t] != 0u;
+    const uvec2 from = tile * 32u + gl_LocalInvocationID.xy * 8u, to = min(from + 8u, uvec2(go.wide, go.high));
+    Grains all = Grains(go.grains);
+    // Every pixel of a tile has had as many rays: the second half first, as film.rt has them.
+    const uint first = tile.y * 32u * go.wide + tile.x * 32u;
+    const float a = all.v[n + first].light.w, b = all.v[first].light.w;
+    float w = 0.0;
+    if (!calm && from.x < go.wide && from.y < go.high) {
+        // The two differ by more than all of them together are off.
+        precise float k = sqrt(a * b) / (a + b);
+        precise float sum = 0.0;
+        float many = 0.0;
+        for (uint y = from.y; y < to.y; y++) for (uint x = from.x; x < to.x; x++) {
+            const uint i = y * go.wide + x;
+            const vec3 half_ = all.v[n + i].light.rgb;
+            precise vec3 both = all.v[i].light.rgb + half_;
+            precise vec3 p = half_ * (1.0 / a);
+            precise vec3 q = (both - half_) * (1.0 / b);
+            precise float d = abs(p.x - q.x) + abs(p.y - q.y); d = d + abs(p.z - q.z);
+            // What is dark counts for more, as the eye sees it.
+            precise float l = both.x + both.y; l = l + both.z; l = l / (a + b);
+            precise float part = d * k / (sqrt(max(l, 0.0)) + DARK);
+            sum = sum + part;
+            many += 1.0;
+        }
+        w = sum / max(many, 1.0);
+    }
+    worst[gl_LocalInvocationIndex] = w;
+    barrier();
+    if (gl_LocalInvocationIndex != 0u || calm) return;
+    float most = 0.0;
+    for (uint i = 0u; i < 16u; i++) most = max(most, worst[i]);
+    if (a >= 1.0 && b >= 1.0 && a + b >= SURE && most < go.noise) marks.v[t] = 1u;
+}

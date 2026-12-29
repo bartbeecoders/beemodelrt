@@ -8,7 +8,7 @@
 #define BEE_FRAMES 2 // in flight at once
 #define BEE_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
-typedef struct { VkDevice dev; VkPhysicalDevice phys; VkPhysicalDeviceFeatures features; /* It follows rays by itself (ray queries), and shaders may be given addresses. */ bool rays; /* It is a card of its own, not a part of the processor. */ bool card; } BeeGpu;
+typedef struct { VkDevice dev; VkPhysicalDevice phys; VkPhysicalDeviceFeatures features; /* It follows rays by itself (ray queries), and shaders may be given addresses. */ bool rays; /* It is a card of its own, not a part of the processor. */ bool card; /* Shaders that follow rays may have a pipeline of their own (a ray tracing pipeline), which some GPUs run faster than a compute shader. */ bool ray_pipes; } BeeGpu;
 typedef struct { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceSize size; } BeeBuf; // always mapped
 typedef struct { VkImage i; VkDeviceMemory m; VkImageView v; } BeeImg;
 typedef struct {

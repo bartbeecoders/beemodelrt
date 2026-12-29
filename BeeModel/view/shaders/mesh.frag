@@ -9,6 +9,7 @@ layout(location=0) in vec3 n; layout(location=1) flat in vec3 color; layout(loca
 layout(location=7) in vec2 mapped; layout(location=8) flat in uint which;
 layout(location=0) out vec4 o;
 layout(constant_id=0) const bool only_holes = false; // it is only for how far everything is
+layout(constant_id=1) const bool all_detail = false; // every layer of noise, however little of the screen it gets
 // A studio: a bright ceiling, a dark floor, and three lamps, which are softer in what is rough.
 float lamp(vec3 d, vec3 to, float size, float rough) { float w = mix(0.03, 0.75, rough); return smoothstep(size - w, size + w * 0.3, dot(d, normalize(to))) / (1.0 + 1.5 * rough * rough); }
 vec3 studio(vec3 d, float rough) {
@@ -42,7 +43,10 @@ vec3 material(vec3 m, vec3 view, bool behind) {
         mat3 to = transpose(mat3(objects[which].row0.xyz, objects[which].row1.xyz, objects[which].row2.xyz)); // its columns: the object's axes
         vec3 size = vec3(length(to[0]), length(to[1]), length(to[2])), safe = max(size, vec3(1e-30)), on = n * to, u, v;
         lean_of(dFdx(own), dFdy(own), dFdx(mapped), dFdy(mapped), u, v);
-        Feel f = net_run(wear, own / safe, mapped, dot(on, on) > 0.0 ? normalize(on) : vec3(0, 0, 1), size, u, v);
+        // How much of the surface a pixel shows, the narrow way, however the view is rolled: the low layers of noise
+        // that is finer than that aren't worked out.
+        const vec3 dx = dFdx(at), dy = dFdy(at); const float broad = max(length(dx), length(dy)); const vec3 across = broad > 0.0 ? cross(dx / broad, dy) : vec3(0);
+        Feel f = net_run(wear, own / safe, mapped, dot(on, on) > 0.0 ? normalize(on) : vec3(0, 0, 1), across * to, size, u, v, all_detail ? 0.0 : length(across), 0.0);
         if (f.bent) { vec3 w = to * (f.normal / safe) * (behind ? -1.0 : 1.0); if (dot(w, w) > 0.0) { w = normalize(w); float c = dot(w, view); m = c < 0.01 ? normalize(w + view * (0.01 - c)) : w; } }
         base = f.color; metal = f.metallic; rough = f.roughness;
     }
