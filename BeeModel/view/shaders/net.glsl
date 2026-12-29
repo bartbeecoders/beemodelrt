@@ -5,6 +5,7 @@ struct Feel { vec3 color; float metallic, roughness; bool bent; vec3 normal; }; 
 const uint N_VALUE = 1, N_COLOR = 2, N_PLACE = 3, N_MAPPING = 4, N_NOISE = 5, N_VORONOI = 6, N_WAVE = 7, N_CHECKER = 8, N_GRADIENT = 9, N_BRICK = 10, N_MAGIC = 11, N_RAMP = 12, N_MIX = 13, N_MATH = 14, N_RANGE = 15, N_HUE = 16, N_BRIGHT = 17, N_INVERT = 18, N_GAMMA = 19, N_SPLIT = 20, N_JOIN = 21, N_PICTURE = 22, N_BUMP = 23, N_RELIEF = 24, N_VECTORS = 25;
 vec3 net_held[HELD];
 vec3 net_whole, net_looks; vec2 net_map; // at the place where the order at hand is run
+float net_wide, net_blur; // how many metres across what is seen at once there is, or 0, and how much of that is by scattered light: `wide` and `blur` of a Point in net.rt
 uint net_numbers;
 float unit_(float v) { return clamp(v, 0.0, 1.0); }
 float even_(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
@@ -50,13 +51,18 @@ float noise_(vec3 p) {
     vec2 y = mix(x.xz, x.yw, w.y);
     return mix(y.x, y.y, w.z) * 0.982;
 }
-float cloud_(vec3 p, float detail, float rough, float gaps) {
+// `grain`: how many cells of the first layer what is seen at once is across, or 0: a layer that is too fine to be seen
+// there isn't worked out, unless it is one of the high ones. `cloud` in net.rt.
+float cloud_(vec3 p, float detail, float rough, float gaps, float grain) {
     float size = 1.0, much = 1.0, most = 0.0, sum = 0.0, rest = detail - floor(detail);
     uint many = uint(detail) + 1;
     float one = 0.0;
     for (uint i = 0; i < many + (rest > 0.0 ? 1u : 0u); i++) {
         if (i == many) one = 0.5 * sum / most + 0.5;
-        sum += noise_(p * size) * much; most += much; much *= rough; size *= gaps;
+        // In one place, so that threads beside each other that take different amounts of a layer work it out together.
+        const float k = grain * abs(size), part = max(k <= 2.0 / 3.0 ? 1.0 : k < 2.0 ? 1.0 / k - 0.5 : 0.0, unit_((much - 0.15) * 10.0));
+        if (part > 0.0) sum += noise_(p * size) * part * much;
+        most += much; much *= rough; size *= gaps;
     }
     float all = 0.5 * sum / most + 0.5;
     return rest > 0.0 ? mix(one, all, rest) : all;
@@ -185,9 +191,12 @@ vec4 net_picture(uint i, uint wrap, vec3 p, vec3 n, bool fine) {
 #endif
 }
 vec3 dark_(vec3 c) { return mix(1.055 * pow(max(c, vec3(1e-9)), vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308))); }
-// `own`: in the object's space, before its scale; `normal` too. `size`: how many metres a step along each axis is. `u` and
+// `own`: in the object's space, before its scale; `normal` too, and `flat_`, which is that of the triangle
+// itself, of any length. `size`: how many metres a step along each axis is. `u` and
 // `v`: how the map goes on, for each metre.
-Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 size, vec3 u, vec3 v) {
+// `wide` and `blur`: see `net_wide`.
+Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 flat_, vec3 size, vec3 u, vec3 v, float wide, float blur) {
+    net_wide = wide; net_blur = blur;
     const vec3 part = uintBitsToFloat(uvec3(NET(wear), NET(wear + 1), NET(wear + 2)));
     const vec3 whole = own_ * part + uintBitsToFloat(uvec3(NET(wear + 3), NET(wear + 4), NET(wear + 5)));
     const uint tape = NET(wear + 7), first = tape + 6, last = first + NET(tape);
@@ -208,16 +217,32 @@ Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 size, vec3 u, vec
         at = args + n;
         vec3 p = a[0], r = vec3(0);
         // Noise in steps is what takes long: it is asked for here, and worked out in one place.
-        uint clouds = 0; vec3 cp = p; float detail = a[2].x, rough = a[3].x, gaps = 2.0;
+        uint clouds = 0; vec3 cp = p; float detail = a[2].x, rough = a[3].x, gaps = 2.0, grain = 0.0;
+        vec3 cloud = vec3(0);
         if (kind == N_NOISE) {
             cp = p * a[1].x; gaps = a[4].x; clouds = o == 0u ? 1u : 3u;
+            // How fine it is here along the surface: `rate` of a Point in net.rt.
+            // What bends the surface (4) leaves out only what scattered light doesn't show.
+            const uint from_ = way & 3u; const float seen = (way & 4u) != 0u ? net_blur : net_wide;
+            if (from_ != 0u && n > 8u && seen > 0.0) {
+                // How far a metre along it, two ways, goes where the noise takes its place from, and from there in the noise.
+                const vec3 per = mix(vec3(0), (from_ == 2u ? part : vec3(1)) / max(size, vec3(1e-12)), greaterThan(size, vec3(1e-12)));
+                // Along the triangle itself: `rate` tells why.
+                vec3 lies = flat_ / max(size, vec3(1e-12)), l1, l2; const float long_ = max(abs(lies.x), max(abs(lies.y), abs(lies.z)));
+                along_(long_ > 0.0 ? normalize(lies / long_) : vec3(0, 0, 1), l1, l2);
+                const vec3 q1 = from_ == 3u ? vec3(dot(u, l1), dot(v, l1), 0) : l1 * per;
+                const vec3 q2 = from_ == 3u ? vec3(dot(u, l2), dot(v, l2), 0) : l2 * per;
+                const vec3 e = a[6] * q1.x + a[7] * q1.y + a[8] * q1.z, f = a[6] * q2.x + a[7] * q2.y + a[8] * q2.z;
+                // The longest that it gets, whichever way along the surface the metre goes.
+                const float ee = dot(e, e), ff = dot(f, f), ef = dot(e, f), half_ = (ee - ff) * 0.5;
+                grain = sqrt(max((ee + ff) * 0.5 + sqrt(half_ * half_ + ef * ef), 0.0)) * abs(a[1].x) * seen;
+            }
             if (a[5].x != 0.0) { vec3 d; for (int i = 0; i < 3; i++) d[i] = noise_(cp + SHIFT[i]); cp += d * a[5].x; }
         } else if (kind == N_WAVE) {
             p = (p * a[1].x + 1e-6) * 0.999999;
             cp = p * a[4].x; detail = a[3].x; rough = a[5].x; clouds = a[2].x != 0.0 ? 1u : 0u;
         }
-        vec3 cloud = vec3(0);
-        for (uint i = 0; i < clouds; i++) cloud[i] = cloud_(i == 0u ? cp : cp + SHIFT[i + 2], clamp(detail, 0.0, 15.0), max(rough, 0.0), gaps);
+        for (uint i = 0; i < clouds; i++) cloud[i] = cloud_(i == 0u ? cp : cp + SHIFT[i + 2], clamp(detail, 0.0, 15.0), max(rough, 0.0), gaps, grain);
         switch (kind) {
             case N_VALUE: case N_COLOR: r = p; break;
             case N_PLACE: r = o == 0u ? net_whole : o == 1u ? own : o == 2u ? vec3(net_map, 0) : normal; break;

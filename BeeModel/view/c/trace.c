@@ -30,13 +30,16 @@ typedef struct {
     uint64_t tried; // the frame in which there was no room for it
 } Job;
 typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows, nets, spare; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; } Said; // as in trace.glsl
-typedef struct { uint64_t job, grains; uint32_t first, count, row, rows, step, wide, high, fresh; } Go;
+typedef struct { uint64_t job, grains; uint32_t first, count, row, rows, step, wide, high, fresh; uint64_t calm; } Go;
 
 static VkDevice dev; static VkPhysicalDevice phys; static bool rays, fast;
 static PFN_vkCreateAccelerationStructureKHR create_as; static PFN_vkDestroyAccelerationStructureKHR destroy_as; static PFN_vkCmdBuildAccelerationStructuresKHR build_as;
 static PFN_vkGetAccelerationStructureBuildSizesKHR sizes_as; static PFN_vkGetAccelerationStructureDeviceAddressKHR address_as;
 static uint32_t scratch_step; static float ns_per_tick; static uint64_t tick_mask;
 static VkPipelineLayout layout, show_layout; static VkPipeline trace_pipe, show_pipe, clean_pipe; static bool denoise; static VkQueryPool queries;
+// On some GPUs the tracer is faster as the one shader of a ray tracing pipeline, which still asks by itself what each ray meets: `piped`.
+static bool piped; static VkPipeline ray_pipe; static BeeBuf ray_table; static VkStridedDeviceAddressRegionKHR ray_gen; static PFN_vkCmdTraceRaysKHR trace_rays;
+static VkPipelineStageFlags2 cs_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; static VkShaderStageFlags push_stages = VK_SHADER_STAGE_COMPUTE_BIT;
 static Tree *blas; static uint32_t blas_n; static Room scratch;
 static Gone *gone; static uint32_t gone_n, gone_room;
 // The scene, as it was given.
@@ -51,8 +54,26 @@ static double paths_of[FRAMES];
 static Job job[JOBS], shot; static uint32_t jobs; static BeeBuf bath; // how light becomes a picture, as bath.rt has it in numbers
 #define BATH (8u + 4u * 65u + 13u + 6u + 4u * (5u + 1025u))
 static uint32_t rounds, done_a, done_b; // of the picture: passes over it; and samples in each of its halves
-static struct { BeeBuf b; bool asked, there; uint32_t frame, a, b_; } back; // on its way to the processor
+static struct { BeeBuf b; bool asked, there; uint32_t frame, a, b_, form /* 0 all of both halves; 1 the light alone, and that without its grain; 2 the light alone */; } back; // on its way to the processor
+// The grain goes out of a picture on the GPU too, where that can do it: tidy.comp and fit.comp, which do what clean.rt does.
+// What they need, and how far they are. `out`: for each pixel the light of both halves together, then that without its grain.
+static struct { bool asked, want; Room sheet, spare, out; uint32_t across, down, stage /* 0 nothing yet; 1 it is at the first half, 2 at the second; 3 done */, row; } neat;
+static bool neat_can, doubles; static VkPipeline tidy_pipe, fit_pipe, calm_pipe;
+// Tiles of the picture that have little grain left get no more rays, as the processor has it (film.rt): a mark for each tile
+// of 32 by 32 pixels, which calm.comp sets after every pass; and how little that is. The marks are read here too, to know
+// how much there is to do in a frame: a little late, which only means that a frame may do less than it could.
+static struct { BeeBuf marks; VkDeviceAddress at; float noise; } calm;
+#define IDLE 0.1 // what a pixel of such a tile takes for each time it is asked, in rays
+// Pictures follow each other, as the frames of a film do: the room of one is kept for the next of that size.
+static bool keeps;
+// What the picture before had, for the next one of that size, while `keeps` says so: making so much room takes long.
+static struct { Room room, sheet, spare, out; BeeBuf back; uint32_t w, h; bool whole; } kept;
+#define TILE 16u // pixels on a side of what a group of threads in fit.comp takes
+#define GROUP 8u // and how many places it looks at between two waits: both as in fit.comp
+static double fit_cost = 3e-3, fits_of[FRAMES]; static bool fit_more[FRAMES]; // such a frame did other things too: it says nothing of what a tile takes // milliseconds for such a tile; and how many of those a frame did
 static double cost = 2e-5; // milliseconds for one ray and all that comes of it
+static double idle_of[FRAMES]; // how much of what a frame did was tiles that get no more rays: such a frame says little of what a ray takes
+static bool timed; // it was measured once: the first guess is for a slow GPU
 static uint32_t still; // frames since something changed
 
 static void room_free(Room *r) { vkDestroyBuffer(dev, r->b, 0); vkFreeMemory(dev, r->m, 0); *r = (Room){}; }
@@ -83,6 +104,12 @@ static bool room(BeeBuf *b, size_t size, VkBufferUsageFlags use) {
     bee_buf_free(b);
     return bee_buf_new(b, size + size / 2 + 256, use | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false);
 }
+// The picture goes, and all that was made for it, once the GPU is done with it.
+static void scrap(void) {
+    later((Tree){}, shot.room, back.b); later((Tree){}, neat.sheet, (BeeBuf){}); later((Tree){}, neat.spare, (BeeBuf){}); later((Tree){}, neat.out, (BeeBuf){}); later((Tree){}, (Room){}, calm.marks);
+    shot = (Job){}; back.b = (BeeBuf){}; memset(&neat, 0, sizeof neat); memset(&calm, 0, sizeof calm);
+}
+static void forget(void) { later((Tree){}, kept.room, kept.back); later((Tree){}, kept.sheet, (BeeBuf){}); later((Tree){}, kept.spare, (BeeBuf){}); later((Tree){}, kept.out, (BeeBuf){}); memset(&kept, 0, sizeof kept); }
 static void again(const Scene *s) { if (s != &live) return; for (uint32_t i = 0; i < JOBS; i++) job[i].fresh = true; still = 0; }
 static Scene *which(uint32_t k) { return k ? &still_life : &live; }
 static void *copied(const void *p, size_t bytes) { void *q = malloc(bytes + 4); if (q && bytes) memcpy(q, p, bytes); return q; }
@@ -172,24 +199,56 @@ void bee_trace_state(uint32_t *out, size_t n) {
 }
 
 // A picture of the second scene: from where, how large; or none. 1 fine; 0 there is no room.
-int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h) {
-    later((Tree){}, shot.room, back.b); shot = (Job){}; back.b = (BeeBuf){}; back.asked = back.there = false; rounds = done_a = done_b = 0;
+// `clean_`: its grain is to go out at the end; `noise`: how little grain a tile has that gets no more rays, or 0.
+int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint32_t clean_, float noise) {
+    // The GPU may still be at the last one: but what it does, it does in the order in which it was told.
+    if (shot.room.b && keeps) { forget(); kept.room = shot.room; kept.back = back.b; kept.sheet = neat.sheet; kept.spare = neat.spare; kept.out = neat.out; kept.w = shot.w; kept.h = shot.h; kept.whole = neat.want; shot.room = (Room){}; back.b = (BeeBuf){}; memset(&neat, 0, sizeof neat); }
+    scrap();
+    back.asked = back.there = false; back.form = 0; rounds = done_a = done_b = 0;
     if (!n) return 1;
     if (!rays || n != CAMERA || !w || !h || w > 32768 || h > 32768) return 0;
     const VkDeviceSize half = (VkDeviceSize)w * h * GRAIN;
-    if (!room_new(&shot.room, half * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) { shot.room = (Room){}; return 0; }
-    if (!bee_buf_new(&back.b, half * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) { room_free(&shot.room); back.b = (BeeBuf){}; return 0; }
+    const bool again_ = kept.room.b && kept.w == w && kept.h == h;
+    if (again_) { shot.room = kept.room; back.b = kept.back; kept.room = (Room){}; kept.back = (BeeBuf){}; }
+    else if (!room_new(&shot.room, half * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) { shot.room = (Room){}; return 0; }
+    else if (!bee_buf_new(&back.b, half * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) { room_free(&shot.room); back.b = (BeeBuf){}; return 0; }
     memcpy(shot.camera, v, sizeof shot.camera); shot.w = w; shot.h = h; shot.levels = 2;
     shot.level[0] = (Level){w, h, 1, 0}; shot.level[1] = (Level){w, h, 1, half};
+    // Its grain goes out here too, if there is room for that: or the processor does it. A shader counts in 32 bits.
+    const uint64_t across = (w + TILE - 1) / TILE * TILE + 24, down = (h + TILE - 1) / TILE * TILE + 24;
+    neat.asked = clean_ != 0;
+    if (clean_ && neat_can && across * down <= 700000000u) {
+        neat.across = (uint32_t)across; neat.down = (uint32_t)down;
+        if (again_ && kept.whole) { neat.sheet = kept.sheet; neat.spare = kept.spare; neat.out = kept.out; kept.sheet = kept.spare = kept.out = (Room){}; neat.want = true; }
+        else neat.want = room_new(&neat.sheet, across * down * 96, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) && room_new(&neat.spare, (VkDeviceSize)w * h * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) && room_new(&neat.out, (VkDeviceSize)w * h * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (!neat.want) { room_free(&neat.sheet); room_free(&neat.spare); room_free(&neat.out); }
+    }
+    // What the processor is shown of it needs a little room of its own: without that it gets all there is, as much as that is.
+    if (!neat.want && tidy_pipe && (uint64_t)w * h <= 800000000u) {
+        if (again_ && kept.out.b && !kept.whole) { neat.out = kept.out; kept.out = (Room){}; }
+        else if (!room_new(&neat.out, (VkDeviceSize)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) neat.out = (Room){};
+    }
+    forget();
+    // No tile is calm yet. The marks are new for each picture: the GPU may still be writing those of the last one.
+    if (noise > 0 && calm_pipe && bee_buf_new(&calm.marks, (VkDeviceSize)((w + 31) / 32) * ((h + 31) / 32) * 4 + 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true)) { memset(calm.marks.p, 0, calm.marks.size); calm.at = address(calm.marks.b); calm.noise = noise; } else calm.marks = (BeeBuf){};
     return 1;
 }
 // How many samples are done, and of how many; whether it can't go on.
-void bee_trace_goes(uint32_t *out, size_t n) { if (n < 3) return; out[0] = shot.done; out[1] = still_life.samples; out[2] = !shot.room.b; if (n > 3) out[3] = back.there && bee_frames() - back.frame > FRAMES; }
+// Whether something waits to be given back, which happens a few frames after the GPU is done with it: so some more frames
+// should follow, or it would stay until something else makes one.
+uint32_t bee_trace_owes(void) { return rays && gone_n > 0; }
+// `on`: pictures of one size follow each other from now on, as in a film, and each takes over the room of the one before it.
+void bee_trace_keep(uint32_t on) { keeps = on != 0; if (!keeps) forget(); }
+// And whether what was asked for is there; and how many numbers a pixel that is: see bee_trace_read.
+void bee_trace_goes(uint32_t *out, size_t n) { if (n < 3) return; out[0] = shot.done; out[1] = still_life.samples; out[2] = !shot.room.b; if (n > 3) out[3] = back.there && bee_frames() - back.frame > FRAMES; if (n > 4) out[4] = back.form == 1 ? 8 : back.form == 2 ? 4 : 16; }
 void bee_trace_ask(void) { if (shot.room.b && !back.there) back.asked = true; }
-// Fetches a piece of what was asked for, beginning at the number `from`: eight numbers a pixel for each half, and how many
-// samples these have. After the last piece the next may be asked for. 1 it is there.
+// Fetches a piece of what was asked for, beginning at the number `from`, and how many passes each half has had. It comes in
+// one of three forms. 4 numbers a pixel: the light of both halves together, and how many rays that was. 8 numbers, of a
+// picture that is complete and whose grain was taken out here: the same, then for each pixel four for the light without
+// its grain. 16 numbers, of a complete picture whose grain the processor has to take out: eight a pixel for each half, as
+// trace.glsl has them. After the last piece the next may be asked for. 1 it is there.
 int32_t bee_trace_read(float *out, size_t n, uint64_t from, uint32_t *samples, size_t sn) {
-    const size_t all = shot.room.b ? (size_t)shot.w * shot.h * 16 : 0;
+    const size_t all = shot.room.b ? (size_t)shot.w * shot.h * (back.form == 1 ? 8 : back.form == 2 ? 4 : 16) : 0;
     if (!all || sn < 2 || from > all || n > all - from) return 0;
     if (!back.there || bee_frames() - back.frame <= FRAMES) return 0;
     memcpy(out, (const float *)back.b.p + from, n * 4); samples[0] = back.a; samples[1] = back.b_;
@@ -221,7 +280,7 @@ static void wait_for(VkCommandBuffer c, VkPipelineStageFlags2 s0, VkAccessFlags2
     vkCmdPipelineBarrier2(c, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = s0, .srcAccessMask = a0, .dstStageMask = s1, .dstAccessMask = a1}});
 }
 #define AS_STAGE VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
-#define CS_STAGE VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+#define CS_STAGE cs_stage
 #define AS_READ VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
 #define AS_WRITE VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
 // Trees for the meshes that have none: 1 all have one, 0 more to come, -1 there is no room.
@@ -297,12 +356,19 @@ static bool filled(unsigned f, Scene *x) {
     x->frame[f].version = x->version;
     return true;
 }
+// 1: every layer of noise everywhere, however far away: BEE_ALL_DETAIL=1. See `wide` in trace.comp.
+static uint64_t fine;
 static void told(unsigned f, uint32_t i, const Scene *x, const Job *j) {
     const float *v = j->camera;
-    Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0, address(x->frame[f].nets.b), 0,
+    Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0, address(x->frame[f].nets.b), fine,
         .size = {j->w, j->h, x->bounces, x->lamps_n}, .flags = {x->sky.there, x->sky.light, x->thin}};
     memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(&s.flags[3], v + 17, 4); memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16);
     memcpy((uint8_t *)x->frame[f].jobs.p + i * 512, &s, sizeof s);
+}
+// Rays for so many pixels across and down, by the pipeline that is bound.
+static void follow(VkCommandBuffer c, uint32_t wide, uint32_t rows) {
+    const VkStridedDeviceAddressRegionKHR none = {};
+    if (piped) trace_rays(c, &ray_gen, &none, &none, &none, wide, rows, 1); else vkCmdDispatch(c, (wide + 7) / 8, (rows + 7) / 8, 1);
 }
 static void work(VkCommandBuffer c, unsigned f, uint32_t i, double *paths) {
     Scene *x = &live; Job *j = &job[i];
@@ -323,9 +389,9 @@ static void work(VkCommandBuffer c, unsigned f, uint32_t i, double *paths) {
             if (count > x->samples - j->done) count = x->samples - j->done;
         }
         if (rows > l->h - j->row) rows = l->h - j->row;
-        const Go go = {address(x->frame[f].jobs.b) + i * 512, j->room.at + l->at, finest ? j->done : 0, count, j->row, rows, l->step, l->w, l->h, !finest || !j->done};
-        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof go, &go);
-        vkCmdDispatch(c, (l->w + 7) / 8, (rows + 7) / 8, 1);
+        const Go go = {address(x->frame[f].jobs.b) + i * 512, j->room.at + l->at, finest ? j->done : 0, count, j->row, rows, l->step, l->w, l->h, !finest || !j->done, 0};
+        vkCmdPushConstants(c, layout, push_stages, 0, sizeof go, &go);
+        follow(c, l->w, rows);
         const double did = (double)l->w * rows * count;
         *paths -= did; paths_of[f] += did;
         j->row += rows;
@@ -343,36 +409,101 @@ static void clean(VkCommandBuffer c, uint32_t i) {
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, clean_pipe);
     for (uint32_t r = 0; r < 6; r++) {
         const struct { uint64_t grains, clean; uint32_t wide, high, round; } go = {j->room.at + l->at, j->clean.at, l->w, l->h, r};
-        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof go, &go);
+        vkCmdPushConstants(c, layout, push_stages, 0, sizeof go, &go);
         vkCmdDispatch(c, (l->w + 7) / 8, (l->h + 7) / 8, 1);
         wait_for(c, CS_STAGE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS_STAGE | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
     j->cleaned = j->shown; j->cleaned_at = finest ? j->done : 1;
 }
+// Takes the grain out of the picture, as much of it as there is time for: first all that fit.comp needs, then that for
+// rows of 16 by 16 pixels, one half of the rays after the other.
+static void neaten(VkCommandBuffer c, unsigned f, double ms) {
+    const Job *j = &shot; const uint32_t w = j->w, h = j->h, across = (w + TILE - 1) / TILE, down = (h + TILE - 1) / TILE;
+    const VkAccessFlags2 read = VK_ACCESS_2_SHADER_STORAGE_READ_BIT, write = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    if (!neat.stage) {
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, tidy_pipe);
+        for (uint32_t r = 0; r < 5; r++) {
+            const struct { uint64_t grains, sheet, spare; uint32_t wide, high, round, across, down, halves; } go = {j->room.at, neat.sheet.at, r == 4 ? neat.out.at : neat.spare.at, w, h, r, neat.across, neat.down, 3};
+            vkCmdPushConstants(c, layout, push_stages, 0, sizeof go, &go);
+            if (r == 3) vkCmdDispatch(c, (neat.across + 7) / 8, (neat.down + 7) / 8, 1); else vkCmdDispatch(c, (w + 7) / 8, (h + 7) / 8, 1);
+            wait_for(c, CS_STAGE, write, CS_STAGE, read | write);
+        }
+        neat.stage = 1; neat.row = 0; fit_more[f] = true;
+    }
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, fit_pipe);
+    double tiles = ms / fit_cost;
+    while (neat.stage < 3 && tiles > 0) {
+        uint32_t rows = down - neat.row; const double can = tiles / across;
+        if (can < rows) { if (can < 1 && fits_of[f] > 0) break; rows = can < 1 ? 1 : (uint32_t)can; }
+        const struct { uint64_t grains, sheet, spare, clean; uint32_t wide, high, across, down, half, row; } go = {j->room.at, neat.sheet.at, neat.spare.at, neat.out.at + (uint64_t)w * h * 16, w, h, neat.across, neat.down, neat.stage - 1, neat.row};
+        vkCmdPushConstants(c, layout, push_stages, 0, sizeof go, &go);
+        vkCmdDispatch(c, across, rows, 1);
+        wait_for(c, CS_STAGE, write, CS_STAGE | VK_PIPELINE_STAGE_2_COPY_BIT, read | write | VK_ACCESS_2_TRANSFER_READ_BIT);
+        tiles -= (double)across * rows; fits_of[f] += (double)across * rows;
+        neat.row += rows; if (neat.row >= down) { neat.row = 0; neat.stage++; }
+    }
+}
 // The picture: its passes are always the same ones, however fast it goes, and so is the picture.
 static void develop(VkCommandBuffer c, unsigned f, double *paths) {
     Scene *x = &still_life; Job *j = &shot;
     told(f, 0, x, j);
+    // How many pixels of each row of tiles still get rays, as far as is known here: `paths` is for those. The others are left
+    // out by the shader, which takes little.
+    static uint32_t live[1024];
+    const uint32_t across = (j->w + 31) / 32, down = (j->h + 31) / 32;
+    const bool marked = calm.noise > 0 && j->done >= 32 && down <= 1024;
+    if (marked) { const uint32_t *m = calm.marks.p; for (uint32_t ty = 0; ty < down; ty++) { uint32_t n = 0; for (uint32_t tx = 0; tx < across; tx++) if (!m[ty * across + tx]) n += tx * 32 + 32 <= j->w ? 32 : j->w - tx * 32; live[ty] = n; } }
+    // No tile gets more rays: the picture is as clear as it was asked to be, and counts as complete. Who takes it sees from
+    // how many rays its tiles have had that these weren't all.
+    uint32_t left = 0; if (marked) for (uint32_t ty = 0; ty < down; ty++) left += live[ty];
+    if (marked && !left && !j->row && done_a && done_b && j->done < x->samples) { const uint32_t rest = x->samples - j->done; j->done += rest; done_a += rest / 2; done_b += rest - rest / 2; }
     while (*paths > 0 && j->done < x->samples) {
         uint32_t count = j->done < 1 ? 1 : j->done > 16 ? 16 : j->done; if (count > x->samples - j->done) count = x->samples - j->done;
         const uint32_t half = rounds & 1; const Level *l = &j->level[half];
-        const double can = *paths / ((double)l->w * count);
-        uint32_t rows = l->h - j->row; if (can < rows) rows = can < 8 ? 8 : (uint32_t)can / 8 * 8; if (rows > l->h - j->row) rows = l->h - j->row;
-        const Go go = {address(x->frame[f].jobs.b), j->room.at + l->at, j->done, count, j->row, rows, 1, l->w, l->h, half ? !done_b : !done_a};
-        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof go, &go);
-        vkCmdDispatch(c, (l->w + 7) / 8, (rows + 7) / 8, 1);
-        const double did = (double)l->w * rows * count;
-        *paths -= did; paths_of[f] += did; j->row += rows;
-        if (j->row >= l->h) { j->row = 0; j->done += count; *(half ? &done_b : &done_a) += count; rounds++; }
+        // As many rows as there is time for, eight at a time, and eight at least.
+        uint32_t rows = 0; double did = 0, idle = 0;
+        while (j->row + rows < l->h) {
+            const uint32_t y = j->row + rows, more = l->h - y < 8 ? l->h - y : 8, lit = marked ? live[y >> 5] : l->w;
+            const double none = (double)(l->w - lit) * IDLE * more, all = (double)lit * count * more + none;
+            if (rows && did + all > *paths) break;
+            did += all; idle += none; rows += more;
+        }
+        const Go go = {address(x->frame[f].jobs.b), j->room.at + l->at, j->done, count, j->row, rows, 1, l->w, l->h, half ? !done_b : !done_a, calm.noise > 0 ? calm.at : 0};
+        vkCmdPushConstants(c, layout, push_stages, 0, sizeof go, &go);
+        follow(c, l->w, rows);
+        *paths -= did; paths_of[f] += did; idle_of[f] += idle; j->row += rows;
+        const bool pass = j->row >= l->h;
+        if (pass) { j->row = 0; j->done += count; *(half ? &done_b : &done_a) += count; rounds++; }
         wait_for(c, CS_STAGE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS_STAGE | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+        // Which tiles are calm now: asked after every pass, as film.rt does it, so that it is the same picture however fast it goes.
+        if (pass && calm.noise > 0 && done_a && done_b && j->done >= 32 && j->done < x->samples) {
+            const struct { uint64_t grains, marks; uint32_t wide, high, across; float noise; } say = {j->room.at, calm.at, j->w, j->h, across, calm.noise};
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, calm_pipe);
+            vkCmdPushConstants(c, layout, push_stages, 0, sizeof say, &say);
+            vkCmdDispatch(c, across, down, 1);
+            wait_for(c, CS_STAGE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS_STAGE, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            if (!piped) vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, trace_pipe);
+        }
         // Only whole passes are of use to who asked.
         if (back.asked && !j->row) break;
     }
-    if (back.asked && !j->row && j->done) {
+    // All of it is there: its grain goes out, in frames that follow no rays, so that it is known what each of the two takes.
+    const bool whole = j->done >= x->samples, clean_ = whole && neat.want && done_a && done_b;
+    if (clean_ && neat.stage < 3 && paths_of[f] == 0) neaten(c, f, *paths * cost);
+    if (back.asked && !j->row && j->done && !(clean_ && neat.stage < 3)) {
+        // What the processor gets: the light without its grain too; or all there is, if it has to take the grain out itself; or else no more than it shows.
+        const uint32_t form = clean_ ? 1 : (whole && neat.asked) || !neat.out.b ? 0 : 2;
+        if (form == 2) {
+            const struct { uint64_t grains, sheet, spare; uint32_t wide, high, round, across, down, halves; } go = {j->room.at, 0, neat.out.at, j->w, j->h, 4, 0, 0, (done_a ? 1 : 0) | (done_b ? 2 : 0)};
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, tidy_pipe);
+            vkCmdPushConstants(c, layout, push_stages, 0, sizeof go, &go);
+            vkCmdDispatch(c, (j->w + 7) / 8, (j->h + 7) / 8, 1);
+        }
         wait_for(c, CS_STAGE | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        vkCmdCopyBuffer(c, j->room.b, back.b.b, 1, &(VkBufferCopy){.size = j->room.size});
+        if (form) vkCmdCopyBuffer(c, neat.out.b, back.b.b, 1, &(VkBufferCopy){.size = (VkDeviceSize)j->w * j->h * (form == 1 ? 32 : 16)});
+        else vkCmdCopyBuffer(c, j->room.b, back.b.b, 1, &(VkBufferCopy){.size = j->room.size});
         wait_for(c, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_HOST_BIT | CS_STAGE, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        back.asked = false; back.there = true; back.frame = bee_frames(); back.a = done_a; back.b_ = done_b;
+        back.asked = false; back.there = true; back.frame = bee_frames(); back.a = done_a; back.b_ = done_b; back.form = form;
     }
 }
 // Its trees and all that shaders read of it. False: not in this frame.
@@ -388,17 +519,19 @@ static bool made(VkCommandBuffer c, unsigned f, Scene *x, bool *full) {
 void bee_trace_record(VkCommandBuffer c, unsigned f) {
     if (!rays) return;
     for (uint32_t i = 0; i < gone_n;) if (bee_frames() - gone[i].frame > FRAMES) { destroy_as(dev, gone[i].t.as, 0); room_free(&gone[i].t.room); room_free(&gone[i].r); bee_buf_free(&gone[i].b); gone[i] = gone[--gone_n]; } else i++;
-    if (paths_of[f] > 0) {
+    if (paths_of[f] > 0 || fits_of[f] > 0) {
         uint64_t t[2];
         if (tick_mask && vkGetQueryPoolResults(dev, queries, f * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            const double now = (double)((t[1] - t[0]) & tick_mask) * ns_per_tick * 1e-6 / paths_of[f];
-            // What gets dearer counts at once, what gets cheaper by and by.
-            if (now > 0) cost = now > cost ? now : (cost + now) / 2;
+            const double ms = (double)((t[1] - t[0]) & tick_mask) * ns_per_tick * 1e-6, now = ms / (paths_of[f] > 0 ? paths_of[f] : fits_of[f]);
+            // What gets dearer counts at once, what gets cheaper by and by. But for the very first time: the first guess is for a
+            // slow GPU, and a fast one would do little for many frames.
+            if (now > 0 && paths_of[f] > 0 && idle_of[f] * 2 < paths_of[f]) { cost = now > cost ? now : timed ? (cost + now) / 2 : now * 2 < cost ? now * 2 : (cost + now) / 2; timed = true; }
+            if (now > 0 && !(paths_of[f] > 0) && !fit_more[f]) fit_cost = now > fit_cost ? now : (fit_cost + now) / 2;
         }
-        paths_of[f] = 0;
+        paths_of[f] = fits_of[f] = idle_of[f] = 0; fit_more[f] = false;
     }
     // A picture first: the views wait for it.
-    const bool picture = shot.room.b && still_life.things && (shot.done < still_life.samples || back.asked);
+    const bool picture = shot.room.b && still_life.things && (shot.done < still_life.samples || back.asked || (neat.want && neat.stage < 3 && done_a && done_b));
     const bool can = !live.full || live.full != live.version;
     bool more = false; for (uint32_t i = 0; i < jobs && can; i++) more = more || (job[i].room.b && (job[i].fresh || job[i].done < live.samples));
     // But for one that has nothing to show yet, which gets every other frame then: both go on while something moves.
@@ -409,11 +542,12 @@ void bee_trace_record(VkCommandBuffer c, unsigned f) {
     Scene *x = views ? &live : &still_life;
     bool full = false;
     if (!made(c, f, x, &full)) {
-        if (full) { fprintf(stderr, "BeeModel: no room on the GPU to trace this scene\n"); if (views) live.full = live.version; else { later((Tree){}, shot.room, back.b); shot = (Job){}; back.b = (BeeBuf){}; } }
+        if (full) { fprintf(stderr, "BeeModel: no room on the GPU to trace this scene\n"); if (views) live.full = live.version; else scrap(); }
         return;
     }
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, trace_pipe);
-    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &(VkDescriptorSet){bee_pictures_set()}, 0, 0);
+    const VkPipelineBindPoint point = piped ? VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR : VK_PIPELINE_BIND_POINT_COMPUTE;
+    vkCmdBindPipeline(c, point, piped ? ray_pipe : trace_pipe);
+    vkCmdBindDescriptorSets(c, point, layout, 0, 1, &(VkDescriptorSet){bee_pictures_set()}, 0, 0);
     if (tick_mask) { vkCmdResetQueryPool(c, queries, f * 2, 2); vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, f * 2); }
     // While something moves the next frame mustn't be late; later there is time.
     const double paths = (still < 10 && views ? 5.0 : 13.0) / cost / (views ? jobs : 1);
@@ -421,7 +555,7 @@ void bee_trace_record(VkCommandBuffer c, unsigned f) {
     // The last ones of the frame before.
     wait_for(c, CS_STAGE | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS_STAGE, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     if (views) for (uint32_t i = 0; i < jobs; i++) { double p = paths; work(c, f, i, &p); } else { double p = paths; develop(c, f, &p); }
-    if (tick_mask) vkCmdWriteTimestamp2(c, CS_STAGE, queries, f * 2 + 1); else paths_of[f] = 0;
+    if (tick_mask) vkCmdWriteTimestamp2(c, piped ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queries, f * 2 + 1); else paths_of[f] = fits_of[f] = idle_of[f] = 0;
     if (views) for (uint32_t i = 0; i < jobs; i++) clean(c, i);
 }
 bool bee_trace_draw(VkCommandBuffer c, uint32_t view, const float r[4]) {
@@ -437,8 +571,16 @@ bool bee_trace_draw(VkCommandBuffer c, uint32_t view, const float r[4]) {
 // ---- once
 static const uint32_t trace_cs[] = {
 #include "view/trace.comp.inc"
+}, trace_gen[] = {
+#include "view/trace.rgen.inc"
 }, clean_cs[] = {
 #include "view/clean.comp.inc"
+}, tidy_cs[] = {
+#include "view/tidy.comp.inc"
+}, fit_cs[] = {
+#include "view/fit.comp.inc"
+}, calm_cs[] = {
+#include "view/calm.comp.inc"
 }, full_vs[] = {
 #include "view/full.vert.inc"
 }, traced_fs[] = {
@@ -446,7 +588,7 @@ static const uint32_t trace_cs[] = {
 };
 static bool pipes(void) {
     VkShaderModule m = bee_shader(trace_cs, sizeof trace_cs), k = bee_shader(clean_cs, sizeof clean_cs), v = bee_shader(full_vs, sizeof full_vs), s = bee_shader(traced_fs, sizeof traced_fs);
-    bool ok = bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &(VkDescriptorSetLayout){bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Go)}}, 0, &layout), "the tracer") &&
+    bool ok = bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &(VkDescriptorSetLayout){bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){push_stages, 0, 64}}, 0, &layout), "the tracer") &&
         bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64}}, 0, &show_layout), "the tracer") &&
         bee_ok(vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}}, 0, &trace_pipe), "the tracer") &&
         bee_ok(vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = k, .pName = "main"}}, 0, &clean_pipe), "the tracer");
@@ -464,12 +606,48 @@ static bool pipes(void) {
         .pDynamicState = &(VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = (VkDynamicState[]){VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}},
         .layout = show_layout}, 0, &show_pipe), "the tracer");
     vkDestroyShaderModule(dev, m, 0); vkDestroyShaderModule(dev, k, 0); vkDestroyShaderModule(dev, v, 0); vkDestroyShaderModule(dev, s, 0);
+    // What a picture needs besides: none of it has to be there. Its grain goes out here only where there are numbers of 64 bits, and
+    // where 256 threads may share what fit.comp keeps.
+    VkPhysicalDeviceProperties q; vkGetPhysicalDeviceProperties(phys, &q);
+    // BEE_NO_NEAT=1: none of it, as it was before all this; BEE_NO_FIT=1: the grain alone is left to the processor.
+    if (ok && !getenv("BEE_NO_NEAT")) {
+        // A shader with numbers of 64 bits may not even be handed to a GPU that has none.
+        VkShaderModule t = bee_shader(tidy_cs, sizeof tidy_cs), u = doubles && !getenv("BEE_NO_FIT") ? bee_shader(fit_cs, sizeof fit_cs) : 0, w = bee_shader(calm_cs, sizeof calm_cs);
+        if (!t || vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = t, .pName = "main"}}, 0, &tidy_pipe) != VK_SUCCESS) tidy_pipe = 0;
+        if (!w || vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = w, .pName = "main"}}, 0, &calm_pipe) != VK_SUCCESS) calm_pipe = 0;
+        neat_can = tidy_pipe && u && q.limits.maxComputeSharedMemorySize >= GROUP * ((TILE + 6) * (TILE + 6) * 4 + TILE * (TILE + 6) * 4) && q.limits.maxComputeWorkGroupInvocations >= TILE * TILE && q.limits.maxComputeWorkGroupSize[0] >= TILE && q.limits.maxComputeWorkGroupSize[1] >= TILE &&
+            vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = u, .pName = "main"}}, 0, &fit_pipe) == VK_SUCCESS;
+        vkDestroyShaderModule(dev, t, 0); vkDestroyShaderModule(dev, u, 0); vkDestroyShaderModule(dev, w, 0);
+    }
     return ok;
+}
+// The same tracer as one shader of a ray tracing pipeline. False: then it stays a compute shader.
+static bool pipeline(void) {
+    const PFN_vkCreateRayTracingPipelinesKHR create = (PFN_vkCreateRayTracingPipelinesKHR)vkGetDeviceProcAddr(dev, "vkCreateRayTracingPipelinesKHR");
+    const PFN_vkGetRayTracingShaderGroupHandlesKHR handles = (PFN_vkGetRayTracingShaderGroupHandlesKHR)vkGetDeviceProcAddr(dev, "vkGetRayTracingShaderGroupHandlesKHR");
+    trace_rays = (PFN_vkCmdTraceRaysKHR)vkGetDeviceProcAddr(dev, "vkCmdTraceRaysKHR");
+    if (!create || !handles || !trace_rays) return false;
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR r = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &r}; vkGetPhysicalDeviceProperties2(phys, &p);
+    const uint32_t size = r.shaderGroupHandleSize, step = r.shaderGroupBaseAlignment ? r.shaderGroupBaseAlignment : 64;
+    uint8_t handle[256];
+    if (!size || size > sizeof handle || step > 4096) return false;
+    VkShaderModule m = bee_shader(trace_gen, sizeof trace_gen);
+    bool ok = m && create(dev, 0, 0, 1, &(VkRayTracingPipelineCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, .stageCount = 1, .pStages = &(VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR, .module = m, .pName = "main"},
+        .groupCount = 1, .pGroups = &(VkRayTracingShaderGroupCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, .generalShader = 0, .closestHitShader = VK_SHADER_UNUSED_KHR, .anyHitShader = VK_SHADER_UNUSED_KHR, .intersectionShader = VK_SHADER_UNUSED_KHR},
+        .maxPipelineRayRecursionDepth = 1, .layout = layout}, 0, &ray_pipe) == VK_SUCCESS;
+    vkDestroyShaderModule(dev, m, 0);
+    ok = ok && handles(dev, ray_pipe, 0, 1, size, handle) == VK_SUCCESS && bee_buf_new(&ray_table, (VkDeviceSize)size + step * 2, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false);
+    if (!ok) { vkDestroyPipeline(dev, ray_pipe, 0); ray_pipe = 0; bee_buf_free(&ray_table); return false; }
+    const VkDeviceAddress a = address(ray_table.b), at = (a + step - 1) / step * step;
+    memcpy((uint8_t *)ray_table.p + (at - a), handle, size);
+    ray_gen = (VkStridedDeviceAddressRegionKHR){at, size, size};
+    return true;
 }
 // Without ray hardware everything else works. The pictures have to be open.
 void bee_trace_open(const BeeGpu *g) {
     if (!g->rays || rays) return;
-    dev = g->dev; phys = g->phys; fast = g->card;
+    dev = g->dev; phys = g->phys; fast = g->card; doubles = g->features.shaderFloat64;
     create_as = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(dev, "vkCreateAccelerationStructureKHR"); destroy_as = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(dev, "vkDestroyAccelerationStructureKHR");
     build_as = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(dev, "vkCmdBuildAccelerationStructuresKHR"); sizes_as = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(dev, "vkGetAccelerationStructureBuildSizesKHR");
     address_as = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(dev, "vkGetAccelerationStructureDeviceAddressKHR");
@@ -478,14 +656,22 @@ void bee_trace_open(const BeeGpu *g) {
     VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &a}; vkGetPhysicalDeviceProperties2(phys, &p);
     scratch_step = a.minAccelerationStructureScratchOffsetAlignment ? a.minAccelerationStructureScratchOffsetAlignment : 256; ns_per_tick = p.properties.limits.timestampPeriod;
     tick_mask = p.properties.limits.timestampComputeAndGraphics && ns_per_tick > 0 ? UINT64_MAX : 0;
+    if (g->ray_pipes) { cs_stage |= VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR; push_stages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR; }
     rays = pipes() && bee_ok(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = FRAMES * 2}, 0, &queries), "the tracer");
-    if (!rays) { rays = true; bee_trace_close(); }
+    if (!rays) { rays = true; bee_trace_close(); return; }
+    // Measured on NVIDIA's cards alone, where it is 5 to 37 % faster: elsewhere it stays a compute shader, unless BEE_TRACE_PIPE=1 says otherwise (0: never).
+    fine = getenv("BEE_ALL_DETAIL") ? 1 : 0;
+    const char *e = getenv("BEE_TRACE_PIPE");
+    VkPhysicalDeviceProperties q; vkGetPhysicalDeviceProperties(phys, &q);
+    if (g->ray_pipes && (e ? e[0] == '1' : q.vendorID == 0x10de)) piped = pipeline();
 }
 void bee_trace_close(void) {
     if (!rays) return;
     for (uint32_t i = 0; i < gone_n; i++) { destroy_as(dev, gone[i].t.as, 0); room_free(&gone[i].t.room); room_free(&gone[i].r); bee_buf_free(&gone[i].b); }
     for (uint32_t i = 0; i < blas_n; i++) { destroy_as(dev, blas[i].as, 0); room_free(&blas[i].room); }
-    room_free(&scratch); room_free(&shot.room); bee_buf_free(&back.b); bee_buf_free(&bath);
+    room_free(&scratch); room_free(&shot.room); bee_buf_free(&back.b); bee_buf_free(&bath); room_free(&neat.sheet); room_free(&neat.spare); room_free(&neat.out);
+    bee_buf_free(&calm.marks); memset(&calm, 0, sizeof calm); keeps = false; vkDestroyPipeline(dev, calm_pipe, 0); calm_pipe = 0;
+    room_free(&kept.room); bee_buf_free(&kept.back); room_free(&kept.sheet); room_free(&kept.spare); room_free(&kept.out); memset(&kept, 0, sizeof kept);
     for (uint32_t i = 0; i < JOBS; i++) { room_free(&job[i].room); room_free(&job[i].clean); }
     for (uint32_t k = 0; k < 2; k++) {
         Scene *x = which(k);
@@ -493,6 +679,8 @@ void bee_trace_close(void) {
         for (int i = 0; i < FRAMES; i++) { bee_buf_free(&x->frame[i].things); bee_buf_free(&x->frame[i].matters); bee_buf_free(&x->frame[i].lamps); bee_buf_free(&x->frame[i].numbers); bee_buf_free(&x->frame[i].nets); bee_buf_free(&x->frame[i].instances); bee_buf_free(&x->frame[i].jobs); }
         free(x->things); free(x->matters); free(x->lamps); free(x->numbers); free(x->nets); *x = (Scene){};
     }
+    vkDestroyPipeline(dev, ray_pipe, 0); bee_buf_free(&ray_table); ray_pipe = 0; piped = false; cs_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; push_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+    vkDestroyPipeline(dev, tidy_pipe, 0); vkDestroyPipeline(dev, fit_pipe, 0); tidy_pipe = fit_pipe = 0; neat_can = false; memset(&neat, 0, sizeof neat); memset(fits_of, 0, sizeof fits_of); memset(fit_more, 0, sizeof fit_more); memset(idle_of, 0, sizeof idle_of);
     vkDestroyPipeline(dev, trace_pipe, 0); vkDestroyPipeline(dev, clean_pipe, 0); vkDestroyPipeline(dev, show_pipe, 0); vkDestroyPipelineLayout(dev, layout, 0); vkDestroyPipelineLayout(dev, show_layout, 0); vkDestroyQueryPool(dev, queries, 0);
     free(gone); free(blas);
     gone = 0; blas = 0; gone_n = gone_room = blas_n = jobs = 0; scratch = (Room){}; memset(job, 0, sizeof job); shot = (Job){}; memset(&back, 0, sizeof back); memset(paths_of, 0, sizeof paths_of);

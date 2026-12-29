@@ -1,0 +1,152 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "trace.glsl"
+// Takes the grain out of a picture: `Desk::tile`, `gather` and `solve` of render/src/clean.rt, number by number and in
+// their order, so that the GPU makes the picture that the processor would have made. A group of threads for a tile of
+// pixels; each thread has one pixel, and all of them together work out how alike the surroundings of two places are, for
+// one place around them after the other: that is the same sum for many, and what they share they keep among them.
+// After Bitterli and others, "Nonlinearly Weighted First-order Regression for Denoising Monte Carlo Renderings" (2016).
+#ifndef TILE
+#define TILE 16u // as in trace.c
+#endif
+layout(local_size_x = TILE, local_size_y = TILE) in;
+#define THREADS (TILE * TILE)
+layout(push_constant) uniform Push { uvec2 grains, sheet, spare, clean; uint wide, high, across, down, half_, row; } go;
+layout(buffer_reference, std430) readonly buffer Sheet { vec4 v[]; }; // three lists: see tidy.comp
+layout(buffer_reference, std430) buffer Lights { vec4 v[]; };
+#define FAR 8u
+#define NEAR 3u
+#define EDGE 12u
+#define UNLIKE (TILE + 2u * NEAR)
+#define PATCH uintBitsToFloat(0xba5ee95cu) // -0.125 / 147, as the processor has it
+#define LEAST uintBitsToFloat(0x322bcc77u) // 1.0e-8
+// So many places around them at a time, between two times that all threads wait for each other.
+#ifndef GROUP
+#define GROUP 8u
+#endif
+// How unlike two places are; and that, added up for seven below each other.
+shared float unlike[GROUP * UNLIKE * UNLIKE];
+shared float downs[GROUP * TILE * UNLIKE];
+
+// The light where all differences are nothing: by Cholesky. Hints that say little are held down.
+vec3 solve(in float v[28], in float light[21]) {
+    double l[28];
+    precise double hold = double(v[0]) * 1.0e-2LF; hold = hold + 1.0e-9LF;
+    uint e = 0u;
+    for (uint a = 0u; a < 7u; a++) for (uint b = 0u; b <= a; b++, e++) {
+        precise double s = double(v[e]) + (a == b && a > 0u ? hold : 0.0LF);
+        for (uint k = 0u; k < b; k++) { precise double t = l[a * (a + 1u) / 2u + k] * l[b * (b + 1u) / 2u + k]; s = s - t; }
+        if (a == b) l[e] = sqrt(max(s, 1.0e-12LF)); else { precise double t = s / l[b * (b + 1u) / 2u + b]; l[e] = t; }
+    }
+    vec3 result;
+    for (uint k = 0u; k < 3u; k++) {
+        double z[7];
+        for (uint a = 0u; a < 7u; a++) {
+            precise double s = double(light[k * 7u + a]);
+            for (uint b = 0u; b < a; b++) { precise double t = l[a * (a + 1u) / 2u + b] * z[b]; s = s - t; }
+            precise double t = s / l[a * (a + 1u) / 2u + a]; z[a] = t;
+        }
+        for (int a = 6; a >= 0; a--) {
+            precise double s = z[a];
+            for (uint b = uint(a) + 1u; b < 7u; b++) { precise double t = l[b * (b + 1u) / 2u + uint(a)] * z[b]; s = s - t; }
+            precise double t = s / l[uint(a) * (uint(a) + 1u) / 2u + uint(a)]; z[a] = t;
+        }
+        result[k] = max(float(z[0]), 0.0);
+    }
+    return result;
+}
+
+void main() {
+    const uvec2 tile = uvec2(gl_WorkGroupID.x, gl_WorkGroupID.y + go.row), local = gl_LocalInvocationID.xy;
+    const uint me = gl_LocalInvocationIndex;
+    const uvec2 at = tile * TILE + local;
+    const bool mine = at.x < go.wide && at.y < go.high;
+    Sheet sheet = Sheet(go.sheet);
+    // This half gives the light, the other says what is alike.
+    const uint s = go.half_, other = 1u - s;
+    const uvec2 corner = tile * TILE + (EDGE - NEAR);
+    // Where each list of the sheet begins: of the half that says what is alike, of this one, and of colour and direction.
+    const uint list = go.across * go.down * 2u, alike = other * list, mine_ = s * list, hints = 2u * list;
+    const uint mid = ((at.y + EDGE) * go.across + at.x + EDGE) * 2u;
+    const vec4 own0 = sheet.v[hints + mid], own1 = sheet.v[hints + mid + 1u];
+    // Sums of products of one and the hints with each other (a row for each, as long as its number), and with the light:
+    // each on its own, so that all of them stay where a thread has them at hand.
+    precise float fit0 = 0.0, fit1 = 0.0, fit2 = 0.0, fit3 = 0.0, fit4 = 0.0, fit5 = 0.0, fit6 = 0.0, fit7 = 0.0, fit8 = 0.0, fit9 = 0.0, fit10 = 0.0, fit11 = 0.0, fit12 = 0.0, fit13 = 0.0, fit14 = 0.0, fit15 = 0.0, fit16 = 0.0, fit17 = 0.0, fit18 = 0.0, fit19 = 0.0, fit20 = 0.0, fit21 = 0.0, fit22 = 0.0, fit23 = 0.0, fit24 = 0.0, fit25 = 0.0, fit26 = 0.0, fit27 = 0.0;
+    precise float lit0 = 0.0, lit1 = 0.0, lit2 = 0.0, lit3 = 0.0, lit4 = 0.0, lit5 = 0.0, lit6 = 0.0, lit7 = 0.0, lit8 = 0.0, lit9 = 0.0, lit10 = 0.0, lit11 = 0.0, lit12 = 0.0, lit13 = 0.0, lit14 = 0.0, lit15 = 0.0, lit16 = 0.0, lit17 = 0.0, lit18 = 0.0, lit19 = 0.0, lit20 = 0.0;
+    for (uint dy = 0u; dy < 2u * FAR + 1u; dy++) for (uint first = 0u; first < 2u * FAR + 1u; first += GROUP) {
+        const uint many = min(GROUP, 2u * FAR + 1u - first);
+        for (uint e = me; e < UNLIKE * UNLIKE; e += THREADS) {
+            const uint ux = e % UNLIKE, uy = e / UNLIKE;
+            const uint p = alike + ((corner.y + uy) * go.across + corner.x + ux) * 2u, q = alike + ((corner.y + uy + dy - FAR) * go.across + corner.x + ux + first - FAR) * 2u;
+            const vec4 p0 = sheet.v[p], p1 = sheet.v[p + 1u];
+            const vec3 po = vec3(p0.w, p1.xy);
+            for (uint g = 0u; g < many; g++) {
+                const vec4 q0 = sheet.v[q + g * 2u], q1 = sheet.v[q + g * 2u + 1u];
+                const vec3 qo = vec3(q0.w, q1.xy);
+                precise float v = 0.0;
+                for (uint k = 0u; k < 3u; k++) {
+                    precise float d = p0[k] - q0[k];
+                    const float a = po[k], b = qo[k];
+                    precise float both = a + (a < b ? a : b);
+                    precise float top = d * d; top = top - both;
+                    precise float under = fma(0.25, both, LEAST);
+                    precise float part = top / under;
+                    v = v + part;
+                }
+                unlike[g * (UNLIKE * UNLIKE) + e] = v;
+            }
+        }
+        barrier();
+        // Each time anew: what is taken off a sum again leaves an error, and some are huge.
+        float own[GROUP];
+        for (uint g = 0u; g < many; g++) {
+            for (uint e = me; e < TILE * UNLIKE; e += THREADS) {
+                const uint c = e % UNLIKE, r = e / UNLIKE;
+                precise float d = 0.0;
+                for (uint q = 0u; q < 2u * NEAR + 1u; q++) d = d + unlike[g * (UNLIKE * UNLIKE) + (r + q) * UNLIKE + c];
+                downs[g * (TILE * UNLIKE) + e] = d;
+            }
+            own[g] = unlike[g * (UNLIKE * UNLIKE) + (local.y + NEAR) * UNLIKE + local.x + NEAR];
+        }
+        barrier();
+        for (uint g = 0u; g < many; g++) {
+            const uint dx = first + g;
+            precise float d = 0.0;
+            for (uint j = 0u; j < 2u * NEAR + 1u; j++) d = d + downs[g * (TILE * UNLIKE) + local.y * UNLIKE + local.x + j];
+            // The place itself counts more: something small and bright isn't like what is around it, only because that is.
+            precise float more = own[g] * 6.0;
+            d = more > d ? more : d;
+            // About e to the power of -d, and nothing from 8 on.
+            precise float w = fma(d, PATCH, 1.0);
+            w = w > 0.0 ? w : 0.0; w = w < 1.0 ? w : 1.0;
+            w = w * w; w = w * w; w = w * w;
+            if (!mine || !(w > 0.0)) continue;
+            const uint from = ((at.y + EDGE - FAR + dy) * go.across + at.x + EDGE - FAR + dx) * 2u;
+            const vec3 light = sheet.v[mine_ + from].rgb;
+            const vec4 here0 = sheet.v[hints + from], here1 = sheet.v[hints + from + 1u];
+            const float k0 = 1.0;
+            precise float k1 = here0.x - own0.x, k2 = here0.y - own0.y, k3 = here0.z - own0.z, k4 = here0.w - own0.w, k5 = here1.x - own1.x, k6 = here1.y - own1.y, h;
+            h = w; fit0 = fma(h, k0, fit0); lit0 = fma(h, light.x, lit0); lit7 = fma(h, light.y, lit7); lit14 = fma(h, light.z, lit14);
+            h = w * k1; fit1 = fma(h, k0, fit1); fit2 = fma(h, k1, fit2); lit1 = fma(h, light.x, lit1); lit8 = fma(h, light.y, lit8); lit15 = fma(h, light.z, lit15);
+            h = w * k2; fit3 = fma(h, k0, fit3); fit4 = fma(h, k1, fit4); fit5 = fma(h, k2, fit5); lit2 = fma(h, light.x, lit2); lit9 = fma(h, light.y, lit9); lit16 = fma(h, light.z, lit16);
+            h = w * k3; fit6 = fma(h, k0, fit6); fit7 = fma(h, k1, fit7); fit8 = fma(h, k2, fit8); fit9 = fma(h, k3, fit9); lit3 = fma(h, light.x, lit3); lit10 = fma(h, light.y, lit10); lit17 = fma(h, light.z, lit17);
+            h = w * k4; fit10 = fma(h, k0, fit10); fit11 = fma(h, k1, fit11); fit12 = fma(h, k2, fit12); fit13 = fma(h, k3, fit13); fit14 = fma(h, k4, fit14); lit4 = fma(h, light.x, lit4); lit11 = fma(h, light.y, lit11); lit18 = fma(h, light.z, lit18);
+            h = w * k5; fit15 = fma(h, k0, fit15); fit16 = fma(h, k1, fit16); fit17 = fma(h, k2, fit17); fit18 = fma(h, k3, fit18); fit19 = fma(h, k4, fit19); fit20 = fma(h, k5, fit20); lit5 = fma(h, light.x, lit5); lit12 = fma(h, light.y, lit12); lit19 = fma(h, light.z, lit19);
+            h = w * k6; fit21 = fma(h, k0, fit21); fit22 = fma(h, k1, fit22); fit23 = fma(h, k2, fit23); fit24 = fma(h, k3, fit24); fit25 = fma(h, k4, fit25); fit26 = fma(h, k5, fit26); fit27 = fma(h, k6, fit27); lit6 = fma(h, light.x, lit6); lit13 = fma(h, light.y, lit13); lit20 = fma(h, light.z, lit20);
+        }
+    }
+    if (!mine) return;
+    const vec3 clean = solve(float[28](fit0, fit1, fit2, fit3, fit4, fit5, fit6, fit7, fit8, fit9, fit10, fit11, fit12, fit13, fit14, fit15, fit16, fit17, fit18, fit19, fit20, fit21, fit22, fit23, fit24, fit25, fit26, fit27), float[21](lit0, lit1, lit2, lit3, lit4, lit5, lit6, lit7, lit8, lit9, lit10, lit11, lit12, lit13, lit14, lit15, lit16, lit17, lit18, lit19, lit20));
+    const uint i = at.y * go.wide + at.x, n = go.wide * go.high;
+    Lights spare = Lights(go.spare);
+    if (s == 0u) { spare.v[i] = vec4(clean, 0.0); return; }
+    // Both together, each for as many rays as it had.
+    Grains all = Grains(go.grains);
+    const float p = all.v[n + i].light.w, q = all.v[i].light.w;
+    precise float k = p / (p + q);
+    precise vec3 a = spare.v[i].rgb * k;
+    precise float rest = 1.0 - k;
+    precise vec3 b = clean * rest;
+    precise vec3 sum = a + b;
+    Lights(go.clean).v[i] = vec4(sum, 1.0);
+}

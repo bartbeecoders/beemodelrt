@@ -369,3 +369,179 @@ fn eight_at_once_are_as_one_by_one() {
         assert_eq!(x.upto(y).bits() >> i & 1 == 1, a[i] <= b[i]);
     }
 }
+
+/// A picture as a GPU hands it over at its end: see `Making::feed`.
+fn fed(w: usize, h: usize, denoise: bool, grains: Vec<f32>, rays: (u32, u32)) -> Making {
+    let mut s = scene(w as u32, h as u32, rays.0 + rays.1);
+    s.edit_setup(|t| t.denoise = denoise);
+    let m = Making::start(s, above(), true, 2, Finer::new(), no);
+    while m.handed().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    m.takes(true, false, 0);
+    m.feed(grains, rays, true);
+    while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    assert!(m.progress().done);
+    m
+}
+#[test]
+fn what_a_gpu_hands_over_is_taken_in_each_of_its_forms() {
+    // Four tiles, none of them whole. Those to the right had a quarter of the rays, as calm ones have.
+    let (w, h) = (40usize, 36usize);
+    let n = w * h;
+    let rays = |i: usize| if i % w < 32 { 64.0f32 } else { 16.0 };
+    let green = |i: usize| 0.25 + (i / w) as f32 / 100.0;
+    let even = |p: &crate::Picture| p.rgb.chunks(3).all(|c| c == &p.rgb[..3]);
+    let tone = Tone { exposure: 1.0, ..Tone::new() };
+    // The light of all rays, and how many those were.
+    let mut short = Vec::new();
+    for i in 0..n { let k = rays(i); short.extend_from_slice(&[k * 0.5, k * green(i), k * 0.125, k]); }
+    let m = fed(w, h, false, short.clone(), (32, 32));
+    let l = m.film().light();
+    for i in 0..n { assert!((l[i].x - 0.5).abs() < 1.0e-6 && (l[i].y - green(i)).abs() < 1.0e-6 && (l[i].z - 0.125).abs() < 1.0e-6, "{}: {:?}", i, l[i]); }
+    // All there is of both halves, for a processor that takes the grain out itself: each tile by its own rays.
+    let mut all = vec![0.0f32; n * 16];
+    for i in 0..n { for half in 0..2 { let k = rays(i) / 2.0; all[(half * n + i) * 8..(half * n + i) * 8 + 4].copy_from_slice(&[k * 0.5, k * green(i), k * 0.125, k]); } }
+    let m = fed(w, h, false, all, (32, 32));
+    let l = m.film().light();
+    for i in 0..n { assert!((l[i].x - 0.5).abs() < 1.0e-6 && (l[i].y - green(i)).abs() < 1.0e-6, "{}: {:?}", i, l[i]); }
+    // A half that had no rays yet may hold anything, the picture before for one: none of it is taken.
+    let mut one = vec![0.0f32; n * 16];
+    for i in 0..n { one[i * 8..i * 8 + 4].copy_from_slice(&[0.5, 0.5, 0.5, 1.0]); one[(n + i) * 8..(n + i) * 8 + 4].copy_from_slice(&[900.0, 900.0, 900.0, 4.0e9]); }
+    let m = fed(w, h, false, one, (1, 0));
+    let l = m.film().light();
+    for i in 0..n { assert!((l[i].x - 0.5).abs() < 1.0e-6, "{}: {:?}", i, l[i]); }
+    // What has another length is no picture: it stays empty, and nothing breaks.
+    let m = fed(w, h, true, vec![1.0; n * 5], (32, 32));
+    assert!(m.film().light().iter().all(|v| v.x == 0.0));
+    let _ = even;
+}
+#[test]
+fn the_light_without_grain_lands_where_it_belongs() {
+    // With the light without its grain after it, as a GPU hands it over that took the grain out: each pixel gets its own,
+    // whatever the size, and that is shown without anything being worked out again.
+    let tone = Tone { exposure: 1.0, film: Film::Standard, ..Tone::new() };
+    for (w, h) in [(4usize, 4usize), (33, 70), (64, 64), (40, 36)].iter() {
+        let n = w * h;
+        let clean = |i: usize| [(i % w) as f32 / *w as f32, (i / w) as f32 / *h as f32, 0.5 * ((i * 7) % 11) as f32 / 11.0];
+        let mut both = Vec::new();
+        for _ in 0..n { both.extend_from_slice(&[32.0, 16.0, 8.0, 64.0]); }
+        for i in 0..n { let c = clean(i); both.extend_from_slice(&[c[0], c[1], c[2], 1.0]); }
+        let with = fed(*w, *h, true, both, (32, 32));
+        // The same light as all there is of a picture with one ray.
+        let mut plain = Vec::new();
+        for i in 0..n { let c = clean(i); plain.extend_from_slice(&[c[0], c[1], c[2], 1.0]); }
+        let only = fed(*w, *h, false, plain, (1, 0));
+        let (a, b) = (with.film().develop(&tone, true), only.film().develop(&tone, false));
+        assert!(a.rgb == b.rgb, "{} {}", w, h);
+        // And with its grain it is what all rays brought.
+        let l = with.film().light();
+        for v in l.iter() { assert!((v.x - 0.5).abs() < 1.0e-6 && (v.y - 0.25).abs() < 1.0e-6 && (v.z - 0.125).abs() < 1.0e-6); }
+        assert!(with.film().develop(&tone, false).rgb != a.rgb);
+    }
+}
+#[test]
+fn a_kept_picture_is_the_last_look_or_a_fresh_one() {
+    let (w, h) = (40usize, 36usize);
+    let n = w * h;
+    let mut both = Vec::new();
+    for i in 0..n { both.extend_from_slice(&[32.0 * (i % 5) as f32 / 5.0, 16.0, 8.0, 64.0]); }
+    for i in 0..n { both.extend_from_slice(&[(i % w) as f32 / w as f32, 0.25, 0.125, 1.0]); }
+    let m = fed(w, h, true, both.clone(), (32, 32));
+    assert_eq!(m.whole(), Some(true));
+    // As it was made to look at the end: that very picture, and no other one each time.
+    let how = Tone { film: Film::Standard, ..Tone::new() };
+    let (a, b) = (m.kept().develop(&how, true), m.kept().develop(&how, true));
+    assert!(std::sync::Arc::ptr_eq(&a, &b) && a.rgb == m.film().develop(&how, true).rgb);
+    // Developed in another way it is made anew, also after the one who made it was told so.
+    let other = Tone { exposure: 1.0, film: Film::Standard, ..Tone::new() };
+    assert!(m.kept().develop(&other, true).rgb == m.film().develop(&other, true).rgb && m.kept().develop(&other, true).rgb != a.rgb);
+    assert!(m.kept().develop(&how, false).rgb == m.film().develop(&how, false).rgb && m.kept().develop(&how, false).rgb != a.rgb);
+    m.develop(&other, true, no);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(m.kept().develop(&other, true).rgb == m.film().develop(&other, true).rgb && m.kept().develop(&how, true).rgb == a.rgb);
+    // One that is stopped before all of it is there is whole in no way.
+    let mut s = scene(w as u32, h as u32, 64);
+    s.edit_setup(|t| t.denoise = true);
+    let m = Making::start(s, above(), true, 2, Finer::new(), no);
+    while m.handed().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    m.takes(true, false, 0);
+    assert_eq!(m.whole(), None);
+    let mut part = Vec::new();
+    for _ in 0..n { part.extend_from_slice(&[4.0, 4.0, 4.0, 8.0]); }
+    m.feed(part, (4, 4), false);
+    m.stop();
+    while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    assert_eq!(m.whole(), Some(false));
+    // And one in which no tile got all its rays is clear enough, with as many as most of them got.
+    let mut early = Vec::new();
+    for i in 0..n { let k = if i % w < 32 { 48.0f32 } else { 32.0 }; early.extend_from_slice(&[k * 0.5, k * 0.5, k * 0.5, k]); }
+    for _ in 0..n { early.extend_from_slice(&[0.5, 0.5, 0.5, 1.0]); }
+    let mut s = scene(w as u32, h as u32, 256);
+    s.edit_setup(|t| t.denoise = true);
+    let m = Making::start(s, above(), true, 2, Finer::new(), no);
+    while m.handed().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    m.takes(true, false, 0);
+    m.feed(early, (128, 128), true);
+    while !m.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    let p = m.progress();
+    assert!(p.done && p.rays == 48 && p.of == 256, "{:?}", p);
+}
+#[test]
+fn noise_far_away_loses_its_low_layers() {
+    use bee_scene::{Kind, Net};
+    // A floor of a hundred metres with five cells of noise along it: twenty metres each.
+    let mut s = scene(8, 8, 1);
+    let id = put(&mut s, Mesh::plane(100.0), Vec3::zero(), 1.0);
+    let mut n = Net::new();
+    let noise = n.add(Kind::Noise).unwrap();
+    n.link(noise, 0, 0, 0).unwrap();
+    // Two low layers that are as fine as the first.
+    n.nodes[1].ins[3].value = [0.1; 3]; n.nodes[1].ins[4].value = [1.0; 3];
+    if let Some(o) = s.edit(id) { o.net = Some(std::sync::Arc::new(n)); }
+    let stage = crate::stage::Stage::of(&s, &above(), 1.0, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let (mut dice, mut room) = (crate::dice::Dice::new(0, 0, 0), crate::stage::Room::new());
+    // From ten metres above it, straight down: by how wide the ray is where it begins, and how much wider for each metre.
+    let mut see = |wide: f32, spread: f32| stage.look(Vec3::new(3.1, 2.3, 10.0), Vec3::new(0.0, 0.0, -1.0), crate::stage::CAMERA, &mut dice, &mut room, &crate::stage::Cone { wide, spread, one: 0.0, flat: false }).unwrap().feel.unwrap().color[0];
+    let (all, high) = (see(0.0, 0.0), see(1.0e6, 0.0));
+    assert!((all - high).abs() > 1.0e-4 && (high - 0.5).abs() > 0.01, "{} {}", all, high);
+    // A metre of it is all of it still; forty metres are two cells, and only the first layer, however the ray got that wide.
+    assert!(see(1.0, 0.0) == all && see(0.0, 0.1) == all && see(0.5, 0.05) == all);
+    assert!(see(40.1, 0.0) == high && see(0.0, 4.01) == high && see(20.0, 2.01) == high && see(39.0, 0.0) != high && see(0.0, 3.9) != high && see(20.0, 1.9) != high);
+    // On the way there nothing jumps.
+    let mut last = all;
+    for k in 1..=82 { let now = see(k as f32 * 0.5, 0.0); assert!((now - last).abs() < 0.002, "{} {} {}", k, now, last); last = now; }
+    assert_eq!(last, high);
+    // Turned, it is as fine along itself as it was, and what is through it still doesn't count.
+    if let Some(o) = s.edit(id) { o.turn = Vec3::new(50.0, 0.0, 0.0); }
+    let stage = crate::stage::Stage::of(&s, &above(), 1.0, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let (sin, cos) = 50.0f32.to_radians().sin_cos();
+    let mut see = |wide: f32| stage.look(Vec3::new(3.1, 2.3 * cos - 10.0 * sin, 2.3 * sin + 10.0 * cos), Vec3::new(0.0, sin, -cos), crate::stage::CAMERA, &mut dice, &mut room, &crate::stage::Cone { wide, spread: 0.0, one: 0.0, flat: true }).unwrap().feel.unwrap().color[0];
+    assert!(see(1.0) == see(0.0) && see(39.0) != see(1.0e6) && see(40.1) == see(1.0e6));
+    if let Some(o) = s.edit(id) { o.turn = Vec3::zero(); }
+    // Under a bump all of it is there in the camera's own ray, however wide a pixel is, and only what was scattered loses it.
+    let mut n = Net::new();
+    let (noise, bump) = (n.add(Kind::Noise).unwrap(), n.add(Kind::Bump).unwrap());
+    n.link(noise, 0, bump, 2).unwrap(); n.link(bump, 0, 0, 3).unwrap(); n.link(noise, 0, 0, 0).unwrap();
+    n.nodes[1].ins[3].value = [0.1; 3]; n.nodes[1].ins[4].value = [1.0; 3];
+    if let Some(o) = s.edit(id) { o.net = Some(std::sync::Arc::new(n)); }
+    let stage = crate::stage::Stage::of(&s, &above(), 1.0, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let mut see = |c: crate::stage::Cone| stage.look(Vec3::new(3.1, 2.3, 10.0), Vec3::new(0.0, 0.0, -1.0), crate::stage::CAMERA, &mut dice, &mut room, &c).unwrap().feel.unwrap().color[0];
+    let all = see(crate::stage::Cone::none());
+    assert!(see(crate::stage::Cone::of(50.0, false)) == all && see(crate::stage::Cone::of(500.0, true)) == all);
+    assert!(see(crate::stage::Cone::of(0.01, false).on(40000.0, 1.0 / 3.14159265)) != all);
+    // A camera's ray is a pixel wide and no more; what a matt surface sends on is wider by a quarter for each metre after
+    // that, and what a mirror sends on by next to nothing. Of that only the last counts as scattered.
+    let c = crate::stage::Cone::of(0.01, false);
+    assert!(c.wide == 0.0 && c.spread == 0.01 && (c.at(5.0).0 - 0.05).abs() < 1.0e-6 && c.at(5.0).1 == 0.0 && c.at(700.0).1 == 0.0);
+    let matt = c.on(5.0, 1.0 / 3.14159265);
+    assert!((matt.wide - 0.05).abs() < 1.0e-6 && (matt.spread - 0.26).abs() < 1.0e-6, "{:?}", matt);
+    let (wide, blur) = matt.at(2.0);
+    assert!((wide - 0.57).abs() < 1.0e-5 && blur > 0.5 && blur < 0.55, "{} {}", wide, blur);
+    // A mirror first: what comes after it is still as good as a pixel wide, and no more blurred than that.
+    let (wide, blur) = c.on(5.0, 1.0e6).at(2.0);
+    assert!((wide - 0.07).abs() < 0.001 && blur > 0.0 && blur < 0.002, "{} {}", wide, blur);
+    let flat = crate::stage::Cone::of(0.01, true);
+    assert!(flat.wide == 0.01 && flat.spread == 0.0 && flat.at(9.0) == (0.01, 0.0) && flat.on(5.0, 1.0e9).wide == 0.01);
+    let (wide, blur) = flat.on(5.0, 1.0 / 3.14159265).at(2.0);
+    assert!((wide - 0.51).abs() < 1.0e-6 && (blur - 0.5).abs() < 1.0e-6, "{} {}", wide, blur);
+    assert!(crate::stage::Cone::none().at(100.0) == (0.0, 0.0));
+}

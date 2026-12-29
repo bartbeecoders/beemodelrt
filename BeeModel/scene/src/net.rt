@@ -224,12 +224,56 @@ impl Net {
             if still { return moves; }
         }
     }
+    /// Which nodes have a say in where the surface seems to look: what its Normal comes from, however far back.
+    fn bends(&self) -> Vec<bool> {
+        let mut is = vec![false; self.nodes.len()];
+        let mut todo: Vec<usize> = match self.nodes[0].ins.get(3).and_then(|i| i.from).and_then(|f| self.index(f.0)) { Some(j) => vec![j], None => Vec::new() };
+        while let Some(k) = todo.pop() {
+            if is[k] { continue; }
+            is[k] = true;
+            for i in self.nodes[k].ins.iter() { if let Some(j) = i.from.and_then(|f| self.index(f.0)) { if !is[j] { todo.push(j); } } }
+        }
+        is
+    }
+    /// How much finer the place gets on its way to an input, if that can be told without running the net: from where it
+    /// comes (1 the object's own space, 2 the box around it, 3 its map), and where a step along each of those axes ends
+    /// up. `None`: it is made in another way, and all of it is kept.
+    fn stretch(&self, k: usize, input: usize) -> Option<(u8, [[f32; 3]; 3])> {
+        // The Mapping nodes on the way, the last of them first.
+        let mut chain: Vec<usize> = Vec::new();
+        let (mut k, mut input) = (k, input);
+        let from: u8 = loop {
+            let (f, o) = match self.nodes[k].ins[input].from { Some(f) => f, None => if self.nodes[k].kind.about().ins[input].place { break 2 } else { return None } };
+            let j = self.index(f)?;
+            let n = &self.nodes[j];
+            match n.kind {
+                Kind::Place => match o { 0 => break 2, 1 => break 1, 2 => break 3, _ => return None },
+                Kind::Mapping => {
+                    if chain.len() >= self.nodes.len() || n.ins.len() < 4 || n.ins[1..4].iter().any(|i| i.from.is_some()) { return None; }
+                    chain.push(j); k = j; input = 0;
+                }
+                _ => return None,
+            }
+        };
+        // Where a step along each axis ends up: as `one` does it for a Mapping, without what it adds.
+        let mut m = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let turn = |v: [f32; 3], i: usize, j: usize, r: f32| { let (s, c) = r.sin_cos(); let mut o = v; o[i] = v[i] * c - v[j] * s; o[j] = v[i] * s + v[j] * c; o };
+        for j in chain.iter().rev() {
+            let (s, r) = (self.nodes[*j].ins[3].value, self.nodes[*j].ins[2].value);
+            for c in m.iter_mut() { *c = turn(turn(turn([c[0] * s[0], c[1] * s[1], c[2] * s[2]], 1, 2, r[0]), 2, 0, r[1]), 0, 1, r[2]); }
+        }
+        // Nor is it told of one so large that working with it would leave what numbers can be.
+        if m.iter().any(|c| c.iter().any(|x| !(x.abs() < 1.0e6))) { return None; }
+        Some((from, m))
+    }
     /// Worked out. `Err` if that is more than can be run for each place.
     pub fn tape(&self) -> Result<Tape, String> {
         // What a bump shares with the colour has to wait for that. If it is too much, it is worked out twice.
-        match self.tape_of(false) { Ok(t) => Ok(t), Err(e) => if self.nodes.iter().any(|n| n.kind == Kind::Bump) { self.tape_of(true) } else { Err(e) } }
+        let one = |told: bool| match self.tape_of(false, told) { Ok(t) => Ok(t), Err(e) => if self.nodes.iter().any(|n| n.kind == Kind::Bump) { self.tape_of(true, told) } else { Err(e) } };
+        // Telling each noise how fine it is takes room too: without that, if there isn't enough.
+        match one(true) { Ok(t) => Ok(t), Err(_) => one(false) }
     }
-    fn tape_of(&self, apart: bool) -> Result<Tape, String> {
+    fn tape_of(&self, apart: bool, told: bool) -> Result<Tape, String> {
         let mut t = Tape { code: Vec::new(), numbers: Vec::new(), outs: [0; 4], pictures: Vec::new() };
         let moves = self.moves();
         // What a picture is in: for a height it is read more finely than for a colour, also at the place itself (3).
@@ -281,6 +325,7 @@ impl Net {
         let mut last: HashMap<((usize, u8), u8), usize> = HashMap::new();
         for (step, (k, near)) in order.iter().enumerate() { for (i, w) in takes(*k, *near).into_iter() { if let Some(f) = from(*k, i, w) { last.insert(f, step); } } }
         let mut held: Vec<Option<(((usize, u8), u8), usize)>> = vec![None; PLACES];
+        let bends = self.bends();
         for (step, (k, near)) in order.iter().enumerate() {
             let n = &self.nodes[*k];
             let mut args = Vec::with_capacity(n.ins.len() + 2);
@@ -299,6 +344,9 @@ impl Net {
             if n.kind == Kind::Surface { for (o, a) in t.outs.iter_mut().zip(args.iter()) { *o = *a; } continue; }
             if n.kind == Kind::Ramp { let first = t.numbers.len() as u32; for s in n.stops.iter() { t.numbers.push([s.0, 0.0, 0.0]); t.numbers.push(s.1); } args.push(first); args.push(n.stops.len() as u32); }
             let mut way = n.way;
+            // A noise is told how fine its place is, so that it can leave out what is too fine to be seen: see `cloud`.
+            // 4 more: it bends the surface, and leaves out less: see `blur` of a Point.
+            if told && n.kind == Kind::Noise { if let Some((from, m)) = self.stretch(*k, 0) { for c in m.iter() { args.push(t.number(*c)); } way = from | if bends[*k] { 4 } else { 0 }; } }
             if n.kind == Kind::Picture {
                 args.push(match &n.picture { Some(p) => { if p.light { way &= !1; } t.pictures.push((0, p.clone())); t.pictures.len() as u32 } None => 0 });
             }
@@ -337,16 +385,23 @@ fn change(from: Flows, to: Flows) -> u32 { if to != Flows::Number { 0 } else { m
 /// Where on a surface it is run.
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
-    /** In the object's own space, before its scale. */ pub own: Vec3, /** From 0 to 1 in the box around it. */ pub whole: Vec3, pub map: [f32; 2], /** In its own space, one long. */ pub normal: Vec3,
+    /** In the object's own space, before its scale. */ pub own: Vec3, /** From 0 to 1 in the box around it. */ pub whole: Vec3, pub map: [f32; 2], /** In its own space, one long. */ pub normal: Vec3, /** The same of its triangle, however smooth it is drawn; of any length. */ pub flat: Vec3,
     /// How many metres a step along each of its axes is, what part of the box around it, and how long that is, or 0 where it is flat.
     pub size: Vec3, pub part: Vec3, pub long: Vec3,
     /// How the map goes on from there: how much of it a metre in each direction is, across and up.
     pub lean: [Vec3; 2],
+    /// How many metres across what is seen at once here is: a pixel of a picture, or more for light that comes by way of
+    /// something matt. Of noise that is finer than that the low layers aren't worked out: see `cloud`. 0: all of it is.
+    pub wide: f32,
+    /// Of that, about what light being scattered on its way made, without what a pixel is across. For noise that bends the
+    /// surface only this counts: bumps too small for a pixel still spread what it mirrors, and are worked out.
+    pub blur: f32,
 }
 impl Point {
-    pub fn none() -> Point { let one = Vec3::new(1.0, 1.0, 1.0); Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::new(0.0, 0.0, 1.0), size: one, part: one, long: one, lean: [Vec3::zero(); 2] } }
+    pub fn none() -> Point { let one = Vec3::new(1.0, 1.0, 1.0); Point { own: Vec3::zero(), whole: Vec3::zero(), map: [0.0; 2], normal: Vec3::new(0.0, 0.0, 1.0), flat: Vec3::new(0.0, 0.0, 1.0), size: one, part: one, long: one, lean: [Vec3::zero(); 2], wide: 0.0, blur: 0.0 } }
     /// Where it looks, measured in metres along its own axes.
-    fn looks(&self) -> Vec3 { let v = |a: f32, b: f32| if b > 1.0e-12 { a / b } else { a * 1.0e12 }; let n = Vec3::new(v(self.normal.x, self.size.x), v(self.normal.y, self.size.y), v(self.normal.z, self.size.z)); if n.length() > 0.0 { n.unit() } else { Vec3::new(0.0, 0.0, 1.0) } }
+    fn looks(&self) -> Vec3 { self.over(self.normal) }
+    fn over(&self, d: Vec3) -> Vec3 { let v = |a: f32, b: f32| if b > 1.0e-12 { a / b } else { a * 1.0e12 }; let n = Vec3::new(v(d.x, self.size.x), v(d.y, self.size.y), v(d.z, self.size.z)); if n.length() > 0.0 { n.unit() } else { Vec3::new(0.0, 0.0, 1.0) } }
     /// How far on a bump looks: about two millimetres, but not less than can be told apart in something large, and not too
     /// much of something small.
     fn step(&self) -> f32 {
@@ -354,6 +409,28 @@ impl Point {
         let all = most(self.long);
         // Far from its own middle numbers are coarser.
         0.002f32.max(all / 32768.0).min(all / 8192.0).max(most(self.own) / 262144.0).max(1.0e-12)
+    }
+    /// How many cells of a noise a metre along the surface is at most here, before the node's own scale. `from` and `m`: see
+    /// `Net::stretch`. Only along the surface: how fine it is through it
+    /// isn't seen. So by the triangle itself: a smooth normal leans off it, and would take some of that for what is along it.
+    fn rate(&self, from: usize, m: [[f32; 3]; 3]) -> f32 {
+        let (t, b) = along(self.over(self.flat));
+        let per = |s: f32, m: f32| if m > 1.0e-12 { s / m } else { 0.0 };
+        // How far a metre that way goes where the noise takes its place from, and from there in the noise.
+        let step = |d: Vec3| -> Vec3 {
+            let q = match from {
+                1 => [per(d.x, self.size.x), per(d.y, self.size.y), per(d.z, self.size.z)],
+                2 => [per(d.x * self.part.x, self.size.x), per(d.y * self.part.y, self.size.y), per(d.z * self.part.z, self.size.z)],
+                3 => [self.lean[0].dot(d), self.lean[1].dot(d), 0.0],
+                _ => [0.0; 3],
+            };
+            Vec3::new(m[0][0] * q[0] + m[1][0] * q[1] + m[2][0] * q[2], m[0][1] * q[0] + m[1][1] * q[1] + m[2][1] * q[2], m[0][2] * q[0] + m[1][2] * q[1] + m[2][2] * q[2])
+        };
+        let (u, v) = (step(t), step(b));
+        // The longest that it gets, whichever way along the surface the metre goes.
+        let (uu, vv, uv) = (u.dot(u), v.dot(v), u.dot(v));
+        let half = (uu - vv) * 0.5;
+        ((uu + vv) * 0.5 + (half * half + uv * uv).sqrt()).max(0.0).sqrt()
     }
     /// The same, `d` metres further on along its axes.
     fn beside(&self, d: Vec3) -> Point {
@@ -442,9 +519,12 @@ fn one(kind: Kind, way: usize, out: usize, a: &[[f32; 3]; 14], ramp: &[[f32; 3]]
         Kind::Noise => {
             let mut p = p.times(n(1));
             let (detail, rough, gaps) = (n(2).max(0.0).min(15.0), n(3).max(0.0), n(4));
+            // How many cells of its first layer what is seen at once is across.
+            let seen = if way & 4 != 0 { at.blur } else { at.wide };
+            let grain = if way & 3 != 0 && seen > 0.0 { at.rate(way & 3, [a[6], a[7], a[8]]) * n(1).abs() * seen } else { 0.0 };
             if n(5) != 0.0 { p = p.plus(Vec3::new(noise(p.plus(shift(0))), noise(p.plus(shift(1))), noise(p.plus(shift(2)))).times(n(5))); }
-            let v = cloud(p, detail, rough, gaps);
-            if out == 0 { [v; 3] } else { [v, cloud(p.plus(shift(3)), detail, rough, gaps), cloud(p.plus(shift(4)), detail, rough, gaps)] }
+            let v = cloud(p, detail, rough, gaps, grain);
+            if out == 0 { [v; 3] } else { [v, cloud(p.plus(shift(3)), detail, rough, gaps, grain), cloud(p.plus(shift(4)), detail, rough, gaps, grain)] }
         }
         Kind::Voronoi => {
             let p = p.times(n(1));
@@ -474,7 +554,7 @@ fn one(kind: Kind, way: usize, out: usize, a: &[[f32; 3]; 14], ramp: &[[f32; 3]]
                 0 => p.x * 20.0, 1 => p.y * 20.0, 2 => p.z * 20.0, 3 => (p.x + p.y + p.z) * 10.0,
                 4 => Vec3::new(0.0, p.y, p.z).length() * 20.0, 5 => Vec3::new(p.x, 0.0, p.z).length() * 20.0, 6 => Vec3::new(p.x, p.y, 0.0).length() * 20.0, _ => p.length() * 20.0,
             } + n(6);
-            let v = if n(2) != 0.0 { v + n(2) * (cloud(p.times(n(4)), n(3).max(0.0).min(15.0), n(5).max(0.0), 2.0) * 2.0 - 1.0) } else { v };
+            let v = if n(2) != 0.0 { v + n(2) * (cloud(p.times(n(4)), n(3).max(0.0).min(15.0), n(5).max(0.0), 2.0, 0.0) * 2.0 - 1.0) } else { v };
             let turn = v / 6.2831855;
             [match way / 8 { 0 => 0.5 + 0.5 * (v - 1.5707964).sin(), 1 => turn - turn.floor(), _ => (turn - (turn + 0.5).floor()).abs() * 2.0 }; 3]
         }
@@ -714,14 +794,24 @@ fn noise(p: Vec3) -> f32 {
     let row = |j: i32, k: i32| mix(at(0, j, k), at(1, j, k), u);
     mix(mix(row(0, 0), row(1, 0), v), mix(row(0, 1), row(1, 1), v), w) * 0.982
 }
-/// Noise in ever smaller steps on top of each other, from 0 to 1.
-fn cloud(p: Vec3, detail: f32, rough: f32, gaps: f32) -> f32 {
+/// Noise in ever smaller steps on top of each other, from 0 to 1. `grain`: how many cells of the first layer what is seen at
+/// once is across, or 0. A layer of which more than two cells are seen at once is one grey there, and isn't worked out;
+/// one of which less than two thirds of a cell is seen is all there; between those it fades, so that nothing shows a line.
+/// But the high layers stay, however fine: down to a fifth of the first one's height, or near it. What comes after the
+/// noise may make black and white of it, or bend another pattern with it, and then the mean of what that gives isn't what
+/// it gives for the mean. The layers below those are a twenty-fifth of how much the noise varies, or less.
+fn cloud(p: Vec3, detail: f32, rough: f32, gaps: f32, grain: f32) -> f32 {
+    let layer = |size: f32, much: f32| {
+        let k = grain * size.abs();
+        let part = (if k <= 2.0 / 3.0 { 1.0 } else if k < 2.0 { 1.0 / k - 0.5 } else { 0.0 }).max(unit((much - 0.15) * 10.0));
+        if part > 0.0 { noise(p.times(size)) * part } else { 0.0 }
+    };
     let (mut size, mut much, mut most, mut sum) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
-    for _ in 0..detail as u32 + 1 { sum += noise(p.times(size)) * much; most += much; much *= rough; size *= gaps; }
+    for _ in 0..detail as u32 + 1 { sum += layer(size, much) * much; most += much; much *= rough; size *= gaps; }
     let rest = detail - detail.floor();
     let one = 0.5 * sum / most + 0.5;
     if rest == 0.0 { return one; }
-    mix(one, 0.5 * (sum + noise(p.times(size)) * much) / (most + much) + 0.5, rest)
+    mix(one, 0.5 * (sum + layer(size, much) * much) / (most + much) + 0.5, rest)
 }
 
 #[cfg(test)]
@@ -934,6 +1024,154 @@ mod tests {
         assert!(wrong.is_empty(), "\n{}", wrong);
     }
     #[test]
+    fn noise_too_fine_to_be_seen_is_left_out() {
+        let p = Vec3::new(0.31, 0.42, 0.53);
+        // A look that is narrow enough has all of it, to the last bit: five layers, the finest sixteen times as fine.
+        let all = cloud(p, 4.0, 0.5, 2.0, 0.0);
+        assert_eq!(cloud(p, 4.0, 0.5, 2.0, 1.0e-6), all);
+        assert_eq!(cloud(p, 4.0, 0.5, 2.0, 2.0 / 3.0 / 16.0), all);
+        assert!(cloud(p, 4.0, 0.5, 2.0, 2.0 / 3.0 / 15.0) != all);
+        // One that is too wide for all of it still has the three high layers, each as high as it was.
+        let l = |k: i32| noise(p.times(2.0f32.powi(k))) * 0.5f32.powi(k);
+        let (high, most) = (l(0) + l(1) + l(2), 1.0 + 0.5 + 0.25 + 0.125 + 0.0625);
+        for wide in [0.25f32, 2.0, 1.0e6].iter() { assert!((cloud(p, 4.0, 0.5, 2.0, *wide) - (high * 0.5 / most + 0.5)).abs() < 1.0e-6); }
+        assert!((all - (high * 0.5 / most + 0.5)).abs() > 0.001);
+        // With a cell of the fourth in it, half of that one is left, and nothing of the last, which has two.
+        assert!((cloud(p, 4.0, 0.5, 2.0, 0.125) - ((high + l(3) * 0.5) * 0.5 / most + 0.5)).abs() < 1.0e-6);
+        // Layers that are all as high as the first are all kept.
+        assert_eq!(cloud(p, 6.0, 1.0, 2.0, 50.0), cloud(p, 6.0, 1.0, 2.0, 0.0));
+        // Between those nothing jumps: a wider look by a fiftieth never changes it by more than a fiftieth.
+        for q in [p, Vec3::new(-4.7, 2.2, 9.1), Vec3::new(13.3, -0.4, 0.05)].iter() {
+            let (mut wide, mut last) = (0.01f32, cloud(*q, 7.5, 0.6, 2.0, 0.0));
+            while wide < 4.0 { let now = cloud(*q, 7.5, 0.6, 2.0, wide); assert!((now - last).abs() < 0.02, "{} {} {}", wide, now, last); last = now; wide *= 1.02; }
+        }
+        // Layers that get coarser are kept, however low they are.
+        assert_eq!(cloud(p, 5.0, 0.5, 0.25, 0.6), cloud(p, 5.0, 0.5, 0.25, 0.0));
+    }
+    #[test]
+    fn noise_too_fine_to_be_seen_keeps_what_is_made_of_it() {
+        // What far away is one colour is the mean of what is made of the noise, not what is made of its mean: over many
+        // places, as many as before are above a height, and what is ready looks the same on average.
+        let places: Vec<Vec3> = (0..4000).map(|i| { let i = i as f32; Vec3::new((i * 0.754877).fract() * 40.0, (i * 0.569840).fract() * 40.0, 3.3) }).collect();
+        for (rough, detail) in [(0.5f32, 6.0f32), (0.65, 8.0), (0.8, 10.0), (0.3, 4.0)].iter() {
+            for edge in [0.42f32, 0.5, 0.56].iter() {
+                let above = |wide: f32| places.iter().filter(|p| cloud(**p, *detail, *rough, 2.0, wide) > *edge).count() as f32 / places.len() as f32;
+                let (all, far) = (above(0.0), above(1000.0));
+                assert!((all - far).abs() < 0.015, "{} {} {}: {} {}", rough, detail, edge, all, far);
+            }
+        }
+        for name in ["Rust", "Clouds"].iter() {
+            let t = crate::ready::ready(name).unwrap().tape().unwrap();
+            let mean = |wide: f32| { let mut m = [0.0f32; 5]; for p in places.iter() { let f = t.run(&Point { own: *p, whole: *p, wide, blur: wide, ..Point::none() }); for (m, v) in m.iter_mut().zip([f.color[0], f.color[1], f.color[2], f.metallic, f.roughness].iter()) { *m += *v / places.len() as f32; } } m };
+            let (all, far) = (mean(0.0), mean(1000.0));
+            // Not because nothing was left out.
+            assert!(places.iter().take(50).any(|p| { let at = |wide: f32| t.run(&Point { own: *p, whole: *p, wide, blur: wide, ..Point::none() }); at(0.0) != at(1000.0) }));
+            assert!(all.iter().zip(far.iter()).all(|(a, b)| (a - b).abs() < 0.01), "{}: {:?} {:?}", name, all, far);
+        }
+    }
+    #[test]
+    fn a_net_tells_how_fine_its_noise_is() {
+        // Noise by itself is in the box around the object, five cells along it.
+        let mut n = Net::new();
+        let noise_ = n.add(Kind::Noise).unwrap();
+        n.link(noise_, 0, 0, 0).unwrap();
+        // Its layers are as fine as each other, and all but the first so low that they go: at two cells there is only that one.
+        n.nodes[1].ins[3].value = [0.1; 3]; n.nodes[1].ins[4].value = [1.0; 3];
+        const GONE: f32 = 1.0e6;
+        let same = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let long = |m: [[f32; 3]; 3]| m.map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt());
+        assert_eq!(n.stretch(1, 0), Some((2, same)));
+        let p = Vec3::new(0.31, 0.42, 0.53);
+        let t = n.tape().unwrap();
+        let at = |wide: f32, size: f32, part: f32| t.run(&Point { whole: p, wide, size: Vec3::new(size, size, size), part: Vec3::new(part, part, part), ..Point::none() }).color[0];
+        let (all, high) = (cloud(p.times(5.0), 2.0, 0.1, 1.0, 0.0), cloud(p.times(5.0), 2.0, 0.1, 1.0, GONE));
+        // 0 is all of it, as it was; so is anything that is narrower than its finest layer by enough.
+        assert!(at(0.0, 1.0, 1.0) == all && at(0.001, 1.0, 1.0) == all && all != high, "{} {}", all, high);
+        // Two cells of the first layer in what is seen at once: 0.4 m of an object of a metre.
+        assert!(at(0.4, 1.0, 1.0) == high && at(0.39, 1.0, 1.0) != high);
+        // The same object twice as large has cells twice as large; one of which the box is half as large has them half as large.
+        assert_eq!(at(0.4, 2.0, 1.0), cloud(p.times(5.0), 2.0, 0.1, 1.0, 1.0));
+        assert!(at(0.79, 2.0, 1.0) != high && at(0.8, 2.0, 1.0) == high && at(0.2, 1.0, 2.0) == high && at(0.19, 1.0, 2.0) != high);
+        // By way of the object's own space, three times as fine along X, and turned after that: a step along X is still
+        // three times as long, wherever it points now.
+        let (place, map) = (n.add(Kind::Place).unwrap(), n.add(Kind::Mapping).unwrap());
+        n.link(place, 1, map, 0).unwrap(); n.link(map, 0, noise_, 0).unwrap();
+        n.nodes[3].ins[3].value = [3.0, 1.0, 1.0]; n.nodes[3].ins[2].value = [0.3, -1.1, 2.0]; n.nodes[3].ins[1].value = [7.0, 8.0, 9.0];
+        let (from, m) = n.stretch(1, 0).unwrap();
+        let s = long(m);
+        assert!(from == 1 && (s[0] - 3.0).abs() < 1.0e-5 && (s[1] - 1.0).abs() < 1.0e-5 && (s[2] - 1.0).abs() < 1.0e-5 && m[0][0] != 3.0, "{:?}", m);
+        let t = n.tape().unwrap();
+        let grey = |wide: f32, size: Vec3| { let at = |wide: f32| t.run(&Point { own: p, wide, size, ..Point::none() }).color[0]; at(wide) == at(GONE) };
+        let one = Vec3::new(1.0, 1.0, 1.0);
+        assert!(grey(0.1334, one) && !grey(0.13, one) && !grey(0.0, one));
+        // An object that is longer along X has its cells that much longer there, and then another axis is the finest.
+        assert!(!grey(0.39, Vec3::new(30.0, 1.0, 1.0)) && grey(0.401, Vec3::new(30.0, 1.0, 1.0)));
+        // Only along the surface: a wall that looks along X has nothing of how fine it is that way.
+        let wall = |wide: f32| { let at = |wide: f32| t.run(&Point { own: p, wide, flat: Vec3::new(1.0, 0.0, 0.0), ..Point::none() }).color[0]; at(wide) == at(GONE) };
+        assert!(!wall(0.39) && wall(0.401));
+        // One that leans has some of it: at 45 degrees a metre along it is 0.707 along X and as much along Z, which the
+        // noise takes for 2.12 and 0.707: 2.236 cells of its own, and five times that with its scale.
+        let leans = |wide: f32| { let at = |wide: f32| t.run(&Point { own: p, wide, flat: Vec3::new(0.70710678, 0.0, 0.70710678), ..Point::none() }).color[0]; at(wide) == at(GONE) };
+        assert!(!leans(0.175) && leans(0.183));
+        // A second one on top of it: twice as fine along what is Y after the first.
+        let more = n.add(Kind::Mapping).unwrap();
+        n.nodes[3].ins[2].value = [0.0, 0.0, std::f32::consts::FRAC_PI_2];
+        n.link(map, 0, more, 0).unwrap(); n.link(more, 0, noise_, 0).unwrap();
+        n.nodes[4].ins[3].value = [1.0, 2.0, 1.0];
+        let (from, m) = n.stretch(1, 0).unwrap();
+        let s = long(m);
+        assert!(from == 1 && (s[0] - 6.0).abs() < 1.0e-4 && (s[1] - 1.0).abs() < 1.0e-4 && (s[2] - 1.0).abs() < 1.0e-4 && (m[0][1] - 6.0).abs() < 1.0e-4, "{:?}", m);
+        // A floor that has no height is in the middle of its box, which is as if it were a metre high: that isn't along it.
+        n.link(place, 0, noise_, 0).unwrap();
+        let t = n.tape().unwrap();
+        let floor = |wide: f32| { let at = |wide: f32| t.run(&Point { whole: Vec3::new(0.31, 0.42, 0.5), wide, part: Vec3::new(0.01, 0.01, 0.5), ..Point::none() }).color[0]; at(wide) == at(GONE) };
+        assert!(!floor(39.0) && floor(40.1));
+        // Drawn smooth it seems to lean, but it is as flat as it was, and so is what is on it.
+        let leaning = |wide: f32| t.run(&Point { whole: Vec3::new(0.31, 0.42, 0.5), wide, part: Vec3::new(0.01, 0.01, 0.5), normal: Vec3::new(0.5, 0.0, 0.8660254), ..Point::none() }).color[0];
+        assert!(leaning(10.0) == leaning(0.0) && leaning(39.0) != leaning(GONE) && leaning(40.1) == leaning(GONE));
+        n.link(more, 0, noise_, 0).unwrap();
+        // The map: by how much of it a metre is.
+        n.link(place, 2, map, 0).unwrap();
+        assert_eq!(n.stretch(1, 0).map(|s| s.0), Some(3));
+        let t = n.tape().unwrap();
+        let lean = |u: f32, wide: f32| { let at = |wide: f32| t.run(&Point { map: [0.31, 0.62], wide, lean: [Vec3::new(u, 0.0, 0.0), Vec3::new(0.0, 0.01, 0.0)], ..Point::none() }).color[0]; at(wide) == at(GONE) };
+        assert!(lean(1.0, 0.067) && !lean(1.0, 0.06) && lean(0.1, 0.67) && !lean(0.1, 0.6));
+        // Noise that bends the surface is all there however small it is in the picture: only light that was scattered
+        // on its way doesn't show it.
+        {
+            let mut n = Net::new();
+            let (noise_, bump) = (n.add(Kind::Noise).unwrap(), n.add(Kind::Bump).unwrap());
+            n.link(noise_, 0, bump, 2).unwrap(); n.link(bump, 0, 0, 3).unwrap(); n.link(noise_, 0, 0, 2).unwrap();
+            n.nodes[1].ins[3].value = [0.1; 3]; n.nodes[1].ins[4].value = [1.0; 3];
+            assert_eq!(n.bends(), vec![false, true, true]);
+            let t = n.tape().unwrap();
+            let at = |wide: f32, blur: f32| t.run(&Point { whole: p, wide, blur, ..Point::none() });
+            let all = at(0.0, 0.0);
+            assert!(all.normal.is_some() && at(10.0, 0.0) == all && at(10.0, 0.001) == all);
+            let flat = at(10.0, 0.4);
+            assert!(flat == at(GONE, GONE) && flat.roughness != all.roughness && flat.normal != all.normal, "{:?}", flat);
+            // Without the bump the same noise is only a colour again.
+            n.remove(bump).unwrap();
+            assert_eq!(n.bends(), vec![false, false]);
+            assert!(n.tape().unwrap().run(&Point { whole: p, wide: 0.4, ..Point::none() }).roughness == flat.roughness);
+        }
+        // What moves with the place, or comes from somewhere else, isn't known: all of it is kept.
+        n.link(noise_, 0, map, 1).unwrap_err();
+        let value = n.add(Kind::Value).unwrap();
+        n.link(value, 0, more, 3).unwrap();
+        assert_eq!(n.stretch(1, 0), None);
+        let t = n.tape().unwrap();
+        let at = |wide: f32| t.run(&Point { map: [0.31, 0.62], wide, lean: [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)], ..Point::none() }).color[0];
+        assert!(at(GONE) == at(0.0));
+        n.link(place, 3, noise_, 0).unwrap();
+        assert_eq!(n.stretch(1, 0), None);
+        // Nor is one that is stretched beyond what numbers can be worked with.
+        n.link(place, 0, more, 0).unwrap(); n.link(more, 0, noise_, 0).unwrap(); n.nodes[4].ins[3] = Input { value: [1.0, 2.0e6, 1.0], from: None };
+        assert_eq!(n.stretch(1, 0), None);
+        n.nodes[4].ins[3].value = [1.0, 2.0e5, 1.0];
+        assert!(n.stretch(1, 0).is_some());
+    }
+    #[test]
     fn a_net_is_worked_out_and_run() {
         let mut n = Net::new();
         let noise = n.add(Kind::Noise).unwrap();
@@ -949,7 +1187,7 @@ mod tests {
         let t = n.tape().unwrap();
         let p = Vec3::new(0.31, 0.42, 0.53);
         let f = t.run(&Point { own: Vec3::zero(), whole: p, map: [0.0; 2], normal: Vec3::zero(), ..Point::none() });
-        let want = cloud(p.times(5.0), 2.0, 0.5, 2.0);
+        let want = cloud(p.times(5.0), 2.0, 0.5, 2.0, 0.0);
         assert!((f.color[0] - want).abs() < 1.0e-6 && (f.roughness - (1.0 - want)).abs() < 1.0e-5 && f.metallic == 0.0, "{:?} {}", f, want);
         n.remove(ramp).unwrap();
         assert!(n.is_sound() && n.remove(0).is_err());
@@ -980,12 +1218,12 @@ mod tests {
             last = mix;
         }
         n.link(last, 0, 0, 0).unwrap();
-        assert!(n.tape_of(false).is_ok());
+        assert!(n.tape_of(false, true).is_ok());
         let plain = n.tape().unwrap().run(&Point::none()).color;
         let bump = n.add(Kind::Bump).unwrap();
         n.link(last, 0, bump, 2).unwrap();
         n.link(bump, 0, 0, 3).unwrap();
-        assert!(n.tape_of(false).is_err());
+        assert!(n.tape_of(false, true).is_err());
         assert_eq!(n.tape().unwrap().run(&Point::none()).color, plain);
     }
     #[test]

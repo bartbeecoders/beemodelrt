@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "trace.glsl"
+// What comes before the grain is taken out of a picture (fit.comp does that): the same as `part` in render/src/clean.rt
+// works out first, number by number and in its order, so that the GPU makes the picture that the processor would have made.
+// Round 0: what each half of the rays says, without its single bright dots; how far the halves are apart; colour and
+// direction of what is there. 1 and 2: the mean of that distance over 5 by 5. 3: all of it once more around the picture,
+// mirrored, so that nobody has to ask where the edge is. 4, also on its own: the light of both halves together and how many
+// rays that was, which is what the processor needs of a picture to show it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push { uvec2 grains, sheet, spare; uint wide, high, round, across, down, halves; } go; // halves: 1 the first has rays, 2 the second
+// Three lists after each other, each with twice four numbers for every pixel, so that what is read together lies
+// together: for the first half its light and how far that is off; the same for the second; then colour and direction.
+layout(buffer_reference, std430) buffer Sheet { vec4 v[]; };
+layout(buffer_reference, std430) buffer Spare { vec4 v[]; };
+#define EDGE 12u
+#define SMALL uintBitsToFloat(0x3c23d70au) // 0.01, as the processor has it
+
+// Half of a number of 32 bits as one of 16, as film.rt reads it.
+float one(uint b) {
+    const uint e = b >> 10 & 31u, m = b & 1023u;
+    const float s = (b & 0x8000u) != 0u ? -1.0 : 1.0;
+    if (e == 0u) return s * float(m) / 16777216.0;
+    if (e == 31u) return 0.0;
+    return s * (1.0 + float(m) / 1024.0) * uintBitsToFloat((e + 112u) << 23);
+}
+// What each half says at a pixel, as means: the one of every other round first, as clean.rt has them.
+void means(uint i, uint n, out vec3 odd, out vec3 even) {
+    Grains all = Grains(go.grains);
+    const vec4 first = all.v[i].light, second = all.v[n + i].light;
+    precise vec3 sum = first.rgb + second.rgb;
+    precise vec3 a = second.rgb * (1.0 / second.w);
+    precise vec3 b = (sum - second.rgb) * (1.0 / first.w);
+    odd = a; even = b;
+}
+float bright(vec3 c) { precise float s = c.x + c.y; s = s + c.z; return s; }
+uint back(uint i, uint n) { uint k = i < EDGE ? EDGE - i : i - EDGE; k = n < 2u ? 0u : k % (2u * n - 2u); return k < n ? k : 2u * n - 2u - k; }
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    const uint w = go.wide, h = go.high, n = w * h;
+    Sheet sheet = Sheet(go.sheet); Spare spare = Spare(go.spare);
+    if (go.round == 3u) {
+        if (p.x >= go.across || p.y >= go.down || (p.x >= EDGE && p.x < w + EDGE && p.y >= EDGE && p.y < h + EDGE)) return;
+        const uint from = ((back(p.y, h) + EDGE) * go.across + back(p.x, w) + EDGE) * 2u, to = (p.y * go.across + p.x) * 2u, list = go.across * go.down * 2u;
+        for (uint k = 0u; k < 3u; k++) { sheet.v[k * list + to] = sheet.v[k * list + from]; sheet.v[k * list + to + 1u] = sheet.v[k * list + from + 1u]; }
+        return;
+    }
+    if (p.x >= w || p.y >= h) return;
+    const uint i = p.y * w + p.x, to = ((p.y + EDGE) * go.across + p.x + EDGE) * 2u, list = go.across * go.down * 2u;
+    Grains all = Grains(go.grains);
+    if (go.round == 4u) {
+        precise vec4 sum = ((go.halves & 1u) != 0u ? all.v[i].light : vec4(0.0)) + ((go.halves & 2u) != 0u ? all.v[n + i].light : vec4(0.0));
+        spare.v[i] = sum;
+        return;
+    }
+    if (go.round == 1u) {
+        const uint a = p.x < 2u ? 0u : p.x - 2u, b = min(p.x + 3u, w);
+        precise vec3 s = vec3(0.0);
+        for (uint k = a; k < b; k++) s = s + spare.v[p.y * w + k].rgb;
+        precise vec3 mean = s / float(b - a);
+        spare.v[n + i] = vec4(mean, 0.0);
+        return;
+    }
+    if (go.round == 2u) {
+        const uint a = p.y < 2u ? 0u : p.y - 2u, b = min(p.y + 3u, h);
+        precise vec3 s = vec3(0.0);
+        for (uint k = a; k < b; k++) s = s + spare.v[n + k * w + p.x].rgb;
+        precise vec3 mean = s / float(b - a);
+        precise vec3 odd = mean / all.v[n + i].light.w;
+        precise vec3 even = mean / all.v[i].light.w;
+        sheet.v[to].w = odd.x; sheet.v[to + 1u] = vec4(odd.yz, 0.0, 0.0);
+        sheet.v[list + to].w = even.x; sheet.v[list + to + 1u] = vec4(even.yz, 0.0, 0.0);
+        return;
+    }
+    // Single dots in one half, that neither the other half nor their neighbours know of, are made as bright as those.
+    vec3 odd, even;
+    means(i, n, odd, even);
+    float most = 0.0, next = 0.0;
+    for (uint r = p.y < 1u ? 0u : p.y - 1u; r < min(p.y + 2u, h); r++) for (uint c = p.x < 1u ? 0u : p.x - 1u; c < min(p.x + 2u, w); c++) {
+        const uint j = r * w + c;
+        if (j == i) continue;
+        vec3 a, b;
+        means(j, n, a, b);
+        const float l = max(bright(a), bright(b));
+        if (l > most) { next = most; most = l; } else if (l > next) next = l;
+    }
+    const float la = bright(odd), lb = bright(even);
+    precise float top = max(next, lb) * 1.5; top = top + SMALL;
+    precise vec3 light0 = odd;
+    if (la > top) { precise float k = top / la; light0 = odd * k; }
+    top = max(next, la) * 1.5; top = top + SMALL;
+    precise vec3 light1 = even;
+    if (lb > top) { precise float k = top / lb; light1 = even * k; }
+    // How far apart the halves are, squared, as far as the rays of both say.
+    const float ra = all.v[n + i].light.w, rb = all.v[i].light.w;
+    precise vec3 d = light0 - light1;
+    precise float under = 1.0 / ra + 1.0 / rb;
+    precise vec3 apart = d * d / under;
+    // Colour and direction: means of each half, for all rays together.
+    const uvec4 ha = all.v[i].hint, hb = all.v[n + i].hint;
+    precise vec3 base = vec3(one(ha.x & 0xffffu), one(ha.x >> 16), one(ha.y & 0xffffu)) * rb;
+    base = base + vec3(one(hb.x & 0xffffu), one(hb.x >> 16), one(hb.y & 0xffffu)) * ra;
+    precise vec3 looks = vec3(one(ha.z & 0xffffu), one(ha.z >> 16), one(ha.y >> 16)) * rb;
+    looks = looks + vec3(one(hb.z & 0xffffu), one(hb.z >> 16), one(hb.y >> 16)) * ra;
+    precise float k = 1.0 / (ra + rb);
+    base = base * k; looks = looks * k;
+    sheet.v[to] = vec4(light0, 0.0); sheet.v[list + to] = vec4(light1, 0.0);
+    sheet.v[2u * list + to] = vec4(base, looks.x); sheet.v[2u * list + to + 1u] = vec4(looks.yz, 0.0, 0.0);
+    spare.v[i] = vec4(apart, 0.0);
+}

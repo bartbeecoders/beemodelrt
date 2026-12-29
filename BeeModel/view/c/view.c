@@ -503,7 +503,8 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
     VkPipelineShaderStageCreateInfo st[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main",
-            .pSpecializationInfo = &(VkSpecializationInfo){1, &(VkSpecializationMapEntry){0, 0, 4}, 4, &(uint32_t){k.blind}}}};
+            // The second: every layer of noise however far away, as BEE_ALL_DETAIL=1 asks of pictures too. Only mesh.frag has it.
+            .pSpecializationInfo = &(VkSpecializationInfo){2, (VkSpecializationMapEntry[]){{0, 0, 4}, {1, 4, 4}}, 8, (uint32_t[]){k.blind, getenv("BEE_ALL_DETAIL") != NULL}}}};
     VkVertexInputBindingDescription bd[2] = {{0, VERTEX, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 8, VK_VERTEX_INPUT_RATE_VERTEX}};
     VkVertexInputAttributeDescription ad[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32_UINT, 12}, {2, 1, VK_FORMAT_R32G32_SFLOAT, 0}};
     VkPipelineVertexInputStateCreateInfo in = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = k.vertices ? 2 : 0, .pVertexBindingDescriptions = bd, .vertexAttributeDescriptionCount = k.vertices ? 3 : 0, .pVertexAttributeDescriptions = ad};

@@ -47,6 +47,12 @@ pub struct Render {
     pub device: Option<bool>,
     /// The GPU is at it; and when it was last asked for what it has, and how long to wait with that.
     gpu: bool, asked: (f32, f32),
+    /// All of the picture was handed over: nothing more is asked of the GPU.
+    fed: bool,
+    /// How long it took was said, to who measures.
+    timed: bool,
+    /// Pictures of a film before this one, the oldest first: they are whole, and how they look is still to come or to be shown.
+    before: Vec<Making>,
     /// What has come of it so far, and how much that is.
     taking: Option<(Vec<f32>, usize)>,
     /// What it is a picture of: for the processor, if the GPU can't after all.
@@ -58,7 +64,7 @@ pub struct Render {
 }
 
 impl Render {
-    pub fn new() -> Render { Render { making: None, progress: None, finer: Finer::new(), finer_of: 0, size: None, full: (0, 0), of: 0, photos: None, slot: 0, node: None, open: false, waits: false, zoom: 0.0, at: (0.0, 0.0), drags: false, film: (Tone::new(), true), folder: None, device: None, gpu: false, asked: (0.0, 0.0), taking: None, scene: None, reel: None, leaves: 0 } }
+    pub fn new() -> Render { Render { making: None, progress: None, finer: Finer::new(), finer_of: 0, size: None, full: (0, 0), of: 0, photos: None, slot: 0, node: None, open: false, waits: false, zoom: 0.0, at: (0.0, 0.0), drags: false, film: (Tone::new(), true), folder: None, device: None, gpu: false, asked: (0.0, 0.0), fed: false, timed: false, before: Vec::new(), taking: None, scene: None, reel: None, leaves: 0 } }
     pub fn works(&self) -> bool { self.reel.is_some() || self.draws() }
     /// One picture is being made.
     pub fn draws(&self) -> bool { match &self.making { Some(m) => !m.is_over(), None => false } }
@@ -125,13 +131,16 @@ impl BeeModel {
         self.render_let_go();
         // An object of another document may have the same number.
         if self.render.finer_of != self.model.opened() { self.render.finer = Finer::new(); self.render.finer_of = self.model.opened(); }
-        self.render.making = None;
+        // A film goes on as soon as a picture is whole: what that looks like is shown when it comes. One that was seen to be
+        // over has been shown already.
+        match self.render.making.take() { Some(m) if m.whole() == Some(true) && !self.render.timed => self.render.before.push(m), Some(_) => {} None => self.render.before.clear() }
         self.render.scene = if gpu { Some((s.before(), eye)) } else { None };
         self.render.making = Some(Making::start(s, eye, gpu, 0, self.render.finer.clone(), wake));
+        self.render.timed = false;
         self.render.progress = self.render.making.as_ref().map(|m| m.progress());
     }
     /// What was made, if it is whole: to develop it elsewhere.
-    pub fn render_whole(&self) -> Option<Option<bee_render::Kept>> { let m = self.render.making.as_ref()?; if !m.is_over() { return None; } Some(if m.progress().done { Some(m.kept()) } else { None }) }
+    pub fn render_whole(&self) -> Option<Option<bee_render::Kept>> { let m = self.render.making.as_ref()?; Some(if m.whole()? { Some(m.kept()) } else { None }) }
     pub fn render_making(&self) -> Option<&Making> { self.render.making.as_ref() }
     pub fn render_folder(&self) -> PathBuf { match &self.render.folder { Some(d) if look(d) == Look::Folder => d.clone(), _ => self.files.folder_of() } }
     pub fn need_rays(&self) -> Result<(), String> { if self.view.as_ref().map(|v| v.can_trace()) == Some(true) { Ok(()) } else { Err("this GPU can't follow rays: the processor makes the pictures".to_string()) } }
@@ -155,7 +164,9 @@ impl BeeModel {
             match r { Some((lit, n)) => m.takes(true, lit, n), None => m.takes(false, false, 0) }
             self.render.gpu = r.is_some();
             self.render.taking = None;
-            self.render.asked = (0.0, 0.05);
+            self.render.fed = false;
+            // A frame of a film is soon whole: what there is of it on the way is only asked for when it takes long.
+            self.render.asked = (0.0, if self.render.reel.is_some() { 0.4 } else { 0.05 });
             return;
         }
         if !self.render.gpu { return; }
@@ -168,6 +179,7 @@ impl BeeModel {
                 if let Some((s, eye)) = self.render.scene.take() {
                     self.render_let_go();
                     self.render.making = Some(Making::start(s, eye, false, 0, self.render.finer.clone(), wake));
+                    self.render.timed = false;
                     self.model.said = ("The graphics card has no room for this picture: the processor makes it".to_string(), false);
                 }
             }
@@ -178,12 +190,12 @@ impl BeeModel {
                 if v.picture_is_read() {
                     // A piece each frame, or the window would stand still.
                     if self.render.taking.is_some() || m.is_hungry() {
-                        let (mut g, from) = match self.render.taking.take() { Some(t) => t, None => (vec![0.0f32; w as usize * h as usize * 16], 0) };
+                        let (mut g, from) = match self.render.taking.take() { Some(t) => t, None => (vec![0.0f32; w as usize * h as usize * v.picture_numbers()], 0) };
                         if let Some((to, rays)) = v.picture_take(&mut g, from) {
-                            if to < g.len() { self.render.taking = Some((g, to)); } else { m.feed(g, rays, rays.0 + rays.1 >= p.of); self.render.asked = (p.seconds, (self.render.asked.1 * 1.4).min(1.5)); }
+                            if to < g.len() { self.render.taking = Some((g, to)); } else { self.render.fed = rays.0 + rays.1 >= p.of; m.feed(g, rays, self.render.fed); self.render.asked = (p.seconds, (self.render.asked.1 * 1.4).min(1.5)); }
                         }
                     }
-                } else if last || p.seconds - self.render.asked.0 >= self.render.asked.1 { v.picture_ask(); }
+                } else if !self.render.fed && (last || p.seconds - self.render.asked.0 >= self.render.asked.1) { v.picture_ask(); }
             }
         }
     }
@@ -258,13 +270,23 @@ impl BeeModel {
         self.render_feed();
         let reel = self.film_tick();
         let r = &mut self.render;
-        let m = match &r.making { Some(m) => m, None => return reel };
-        let p = m.progress();
-        let mut new = reel || r.progress != Some(p);
-        // For measuring: BEEMODEL_TIMES=1.
-        if new && m.is_over() && std::env::var("BEEMODEL_TIMES").is_ok() { eprintln!("made: {} of {} samples, {:.3} s", p.rays, p.of, p.seconds); }
-        r.progress = Some(p);
-        if let Some(p) = m.picture() { if !image(0, p.w, p.h, &p.rgb) { self.model.said = ("The GPU has no room to show the picture; it can be saved".to_string(), true); } r.size = Some((p.w, p.h)); new = true; }
+        let times = |p: &Progress| { if std::env::var("BEEMODEL_TIMES").is_ok() { eprintln!("made: {} of {} samples, {:.3} s", p.rays, p.of, p.seconds); } };
+        let mut shown: Option<std::sync::Arc<bee_render::Picture>> = None;
+        // The pictures of a film before this one first, so that this one comes over them.
+        let mut still = Vec::new();
+        for b in r.before.drain(..) { let over = b.is_over(); if let Some(p) = b.picture() { shown = Some(p); } if over { times(&b.progress()); } else { still.push(b); } }
+        r.before = still;
+        let mut new = reel || shown.is_some();
+        if let Some(m) = &r.making {
+            let p = m.progress();
+            new = new || r.progress != Some(p);
+            // For measuring: BEEMODEL_TIMES=1. Once for each picture, whether or not this is the moment that something changed.
+            if m.is_over() && !r.timed { r.timed = true; times(&p); }
+            r.progress = Some(p);
+            if let Some(p) = m.picture() { shown = Some(p); new = true; }
+        }
+        if let Some(p) = shown { if !image(0, p.w, p.h, &p.rgb) { self.model.said = ("The GPU has no room to show the picture; it can be saved".to_string(), true); } r.size = Some((p.w, p.h)); }
+        let m = match &r.making { Some(m) => m, None => return new };
         let s = self.model.scene().setup();
         // Another file's settings aren't for this picture.
         if r.reel.is_none() && self.model.opened() == r.of && (s.denoise != r.film.1 || s.tone != r.film.0) { r.film = (s.tone.clone(), s.denoise); m.develop(&s.tone, s.denoise, wake); }
