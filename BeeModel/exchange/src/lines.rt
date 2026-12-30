@@ -1,0 +1,87 @@
+//! Curves and texts from a .blend: the points with their handles, and what Blender makes of them as a modifier of ours.
+use crate::dna::At;
+use crate::world::{miss as lose, Change, Lined, Losses, Shape, Written};
+
+fn whole(v: f64) -> f64 { if v.is_finite() { v } else { 0.0 } }
+fn put(out: &mut Vec<[f32; 3]>, p: [f64; 3]) { out.push(p.map(|v| whole(v) as f32)); }
+/// Between two places.
+fn mid(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] { let ([a, b, c], [x, y, z]) = (a, b); [a + (x - a) * t, b + (y - b) * t, c + (z - c) * t] }
+/// How thick it is there, and how far it is turned.
+fn felt(p: &At) -> (f32, f32) { (p.float("radius").max(0.0).min(1.0e4), (whole(p.float("alfa") as f64).to_degrees() as f32).max(-1.0e5).min(1.0e5)) }
+
+pub fn curve(c: &At, lost: &mut Losses) -> Shape {
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let mut l = Lined { runs: Vec::new(), knots: Vec::new(), words: None };
+    let mut slots = false;
+    for n in c.chain("nurb").iter() {
+        let round = n.int("flagu") & 1 != 0;
+        let count = n.int("pntsu").max(0).min(1_000_000) as usize;
+        if n.int("mat_nr") != 0 { slots = true; }
+        let before = l.knots.len();
+        if n.int("type") == 1 {
+            for b in n.row("bezt", count).iter() {
+                let [x, y, z, p, q, r, s, t, u, ..] = b.matrix("vec");
+                put(&mut points, [p, q, r]);
+                put(&mut points, [x, y, z]);
+                put(&mut points, [s, t, u]);
+                let (h, k) = (b.int("h1"), b.int("h2"));
+                let grip = if h != k { 0 } else { match h { 1 | 4 => 3, 2 => 2, 3 | 5 => 1, _ => 0 } };
+                let (wide, tilt) = felt(b);
+                l.knots.push((grip, wide, tilt));
+            }
+        } else {
+            if n.int("pntsv") > 1 { lose(lost, "surfaces (NURBS)"); continue; }
+            let all: Vec<([f64; 3], (f32, f32))> = n.row("bp", count).iter().map(|b| { let [x, y, z, _] = b.four("vec"); ([x, y, z], felt(b)) }).collect();
+            let of = |i: usize| match all.get(i) { Some(p) => *p, None => ([0.0; 3], (1.0, 0.0)) };
+            let many = all.len();
+            if n.int("type") == 0 || many < 3 {
+                for (p, (wide, tilt)) in all.iter() { for _ in 0..3 { put(&mut points, *p); } l.knots.push((2, *wide, *tilt)); }
+            } else {
+                // Through its points runs a smooth line that this is exactly, if it is of the usual kind.
+                if n.int("orderu") != 4 || n.row("bp", count).iter().any(|b| { let [_, _, _, w] = b.four("vec"); (w - 1.0).abs() > 1.0e-6 }) || !round && n.int("flagu") & 2 == 0 { lose(lost, "just how some NURBS curves run"); }
+                for i in 0..many {
+                    let (p, (wide, tilt)) = of(i);
+                    let last = i.saturating_add(1) == many;
+                    let (a, b) = (of(if i == 0 { many.saturating_sub(1) } else { i.saturating_sub(1) }).0, of(if last { 0 } else { i.saturating_add(1) }).0);
+                    let (left, right) = (mid(p, a, 1.0 / 3.0), mid(p, b, 1.0 / 3.0));
+                    let end = !round && (i == 0 || last);
+                    for q in [if end { p } else { mid(left, right, 0.5) }, if end && i == 0 { p } else { left }, if end && last { p } else { right }].iter() { put(&mut points, *q); }
+                    l.knots.push((0, wide, tilt));
+                }
+            }
+        }
+        let new = l.knots.len().saturating_sub(before);
+        if new > 0 { l.runs.push((new as u32, round)); }
+    }
+    if slots { lose(lost, "several materials on one curve"); }
+    ready(points, l)
+}
+pub fn text(c: &At, lost: &mut Losses) -> Shape {
+    let font = match c.go("vfont") { Some(f) => { let n = f.text("name"); if n.starts_with("<") { String::new() } else { f.beside(&n) } } None => String::new() };
+    if c.pointer("textoncurve") != 0 { lose(lost, "texts along a curve"); }
+    if c.float("shear") != 0.0 { lose(lost, "slanted letters (Shear)"); }
+    if c.float("wordspace") != 1.0 && c.has("wordspace") { lose(lost, "the space between words"); }
+    if c.int("align_y") > 1 { lose(lost, "how high a text stands at its origin"); }
+    let words = Written { text: c.letters("str"), font, size: c.float("fsize"), space: c.float("spacing"), lines: c.float("linedist"), align: match c.int("spacemode") { 1 => 1, 2 => 2, 0 => 0, _ => { lose(lost, "texts that fill their lines"); 0 } } };
+    ready(Vec::new(), Lined { runs: Vec::new(), knots: Vec::new(), words: Some(words) })
+}
+fn ready(points: Vec<[f32; 3]>, l: Lined) -> Shape { Shape { points, starts: vec![0], corners: Vec::new(), uv: Vec::new(), others: Vec::new(), slots: Vec::new(), seams: Vec::new(), smooth: true, flat: Vec::new(), marks: Vec::new(), looks: Vec::new(), shares: (Vec::new(), Vec::new()), line: Some(l) } }
+/// What gives it a body, as one of our modifiers.
+pub fn body(c: &At, written: bool, lost: &mut Losses) -> Vec<Change> {
+    let (deep, round, flag) = (c.float("ext1").max(0.0), c.float("ext2").max(0.0), c.int("flag"));
+    let v = |v: f32| [v, 0.0, 0.0];
+    let steps = v(c.int("resolu").max(1).min(256) as f32);
+    let fine = c.int("bevresol").max(0).min(30);
+    if c.pointer("bevobj") != 0 { lose(lost, "curves with a profile of their own (they are round here)"); }
+    if c.pointer("taperobj") != 0 { lose(lost, "how curves grow thinner by another one (Taper)"); }
+    if c.float("bevfac1") > 0.0 || c.float("bevfac2") < 1.0 && c.has("bevfac2") { lose(lost, "curves of which only a part has a body"); }
+    let mut out = Vec::new();
+    if flag & 1 == 0 && flag & 6 != 0 && (written || c.chain("nurb").iter().any(|n| n.int("flagu") & 1 != 0)) {
+        out.push(Change { name: "Fill", on: true, drawn: true, values: vec![("thickness", v((deep + round) * 2.0)), ("edge", v(round)), ("segments", v(fine.saturating_add(1) as f32)), ("grow", v(c.float("width") - 1.0)), ("steps", steps)], thing: None });
+        if written { out.push(Change { name: "Smooth by angle", on: true, drawn: true, values: Vec::new(), thing: None }); }
+    } else if round > 0.0 || c.pointer("bevobj") != 0 {
+        if deep > 0.0 { lose(lost, "curves that are wider than high (Extrude)"); }
+        out.push(Change { name: "Tube", on: true, drawn: true, values: vec![("radius", v(if round > 0.0 { round } else { 0.05 })), ("sides", v(fine.saturating_mul(2).saturating_add(4) as f32)), ("steps", steps), ("caps", v(if flag & 0x4000 != 0 { 1.0 } else { 0.0 }))], thing: None });
+    } else if deep > 0.0 { lose(lost, "curves that are only high (Extrude): they are a line here"); }
+    out
+}

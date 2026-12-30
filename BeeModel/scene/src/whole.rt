@@ -41,7 +41,7 @@ impl Mesh {
             flat.extend((0..m.count()).map(|f| m.is_flat(f)));
             marks.extend(m.marks().iter().map(|k| crate::marks::Marked { ends: [k.ends[0] + first, k.ends[1] + first], ..*k }));
         }
-        let mut out = Mesh { points: Arc::new(p), faces: Arc::new(Faces { starts, corners: c }), map: None, parts: None, seams: None, flat: None, marks: None, leans: None, pulls: None, picked: None, stamp: 0, chosen: None };
+        let mut out = Mesh { points: Arc::new(p), faces: Arc::new(Faces { starts, corners: c }), map: None, parts: None, seams: None, flat: None, marks: None, leans: None, pulls: None, picked: None, path: None, stamp: 0, chosen: None };
         if mapped { out = out.with_map(Some(map)); }
         if parts.iter().any(|k| *k > 0) { out = out.with_parts(Some(parts)); }
         if !marks.is_empty() { out = out.with_marks(marks); }
@@ -50,12 +50,65 @@ impl Mesh {
     }
 }
 
+/// Pieces of faces that hang together: which one each face is of; and of each whether it is the wall of a room inside another one, as in a hollow
+/// ball: all of its faces go together, it is closed, and it lies within another closed one.
+pub(crate) fn pieces(m: &Mesh, t: &Topo) -> (Vec<u32>, Vec<bool>) {
+    let mut of = vec![u32::MAX; m.count()];
+    let mut fits: Vec<bool> = Vec::new();
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    for first in 0..m.count() {
+        if of[first] != u32::MAX { continue; }
+        let k = fits.len() as u32;
+        of[first] = k;
+        let (mut list, mut at, mut good) = (vec![first], 0, true);
+        while at < list.len() {
+            let f = list[at];
+            at += 1;
+            for c in t.corners(f) { match t.across(c) { Some(d) => { if t.ends(c).0 == t.ends(d).0 { good = false; } let g = t.face[d as usize] as usize; if of[g] == u32::MAX { of[g] = k; list.push(g); } } None => good = false } }
+        }
+        fits.push(good);
+        lists.push(list);
+    }
+    let n = fits.len();
+    let mut within = vec![false; n];
+    if n < 2 || n > 5000 { return (of, within); }
+    let boxes: Vec<(Vec3, Vec3)> = lists.iter().map(|l| { let (mut a, mut b) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY), Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY)); for f in l.iter() { for c in m.face(*f).iter() { let p = m.points[*c as usize]; a = Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)); b = Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)); } } (a, b) }).collect();
+    // A way that lies along nothing.
+    let way = Vec3::new(0.5377, 0.3821, 0.7516).unit();
+    let mut cut = Vec::new();
+    for i in 0..n { if !fits[i] { continue; } for j in 0..n {
+        let ((a, b), (c, d)) = (boxes[i], boxes[j]);
+        if i == j || !fits[j] || !(a.x > c.x && a.y > c.y && a.z > c.z && b.x < d.x && b.y < d.y && b.z < d.z) { continue; }
+        let inside = |p: Vec3, cut: &mut Vec<[u32; 3]>| {
+            let mut n = 0;
+            for f in lists[j].iter() { let c = m.face(*f); m.cut(*f, cut); for t in cut.iter() {
+                let q = |k: usize| m.points[c[t[k] as usize] as usize];
+                let (o, e, g) = (q(0), q(1).minus(q(0)), q(2).minus(q(0)));
+                let h = way.cross(g);
+                let det = e.dot(h);
+                if det == 0.0 { continue; }
+                let s = p.minus(o);
+                let u = s.dot(h) / det;
+                let r = s.cross(e);
+                let v = way.dot(r) / det;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && g.dot(r) / det > 0.0 { n += 1; }
+            } }
+            n % 2 == 1
+        };
+        // Some of its places: two that go through each other aren't in each other.
+        let l = &lists[i];
+        let step = (l.len() / 7).max(1);
+        if l.iter().step_by(step).all(|f| inside(m.points[m.face(*f)[0] as usize], &mut cut)) { within[i] = !within[i]; }
+    } }
+    (of, within)
+}
 /// These faces all look outward: neighbours the same way, and each connected piece away from its middle. The others stay as they
 /// are, but tell where outside is: a part alone may have none. `None` if they already do.
 pub fn outward(m: &Mesh, t: &Topo, on: &[bool]) -> Option<Mesh> {
     let (mut seen, mut turn) = (vec![false; m.count()], vec![false; m.count()]);
+    let (of, within) = pieces(m, t);
     for first in 0..m.count() {
-        if seen[first] { continue; }
+        if seen[first] || within[of[first] as usize] { continue; }
         seen[first] = true;
         let (mut piece, mut at) = (vec![first], 0);
         while at < piece.len() {

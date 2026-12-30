@@ -128,6 +128,8 @@ impl Change {
 }
 impl Object {
     /// The same, but for whether it is selected.
+    /// A picture in the scene to model after, if its mesh is one face: pictures don't have it, and views show it without light.
+    pub fn is_reference(&self) -> bool { self.absent && self.is_mesh() && self.cover.is_some() }
     pub fn is_like(&self, o: &Object) -> bool { self.name == o.name && self.mesh == o.mesh && self.rigid == o.rigid && self.joint == o.joint && self.field == o.field && self.hung == o.hung && (match (&self.moves, &o.moves) { (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.is_like(b), (None, None) => true, _ => false }) && self.at == o.at && self.turn == o.turn && self.scale == o.scale && self.looks_as(o) && self.material == o.material && self.smooth == o.smooth && self.visible == o.visible && self.unseen == o.unseen && self.shadowless == o.shadowless && self.kept_from == o.kept_from && self.group == o.group && self.folder == o.folder && self.locked == o.locked && self.absent == o.absent && self.modifiers == o.modifiers && self.what == o.what }
 }
 
@@ -203,6 +205,8 @@ impl Scene {
         if !o.is_plain() { if let Some(r) = self.results.get(&id.number()) { return &r.mesh; } }
         self.mesh(o)
     }
+    /// What a modifier takes of its other object: what that shows, or the curve that it is.
+    fn lent(&self, m: &Modifier, id: ObjectId) -> &Mesh { if m.follows() { if let Some(o) = self.get(id) { return self.mesh(o); } } self.shown(id) }
     /// Around that, in the object's own space.
     pub fn shown_ball(&self, id: ObjectId) -> (Vec3, f32) {
         match self.get(id) { Some(o) => { if !o.is_plain() { if let Some(r) = self.results.get(&id.number()) { return r.ball; } } self.ball_of(o.mesh) } None => (Vec3::zero(), 0.0) }
@@ -218,14 +222,14 @@ impl Scene {
         for m in o.modifiers.iter() {
             others.push(match m.object {
                 Some(i) if m.on && i != id && deep < 16 && !m.is_skeleton() && !m.is_physics() && !m.is_liquid() => match (self.get(i), if flat { None } else { Some(&here) }) {
-                    (Some(other), Some(here)) => { if !self.has_fresh(i, deep + 1) { return None; } here.to_other(&self.place(other)).map(|t| (self.shown(i).stamp, t, match m.place("slot").map(|i| m.values[i] as usize) { Some(s) if s > 0 => (0..other.slots()).map(|k| (s - 1 + k).min(crate::parts::SLOTS - 1) as u16).collect(), _ => o.slots_for(other) })) }
+                    (Some(other), Some(here)) => { if !m.follows() && !self.has_fresh(i, deep + 1) { return None; } here.to_other(&self.place(other)).map(|t| (self.lent(m, i).stamp, t, match m.place("slot").map(|i| m.values[i] as usize) { Some(s) if s > 0 => (0..other.slots()).map(|k| (s - 1 + k).min(crate::parts::SLOTS - 1) as u16).collect(), _ => o.slots_for(other) })) }
                     _ => None,
                 },
                 _ => None,
             });
         }
         let bones = o.modifiers.iter().map(|m| if m.on && m.is_skeleton() { Some(self.joints(o, m)) } else { None }).collect();
-        Some(From { stamp: self.mesh(o).stamp, mods: Arc::new(o.modifiers.iter().map(|m| m.working()).collect()), others, bones, fold: o.bender().and_then(|k| self.fold(id).map(|f| (k, f))), motes: o.sprayer().and_then(|k| self.falls.cloud(id).map(|c| (k, c))) })
+        Some(From { large: if o.modifiers.iter().any(|m| m.follows()) { self.large(id) } else { Vec3::zero() }, stamp: self.mesh(o).stamp, mods: Arc::new(o.modifiers.iter().map(|m| m.working()).collect()), others, bones, fold: o.bender().and_then(|k| self.fold(id).map(|f| (k, f))), motes: o.sprayer().and_then(|k| self.falls.cloud(id).map(|c| (k, c))) })
     }
     /// From the space of another object to this one's, and how far off that may be along each axis. `None` if this one is flat.
     pub fn beside(&self, id: ObjectId, other: ObjectId) -> Option<(Mat4, Vec3)> {
@@ -234,6 +238,8 @@ impl Scene {
         here.inverse()?;
         Some((here.to_other(&self.place(p))?, self.off(o, other)))
     }
+    /// How much larger it is seen than its mesh, along its own axes.
+    fn large(&self, id: ObjectId) -> Vec3 { match self.get(id) { Some(o) => { let t = self.place(o); let l = |i: usize| t.direction(Vec3::axis(i)).length(); Vec3::new(l(0), l(1), l(2)) } None => Vec3::zero() } }
     /// How far another object may be from where it was meant to be beside this one, along each axis of this one: places are
     /// rounded to 32 bits, and turns to ten-thousandths of a degree.
     fn off(&self, o: &Object, other: ObjectId) -> Vec3 {
@@ -273,7 +279,7 @@ impl Scene {
     pub fn one_modifier(&self, id: ObjectId, k: usize, base: &Mesh) -> Result<Mesh, String> {
         let o = match self.get(id) { Some(o) if k < o.modifiers.len() => o, _ => return Err("there is no such modifier".to_string()) };
         let m = &o.modifiers[k];
-        let other = m.object.and_then(|i| self.beside(id, i).map(|(to, off)| (self.shown(i).clone(), to, off)));
+        let other = m.object.and_then(|i| self.beside(id, i).map(|(to, off)| (self.lent(m, i).clone(), to, if m.follows() { self.large(id) } else { off })));
         let (own, others) = self.kin_of(o);
         let mut told = crate::modify::Told::new(own, others);
         told.at = k;
@@ -296,7 +302,7 @@ impl Scene {
                 Some(i) => out[i].ids.push(*id),
                 None => {
                     l.push(out.len());
-                    let others = o.modifiers.iter().enumerate().map(|(i, m)| match (m.object, &f.others[i]) { (Some(id), Some(t)) => Some((self.shown(id).clone().turned_over(&t.2), t.1, self.off(o, id))), _ => None }).collect();
+                    let others = o.modifiers.iter().enumerate().map(|(i, m)| match (m.object, &f.others[i]) { (Some(id), Some(t)) => Some((self.lent(m, id).clone().turned_over(&t.2), t.1, if m.follows() { f.large } else { self.off(o, id) })), _ => None }).collect();
                     let skins = match self.results.get(&id.number()) { Some(r) => r.skins.clone(), None => Vec::new() };
                     let kin = if f.mods.iter().any(|m| m.on && m.rim(32.0, 0.0).is_some()) { Some(self.kin_of(o)) } else { None };
                     out.push(Work { mesh: self.mesh(o).clone(), others, skins, kin, ids: vec![*id], from: f });
@@ -373,7 +379,7 @@ impl Scene {
     /// Objects that others take a part away with, or are joined to: they are drawn as edges.
     pub fn cutters(&self) -> HashSet<u64> {
         let mut out = HashSet::new();
-        for id in self.ids.iter() { if let Some(o) = self.get(*id) { if o.visible { for m in o.modifiers.iter() { if let (true, Some(i)) = (m.on && !m.is_skeleton() && !m.is_physics() && !m.is_spray(), m.object) { out.insert(i.number()); } } } } }
+        for id in self.ids.iter() { if let Some(o) = self.get(*id) { if o.visible { for m in o.modifiers.iter() { if let (true, Some(i)) = (m.on && !m.follows() && !m.is_skeleton() && !m.is_physics() && !m.is_spray(), m.object) { out.insert(i.number()); } } } } }
         out
     }
     /// Goes on where another scene ended, so that no version or stamp of that one is taken for one of this.
@@ -627,7 +633,11 @@ impl Scene {
     fn change<F: FnOnce(&mut Mesh)>(&mut self, id: MeshId, f: F) -> bool {
         self.stamp += 1;
         let stamp = self.stamp;
-        match self.meshes.edit(id.0) { Some(m) => { f(&mut m.mesh); m.mesh.stamp = stamp; m.ball = m.mesh.bounds(); true } None => false }
+        match self.meshes.edit(id.0) { Some(m) => {
+            let was = if m.mesh.path.is_some() { Some(m.mesh.points.clone()) } else { None };
+            f(&mut m.mesh);
+            if let Some(w) = was { m.mesh.settle(&w); }
+            m.mesh.stamp = stamp; m.ball = m.mesh.bounds(); true } None => false }
     }
     pub fn add(&mut self, object: Object) -> ObjectId {
         self.touch();

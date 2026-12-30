@@ -35,7 +35,7 @@ impl Doc {
         Ok(Edited { id, mesh, topo, chosen, to })
     }
     /// The edited mesh takes on another shape, in which the same level is chosen as before.
-    fn reshape(&mut self, e: &Edited, m: bee_scene::Mesh) {
+    pub(crate) fn reshape(&mut self, e: &Edited, m: bee_scene::Mesh) {
         let made = match m.chosen() { Some(c) => c.clone(), None => return };
         self.was = self.scene.shared(e.mesh).filter(|m| m.map().is_some()).map(|m| (e.mesh, m.clone()));
         self.scene.edit_mesh(e.mesh, |old| *old = m.mapped_as(old));
@@ -46,11 +46,12 @@ impl Doc {
     pub(crate) fn drop_faces(&mut self, e: &Edited) -> Result<(), String> { let new = delete(self.mesh_of(e)?, &e.topo, &e.chosen, Level::Face); self.reshape(e, new); Ok(()) }
     /// New points have gone where they belong: so do their places in a picture.
     pub(crate) fn lay(&mut self) { if let Some((id, was)) = self.was.take() { self.scene.edit_mesh(id, |m| *m = m.clone().with_map(None).mapped_as(&was)); } }
-    fn mesh_of(&self, e: &Edited) -> Result<&bee_scene::Mesh, String> { match self.scene.shared(e.mesh) { Some(m) => Ok(m), None => Err("it is gone".to_string()) } }
+    pub(crate) fn mesh_of(&self, e: &Edited) -> Result<&bee_scene::Mesh, String> { match self.scene.shared(e.mesh) { Some(m) => Ok(m), None => Err("it is gone".to_string()) } }
     /// The points that are chosen, and their middle in the scene.
-    fn points(&mut self, e: &Edited) -> Result<(Vec<u32>, Vec3), String> {
+    pub(crate) fn points(&mut self, e: &Edited) -> Result<(Vec<u32>, Vec3), String> {
         let m = self.mesh_of(e)?;
-        let on = e.chosen.points(m, &e.topo);
+        let mut on = e.chosen.points(m, &e.topo);
+        crate::line::with_handles(m, &mut on);
         let ids: Vec<u32> = (0..on.len() as u32).filter(|i| on[*i as usize]).collect();
         if ids.is_empty() { return Err("nothing is selected".to_string()); }
         let mut middle = Vec3::zero();
@@ -119,17 +120,18 @@ impl Doc {
         Ok(())
     }
 }
-fn squashed(to: &Mat4) -> Result<Mat4, String> { to.inverse().ok_or("the object is scaled to 0, so its mesh can't be edited".to_string()) }
+pub(crate) fn squashed(to: &Mat4) -> Result<Mat4, String> { to.inverse().ok_or("the object is scaled to 0, so its mesh can't be edited".to_string()) }
 
 pub fn toggle(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
-    if d.scene.editing().is_some() { if let Ok(e) = d.edited() { d.level = e.chosen.level; } d.scene.set_editing(None); return Ok(String::new()); }
+    if d.scene.editing().is_some() { if let (false, Ok(e)) = (d.edits_curve(), d.edited()) { d.level = e.chosen.level; } d.scene.set_editing(None); return Ok(String::new()); }
     let id = match d.scene.active() { Some(i) => i, None => return Err("select an object first".to_string()) };
     let (mesh, to, seen) = match d.scene.get(id) { Some(o) => (o.mesh(), d.scene.place(o), o.visible), None => return Err("select an object first".to_string()) };
     if d.scene.get(id).map(|o| o.is_mesh()) != Some(true) { return Err("a light, a camera or an empty has no shape to edit".to_string()); }
     if !seen { return Err("it is hidden: Alt+H shows it".to_string()); }
+    if d.scene.shared(mesh).and_then(|m| m.path()).map(|p| p.words.is_some()) == Some(true) { return Err("a text is written in Properties; Make curves of it lets its letters bend".to_string()); }
     squashed(&to)?;
     let t = match d.topo(mesh) { Some(t) => t, None => return Err("it is gone".to_string()) };
-    let level = d.level;
+    let level = if d.scene.shared(mesh).map(|m| m.path().is_some()) == Some(true) { Level::Vertex } else { d.level };
     // All of it, as Blender does with what was never edited.
     let c = match d.scene.shared(mesh) { Some(m) => match m.chosen() { Some(c) => c.to(level, m, &t), None => Chosen::all(level, m, &t) }, None => return Err("it is gone".to_string()) };
     d.scene.select_only(&[id]);
@@ -151,7 +153,10 @@ fn choice<F: FnOnce(&bee_scene::Mesh, &Edited) -> Chosen>(d: &mut Doc, f: F) -> 
 pub fn all(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { choice(d, |m, e| Chosen::all(e.chosen.level, m, &e.topo)) }
 pub fn none(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { choice(d, |_, e| Chosen::none(e.chosen.level)) }
 pub fn invert(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { choice(d, |m, e| e.chosen.inverse(m, &e.topo)) }
-pub fn linked(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { choice(d, |m, e| e.chosen.linked(m, &e.topo)) }
+pub fn linked(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> {
+    // Of a curve: all of the runs that something is chosen of.
+    if d.edits_curve() { return choice(d, |m, e| { let mut out = Vec::new(); let mut from = 0u32; for (n, _) in m.path().map(|p| p.runs().to_vec()).unwrap_or(Vec::new()).iter() { let to = from + n * 3; if e.chosen.on.iter().any(|i| *i >= from && *i < to) { out.extend(from..to); } from = to; } Chosen { level: Level::Vertex, on: out } }); }
+    choice(d, |m, e| e.chosen.linked(m, &e.topo)) }
 pub fn more(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { choice(d, |m, e| e.chosen.more(m, &e.topo)) }
 pub fn less(d: &mut Doc, _: &Eye, _: &Given) -> Result<String, String> { choice(d, |m, e| e.chosen.less(m, &e.topo)) }
 pub fn toward(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
@@ -177,6 +182,7 @@ pub fn turn(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     if !(axis.length() > 1.0e-6) { return Err("the axis has no direction".to_string()); }
     let degrees = g.number("degrees").unwrap_or(0.0);
     let ((ids, middle), back, to) = (d.along_with(&e, g.number("reach"))?, squashed(&e.to)?, e.to);
+    let middle = vector(g, "about").unwrap_or(middle);
     let whole = Mat4::turned(axis.unit(), degrees);
     d.scene.edit_mesh(e.mesh, |m| { let p = m.points_mut(); for (i, k) in ids.iter() { let i = *i as usize; let r = if *k == 1.0 { whole } else { Mat4::turned(axis.unit(), degrees * k) }; p[i] = back.point(middle.plus(r.direction(to.point(p[i]).minus(middle)))); } });
     Ok(String::new())
@@ -184,6 +190,7 @@ pub fn turn(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
 pub fn scale(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
     let (e, by) = (d.edited()?, vector(g, "by").unwrap_or(Vec3::new(1.0, 1.0, 1.0)));
     let ((ids, middle), back, to) = (d.along_with(&e, g.number("reach"))?, squashed(&e.to)?, e.to);
+    let middle = vector(g, "about").unwrap_or(middle);
     let one = Vec3::new(1.0, 1.0, 1.0);
     let axes = [Vec3::axis(0), Vec3::axis(1), Vec3::axis(2)];
     d.scene.edit_mesh(e.mesh, |m| { let p = m.points_mut(); for (i, k) in ids.iter() { let i = *i as usize; p[i] = back.point(stretched(to.point(p[i]), middle, &axes, one.plus(by.minus(one).times(*k)))); } });
@@ -412,16 +419,19 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
     }
 
     /// Changes the mesh, and then follows the pointer with what came of it: one step, or none.
-    fn begin<F: FnOnce(&mut Model) -> Result<Transform, String>>(&mut self, f: F) -> Result<String, String> {
+    pub(crate) fn begin<F: FnOnce(&mut Model) -> Result<Transform, String>>(&mut self, f: F) -> Result<String, String> {
         if self.transform.is_some() { return Err("finish or cancel the move first".to_string()); }
         self.end_tweak();
         // The view stands still under a tool.
         self.eye.spin = false;
         match f(self) { Ok(t) => { self.transform = Some(t); self.follow(); Ok(String::new()) } Err(e) => { self.tool = Tool::None; self.doc.scene.roll_back(); Err(e) } }
     }
-    fn moving(&mut self, way: Way, e: &Edited, reach: Option<f32>) -> Result<Transform, String> {
+    pub(crate) fn moving(&mut self, way: Way, e: &Edited, reach: Option<f32>) -> Result<Transform, String> {
         let ids = self.doc.points(e)?.0;
-        Transform::points(way, &self.doc.scene, e.mesh, e.to, &ids, reach, self.pointer).ok_or("the object is scaled to 0, so its mesh can't be edited".to_string())
+        let mut t = Transform::points(way, &self.doc.scene, e.mesh, e.to, &ids, reach, self.pointer).ok_or("the object is scaled to 0, so its mesh can't be edited".to_string())?;
+        let (about, each) = self.doc.around();
+        t.around(about, each);
+        Ok(t)
     }
     // ---- tools that make the mesh anew while the pointer moves
     pub(crate) fn start_bevel(&mut self) -> Result<String, String> {
@@ -489,6 +499,8 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
                 self.doc.scene.roll_back();
                 if let Ok((e, slid)) = self.doc.bevel(count) { t.count = count; t.anew(&e.to, slid); self.transform = Some(t); self.follow(); }
             }
+            // Edges that were there already are no cuts.
+            Way::Slide if t.edge.is_none() => { self.transform = Some(t); }
             Way::Ring | Way::Slide => { t.count = count; let edge = t.edge; self.transform = Some(t); self.cut_ring(edge); self.follow(); }
             _ => {
                 if let Some(r) = t.reach { let r = (if up { r * 1.1 } else { r / 1.1 }).max(1.0e-4).min(1.0e5); t.reach = Some(r); self.reach = r; }
@@ -531,7 +543,7 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
     pub fn back(&mut self) {
         // The knife starts another line.
         if let Tool::Knife { cut, path, .. } = &mut self.tool { if cut.last.is_some() || cut.has_cut() { cut.rest(); if path.last().map(|l| l.is_empty()) == Some(false) { path.push(Vec::new()); } return; } }
-        let slides = match &mut self.transform { Some(t) if t.way == Way::Slide => { t.centre_it(); true } _ => false };
+        let slides = match &mut self.transform { Some(t) if t.way == Way::Slide && t.edge.is_some() => { t.centre_it(); true } _ => false };
         self.finish(slides);
     }
     fn show_knife(&mut self) {
@@ -620,6 +632,6 @@ Some(i) => { let on = Chosen { level: Level::Edge, on: e.topo.edge_loop(i) }.to(
 pub(crate) struct Last { order: String, /** Which frame was shown: at another one it would be something else. */ frame: f32, state: u64, /** It changed something, so there is a step to undo. */ any: bool }
 
 /// Those that can be done again with other numbers.
-pub(crate) const AGAIN: &[&str] = &["object.add", "object.move", "object.rotate", "object.scale", "object.duplicate", "object.duplicate_linked", "mesh.move", "mesh.rotate", "mesh.scale", "mesh.extrude", "mesh.inset", "mesh.duplicate", "mesh.bevel", "mesh.loop_cut", "mesh.merge", "uv.unwrap", "uv.smart", "uv.project", "uv.pack", "uv.move", "uv.rotate", "uv.scale", "uv.seams_sharp"];
+pub(crate) const AGAIN: &[&str] = &["object.add", "object.move", "object.rotate", "object.scale", "object.duplicate", "object.duplicate_linked", "mesh.move", "mesh.rotate", "mesh.scale", "mesh.extrude", "mesh.inset", "mesh.duplicate", "mesh.bevel", "mesh.loop_cut", "mesh.merge", "mesh.bridge", "mesh.spin", "mesh.bisect", "mesh.edge_slide", "curve.extend", "curve.cut", "curve.set", "curve.add", "text.add", "uv.unwrap", "uv.smart", "uv.project", "uv.pack", "uv.move", "uv.rotate", "uv.scale", "uv.seams_sharp"];
 /// A command of edit mode, for the user alone: an AI works on whole objects.
 pub(crate) const fn on_mesh(f: fn(&mut Doc, &Eye, &Given) -> Result<String, String>) -> Run { Run::Mesh(f) }

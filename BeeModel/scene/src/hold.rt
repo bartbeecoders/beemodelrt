@@ -1,0 +1,254 @@
+//! What a move can hold on to: the vertices, edges and faces near a pixel of the view, without what is hidden.
+//! All of the view is sorted into squares once, so that a pointer that moves only looks at what is near it.
+use std::collections::HashSet;
+use crate::camera::{Camera, Ray};
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::scene::{MeshId, Scene};
+
+/// What it holds on to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Onto { Vertex, Edge, Face }
+/// What moves itself, and so can't be held on to: whole objects, by their numbers, and points of a mesh,
+/// which is taken as it is without its modifiers.
+pub struct Moving { pub objects: HashSet<u64>, pub points: Option<(MeshId, HashSet<u32>)> }
+impl Moving { pub fn nothing() -> Moving { Moving { objects: HashSet::new(), points: None } } }
+
+type Dot = (f32, f32);
+/// How wide a square is, in pixels.
+const SIDE: f32 = 16.0;
+/// How many faces are looked at, at most, to tell what is hidden.
+const WORK: usize = 20_000_000;
+struct Shape { mesh: Mesh, /** In the scene, and in the view if it is before the eye. */ at: Vec<Vec3>, seen: Vec<Option<Dot>>, /** What cuts others is drawn as edges, and hides nothing. */ solid: bool }
+pub struct Holds {
+    camera: Camera,
+    size: Dot,
+    across: usize,
+    down: usize,
+    shapes: Vec<Shape>,
+    /// The faces that may be in each square, by shape and number; and those that pass the eye, which may be anywhere.
+    squares: Vec<Vec<(u32, u32)>>,
+    wide: Vec<(u32, u32)>,
+    /// Lights and the like, and points without a face.
+    spots: Vec<(Dot, Vec3)>,
+}
+/// A place to hold on to: how far from the pointer, its pixel, itself, and how far from the eye.
+#[derive(Clone, Copy)]
+struct Place { off: f32, dot: Dot, p: Vec3, deep: f32 }
+
+impl Holds {
+    pub fn new(scene: &Scene, camera: &Camera, size: Dot, moving: &Moving) -> Holds {
+        let count = |v: f32| (v / SIDE).ceil().max(1.0).min(1000.0) as usize;
+        let (across, down) = (count(size.0), count(size.1));
+        let mut n = Holds { camera: *camera, size, across, down, shapes: Vec::new(), squares: vec![Vec::new(); across * down], wide: Vec::new(), spots: Vec::new() };
+        let cutters = scene.cutters();
+        let see = |p: Vec3| camera.pixel(p, size.0, size.1);
+        for id in scene.ids().iter() {
+            let o = match scene.get(*id) { Some(o) if o.visible && !moving.objects.contains(&id.number()) => o, _ => continue };
+            if !o.is_mesh() { let p = scene.flat(o).at; if let Some(d) = see(p) { n.spots.push((d, p)); } continue; }
+            let (mesh, not) = match &moving.points { Some((m, p)) if o.mesh() == *m => (scene.mesh(o), Some(p)), _ => (scene.shown(*id), None) };
+            let to = scene.place(o);
+            let at: Vec<Vec3> = mesh.points().iter().map(|p| to.point(*p)).collect();
+            let seen: Vec<Option<Dot>> = at.iter().map(|p| see(*p)).collect();
+            let mut used = vec![false; at.len()];
+            let which = n.shapes.len() as u32;
+            for f in 0..mesh.count() {
+                let c = mesh.face(f);
+                let (mut low, mut high, mut whole) = ((f32::INFINITY, f32::INFINITY), (f32::NEG_INFINITY, f32::NEG_INFINITY), true);
+                for p in c.iter() {
+                    used[*p as usize] = true;
+                    match seen[*p as usize] { Some(d) => { low = (low.0.min(d.0), low.1.min(d.1)); high = (high.0.max(d.0), high.1.max(d.1)); } None => whole = false }
+                }
+                if !whole { if low.0 < f32::INFINITY { n.wide.push((which, f as u32)); } continue; }
+                if high.0 < 0.0 || high.1 < 0.0 || low.0 > size.0 || low.1 > size.1 { continue; }
+                let (x, y) = (n.range(low.0, high.0, across), n.range(low.1, high.1, down));
+                for j in y.0..y.1 { for i in x.0..x.1 { n.squares[j * across + i].push((which, f as u32)); } }
+            }
+            for (i, u) in used.iter().enumerate() { if !*u && not.map(|n| n.contains(&(i as u32))) != Some(true) { if let Some(d) = seen[i] { n.spots.push((d, at[i])); } } }
+            n.shapes.push(Shape { mesh: mesh.clone(), at, seen, solid: !cutters.contains(&id.number()) });
+        }
+        // Faces of what moves go along with it. They are only known here by their points.
+        if let Some((m, points)) = &moving.points {
+            let own: Vec<bool> = scene.ids().iter().filter_map(|id| scene.get(*id).filter(|o| o.visible && o.is_mesh() && !moving.objects.contains(&id.number()))).map(|o| o.mesh() == *m).collect();
+            let shapes = &n.shapes;
+            let stays = |f: &(u32, u32)| own.get(f.0 as usize) != Some(&true) || !shapes[f.0 as usize].mesh.face(f.1 as usize).iter().any(|p| points.contains(p));
+            let mut fixed: Vec<(u32, u32)> = Vec::new();
+            for s in n.squares.iter_mut() { s.retain(|f| stays(f)); }
+            for f in n.wide.iter() { if stays(f) { fixed.push(*f); } }
+            n.wide = fixed;
+        }
+        n
+    }
+    /// Whether it is still right for this view.
+    pub fn fits(&self, camera: &Camera, size: Dot) -> bool { self.camera == *camera && self.size == size }
+    fn range(&self, low: f32, high: f32, most: usize) -> (usize, usize) {
+        let k = |v: f32| (v / SIDE).floor().max(0.0).min(most as f32 - 1.0) as usize;
+        (k(low), k(high) + 1)
+    }
+    /// Where a move can hold on to, not farther than `far` pixels from `at`: the nearest vertex, the nearest place on an
+    /// edge, or where the pointer meets a face. Only what is seen there, unless one looks `through`.
+    pub fn hold(&self, at: Dot, far: f32, what: Onto, through: bool) -> Option<Vec3> {
+        if !(at.0.is_finite() && at.1.is_finite() && far.is_finite()) { return None; }
+        let ray = self.camera.ray(at.0, at.1, self.size.0, self.size.1);
+        let around = if what == Onto::Face { 0.5 } else { far + 2.0 };
+        let (x, y) = (self.range(at.0 - around, at.0 + around, self.across), self.range(at.1 - around, at.1 + around, self.down));
+        let mut faces: Vec<(u32, u32)> = self.wide.clone();
+        for j in y.0..y.1 { for i in x.0..x.1 { faces.extend_from_slice(&self.squares[j * self.across + i]); } }
+        faces.sort_unstable();
+        faces.dedup();
+        let mut work = 0;
+        if what == Onto::Face { return self.solid(&faces, ray, at, f32::INFINITY, &mut work).map(|t| ray.at(t)); }
+        let back = self.camera.axes().2;
+        let eye = self.camera.eye();
+        // Of those at one pixel only the one nearest to the eye counts: it hides the others. For one who looks through, the nearest to the pointer.
+        let (left, top) = ((at.0 - far).floor(), (at.1 - far).floor());
+        let wide = (far.max(0.0).min(500.0) * 2.0) as usize + 3;
+        let mut grid: Vec<Option<Place>> = vec![None; wide * wide];
+        let mut add = |dot: Dot, p: Vec3| {
+            let off = apart(dot, at);
+            if !(off <= far) { return; }
+            let k = if through { 0 } else { (dot.1 - top) as usize * wide + (dot.0 - left) as usize };
+            let deep = -p.minus(eye).dot(back);
+            if let Some(g) = grid.get_mut(k) { if match g { Some(g) => if through { off < g.off } else { deep < g.deep }, None => true } { *g = Some(Place { off, dot, p, deep }); } }
+        };
+        if what == Onto::Vertex { for (d, p) in self.spots.iter() { add(*d, *p); } }
+        for (s, f) in faces.iter() {
+            let s = &self.shapes[*s as usize];
+            let c = s.mesh.face(*f as usize);
+            for i in 0..c.len() {
+                let (a, b) = (c[i] as usize, c[if i + 1 < c.len() { i + 1 } else { 0 }] as usize);
+                if what == Onto::Vertex { if let Some(d) = s.seen[a] { add(d, s.at[a]); } continue; }
+                // Both of its ends far off on one side: so is all of it.
+                if let (Some(p), Some(q)) = (s.seen[a], s.seen[b]) { if p.0.max(q.0) < at.0 - far || p.0.min(q.0) > at.0 + far || p.1.max(q.1) < at.1 - far || p.1.min(q.1) > at.1 + far { continue; } }
+                let p = beside(s.at[a], s.at[b], ray);
+                if let Some(d) = self.camera.pixel(p, self.size.0, self.size.1) { add(d, p); }
+            }
+        }
+        let mut found: Vec<Place> = grid.into_iter().filter_map(|p| p).collect();
+        if through { return found.first().map(|f| f.p); }
+        found.sort_by(|a, b| a.off.total_cmp(&b.off));
+        let mut best: Option<Place> = None;
+        for f in found.iter() {
+            if let Some(b) = &best {
+                // Right beside it there can be one before it.
+                if f.off > b.off + 1.5 { break; }
+                if f.deep >= b.deep || apart(f.dot, b.dot) > 1.5 { continue; }
+            }
+            if work > WORK { break; }
+            let ray = self.camera.ray(f.dot.0, f.dot.1, self.size.0, self.size.1);
+            let t = f.p.minus(ray.from).dot(ray.dir) * 0.999 - 1.0e-4;
+            if self.solid(&faces, ray, f.dot, t, &mut work).is_none() { best = Some(*f); }
+        }
+        best.map(|b| b.p)
+    }
+    /// How far the nearest of these faces is, if that is less than `most`.
+    fn solid(&self, faces: &[(u32, u32)], ray: Ray, at: Dot, most: f32, work: &mut usize) -> Option<f32> {
+        let (mut best, mut cut) = (most, Vec::new());
+        let any = most.is_finite();
+        for (s, f) in faces.iter() {
+            let s = &self.shapes[*s as usize];
+            if !s.solid { continue; }
+            *work += 1;
+            let c = s.mesh.face(*f as usize);
+            // On which sides of the pixel its points are: all on one, and it isn't there.
+            let mut out = 15u8;
+            for p in c.iter() { out &= match s.seen[*p as usize] { Some(d) => (d.0 > at.0 + 0.01) as u8 | ((d.0 < at.0 - 0.01) as u8) << 1 | ((d.1 > at.1 + 0.01) as u8) << 2 | ((d.1 < at.1 - 0.01) as u8) << 3, None => 0 }; }
+            if out != 0 || c.len() < 3 { continue; }
+            if c.len() == 3 { cut.clear(); cut.push([0, 1, 2]); } else { s.mesh.cut(*f as usize, &mut cut); }
+            for t in cut.iter() {
+                let p = |i: usize| s.at[c[t[i] as usize] as usize];
+                if let Some(d) = crossed(p(0), p(1), p(2), ray) { if d < best { if any { return Some(d); } best = d; } }
+            }
+        }
+        if best < most { Some(best) } else { None }
+    }
+}
+fn apart(p: Dot, q: Dot) -> f32 { ((p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1)).sqrt() }
+/// How far along a ray a triangle is.
+fn crossed(a: Vec3, b: Vec3, c: Vec3, ray: Ray) -> Option<f32> {
+    let (e, g) = (b.minus(a), c.minus(a));
+    let p = ray.dir.cross(g);
+    let det = e.dot(p);
+    if det == 0.0 { return None; }
+    let k = 1.0 / det;
+    let s = ray.from.minus(a);
+    let u = s.dot(p) * k;
+    if !(u >= 0.0 && u <= 1.0) { return None; }
+    let q = s.cross(e);
+    let v = ray.dir.dot(q) * k;
+    if !(v >= 0.0 && u + v <= 1.0) { return None; }
+    let t = g.dot(q) * k;
+    if t > 0.0 { Some(t) } else { None }
+}
+/// Where a piece of a line is nearest to a ray.
+pub(crate) fn beside(a: Vec3, b: Vec3, ray: Ray) -> Vec3 {
+    let (u, w) = (b.minus(a), a.minus(ray.from));
+    let (uu, ud) = (u.dot(u), u.dot(ray.dir));
+    let k = uu - ud * ud;
+    a.plus(u.times(if k > uu * 1.0e-9 { ((ud * w.dot(ray.dir) - u.dot(w)) / k).max(0.0).min(1.0) } else { 0.0 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Object, ObjectId};
+    const SIZE: Dot = (800.0, 600.0);
+    fn front(flat: bool) -> Camera { let mut c = Camera::new(); c.yaw = -90.0; c.pitch = 0.0; c.distance = 20.0; c.flat = flat; c }
+    fn cube(s: &mut Scene, at: Vec3, wide: f32) -> ObjectId { let m = s.add_mesh(Mesh::cube(wide)); let mut o = Object::new("cube", m); o.at = at; s.add(o) }
+    fn is(v: Option<Vec3>, w: Vec3) -> bool { v.map(|v| v.minus(w).length() < 0.01) == Some(true) }
+    #[test]
+    fn a_move_holds_on_to_what_is_seen() {
+        let mut s = Scene::new();
+        let a = cube(&mut s, Vec3::new(0.0, -5.0, 0.0), 1.0);
+        for flat in [false, true].iter() {
+            let c = front(*flat);
+            let n = Holds::new(&s, &c, SIZE, &Moving::nothing());
+            let px = |p: Vec3| c.pixel(p, SIZE.0, SIZE.1).unwrap();
+            let corner = Vec3::new(0.5, -5.5, 0.5);
+            let p = px(corner);
+            assert!(is(n.hold((p.0 + 4.0, p.1 - 3.0), 12.0, Onto::Vertex, false), corner));
+            assert!(n.hold((p.0 + 14.0, p.1), 12.0, Onto::Vertex, false).is_none());
+            // Halfway up the side it is an edge; in the middle it is only a face.
+            let e = n.hold(px(Vec3::new(0.5, -5.5, 0.1)), 12.0, Onto::Edge, false);
+            assert!(is(e, Vec3::new(0.5, -5.5, 0.1)), "{:?}", e);
+            assert!(n.hold((400.0, 300.0), 6.0, Onto::Vertex, false).is_none() && n.hold((400.0, 300.0), 6.0, Onto::Edge, false).is_none());
+            assert!(is(n.hold((400.0, 300.0), 6.0, Onto::Face, false), Vec3::new(0.0, -5.5, 0.0)));
+            // What moves is not there: a whole object, or the faces of one point.
+            assert!(Holds::new(&s, &c, SIZE, &Moving { objects: [a.number()].into_iter().collect(), points: None }).hold(p, 12.0, Onto::Vertex, false).is_none());
+            let mesh = s.get(a).unwrap().mesh();
+            let which = s.shared(mesh).unwrap().points().iter().position(|p| p.minus(Vec3::new(0.5, -0.5, 0.5)).length() < 1.0e-4).unwrap() as u32;
+            let part = Holds::new(&s, &c, SIZE, &Moving { objects: HashSet::new(), points: Some((mesh, [which].into_iter().collect())) });
+            assert!(!is(part.hold(p, 3.0, Onto::Vertex, true), corner));
+        }
+    }
+    #[test]
+    fn the_nearest_to_the_eye_hides_the_rest() {
+        // Twenty in a row, seen right from the front, in no order.
+        let mut s = Scene::new();
+        for i in 0..20 { cube(&mut s, Vec3::new(0.0, ((i * 7) % 20) as f32 * 3.0 - 10.0, 0.0), 2.0); }
+        let c = front(true);
+        let n = Holds::new(&s, &c, SIZE, &Moving::nothing());
+        for (x, z) in [(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)].iter() {
+            let p = c.pixel(Vec3::new(*x, 0.0, *z), SIZE.0, SIZE.1).unwrap();
+            for (dx, dy) in [(0.0f32, 0.0f32), (3.0, 2.0), (-2.0, 4.0)].iter() { let h = n.hold((p.0 + dx, p.1 + dy), 12.0, Onto::Vertex, false); assert!(is(h, Vec3::new(*x, -11.0, *z)), "{:?}", h); }
+        }
+    }
+    #[test]
+    fn what_is_hidden_is_not_in_the_way() {
+        // Thousands of points right behind a wall, and one corner of a cube before it.
+        let mut s = Scene::new();
+        let ball = s.add_mesh(Mesh::uv_sphere(1.0, 256, 128));
+        let mut o = Object::new("ball", ball);
+        o.at = Vec3::new(0.0, 8.0, 0.0);
+        s.add(o);
+        cube(&mut s, Vec3::zero(), 4.0);
+        cube(&mut s, Vec3::new(0.0, -4.0, 0.0), 0.5);
+        let c = front(true);
+        let n = Holds::new(&s, &c, SIZE, &Moving::nothing());
+        let corner = Vec3::new(0.25, -4.25, 0.25);
+        let p = c.pixel(corner, SIZE.0, SIZE.1).unwrap();
+        assert!(is(n.hold((p.0 + 6.0, p.1 - 5.0), 14.0, Onto::Vertex, false), corner));
+        let e = n.hold((p.0 + 6.0, p.1 + 5.0), 14.0, Onto::Edge, false);
+        assert!(e.map(|e| (e.x - 0.25).abs() < 0.01 && (e.y + 4.25).abs() < 0.01) == Some(true), "{:?}", e);
+    }
+}

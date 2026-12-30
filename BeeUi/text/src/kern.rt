@@ -1,0 +1,123 @@
+//! How much closer two letters stand than their widths say, as in "AV": from the table `kern`, or its successor `GPOS`.
+use crate::font::{i16_at, table, u16_at, u32_at};
+
+pub(crate) struct Kern { kern: usize, /** The parts of GPOS that are about pairs, in the order in which they count: by lookup. */ pairs: Vec<Vec<usize>> }
+
+/// Which place a glyph has in a list of them.
+fn place(d: &[u8], at: usize, g: u32) -> Option<usize> {
+    let n = u16_at(d, at + 2) as usize;
+    let (mut lo, mut hi) = (0usize, n);
+    let two = u16_at(d, at) == 2;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let r = at + 4 + mid * if two { 6 } else { 2 };
+        let (from, to) = (u16_at(d, r), if two { u16_at(d, r + 2) } else { u16_at(d, r) });
+        if g < from { hi = mid; } else if g > to { lo = mid + 1; } else { return Some(if two { u16_at(d, r + 4) as usize + (g - from) as usize } else { mid }); }
+    }
+    None
+}
+fn class(d: &[u8], at: usize, g: u32) -> usize {
+    if u16_at(d, at) == 1 { let from = u16_at(d, at + 2); return if g >= from && g - from < u16_at(d, at + 4) { u16_at(d, at + 6 + (g - from) as usize * 2) as usize } else { 0 }; }
+    let (mut lo, mut hi) = (0usize, u16_at(d, at + 2) as usize);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let r = at + 4 + mid * 6;
+        if g < u16_at(d, r) { hi = mid; } else if g > u16_at(d, r + 2) { lo = mid + 1; } else { return u16_at(d, r + 4) as usize; }
+    }
+    0
+}
+/// What such a part says of two glyphs; `None`: nothing, so that the next one counts.
+fn pair(d: &[u8], at: usize, a: u32, b: u32) -> Option<i32> {
+    let i = place(d, at + u16_at(d, at + 2) as usize, a)?;
+    let (one, two) = (u16_at(d, at + 4), u16_at(d, at + 6));
+    let (long, longer) = (one.count_ones() as usize * 2, two.count_ones() as usize * 2);
+    let of = |r: usize| if one & 4 != 0 { i16_at(d, r + (one & 3).count_ones() as usize * 2) } else { 0 };
+    if u16_at(d, at) == 1 {
+        if i >= u16_at(d, at + 8) as usize { return None; }
+        let set = at + u16_at(d, at + 10 + i * 2) as usize;
+        let (mut lo, mut hi) = (0usize, u16_at(d, set) as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let r = set + 2 + mid * (2 + long + longer);
+            let g = u16_at(d, r);
+            if g == b { return Some(of(r + 2)); }
+            if g < b { lo = mid + 1; } else { hi = mid; }
+        }
+        return None;
+    }
+    let (p, q) = (class(d, at + u16_at(d, at + 8) as usize, a), class(d, at + u16_at(d, at + 10) as usize, b));
+    let (n, m) = (u16_at(d, at + 12) as usize, u16_at(d, at + 14) as usize);
+    if p >= n || q >= m { return None; }
+    Some(of(at + 16 + (p * m + q) * (long + longer)))
+}
+impl Kern {
+    pub fn of(d: &[u8], base: usize) -> Kern {
+        let mut out = Kern { kern: table(d, base, 0x6b65726e), pairs: Vec::new() };
+        let g = table(d, base, 0x47504f53);
+        if g == 0 { return out; }
+        let (features, lookups) = (g + u16_at(d, g + 6) as usize, g + u16_at(d, g + 8) as usize);
+        let mut all: Vec<usize> = Vec::new();
+        for i in 0..(u16_at(d, features) as usize).min(1000) {
+            let r = features + 2 + i * 6;
+            if u32_at(d, r) != 0x6b65726e { continue; }
+            let f = features + u16_at(d, r + 4) as usize;
+            for k in 0..(u16_at(d, f + 2) as usize).min(100) { let l = u16_at(d, f + 4 + k * 2) as usize; if !all.contains(&l) && all.len() < 100 { all.push(l); } }
+        }
+        all.sort();
+        for l in all.iter() {
+            if *l >= u16_at(d, lookups) as usize { continue; }
+            let at = lookups + u16_at(d, lookups + 2 + l * 2) as usize;
+            let kind = u16_at(d, at);
+            let mut parts = Vec::new();
+            for k in 0..(u16_at(d, at + 4) as usize).min(1000) {
+                let mut p = at + u16_at(d, at + 6 + k * 2) as usize;
+                let mut kind = kind;
+                if kind == 9 { kind = u16_at(d, p + 2); p += u32_at(d, p + 4) as usize; }
+                if kind == 2 && p < d.len() { parts.push(p); }
+            }
+            out.pairs.push(parts);
+        }
+        out
+    }
+    /// In the units of the font.
+    pub fn between(&self, d: &[u8], a: u32, b: u32) -> i32 {
+        if !self.pairs.is_empty() { return self.pairs.iter().map(|l| l.iter().filter_map(|p| pair(d, *p, a, b)).next().unwrap_or(0)).sum(); }
+        if self.kern == 0 || u16_at(d, self.kern) != 0 { return 0; }
+        let mut at = self.kern + 4;
+        let mut sum = 0;
+        for _ in 0..(u16_at(d, self.kern + 2) as usize).min(20) {
+            let how = u16_at(d, at + 4);
+            // Pairs for text from left to right.
+            if how >> 8 == 0 && how & 7 == 1 {
+                let (mut lo, mut hi) = (0usize, u16_at(d, at + 6) as usize);
+                let key = a << 16 | b;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let r = at + 14 + mid * 6;
+                    let k = u32_at(d, r);
+                    if k == key { sum += i16_at(d, r + 4); break; }
+                    if k < key { lo = mid + 1; } else { hi = mid; }
+                }
+            }
+            at += (u16_at(d, at + 2) as usize).max(6);
+        }
+        sum
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn words(l: &[i32]) -> Vec<u8> { l.iter().flat_map(|v| ((*v & 0xffff) as u16).to_be_bytes()).collect() }
+    #[test]
+    fn pairs_are_found_by_glyph_and_by_class() {
+        // By glyph: 5 is covered; with 7 it is 40 closer.
+        let one = words(&[1, 12, 4, 0, 1, 18, 1, 1, 5, 2, 7, -40, 9, 10]);
+        assert!(pair(&one, 0, 5, 7) == Some(-40) && pair(&one, 0, 5, 9) == Some(10) && pair(&one, 0, 5, 8).is_none() && pair(&one, 0, 6, 7).is_none());
+        // By class: 5 and 6 are of class 1, 7 is of class 1 too.
+        let two = words(&[2, 24, 4, 0, 32, 42, 2, 2, 0, 0, 0, -30, 1, 2, 5, 6, 1, 5, 2, 1, 1, 2, 1, 7, 7, 1]);
+        assert_eq!((pair(&two, 0, 5, 7), pair(&two, 0, 6, 7), pair(&two, 0, 5, 8), pair(&two, 0, 4, 7)), (Some(-30), Some(-30), Some(0), None));
+        // Nonsense ends too.
+        for n in 0..two.len() { let _ = pair(&two[..n], 0, 5, 7); }
+    }
+}

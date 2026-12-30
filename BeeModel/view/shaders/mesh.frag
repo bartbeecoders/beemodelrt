@@ -20,6 +20,9 @@ vec3 studio(vec3 d, float rough) {
     c += vec3(0.42, 0.43, 0.45) * mix(smoothstep(0.62 - w, 0.62 + w, s), 0.4, rough * rough) * smoothstep(0.75, 0.1, abs(d.z - 0.05)) * min(1.0, 6.0 * length(d.xy));
     return c + vec3(1.0, 0.96, 0.9) * 3.8 * lamp(d, vec3(-0.55, -0.6, 0.75), 0.93, rough) + vec3(0.8, 0.9, 1.0) * 2.4 * lamp(d, vec3(0.85, -0.15, 0.35), 0.95, rough) + vec3(1.0) * 2.5 * lamp(d, vec3(0.1, 0.9, 0.5), 0.95, rough);
 }
+// A flat picture to model after: as it is, without light. What is faint of it leaves pixels out.
+bool model_after() { return objects[which].wear.y > 0.5; }
+void faint() { if (surface.w > 0.0 && fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) < surface.w) discard; }
 vec3 covered(vec3 base) {
     uint i = cover_picture(cover);
     if (i == 0u) return base;
@@ -73,7 +76,8 @@ vec3 material(vec3 m, vec3 view, bool behind) {
     return pow(max(c, 0.0), vec3(1.0 / 2.2));
 }
 void main() {
-    if (only_holes) { covered(vec3(1)); o = vec4(0); return; }
+    if (only_holes) { covered(vec3(1)); if (model_after()) faint(); o = vec4(0); return; }
+    if (model_after()) { vec3 c = covered(pow(color, vec3(2.2))); faint(); o = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1); return; }
     vec3 m = normalize(n);
     const bool behind = gl_FrontFacing == (mirror == 1u);
     if (behind) m = -m; // the inside of an open mesh

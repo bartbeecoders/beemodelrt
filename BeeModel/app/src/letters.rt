@@ -1,0 +1,100 @@
+//! Curves and texts in the app: their values in Properties, their lines in the view, and choosing a font.
+use crate::BeeModel;
+use bee_scene::{Camera, ObjectId, Vec3, GRIPS};
+use bee_shell::{full, Given, look, own_font, quoted, Asks, Color, Look, Rect, Ui};
+use std::path::PathBuf;
+
+/// What the browser is asked for: a font. After those of `render`.
+pub const FONT: usize = 8;
+const FONTS: &[(&str, &str)] = &[("TrueType", ".ttf"), ("OpenType", ".otf"), ("Collection", ".ttc")];
+/// The font of a text: the one that is built in, or a file.
+pub fn read_font(file: &str) -> Result<Vec<u8>, String> {
+    if file.is_empty() { return Ok(own_font()); }
+    // The largest there are have 20 MB or so.
+    match std::fs::metadata(file) { Ok(m) if m.len() > 200_000_000 => return Err(format!("{} is too large for a font", file)), _ => {} }
+    std::fs::read(file).map_err(|e| format!("{} can't be read: {}", file, e))
+}
+fn called(file: &str) -> String { if file.is_empty() { "Built in".to_string() } else { match std::path::Path::new(file).file_stem() { Some(n) => n.to_string_lossy().into_owned(), None => file.to_string() } } }
+
+impl BeeModel {
+    pub fn font_open(&mut self, ui: &mut Ui, g: &Given) -> Result<String, String> {
+        let w = self.model.words().ok_or("select a text first".to_string())?;
+        if let Some(p) = g.text("path") { let p = if p.is_empty() { String::new() } else { full(p).to_string_lossy().into_owned() }; return self.model.run_text(&format!("text.set font={}", quoted(&p))); }
+        self.files.free(ui, &mut self.model)?;
+        let own = PathBuf::from(&w.font).parent().map(|d| d.to_path_buf()).filter(|d| !w.font.is_empty() && look(d) == Look::Folder);
+        let d = own.or(self.fonts.clone()).or([PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")].iter().find(|d| look(d) == Look::Folder).cloned()).unwrap_or(self.files.folder_of());
+        self.files.ask(ui, FONT, Asks { verb: "Use this font", saving: false, forms: FONTS.to_vec(), form: 0, backups: false, choices: Vec::new() }, &d, "");
+        Ok(String::new())
+    }
+    pub fn font_chosen(&mut self, p: PathBuf) -> Result<(), String> {
+        self.fonts = p.parent().map(|d| d.to_path_buf());
+        self.model.run_text(&format!("text.set font={}", quoted(&p.to_string_lossy()))).map(|_| ())
+    }
+    /// What the active text says, line by line, and how it stands.
+    pub fn text_values(&mut self, ui: &mut Ui, order: &mut Option<String>) {
+        let w = match self.model.words() { Some(w) => w, None => return };
+        let mut lines: Vec<String> = w.text.split('\n').map(|l| l.to_string()).collect();
+        let (n, mut any) = (lines.len(), false);
+        for (i, l) in lines.iter_mut().enumerate().take(40) { if ui.field(&format!("Line {}##text", i + 1), l, if n == 1 { "Type what it says" } else { "An empty line" }, false) { any = true; } }
+        if n > 40 { ui.label(&format!("And {} lines more", n - 40)); }
+        ui.split(2);
+        if ui.button("Another line") { lines.push("Line".to_string()); any = true; }
+        if n > 1 { if ui.button("Take the last away") { lines.pop(); any = true; } } else { ui.label(""); }
+        if any { *order = Some(format!("text.set text={}", quoted(&lines.join("\\n")))); }
+        let mut fonts = vec![String::new()];
+        { let s = self.model.scene(); for i in s.ids().iter() { if let Some(f) = s.get(*i).filter(|o| o.is_mesh()).and_then(|o| s.mesh(o).path()).and_then(|p| p.words.as_ref()) { if !fonts.contains(&f.font) && fonts.len() < 30 { fonts.push(f.font.clone()); } } } }
+        if ui.named_chooser("Font", &called(&w.font)) {
+            for f in fonts.iter() { if ui.item_if(&format!("{}##font", called(f)), "", true, *f == w.font) && *f != w.font { *order = Some(format!("text.set font={}", quoted(f))); } }
+            ui.group("");
+            if ui.item("Another one…", "") { *order = Some("file.font".to_string()); }
+            ui.end_menu();
+        }
+        ui.tip("The file of its letters: TrueType or OpenType. If it is missing later, the text stays as it is, until you change it");
+        for (label, name, v, step, high, tip) in [("Size", "size", w.size, 0.01, 10000.0, "How high a line is, in metres"), ("Between letters", "space", w.space, 0.005, 10.0, "Times what the font says"), ("Between lines", "lines", w.lines, 0.005, 10.0, "Times what the font says")].iter() {
+            let mut k = *v;
+            if ui.number(&format!("{}##text", label), &mut k, *step, 0.0, *high) && k > 0.0 { *order = Some(format!("text.set {}={}", name, k)); }
+            ui.tip(tip);
+        }
+        let at = ["Left", "Middle", "Right"];
+        let now = at.get(w.align as usize).copied().unwrap_or("Left");
+        if ui.named_chooser("Lines up", now) { for a in at.iter() { if ui.item_if(&format!("{}##align", a), "", true, *a == now) { *order = Some(format!("text.set align={}", a)); } } ui.end_menu(); }
+        ui.tip("Which side of its lines is at its origin");
+        if ui.button("Make curves of it") { *order = Some("text.to_curve".to_string()); }
+        ui.tip("So that its letters can be bent in edit mode. It can't be written anew after that");
+    }
+    /// The chosen points of the curve that is being edited, or what to do with one that isn't.
+    pub fn curve_values(&mut self, ui: &mut Ui, id: ObjectId, order: &mut Option<String>) {
+        if self.model.scene().editing() != Some(id) {
+            let s = self.model.scene();
+            let (runs, knots) = match s.get(id).and_then(|o| s.mesh(o).path()) { Some(p) => (p.runs().len(), p.runs().iter().map(|r| r.0 as usize).sum::<usize>()), None => return };
+            ui.label(&if runs == 1 { format!("{} points", knots) } else { format!("{} points, in {} curves", knots, runs) });
+            if s.is_line(id) { ui.explain("It is only a line, that pictures don't show. The modifiers Tube and Fill make a body of it, and other objects can go along it."); }
+            if ui.button("Edit its points") { *order = Some("mesh.edit".to_string()); }
+            if ui.button("Make a mesh of it") { *order = Some("curve.to_mesh".to_string()); }
+            return;
+        }
+        let (n, grip, wide, tilt) = match self.model.knots() { Some(k) => k, None => { ui.label("Select points to change them"); return; } };
+        ui.label(&format!("{} point{} selected", n, if n == 1 { "" } else { "s" }));
+        if ui.named_chooser("Handles", grip.map(|g| g.name()).unwrap_or("Several")) { for g in GRIPS.iter() { if ui.item_if(&format!("{}##grip", g), "", true, grip.map(|k| k.name()) == Some(*g)) { *order = Some(format!("curve.set grip={}", g)); } } ui.end_menu(); }
+        ui.tip("Auto: smooth by themselves. Aligned: in one line. Sharp: straight to the next point. Free: each as you put it");
+        let (mut w, mut t) = (wide, tilt);
+        if ui.number("Width##knot", &mut w, 0.01, 0.0, 10000.0) { *order = Some(format!("curve.set wide={}", w)); }
+        ui.tip("How thick a tube is there, times what its modifier says");
+        if ui.number("Tilt##knot", &mut t, 0.5, -100000.0, 100000.0) { *order = Some(format!("curve.set tilt={}", t)); }
+        ui.tip("How far a bar, a band or a copy is turned there around the curve, in degrees");
+    }
+    pub fn curve_items(&mut self, ui: &mut Ui) {
+        for (label, order) in [("Extend", "curve.extend_move"), ("Points between", "curve.cut"), ("Close or open", "curve.close"), ("Join ends", "curve.join"), ("Split", "curve.split"), ("Other way around", "curve.reverse"), ("", ""),
+            ("Smooth handles", "curve.set grip=Auto"), ("Handles in one line", "curve.set grip=Aligned"), ("Sharp corners", "curve.set grip=Sharp"), ("Free handles", "curve.set grip=Free"), ("", ""), ("Delete points", "curve.delete")].iter() {
+            if label.is_empty() { ui.group(""); } else { self.item(ui, label, order); }
+        }
+    }
+    /// The curve that is being edited, over all else.
+    pub fn draw_curve(&self, ui: &mut Ui, camera: &Camera, a: Rect) {
+        let (lines, handles) = match self.model.curve_lines() { Some(l) => l, None => return };
+        let at = |p: Vec3| camera.pixel(p, a.w, a.h).map(|p| (p.0 + a.x, p.1 + a.y));
+        let mut one = |p: Vec3, q: Vec3, w: f32, c: Color| { if let (Some(p), Some(q)) = (at(p), at(q)) { if let Some((p, q)) = crate::view_3d::trim(p, q, a) { ui.draw.line(p, q, w, c); } } };
+        for l in lines.iter() { for w in l.windows(2) { one(w[0], w[1], 2.0, Color::hex(0x101010).fade(0.5)); one(w[0], w[1], 1.2, Color::hex(0xffffff)); } }
+        for (p, q, on) in handles.iter() { one(*p, *q, 1.0, if *on { Color::hex(0xffa833) } else { Color::hex(0x9ad0ff).fade(0.7) }); }
+    }
+}

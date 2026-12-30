@@ -53,7 +53,23 @@ if [[ ! -x third_party/rattle/rattle/build/rattle ]]; then
     echo "run.sh: third_party/rattle must lead to a Rattle checkout with rattle/build/rattle (see Docs/plan.html)" >&2
     exit 1
 fi
-bazel_in() { (cd "$1" && shift && bazel "$@" --noshow_progress --show_result=0 --ui_event_filters=-info,-warning); }
+# Builds share a group with a limit on its memory. Without it, systemd-oomd ends the whole terminal when memory runs short.
+# BEE_BUILD_MEMORY=32G ./run.sh ... is another limit; BEE_BUILD_MEMORY=none is no group.
+limited=()
+if [[ "${BEE_BUILD_MEMORY:=24G}" != none ]]; then
+    if systemctl --user set-property --runtime beebuild.slice MemoryMax="$BEE_BUILD_MEMORY" MemorySwapMax=4G 2>/dev/null; then
+        limited=(systemd-run --user --scope --quiet --collect --slice=beebuild.slice --)
+    else
+        echo "run.sh: no systemd group to limit memory with, so this builds without a limit" >&2
+    fi
+fi
+# Bazel's server does the work and stays: one that was started elsewhere has no limit, so it makes way for one that has.
+server_outside() {
+    local base pid
+    base="$(readlink bazel-out)" && pid="$(cat "${base%%/execroot/*}/server/server.pid.txt" 2>/dev/null)" || return 1
+    [[ -r "/proc/$pid/cgroup" ]] && grep -qa bazel "/proc/$pid/cmdline" && ! grep -q '/beebuild\.slice/' "/proc/$pid/cgroup"
+}
+bazel_in() { (cd "$1" && shift && { [[ ${#limited[@]} = 0 ]] || ! server_outside || bazel shutdown; } && "${limited[@]}" bazel "$@" --noshow_progress --show_result=0 --ui_event_filters=-info,-warning); }
 what="${1:-app}"; shift || true
 # BeeModel shows it beside its version, with a + if something was changed since.
 BEEMODEL_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
@@ -75,8 +91,8 @@ case "$what" in
         "$bin" "${first[@]}" "$tmp/$what.bee" ;;
     widgets) bazel_in BeeUi build //examples/widgets; exec BeeUi/bazel-bin/examples/widgets/widgets "$@" ;;
     notes) bazel_in BeeUi build //examples/notes; bin="$PWD/BeeUi/bazel-bin/examples/notes/notes"; cd "$from"; exec "$bin" "$@" ;;
-    test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test & a=$!; bazel_in BeeModel test //files_test:test //exchange_test:test //physics:test //scene:test //render:test //ops:test & b=$!; wait $a; wait $b ;;
-    prove) bazel_in BeeUi build //calc:bee_calc //commands:bee_commands //mcp:bee_mcp //wire:bee_wire //text:bee_text //ui:bee_ui & a=$!; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //physics:bee_physics //scene:bee_scene //render:bee_render //ops:bee_ops & b=$!; wait $a; wait $b; echo "proved: bee_calc bee_commands bee_mcp bee_text bee_ui bee_physics bee_scene bee_render bee_ops, and bee_wire, bee_files and bee_exchange, which also never panic" ;;
+    test) bazel_in BeeUi test //calc:test //commands:test //mcp:test //text:test //ui:test //wire_test:test; bazel_in BeeModel test //files_test:test //exchange_test:test //physics:test //scene:test //render:test //ops:test ;;
+    prove) bazel_in BeeUi build //calc:bee_calc //commands:bee_commands //mcp:bee_mcp //wire:bee_wire //text:bee_text //ui:bee_ui; bazel_in BeeModel build //files:bee_files //exchange:bee_exchange //physics:bee_physics //scene:bee_scene //render:bee_render //ops:bee_ops; echo "proved: bee_calc bee_commands bee_mcp bee_text bee_ui bee_physics bee_scene bee_render bee_ops, and bee_wire, bee_files and bee_exchange, which also never panic" ;;
     bench) bazel_in BeeModel build //bench; exec BeeModel/bazel-bin/bench/bench ;;
     physbench) bazel_in BeeModel build //physbench; exec BeeModel/bazel-bin/physbench/physbench "$@" ;;
     rust)

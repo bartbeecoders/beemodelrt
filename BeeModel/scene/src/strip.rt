@@ -1,0 +1,401 @@
+//! More tools of edit mode: a bridge between two rows of edges, spinning around an axis, a cut by a plane, and edges that
+//! slide along the faces beside them.
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::mend::{lids, rings};
+use crate::tools::{inside, with_edges, with_faces, Flat, Made};
+use crate::topo::{way, Chosen, Level, Slid, Topo};
+use crate::whole::outward;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Pieces of a line, each from one point to the next, put together: rows, and whether each goes round.
+fn rows(pieces: &[(u32, u32)]) -> Result<Vec<(Vec<u32>, bool)>, String> {
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    for (a, b) in pieces.iter() { if next.insert(*a, *b).is_some() { return Err("three or more of the edges meet at one corner: select plain rows".to_string()); } }
+    let ends: HashSet<u32> = pieces.iter().map(|p| p.1).collect();
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut out = Vec::new();
+    // Those that begin somewhere first, and then the ones that go round.
+    for round in [false, true].iter() { for (a, _) in pieces.iter() {
+        if ends.contains(a) != *round || !used.insert(*a) { continue; }
+        let (mut row, mut p) = (vec![*a], *a);
+        while let Some(q) = next.get(&p) { p = *q; if p == *a { break; } row.push(p); if !used.insert(p) { break; } }
+        out.push((row, *round));
+    } }
+    Ok(out)
+}
+
+/// New faces between two rows of edges, or in place of two groups of faces. `cuts`: rows in between; `twist`: how many
+/// corners farther the second row begins.
+pub fn bridge(m: &Mesh, t: &Topo, c: &Chosen, cuts: usize, twist: i32) -> Result<Mesh, String> {
+    let gone = if c.level == Level::Face { c.faces(m, t) } else { vec![false; m.count()] };
+    let on = c.edges(m, t);
+    let (mut pieces, mut beside) = (Vec::new(), None);
+    for e in 0..t.edges.len() {
+        let u = t.uses(e as u32);
+        let (left, lost): (Vec<u32>, Vec<u32>) = u.iter().copied().partition(|c| !gone[t.face[*c as usize] as usize]);
+        if c.level == Level::Face { if lost.len() != 1 || left.len() > 1 { continue; } } else if !on[e] { continue; } else if left.len() > 1 { return Err("these edges have a face on both sides: select those around two holes, or two groups of faces".to_string()); }
+        if let Some(c) = left.first().or(lost.first()) { if beside.is_none() { beside = Some(t.face[*c as usize] as usize); } }
+        // The other way than in the face that stays; or the same as in the one that goes.
+        pieces.push(match (left.first(), lost.first()) { (Some(c), _) => { let (b, a) = t.ends(*c); (a, b) } (None, Some(c)) => t.ends(*c), _ => continue });
+    }
+    let mut r = rows(&pieces)?;
+    if r.len() != 2 || r[0].1 != r[1].1 { return Err(format!("a bridge goes between two rows of edges, two holes or two groups of faces; here {}", match r.len() { 0 => "there is none".to_string(), 1 => "there is one".to_string(), 2 => "one goes round and the other doesn't".to_string(), n => format!("there are {}", n) })); }
+    let (b, round) = r.pop().unwrap_or((Vec::new(), false));
+    let a = r.pop().unwrap_or((Vec::new(), false)).0;
+    let (n, k) = (a.len(), b.len());
+    if cuts > 0 && n != k { return Err(format!("rows in between need as many edges on both sides: these have {} and {}", n, k)); }
+    let at = |p: u32| m.points[p as usize];
+    // Both run in the same direction, and begin where they are nearest to each other.
+    let turned: Vec<u32> = b.iter().rev().copied().collect();
+    let far = |b: &[u32], s: usize| -> f32 { let step = (n / 64).max(1); let mut d = 0.0; let mut i = 0; while i < n { let j = if round { (i * k / n + s) % k } else if n > 1 { i * (k - 1) / (n - 1) } else { 0 }; let v = at(a[i]).minus(at(b[j])); d += v.dot(v); i += step; } d };
+    let best = |b: &[u32]| { let mut o = (far(b, 0), 0); if round { for s in 1..k { let d = far(b, s); if d < o.0 * 0.9999 { o = (d, s); } } } o };
+    let (one, other) = (best(&turned), best(&b));
+    // The way that suits the faces beside it, unless that crosses over.
+    let (b, s) = if other.0 < one.0 * 0.5 { (b, other.1) } else { (turned, one.1) };
+    let s = if round { (s as i64 + twist as i64).rem_euclid(k as i64) as usize } else { 0 };
+    let (ea, eb) = if round { (n, k) } else { (n - 1, k - 1) };
+    let mut made = Made::of(m);
+    for f in 0..m.count() { if !gone[f] { made.like(m, f); made.face(m.face(f)); } }
+    if let Some(f) = beside { made.like(m, f); }
+    let mut new = Vec::new();
+    let (pa, pb) = (|i: usize| a[i % n], |j: usize| b[(j + s) % k]);
+    if n == k {
+        let mut line: Vec<u32> = (0..n).map(|i| pa(i)).collect();
+        for c in 0..cuts + 1 {
+            let next: Vec<u32> = (0..n).map(|i| if c == cuts { pb(i) } else { let w = (c + 1) as f32 / (cuts + 1) as f32; let (p, q) = (at(pa(i)), at(pb(i))); made.point(p.plus(q.minus(p).times(w))) }).collect();
+            for i in 0..ea { let j = (i + 1) % n; new.extend(made.face(&[line[i], line[j], next[j], next[i]])); }
+            line = next;
+        }
+    } else {
+        let (mut i, mut j) = (0, 0);
+        while i < ea || j < eb {
+            // How far each would be then; what is behind goes on.
+            let (x, y) = ((i + 1) * eb, (j + 1) * ea);
+            if i < ea && j < eb && x == y { new.extend(made.face(&[pa(i), pa(i + 1), pb(j + 1), pb(j)])); i += 1; j += 1; }
+            else if j >= eb || i < ea && x < y { new.extend(made.face(&[pa(i), pa(i + 1), pb(j)])); i += 1; }
+            else { new.extend(made.face(&[pa(i), pb(j + 1), pb(j)])); j += 1; }
+        }
+    }
+    if new.is_empty() { return Err("there is no room for a bridge".to_string()); }
+    let mut out = if c.level == Level::Face { made.done().0 } else { made.whole() };
+    with_faces(&mut out, new);
+    Ok(out)
+}
+
+/// Takes the chosen edges or faces around, in steps, with faces between them. `turn` puts a point where it is after such a
+/// part of the way, from 0 to 1. `full`: all the way round, back to where it began.
+pub fn spin(m: &Mesh, t: &Topo, c: &Chosen, steps: usize, full: bool, turn: &dyn Fn(f32, Vec3) -> Vec3) -> Result<Mesh, String> {
+    if steps < 1 || full && steps < 3 { return Err("all the way round takes 3 steps or more".to_string()); }
+    let faces = c.faces(m, t);
+    let solid = faces.iter().any(|f| *f);
+    let on = c.edges(m, t);
+    let (mut pieces, mut free) = (Vec::new(), true);
+    for e in 0..t.edges.len() {
+        let u = t.uses(e as u32);
+        if solid {
+            let of: Vec<u32> = u.iter().copied().filter(|c| faces[t.face[*c as usize] as usize]).collect();
+            if of.is_empty() { continue; }
+            if of.len() < u.len() { free = false; }
+            if of.len() == 1 { pieces.push((t.ends(of[0]), t.face[of[0] as usize] as usize)); }
+        } else if on[e] { if let Some(c) = u.first() { let (b, a) = t.ends(*c); pieces.push(((a, b), t.face[*c as usize] as usize)); } }
+    }
+    if pieces.is_empty() { return Err(if solid { "all of a closed shape is selected: select fewer faces" } else { "select edges or faces to spin" }.to_string()); }
+    let mut all: Vec<u32> = pieces.iter().flat_map(|p| [p.0.0, p.0.1]).collect();
+    if solid && !full { for f in 0..m.count() { if faces[f] { all.extend_from_slice(m.face(f)); } } }
+    all.sort_unstable();
+    all.dedup();
+    if all.len().saturating_mul(steps) > 5_000_000 { return Err("that would be too many points".to_string()); }
+    let wide = all.iter().fold(0.0f32, |w, p| { let p = m.points[*p as usize]; w.max(p.minus(turn(0.5, p)).length()).max(p.minus(turn(0.25, p)).length()) });
+    if !(wide > 0.0) { return Err("it lies on the axis: put the 3D cursor beside it".to_string()); }
+    let mut made = Made::of(m);
+    for f in 0..m.count() {
+        if solid && faces[f] {
+            // One that is loose from everything is where the new solid begins, unless that goes round.
+            if free && !full { made.like(m, f); let mut c = m.face(f).to_vec(); c.reverse(); made.face(&c); }
+            continue;
+        }
+        made.like(m, f);
+        made.face(m.face(f));
+    }
+    let old = made.count() - if solid && free && !full { faces.iter().filter(|f| **f).count() } else { 0 };
+    let still: Vec<bool> = all.iter().map(|p| { let p = m.points[*p as usize]; p.minus(turn(0.25, p)).length() < 1.0e-6 * wide && p.minus(turn(0.5, p)).length() < 1.0e-6 * wide }).collect();
+    let place: HashMap<u32, usize> = all.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+    let mut was = all.clone();
+    let mut last = Vec::new();
+    for k in 1..steps + 1 {
+        let part = k as f32 / steps as f32;
+        let now: Vec<u32> = if full && k == steps { all.clone() } else { all.iter().enumerate().map(|(i, p)| if still[i] { *p } else { made.point(turn(part, m.points[*p as usize])) }).collect() };
+        for ((a, b), f) in pieces.iter() {
+            let (a, b) = match (place.get(a), place.get(b)) { (Some(a), Some(b)) => (*a, *b), _ => continue };
+            made.like(m, *f);
+            made.face(&[was[a], was[b], now[b], now[a]]);
+        }
+        if k == steps { for ((a, b), _) in pieces.iter() { if let (Some(a), Some(b)) = (place.get(a), place.get(b)) { last.push((now[*a], now[*b])); } } }
+        was = now;
+    }
+    let mut ends = Vec::new();
+    if solid && !full { for f in 0..m.count() { if faces[f] { made.like(m, f); let c: Vec<u32> = m.face(f).iter().map(|p| place.get(p).map(|i| was[*i]).unwrap_or(*p)).collect(); ends.extend(made.face(&c)); } } }
+    let count = made.count();
+    let (mut out, to) = made.done();
+    // Spun backward it is inside out.
+    if solid && free || full && old == 0 {
+        let new: Vec<bool> = (0..count).map(|f| f >= old).collect();
+        if let Some(o) = outward(&out, &Topo::of(&out), &new) { out = o; }
+    }
+    if !ends.is_empty() { with_faces(&mut out, ends); } else { let l: Vec<(u32, u32)> = last.iter().map(|e| (to[e.0 as usize], to[e.1 as usize])).collect(); with_edges(&mut out, &l); }
+    Ok(out)
+}
+
+/// Which side of a cut goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Half { None, /** Where the plane looks. */ Front, Back }
+/// Cuts these faces by a plane, which each point is `far` from, on one side above 0. `close`: a side that goes leaves no hole.
+/// Says too whether all of it is closed that should be.
+pub fn bisect(m: &Mesh, t: &Topo, on: &[bool], far: &[f32], gone: Half, close: bool) -> Result<(Mesh, bool), String> {
+    let wide = far.iter().fold(0.0f32, |w, d| w.max(d.abs()));
+    let near = wide * 1.0e-6;
+    let side = |p: u32| { let d = far[p as usize]; if d > near { 1i32 } else if d < -near { -1 } else { 0 } };
+    let mut made = Made::of(m);
+    // Where each edge of these faces is cut. The faces beside them get the new corner too, or there would be a slit.
+    let mut cut: HashMap<u32, u32> = HashMap::new();
+    for e in 0..t.edges.len() {
+        let [a, b] = t.edges[e];
+        if side(a) * side(b) >= 0 || !t.uses(e as u32).iter().any(|c| on[t.face[*c as usize] as usize]) { continue; }
+        let (x, y) = (far[a as usize], far[b as usize]);
+        let (p, q) = (m.points[a as usize], m.points[b as usize]);
+        cut.insert(e as u32, made.point(p.plus(q.minus(p).times(x / (x - y)))));
+    }
+    let flat = |p: u32| p as usize >= m.points.len() || side(p) == 0;
+    let mut lines: Vec<(u32, u32)> = Vec::new();
+    let mut any = false;
+    for f in 0..m.count() {
+        made.like(m, f);
+        let mut ring: Vec<u32> = Vec::new();
+        for c in t.corners(f) { ring.push(t.ends(c).0); if let Some(p) = cut.get(&t.of[c as usize]) { ring.push(*p); } }
+        if !on[f] { made.face(&ring); continue; }
+        let up = m.normal(f);
+        let x = way(if up.z.abs() < 0.9 { Vec3::axis(2).cross(up) } else { Vec3::axis(1).cross(up) });
+        let y = up.cross(x);
+        let first = made.points[ring[0] as usize];
+        let lies = |p: u32| -> Flat { let v = made.points[p as usize].minus(first); (v.dot(x), v.dot(y)) };
+        let outline: Vec<Flat> = ring.iter().map(|p| lies(*p)).collect();
+        // The corners in the plane, along the line where it meets the face.
+        let mut line: Vec<u32> = ring.iter().copied().filter(|p| flat(*p)).collect();
+        let mut parts = vec![ring.clone()];
+        if line.len() > 1 {
+            let (mut u, mut long) = ((1.0f32, 0.0f32), 0.0f32);
+            let o = lies(line[0]);
+            for p in line.iter() { let q = lies(*p); let v = (q.0 - o.0, q.1 - o.1); let l = v.0 * v.0 + v.1 * v.1; if l > long { u = v; long = l; } }
+            line.sort_by(|a, b| { let (p, q) = (lies(*a), lies(*b)); (p.0 * u.0 + p.1 * u.1).total_cmp(&(q.0 * u.0 + q.1 * u.1)) });
+            for w in line.windows(2) {
+                let (p, q) = (lies(w[0]), lies(w[1]));
+                let beside = |r: &[u32]| match (r.iter().position(|v| *v == w[0]), r.iter().position(|v| *v == w[1])) { (Some(i), Some(j)) => Some((i, j)), _ => None };
+                for n in 0..parts.len() {
+                    let (i, j) = match beside(&parts[n]) { Some(b) => b, None => continue };
+                    let r = parts[n].clone();
+                    let l = r.len();
+                    let gap = (j + l - i) % l;
+                    if gap == 1 || gap + 1 == l { lines.push((w[0], w[1])); break; }
+                    if !inside(((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5), &outline) { break; }
+                    let run = |i: usize, j: usize| { let mut out = vec![r[i]]; let mut k = i; while k != j { k = (k + 1) % l; out.push(r[k]); } out };
+                    parts[n] = run(i, j);
+                    parts.push(run(j, i));
+                    lines.push((w[0], w[1]));
+                    any = true;
+                    break;
+                }
+            }
+        }
+        for p in parts.iter() {
+            // By the corner that is farthest away from the plane.
+            let s = p.iter().filter(|p| !flat(**p)).map(|p| far[*p as usize]).fold(0.0f32, |a, b| if b.abs() > a.abs() { b } else { a });
+            if gone == Half::Front && s > 0.0 || gone == Half::Back && s < 0.0 { any = true; continue; }
+            made.face(p);
+        }
+    }
+    // Along edges that are there already it only chooses those.
+    if !any && lines.is_empty() { return Err("the plane doesn't go through what is selected".to_string()); }
+    if made.count() == 0 { return Err("nothing would be left".to_string()); }
+    let (mut out, to) = made.done();
+    let ends: Vec<(u32, u32)> = lines.iter().map(|l| (to[l.0 as usize], to[l.1 as usize])).filter(|l| l.0 != u32::MAX && l.1 != u32::MAX).collect();
+    with_edges(&mut out, &ends);
+    if close && gone != Half::None {
+        let t = Topo::of(&out);
+        // Only where something was taken away.
+        let open: Vec<u32> = match out.chosen() { Some(c) => c.on.iter().copied().filter(|e| t.uses(*e).len() == 1).collect(), None => return Ok((out, true)) };
+        let r = rings(&t, &open);
+        let whole = r.iter().map(|r| r.len()).sum::<usize>() == open.len();
+        if !r.is_empty() {
+            let mut made = Made::of(&out);
+            for f in 0..out.count() { made.like(&out, f); made.face(out.face(f)); }
+            let new: Vec<u32> = lids(out.points(), &r).iter().filter_map(|l| made.face(l)).collect();
+            let mut n = made.whole().mapped_as(&out);
+            with_faces(&mut n, new);
+            out = n;
+        }
+        return Ok((out, whole));
+    }
+    Ok((out, true))
+}
+
+/// The ways along which chosen edges slide: toward the one side for more than 0, toward the other for less.
+pub fn slide_edges(m: &Mesh, t: &Topo, to: &Mat4, on: &[bool]) -> Option<Vec<Slid>> {
+    // Which way each runs, so that all of a row have the same side on their left.
+    let mut run: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut at: HashMap<u32, Vec<u32>> = HashMap::new();
+    let all: Vec<u32> = (0..t.edges.len() as u32).filter(|e| on[*e as usize]).collect();
+    for e in all.iter() { for p in t.edges[*e as usize].iter() { at.entry(*p).or_insert(Vec::new()).push(*e); } }
+    for e in all.iter() {
+        if run.contains_key(e) { continue; }
+        let [a, b] = t.edges[*e as usize];
+        run.insert(*e, (a, b));
+        let mut todo = vec![*e];
+        while let Some(e) = todo.pop() {
+            let (a, b) = match run.get(&e) { Some(r) => *r, None => continue };
+            for (p, ends) in [(a, false), (b, true)].iter() { for n in at.get(p).map(|v| v.as_slice()).unwrap_or(&[]).iter() {
+                if run.contains_key(n) { continue; }
+                let [x, y] = t.edges[*n as usize];
+                let o = if x == *p { y } else { x };
+                run.insert(*n, if *ends { (*p, o) } else { (o, *p) });
+                todo.push(*n);
+            } }
+        }
+    }
+    let mut ways: HashMap<u32, [(Vec3, f32); 2]> = HashMap::new();
+    for e in all.iter() {
+        let (a, _) = match run.get(e) { Some(r) => *r, None => continue };
+        for c in t.uses(*e).iter() {
+            let (p, q) = t.ends(*c);
+            let k = (p != a) as usize;
+            // From each end along the edge of this face that isn't the row itself.
+            for (from, edge, x) in [(p, t.of[t.last(*c) as usize], t.ends(t.last(*c)).0), (q, t.of[t.next(*c) as usize], t.ends(t.next(*c)).1)].iter() {
+                if on[*edge as usize] { continue; }
+                let v = to.point(m.points[*x as usize]).minus(to.point(m.points[*from as usize]));
+                let w = &mut ways.entry(*from).or_insert([(Vec3::zero(), 0.0); 2])[k];
+                *w = (w.0.plus(v), w.1 + 1.0);
+            }
+        }
+    }
+    let mut out: Vec<Slid> = ways.iter().map(|(p, w)| { let mean = |w: (Vec3, f32)| if w.1 > 0.0 { w.0.times(1.0 / w.1) } else { Vec3::zero() }; Slid { point: *p, from: m.points[*p as usize], along: mean(w[0]), up: mean(w[1]), most: 1.0 } }).collect();
+    out.sort_by_key(|s| s.point);
+    if out.iter().any(|s| s.along != Vec3::zero() || s.up != Vec3::zero()) { Some(out) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn all(m: &Mesh, level: Level) -> (Topo, Chosen) { let t = Topo::of(m); let c = Chosen::all(level, m, &t); (t, c) }
+    fn faces(m: &Mesh, f: &dyn Fn(Vec3) -> bool) -> (Topo, Chosen) { let t = Topo::of(m); let on = (0..m.count()).filter(|i| f(m.normal(*i))).map(|i| i as u32).collect(); (t, Chosen { level: Level::Face, on }) }
+    /// Two cubes above each other.
+    fn pair(gap: f32, turn: f32, other: Mesh) -> Mesh {
+        let a = Mesh::cube(2.0);
+        let r = Mat4::turned(Vec3::axis(2), turn);
+        let b = other.moved_by(&Mat4::placed(Vec3::new(0.0, 0.0, gap), Vec3::zero(), Vec3::new(1.0, 1.0, 1.0)).times(&r));
+        Mesh::joined(&[(a, Vec::new()), (b, Vec::new())]).unwrap().bare()
+    }
+    #[test]
+    fn a_bridge_makes_two_into_one() {
+        // The upper side of the one and the lower side of the other.
+        let choose = |m: &Mesh| { let t = Topo::of(m); let on = (0..m.count()).filter(|f| { let n = m.normal(*f); let z = m.points[m.face(*f)[0] as usize].z; n.z > 0.9 && z < 2.0 || n.z < -0.9 && z > 2.0 }).map(|f| f as u32).collect(); (t, Chosen { level: Level::Face, on }) };
+        let m = pair(4.0, 0.0, Mesh::cube(2.0));
+        let (t, c) = choose(&m);
+        let r = bridge(&m, &t, &c, 0, 0).unwrap();
+        assert!(r.is_closed() && r.count() == 14 && (r.volume() - 24.0).abs() < 1.0e-3, "{} {}", r.count(), r.volume());
+        let r = bridge(&m, &t, &c, 3, 0).unwrap();
+        assert!(r.is_closed() && r.count() == 26 && (r.volume() - 24.0).abs() < 1.0e-3 && r.chosen().unwrap().on.len() == 16);
+        // Twisted by a corner it is narrower in the middle.
+        let r = bridge(&m, &t, &c, 3, 1).unwrap();
+        assert!(r.is_closed() && r.volume() < 23.0);
+        // A little turned, and with other numbers of corners.
+        let m = pair(4.0, 30.0, Mesh::cube(2.0));
+        let (t, c) = choose(&m);
+        let v = bridge(&m, &t, &c, 0, 0).unwrap().volume();
+        // What such a twist holds, with its sides cut from the lower corners to the ones that follow above.
+        assert!((v - 22.3094).abs() < 1.0e-3, "{}", v);
+        let m = pair(4.0, 0.0, Mesh::cylinder(32, 1.0));
+        let (t, c) = choose(&m);
+        let r = bridge(&m, &t, &c, 0, 0).unwrap();
+        assert!(r.is_closed() && r.volume() > 20.0, "{}", r.volume());
+        assert!(bridge(&m, &t, &c, 2, 0).is_err());
+        let one = Mesh::cube(2.0);
+        let (t, c) = faces(&one, &|n| n.z > 0.9);
+        assert!(bridge(&one, &t, &c, 0, 0).is_err());
+        // Right through a cube.
+        let (t, c) = faces(&one, &|n| n.z.abs() > 0.9);
+        let r = bridge(&one, &t, &c, 0, 0);
+        assert!(r.is_ok());
+    }
+    #[test]
+    fn a_square_spins_into_a_ring() {
+        // Upright, 2 to 4 m from the axis.
+        let to = Mat4::placed(Vec3::new(3.0, 0.0, 0.0), Vec3::new(90.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        let m = Mesh::plane(2.0).moved_by(&to);
+        let (t, c) = all(&m, Level::Face);
+        for d in [360.0f32, -360.0].iter() {
+            let r = spin(&m, &t, &c, 64, true, &|k, p| Mat4::turned(Vec3::axis(2), d * k).direction(p)).unwrap();
+            assert!(r.is_closed() && r.count() == 256 && (r.volume() - 75.4).abs() < 0.2, "{} {}", r.count(), r.volume());
+        }
+        for d in [90.0f32, -90.0].iter() {
+            let r = spin(&m, &t, &c, 16, false, &|k, p| Mat4::turned(Vec3::axis(2), d * k).direction(p)).unwrap();
+            assert!(r.is_closed() && r.count() == 66 && (r.volume() - 75.4 / 4.0).abs() < 0.1, "{} {}", r.count(), r.volume());
+        }
+        // One that touches the axis closes there.
+        let m = Mesh::plane(2.0).moved_by(&Mat4::placed(Vec3::new(1.0, 0.0, 0.0), Vec3::new(90.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)));
+        let (t, c) = all(&m, Level::Face);
+        let r = spin(&m, &t, &c, 32, true, &|k, p| Mat4::turned(Vec3::axis(2), 360.0 * k).direction(p)).unwrap();
+        assert!(r.is_closed() && (r.volume() - 25.0).abs() < 0.3, "{} {}", r.is_closed(), r.volume());
+        // The end of a bar, around a corner.
+        let m = Mesh::cube(2.0);
+        let (t, c) = faces(&m, &|n| n.x > 0.9);
+        let r = spin(&m, &t, &c, 8, false, &|k, p| { let o = Vec3::new(1.0, 3.0, 0.0); o.plus(Mat4::turned(Vec3::axis(2), 90.0 * k).direction(p.minus(o))) }).unwrap();
+        assert!(r.is_closed() && r.count() == 6 + 32 && r.volume() > 17.0, "{} {}", r.count(), r.volume());
+    }
+    #[test]
+    fn a_plane_cuts() {
+        for m in [Mesh::cube(2.0), Mesh::uv_sphere(1.0, 32, 16), Mesh::torus(2.0, 0.5, 32, 16)].iter() {
+            let t = Topo::of(m);
+            let on = vec![true; m.count()];
+            for (n, d) in [(Vec3::new(1.0, 0.0, 0.0), 0.0f32), (Vec3::new(0.3, 0.8, 0.2), 0.21), (Vec3::new(0.0, 1.0, 1.0), -0.3)].iter() {
+                let n = n.unit();
+                let far: Vec<f32> = m.points.iter().map(|p| p.dot(n) - d).collect();
+                let whole = bisect(m, &t, &on, &far, Half::None, false).unwrap().0;
+                assert!(whole.is_closed() && (whole.volume() - m.volume()).abs() < 1.0e-3 && whole.count() >= m.count() && !whole.chosen().unwrap().on.is_empty());
+                let a = bisect(m, &t, &on, &far, Half::Front, true);
+                let b = bisect(m, &t, &on, &far, Half::Back, true);
+                let (a, b) = (a.unwrap().0, b.unwrap().0);
+                assert!(a.is_closed() && b.is_closed(), "{:?} {}", n, d);
+                assert!((a.volume() + b.volume() - m.volume()).abs() < 1.0e-3, "{} {} {}", a.volume(), b.volume(), m.volume());
+                assert!(!bisect(m, &t, &on, &far, Half::Back, false).unwrap().0.is_closed());
+            }
+            assert!(bisect(m, &t, &on, &vec![1.0; m.points.len()], Half::None, false).is_err());
+        }
+        // Along edges that are there already, one half still goes.
+        let m = Mesh::torus(2.0, 0.5, 32, 16);
+        let far: Vec<f32> = m.points.iter().map(|p| p.z).collect();
+        let half = bisect(&m, &Topo::of(&m), &vec![true; m.count()], &far, Half::Front, true);
+        assert!(half.map(|(h, all)| all && h.is_closed() && (0..h.count()).filter(|f| h.normal(*f).z > 0.99).map(|f| h.area(f)).sum::<f32>() < 13.5) == Ok(true));
+        // Through a torus where the cut touches itself; and with only some of the faces, which can't be closed.
+        let far: Vec<f32> = m.points.iter().map(|p| p.x - 1.5).collect();
+        assert!(bisect(&m, &Topo::of(&m), &vec![true; m.count()], &far, Half::Front, true).unwrap().0.is_closed());
+        let c = Mesh::cube(2.0);
+        let far: Vec<f32> = c.points.iter().map(|p| p.x).collect();
+        assert!(!bisect(&c, &Topo::of(&c), &(0..6).map(|f| f == 1).collect::<Vec<bool>>(), &far, Half::Front, true).unwrap().1);
+    }
+    #[test]
+    fn a_row_slides_along_its_faces() {
+        // The middle ring of a cylinder of three.
+        let m = Mesh::cube(2.0);
+        let t = Topo::of(&m);
+        let e = (0..t.edges.len() as u32).find(|e| { let [a, b] = t.edges[*e as usize]; (m.points[a as usize].z - m.points[b as usize].z).abs() > 1.0 }).unwrap();
+        let cut = crate::tools::loop_cut(&m, &t, &Mat4::identity(), e, 1).unwrap().mesh;
+        let t = Topo::of(&cut);
+        let on = cut.chosen().unwrap().edges(&cut, &t);
+        let s = slide_edges(&cut, &t, &Mat4::identity(), &on).unwrap();
+        assert_eq!(s.len(), 4);
+        // All to the same side, a metre up or down.
+        assert!(s.iter().all(|x| x.along.dot(s[0].along) > 0.9 && x.up.dot(s[0].along) < -0.9), "{:?}", s);
+        assert!(slide_edges(&cut, &t, &Mat4::identity(), &vec![false; t.edges.len()]).is_none());
+    }
+}

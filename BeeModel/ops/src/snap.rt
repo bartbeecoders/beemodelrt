@@ -1,0 +1,175 @@
+//! What a move holds on to, what a turn or scale goes around, and the 3D cursor: a place of one's own in the scene.
+use crate::model::{Doc, Eye, Model};
+use crate::table::{many, some};
+use bee_commands::Given;
+use bee_scene::{Mat4, ObjectId, Onto, Vec3};
+
+/// What a turn or a scale goes around.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pivot { Middle, Cursor, Each, Active }
+pub const PIVOTS: &[&str] = &["Middle", "Cursor", "Each", "Active"];
+impl Pivot {
+    const ALL: [Pivot; 4] = [Pivot::Middle, Pivot::Cursor, Pivot::Each, Pivot::Active];
+    pub fn name(self) -> &'static str { PIVOTS[self as usize] }
+    pub fn of(name: &str) -> Option<Pivot> { PIVOTS.iter().position(|p| *p == name).map(|i| Pivot::ALL[i]) }
+}
+/// Steps, or something of what is there.
+pub const ONTO: &[&str] = &["Steps", "Vertex", "Edge", "Face"];
+pub fn onto_name(o: Option<Onto>) -> &'static str { match o { None => "Steps", Some(Onto::Vertex) => "Vertex", Some(Onto::Edge) => "Edge", Some(Onto::Face) => "Face" } }
+/// `None` if there is no such thing.
+pub fn onto_of(name: &str) -> Option<Option<Onto>> { match name { "Steps" => Some(None), "Vertex" => Some(Some(Onto::Vertex)), "Edge" => Some(Some(Onto::Edge)), "Face" => Some(Some(Onto::Face)), _ => None } }
+
+pub(crate) const PLACES: &[&str] = &["Selected", "Active", "Grid", "Origin"];
+pub(crate) const TARGETS: &[&str] = &["Cursor", "Active", "Grid", "Origin"];
+pub(crate) const ORIGINS: &[&str] = &["Middle", "Bottom", "Cursor"];
+
+fn whole(v: Vec3) -> Vec3 { Vec3::new(v.x.round(), v.y.round(), v.z.round()) }
+
+impl Doc {
+    /// The middle of all of these, also of those that hang on another of them.
+    fn centre(&self, ids: &[ObjectId]) -> Vec3 {
+        let all: Vec<Vec3> = ids.iter().filter_map(|i| self.scene.get(*i).map(|o| self.scene.flat(o).at)).collect();
+        all.iter().fold(Vec3::zero(), |s, p| s.plus(p.times(1.0 / all.len().max(1) as f32)))
+    }
+    /// Where something new goes.
+    pub(crate) fn here(&self, e: &Eye) -> Vec3 { self.cursor.unwrap_or(e.camera.target) }
+    fn active_place(&self) -> Result<(ObjectId, Vec3), String> {
+        match self.scene.active().and_then(|a| self.scene.get(a).map(|o| (a, self.scene.flat(o).at))) { Some(a) => Ok(a), None => Err("no object is active".to_string()) }
+    }
+    /// What is turned and scaled around, if that isn't the middle; and whether each goes around its own origin.
+    pub(crate) fn around(&self) -> (Option<Vec3>, bool) {
+        match self.pivot {
+            Pivot::Middle => (None, false),
+            // Without one it is the middle, as the view says.
+            Pivot::Cursor => (self.cursor, false),
+            // The points of one mesh have no origins of their own.
+            Pivot::Each => (None, self.scene.editing().is_none()),
+            Pivot::Active => (if self.scene.editing().is_none() { self.active_place().ok().map(|a| a.1) } else { None }, false),
+        }
+    }
+}
+
+impl Model {
+    /// Puts the cursor somewhere: under the pointer if it isn't said where.
+    pub(crate) fn cursor_place(&mut self, g: &Given) -> Result<String, String> {
+        if g.vector("at").is_some() && g.text("to").is_some() { return Err("a place, or something to go to, not both".to_string()); }
+        let to = match (g.vector("at"), g.text("to")) {
+            (Some(v), _) => Vec3::new(v[0], v[1], v[2]),
+            (_, Some("Selected")) => if self.editing() { let e = self.doc.edited()?; self.doc.points(&e)?.1 } else { let ids = some(&self.doc.scene)?; self.doc.centre(&ids) },
+            (_, Some("Active")) => self.doc.active_place()?.1,
+            (_, Some("Grid")) => whole(self.doc.cursor.unwrap_or(self.eye.camera.target)),
+            (_, Some(_)) => Vec3::zero(),
+            _ => self.pointed_at().ok_or("nothing is there to put it on".to_string())?,
+        };
+        if !to.is_finite() || to.length() > 1.0e6 { return Err("that is too far away".to_string()); }
+        self.doc.cursor = Some(to);
+        Ok(String::new())
+    }
+    /// On what is seen under the pointer; beside everything, as far away as what the view looks at.
+    fn pointed_at(&self) -> Option<Vec3> {
+        let there = bee_scene::Holds::new(&self.doc.scene, &self.eye.camera, self.size, &bee_scene::Moving::nothing());
+        let on = |what, through| there.hold(self.pointer, self.near(), what, through);
+        if self.snap { if let Some(p) = self.holds.and_then(|w| on(w, self.sees_through())) { return Some(p); } }
+        if let Some(p) = on(Onto::Face, false) { return Some(p); }
+        self.in_plane()
+    }
+    /// In the plane before the eye that the view looks at.
+    pub(crate) fn in_plane(&self) -> Option<Vec3> {
+        let c = &self.eye.camera;
+        let (ray, back) = (c.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1), c.axes().2);
+        let d = ray.dir.dot(back);
+        if d.abs() < 1.0e-3 { return None; }
+        Some(ray.at(c.target.minus(ray.from).dot(back) / d))
+    }
+    /// How far, in pixels of the view, a move reaches for something to hold on to.
+    pub(crate) fn near(&self) -> f32 { 14.0 * self.point }
+    /// The 3D cursor, once it is put somewhere.
+    pub fn cursor(&self) -> Option<Vec3> { self.doc.cursor }
+    pub(crate) fn cursor_clear(&mut self) -> Result<String, String> { self.doc.cursor = None; Ok(String::new()) }
+    pub fn pivot(&self) -> Pivot { self.doc.pivot }
+    pub fn set_pivot(&mut self, p: Pivot) { self.doc.pivot = p; }
+}
+
+fn target(d: &Doc, g: &Given) -> Result<Option<Vec3>, String> {
+    Ok(match g.text("to") {
+        Some("Cursor") => Some(d.cursor.ok_or("there is no 3D cursor yet: Shift and a right click put it somewhere".to_string())?),
+        Some("Active") => Some(d.active_place()?.1),
+        Some("Grid") => None,
+        _ => Some(Vec3::zero()),
+    })
+}
+/// Puts each object that is selected on a place, or all of them together with their middle there.
+pub(crate) fn objects(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let to = target(d, g)?;
+    let mut ids = some(&d.scene)?;
+    if g.text("to") == Some("Active") { let a = d.active_place()?.0; ids.retain(|i| *i != a); if ids.is_empty() { return Err("select another one too: the active object is where the others go".to_string()); }
+        if d.scene.with_children(&ids).contains(&a) { return Err("the active object hangs on another that is selected, and would go along with it".to_string()); } }
+    let together = g.flag("together") == Some(true);
+    let middle = d.centre(&ids);
+    // Together what hangs on another goes along by itself; else each is put there, parents first.
+    let each = if together { d.scene.tops(&ids) } else { d.scene.from_the_top(&ids) };
+    for id in each.iter() {
+        d.scene.moving(*id, |o| o.at = match (to, together) {
+            (Some(p), true) => o.at.plus(p.minus(middle)),
+            (Some(p), false) => p,
+            (None, true) => o.at.plus(whole(middle).minus(middle)),
+            (None, false) => whole(o.at),
+        });
+    }
+    Ok(format!("Moved {}", many(ids.len())))
+}
+/// The same for the points that are chosen.
+pub(crate) fn points(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let to = target(d, g)?;
+    let e = d.edited()?;
+    let (ids, middle) = d.points(&e)?;
+    let (place, back) = (e.to, e.to.inverse().ok_or("the object is scaled to 0, so its mesh can't be edited".to_string())?);
+    let together = g.flag("together") == Some(true);
+    d.scene.edit_mesh(e.mesh, |m| { let all = m.points_mut(); for i in ids.iter() {
+        let was = place.point(all[*i as usize]);
+        all[*i as usize] = back.point(match (to, together) { (Some(p), true) => was.plus(p.minus(middle)), (Some(p), false) => p, (None, true) => was.plus(whole(middle).minus(middle)), (None, false) => whole(was) });
+    } });
+    Ok(String::new())
+}
+/// Another place in the object to turn, scale and measure it from. Nothing is seen to move.
+pub(crate) fn origin(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids: Vec<ObjectId> = some(&d.scene)?.into_iter().filter(|i| d.scene.get(*i).map(|o| o.is_mesh()) == Some(true)).collect();
+    if ids.is_empty() { return Err("select an object with a mesh".to_string()); }
+    let to = g.text("to").unwrap_or("Middle");
+    let cursor = if to == "Cursor" { Some(d.cursor.ok_or("there is no 3D cursor yet: Shift and a right click put it somewhere".to_string())?) } else { None };
+    // All is looked at first: it is done to each of them, or to none.
+    let mut all: Vec<(ObjectId, Vec3, Vec3)> = Vec::new();
+    for id in ids.iter() {
+        let o = match d.scene.get(*id) { Some(o) => o, None => continue };
+        let m = d.scene.mesh(o);
+        if d.scene.ids().iter().any(|i| *i != *id && d.scene.get(*i).map(|p| p.is_mesh() && p.mesh() == o.mesh()) == Some(true)) { return Err(format!("{} shares its mesh with another object: make it single first", o.name)); }
+        if o.motion().is_some() { return Err(format!("{} has keys, which say where its origin is", o.name)); }
+        if m.pulls().is_some() { return Err(format!("{} is pulled by bones, from where its origin is", o.name)); }
+        if m.points().is_empty() { return Err(format!("{} has no points", o.name)); }
+        let place: Mat4 = d.scene.place(o);
+        let new = match cursor {
+            Some(c) => place.inverse().ok_or(format!("{} is scaled to 0", o.name))?.point(c),
+            None => {
+                let (mut low, mut high) = (m.points()[0], m.points()[0]);
+                for p in m.points().iter() { low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
+                let c = low.plus(high).times(0.5);
+                if to == "Bottom" { Vec3::new(c.x, c.y, low.z) } else { c }
+            }
+        };
+        all.push((*id, new, place.point(new)));
+    }
+    // Parents first: where they go decides where their children are.
+    let order = d.scene.from_the_top(&ids);
+    all.sort_by_key(|a| order.iter().position(|i| *i == a.0));
+    for (id, new, at) in all.iter() {
+        // What hangs on it stays where it is, at every frame.
+        let by = Mat4::placed(new.times(-1.0), Vec3::zero(), Vec3::new(1.0, 1.0, 1.0));
+        let under: Vec<(ObjectId, Mat4)> = d.scene.children(*id).iter().filter_map(|c| d.scene.get(*c).and_then(|o| o.fix()).map(|f| (*c, by.times(f)))).collect();
+        let mesh = match d.scene.get(*id) { Some(o) => o.mesh(), None => continue };
+        d.scene.edit_mesh(mesh, |m| for p in m.points_mut().iter_mut() { *p = p.minus(*new); });
+        d.scene.moving(*id, |o| o.at = *at);
+        for (c, fix) in under.into_iter() { d.scene.hang_by(c, *id, fix)?; }
+    }
+    let mirrored = all.iter().any(|a| d.scene.get(a.0).map(|o| !o.modifiers.is_empty()) == Some(true));
+    Ok(format!("Set the origin of {}{}", many(all.len()), if mirrored { ". Modifiers that go by the origin, as Mirror, look different now" } else { "" }))
+}

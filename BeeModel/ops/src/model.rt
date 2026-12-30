@@ -38,9 +38,14 @@ pub struct Doc {
     /// What is changed gets a key; and the Timeline is about more than what is selected.
     pub(crate) auto: bool,
     pub(crate) all_keys: bool,
+    /// The 3D cursor, once it is put somewhere; and what turns and scales go around.
+    pub(crate) cursor: Option<Vec3>,
+    pub(crate) pivot: crate::snap::Pivot,
+    /// Where texts get their letters.
+    pub letters: crate::letters::Letters,
 }
 impl Doc {
-    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, flat: None, level: Level::Vertex, was: None, filled: String::new(), bone: None, names: None, in_a_row: false, auto: false, all_keys: false } }
+    pub fn new(scene: Scene) -> Doc { Doc { scene, primitives: Vec::new(), topo: None, flat: None, level: Level::Vertex, was: None, filled: String::new(), bone: None, names: None, in_a_row: false, auto: false, all_keys: false, cursor: None, pivot: crate::snap::Pivot::Middle, letters: crate::letters::Letters::new() } }
     /// `sides`: how round it is, or 0 for the usual.
     pub fn primitive(&mut self, kind: &str, sides: u32) -> MeshId {
         for p in self.primitives.iter() { if p.0.0.as_str() == kind && p.0.1 == sides { return self.scene.add_mesh(p.1.clone()); } }
@@ -260,6 +265,12 @@ pub struct Model {
     pub wide: bool,
     /// Moves, turns and scales go by whole steps, and Ctrl leaves them free.
     pub snap: bool,
+    /// What moves hold on to then, instead of whole steps.
+    pub holds: Option<bee_scene::Onto>,
+    /// The middle of what is selected, of which scene.
+    /// The measuring lines.
+    pub rulers: Vec<crate::shape::Ruler>,
+    pub(crate) hearts: ((u64, u64), Option<Vec3>),
     pub reach: f32,
     pub(crate) tool: Tool,
     /// The brush, and what it is painting.
@@ -290,7 +301,7 @@ impl Model {
         let mut m = Model {
             worked: u64::MAX, doc: Doc::new(Scene::new()), history: History::new(), others: Vec::new(), eye: Eye { id: 0, camera: Camera::new(), spin: false, by_axis: false, shading: Shading::Solid, filled: Shading::Solid, aspect: 1.5, through: None, before: None }, transform: None, behind: false,
             weigh: crate::weigh::Weigh::new(), weigh_bone: None, weighing: None,
-            snap: false, pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, keying: false, playing: None, clock: 0.0, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None, tip: crate::brush::Tip::new(), painting: None, skin: None, drafting: None, chisel: crate::sculpt::Chisel::new(), sculpting: None, clay: None, masked: 0,
+            snap: false, holds: None, hearts: ((u64::MAX, 0), None), rulers: Vec::new(), pointer: (400.0, 300.0), size: (800.0, 600.0), opened: 0, starts: 0, pictures: Vec::new(), point: 1.0, said: (String::new(), false), tweaking: None, keying: false, playing: None, clock: 0.0, totals: (u64::MAX, Totals { objects: 0, selected: 0, points: 0, faces: 0 }), agent: Agent::new(), other: Agent::new(), own: false, last: None, through: false, wide: false, reach: 1.0, tool: Tool::None, tip: crate::brush::Tip::new(), painting: None, skin: None, drafting: None, chisel: crate::sculpt::Chisel::new(), sculpting: None, clay: None, masked: 0,
         };
         m.start_anew();
         m
@@ -323,11 +334,15 @@ impl Model {
         self.tweaking = None;
         self.keying = false;
         self.playing = None;
-        let (level, auto, all) = (self.doc.level, self.doc.auto, self.doc.all_keys);
+        self.rulers.clear();
+        let (level, auto, all, pivot) = (self.doc.level, self.doc.auto, self.doc.all_keys, self.doc.pivot);
+        let letters = std::mem::replace(&mut self.doc.letters, crate::letters::Letters::new());
         self.doc = Doc::new(scene);
+        self.doc.letters = letters;
         self.doc.level = level;
         self.doc.auto = auto;
         self.doc.all_keys = all;
+        self.doc.pivot = pivot;
         self.last = None;
         self.agent.elsewhere();
         self.other.elsewhere();
@@ -406,6 +421,11 @@ impl Model {
         if self.sculpts() && !matches!(&c.run, Run::Look(_) | Run::View(_)) { self.sculpt_end(); }
         if self.weighs() && !matches!(&c.run, Run::Look(_) | Run::View(_)) { self.weigh_end(); }
         if self.draft_pulls() && !matches!(&c.run, Run::Look(_) | Run::View(_)) { self.draft_release(); }
+        if self.doc.edits_curve() && c.id.starts_with("mesh.") && !crate::line::BOTH.contains(&c.id) {
+            let r = match crate::line::INSTEAD.iter().find(|i| i.0 == c.id) { Some(i) => match crate::table::COMMANDS.iter().find(|c| c.id == i.1) { Some(c) => { let none = Given::read(c.id, c.args, "")?; return self.run(c, if c.id == "curve.extend" { given } else { &none }); } None => Err(String::new()) }, None => Err("that is for meshes: Tab, and then Make a mesh of it".to_string()) };
+            self.said = match &r { Ok(s) => (String::clone(s), false), Err(e) => (String::clone(e), true) };
+            return r;
+        }
         let drawn: Vec<ObjectId> = if matches!(&c.run, Run::Look(_) | Run::View(_)) || ["sketch.", "edit.", "file."].iter().any(|p| c.id.starts_with(p)) { Vec::new() } else { let s = self.scene(); s.ids().iter().filter(|i| s.get(**i).map(|o| o.sketch().is_some()) == Some(true)).map(|i| *i).collect() };
         self.doc.bone = self.bone_painted();
         let r = match &c.run {
@@ -486,6 +506,35 @@ impl Model {
     pub fn node_picture(&mut self, p: Option<std::sync::Arc<bee_scene::Picture>>, slot: usize, node: u32, of: ObjectId) -> Result<String, String> {
         let p = p.map(|p| self.known(p));
         self.edit("Picture", |d, _| crate::node::show(d, of, slot, node, p))
+    }
+    /// A picture to model after, 2 m high, upright toward the side that one looks from; pictures don't have it.
+    /// What gives texts their letters: a file, or "" for those that are built in.
+    pub fn letters_from(&mut self, read: fn(&str) -> Result<Vec<u8>, String>) { self.doc.letters.read = read; }
+    pub fn reference(&mut self, p: std::sync::Arc<bee_scene::Picture>, name: &str) -> Result<String, String> {
+        let p = self.known(p);
+        let name: String = name.chars().filter(|c| !c.is_control() && *c != '"').take(60).collect();
+        self.edit("Reference picture", |d, e| {
+            let (_, up, back) = e.camera.axes();
+            // Along the axes, also if one looks a little askew.
+            let near = |v: Vec3, not: Vec3| { let mut best = (0.0f32, Vec3::zero()); for i in 0..3 { let a = Vec3::axis(i); if a.dot(not).abs() < 0.5 && v.dot(a).abs() > best.0 { best = (v.dot(a).abs(), a.times(if v.dot(a) < 0.0 { -1.0 } else { 1.0 })); } } best.1 };
+            let back = near(back, Vec3::zero());
+            let up = near(up, back);
+            let mut m = bee_scene::Mat4::identity();
+            for (i, v) in [up.cross(back), up, back].iter().enumerate() { for k in 0..3 { m.m[i * 4 + k] = v.get(k); } }
+            let wide = 2.0 * p.w as f32 / p.h.max(1) as f32;
+            let mesh = d.scene.add_mesh(bee_scene::Mesh::plane(2.0).moved_by(&bee_scene::Mat4::placed(Vec3::zero(), Vec3::zero(), Vec3::new(wide * 0.5, 1.0, 1.0))));
+            let mut names = Names::of(&d.scene);
+            let mut o = Object::new(&names.take(if name.trim().is_empty() { "Reference" } else { name.trim() }), mesh);
+            o.at = d.here(e);
+            o.turn = m.euler(Vec3::zero());
+            o.color = [1.0, 1.0, 1.0];
+            o.absent = true;
+            o.cover = Some(bee_scene::Cover { size: wide, wrap: bee_scene::Wrap::Flat, ..bee_scene::Cover::new(p.clone()) });
+            let said = format!("{} is in the views, and not in pictures. Its alpha makes it fainter", o.name);
+            let id = d.scene.add(o);
+            d.scene.select_only(&[id]);
+            Ok(said)
+        })
     }
     /// Puts a picture on what is selected, or takes it off. White under it, its colours are as they are. `slot`: from 0; those
     /// that haven't so many stay as they are.
@@ -628,7 +677,10 @@ impl Model {
         if ids.is_empty() { return Err("nothing is selected".to_string()); }
         let begins = self.doc.scene.show_starts(&ids);
         let middle = self.doc.middle(&ids);
-        self.transform = Some(Transform::new(way, &self.doc.scene, &ids, middle, self.pointer));
+        let mut t = Transform::new(way, &self.doc.scene, &ids, middle, self.pointer);
+        let (about, each) = self.doc.around();
+        t.around(about, each);
+        self.transform = Some(t);
         self.follow();
         Ok(if begins { format!("You move where it begins, at frame {}", self.doc.scene.setup().start) } else { String::new() })
     }
@@ -636,7 +688,8 @@ impl Model {
     pub(crate) fn follow(&mut self) {
         self.behind = false;
         self.seek();
-        if let Some(t) = &mut self.transform { t.snaps = self.snap; let (c, s) = t.seen_by(self.eye.camera, self.size); t.apply(&mut self.doc.scene, &c, s); }
+        let (far, through) = (self.near(), self.sees_through());
+        if let Some(t) = &mut self.transform { t.snaps = self.snap; let (c, s) = t.seen_by(self.eye.camera, self.size); t.look_for(&self.doc.scene, &c, s, self.holds, far, through); t.apply(&mut self.doc.scene, &c, s); }
     }
     /// Before the scene is shown: a fast mouse moves many times in a frame, and only the last counts.
     pub fn settle(&mut self) { if self.behind { self.follow(); } }
@@ -661,6 +714,12 @@ impl Model {
                 "Enter" => { self.finish(true); return; }
                 _ if command => {}
                 "O" => { self.widen(); self.follow(); return; }
+                // Twice G: along the faces beside them, if they are edges that can.
+                "G" if t.way == Way::Move && t.name == "Move" && !t.is_flat() && self.doc.scene.editing().is_some() => {
+                    self.finish(false);
+                    if let Err(e) = self.start_slide() { let _ = self.start(Way::Move); self.said = (e, true); }
+                    return;
+                }
                 "G" | "R" | "S" => t.become_(match bare { "G" => Way::Move, "R" => Way::Rotate, _ => Way::Scale }, &mut self.doc.scene),
                 _ => t.key(bare, chord.contains("shift+")),
             }

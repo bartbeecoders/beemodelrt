@@ -1,0 +1,140 @@
+//! Texts: curves that are made of words with the letters of a font. They stay words, so that they can be written anew.
+use crate::model::{Doc, Eye};
+use crate::table::vector;
+use bee_commands::{Arg, Given, Kind};
+use bee_scene::{Grip, Knot, Mesh, Modifier, Object, ObjectId, Strand, Vec3, Words};
+use bee_text::Font;
+use std::sync::Arc;
+
+pub(crate) const ALIGNS: &[&str] = &["Left", "Middle", "Right"];
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg { Arg { name, kind, needed: false, about } }
+const TEXT: Arg = arg("text", Kind::Text, "what it says; \\n begins another line");
+const FONT: Arg = arg("font", Kind::Text, "the file of its letters, TrueType or OpenType; \"\": those that are built in");
+const SIZE: Arg = arg("size", Kind::Number, "how high its lines are, in metres");
+const SPACE: Arg = arg("space", Kind::Number, "between letters, times what the font says");
+const LINES: Arg = arg("lines", Kind::Number, "between lines, times what the font says");
+const ALIGN: Arg = arg("align", Kind::OneOf(ALIGNS), "which side of its lines is at its origin");
+pub(crate) const ADD_ARGS: &[Arg] = &[TEXT, FONT, SIZE, SPACE, LINES, ALIGN, arg("thickness", Kind::Number, "in metres; 0: a flat sheet"), arg("stands", Kind::Flag, "upright, to be read from the front"), arg("name", Kind::Text, "its name"), arg("at", Kind::Vector, "where")];
+pub(crate) const SET_ARGS: &[Arg] = &[TEXT, FONT, SIZE, SPACE, LINES, ALIGN, arg("name", Kind::Text, "of which text; without it, the active one")];
+pub(crate) const WHICH_ARGS: &[Arg] = &[arg("name", Kind::Text, "of which text; without it, the active one")];
+/// So much, and no more, is a text.
+const MOST: usize = 2000;
+
+/// The fonts that were asked for. This crate reads no files: `read` does, which gives those that are built in for "".
+pub struct Letters { pub read: fn(&str) -> Result<Vec<u8>, String>, kept: Vec<(String, Arc<Font>)> }
+impl Letters {
+    pub fn new() -> Letters { Letters { read: |_| Err("there are no fonts here".to_string()), kept: Vec::new() } }
+    pub fn of(&mut self, file: &str) -> Result<Arc<Font>, String> {
+        if let Some(f) = self.kept.iter().find(|f| f.0 == file) { return Ok(f.1.clone()); }
+        let f = Arc::new(Font::parse((self.read)(file)?).ok_or(format!("{} is no font that this program can read", file))?);
+        if self.kept.len() >= 20 { self.kept.remove(0); }
+        self.kept.push((file.to_string(), f.clone()));
+        Ok(f)
+    }
+}
+/// The curves of these words.
+pub(crate) fn laid(f: &Font, w: &Words) -> Result<Vec<Strand>, String> {
+    let mut out: Vec<Strand> = Vec::new();
+    let mut known: Vec<(u32, Vec<Vec<[(f32, f32); 4]>>)> = Vec::new();
+    let high = (f.ascent(1.0) - f.descent(1.0)).max(0.1) * w.size * w.lines;
+    for (n, line) in w.text.split('\n').enumerate() {
+        let (mut pen, mut last) = (0.0f32, None);
+        let mut at: Vec<(u32, f32)> = Vec::new();
+        for c in line.chars() {
+            if c.is_control() && c != '\t' { continue; }
+            let g = f.glyph(if c == '\t' { ' ' } else { c } as u32);
+            if let Some(l) = last { pen += f.between(l, g); }
+            at.push((g, pen));
+            pen += f.advance(g, 1.0) * w.space * if c == '\t' { 4.0 } else { 1.0 };
+            last = Some(g);
+        }
+        // Without the space that is left behind the last one.
+        if let Some((g, p)) = at.last() { pen = p + f.advance(*g, 1.0); }
+        let left = match w.align { 1 => pen * -0.5, 2 => -pen, _ => 0.0 };
+        for (g, x) in at.iter() {
+            if !known.iter().any(|k| k.0 == *g) { known.push((*g, f.rings(*g))); }
+            let rings = match known.iter().find(|k| k.0 == *g) { Some(k) => &k.1, None => continue };
+            let to = |p: (f32, f32)| Vec3::new((p.0 + x + left) * w.size, p.1 * w.size - high * n as f32, 0.0);
+            for r in rings.iter() {
+                let r: Vec<&[(f32, f32); 4]> = r.iter().filter(|s| (s[0].0 - s[3].0).abs() + (s[0].1 - s[3].1).abs() > 1.0e-6).collect();
+                if r.len() < 2 { continue; }
+                let knots = (0..r.len()).map(|i| { let b = r[(i + r.len() - 1) % r.len()]; Knot { left: to(b[2]), right: to(r[i][1]), ..Knot::new(to(r[i][0]), Grip::Free) } }).collect();
+                out.push(Strand { knots, round: true });
+            }
+        }
+    }
+    if out.is_empty() { return Err("write something first: nothing of that can be seen".to_string()); }
+    Ok(out)
+}
+/// What was given, over what it was.
+fn told(g: &Given, w: &mut Words) -> Result<(), String> {
+    if let Some(t) = g.text("text") { w.text = t.replace("\\n", "\n"); }
+    if let Some(f) = g.text("font") { w.font = f.to_string(); }
+    if let Some(v) = g.number("size") { w.size = v; }
+    if let Some(v) = g.number("space") { w.space = v; }
+    if let Some(v) = g.number("lines") { w.lines = v; }
+    if let Some(a) = g.text("align") { w.align = ALIGNS.iter().position(|k| *k == a).unwrap_or(0) as u32; }
+    if !(w.size > 0.0 && w.size <= 10000.0) { return Err("a size is more than 0".to_string()); }
+    if !(w.space >= 0.0 && w.space <= 10.0 && w.lines >= 0.0 && w.lines <= 10.0) { return Err("space and lines are from 0 to 10".to_string()); }
+    if w.text.chars().count() > MOST { return Err(format!("{} letters at most", MOST)); }
+    Ok(())
+}
+fn made(d: &mut Doc, w: Words) -> Result<Mesh, String> {
+    let f = d.letters.of(&w.font)?;
+    Mesh::of_strands(&laid(&f, &w)?, Some(Arc::new(w))).ok_or("a letter is too far away".to_string())
+}
+pub(crate) fn add(d: &mut Doc, e: &Eye, g: &Given) -> Result<String, String> {
+    if d.scene.editing().is_some() { return Err("that is for whole objects: Tab leaves edit mode".to_string()); }
+    let mut w = Words { text: "Text".to_string(), font: String::new(), size: 1.0, space: 1.0, lines: 1.0, align: 0 };
+    told(g, &mut w)?;
+    let deep = g.number("thickness").unwrap_or(w.size * 0.1);
+    if !(deep >= 0.0 && deep <= 1000.0) { return Err("a thickness is 0 or more".to_string()); }
+    let mesh = made(d, w)?;
+    let mesh = d.scene.add_mesh(mesh);
+    let mut o = Object::new(&bee_scene::Names::of(&d.scene).take(g.text("name").unwrap_or("Text")), mesh);
+    o.at = vector(g, "at").unwrap_or(d.here(e));
+    if g.flag("stands") == Some(true) { o.turn = Vec3::new(90.0, 0.0, 0.0); }
+    o.smooth = true;
+    if let Some(mut m) = Modifier::new("Fill") { for (n, v) in [("thickness", deep), ("steps", 6.0)].iter() { if let Some(i) = m.place(n) { m.values[i] = *v; } } o.modify().push(m); }
+    if let Some(m) = Modifier::new("Smooth by angle") { o.modify().push(m); }
+    let name = o.name.clone();
+    let id = d.scene.add(o);
+    d.scene.select_only(&[id]);
+    Ok(name)
+}
+fn which(d: &Doc, g: &Given) -> Result<(ObjectId, Arc<Words>), String> {
+    let id = match g.text("name") { Some(n) => crate::table::named(&d.scene, n)?, None => d.scene.active().ok_or("select a text first".to_string())? };
+    match d.scene.get(id).and_then(|o| d.scene.mesh(o).path()).and_then(|p| p.words.clone()) { Some(w) => Ok((id, w)), None => Err("that is no text".to_string()) }
+}
+pub(crate) fn set(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (id, was) = which(d, g)?;
+    let mut w = (*was).clone();
+    told(g, &mut w)?;
+    if w == *was { return Ok(String::new()); }
+    let new = made(d, w)?;
+    // Objects that share it say the same.
+    if let Some(m) = d.scene.get(id).map(|o| o.mesh()) { d.scene.edit_mesh(m, |m| *m = new); }
+    Ok(String::new())
+}
+/// Its letters as curves that can be bent; the words are gone.
+pub(crate) fn to_curve(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (id, _) = which(d, g)?;
+    if let Some(m) = d.scene.get(id).map(|o| o.mesh()) { d.scene.edit_mesh(m, |m| { if let Some(n) = Mesh::of_strands(&m.strands(), None) { *m = n; } }); }
+    Ok(String::new())
+}
+/// A text from Blender, where lines are so many times its size apart.
+pub(crate) fn brought(d: &mut Doc, w: &bee_exchange::Written, lost: &mut dyn FnMut(&'static str)) -> Option<Mesh> {
+    let one = |v: f32, low: f32, high: f32| if v.is_finite() { v.max(low).min(high) } else { 1.0 };
+    let mut n = Words { text: w.text.chars().take(MOST).collect(), font: w.font.clone(), size: one(w.size, 1.0e-4, 1.0e4), space: one(w.space, 0.0, 10.0), lines: 1.0, align: w.align.min(2) };
+    if w.text.chars().count() > MOST { lost("texts of more than 2000 letters"); }
+    let f = match d.letters.of(&n.font) { Ok(f) => f, Err(_) => { if !n.font.is_empty() { lost("fonts that aren't on this computer"); n.font = String::new(); } d.letters.of("").ok()? } };
+    // There a size is that of a box around all of its letters.
+    let box_of = f.tall();
+    if box_of > 0.1 && box_of < 10.0 { n.size /= box_of; }
+    n.lines = one(w.lines * w.size / n.size / (f.ascent(1.0) - f.descent(1.0)).max(0.1), 0.0, 10.0);
+    Mesh::of_strands(&laid(&f, &n).ok()?, Some(Arc::new(n)))
+}
+impl crate::model::Model {
+    /// What the active object says, if it is a text.
+    pub fn words(&self) -> Option<Arc<Words>> { let s = self.scene(); s.mesh(s.get(s.active()?)?).path()?.words.clone() }
+}

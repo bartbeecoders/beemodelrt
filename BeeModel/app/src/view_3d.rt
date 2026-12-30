@@ -8,7 +8,7 @@ use bee_shell::{Area, Icon, Color, Event, Rect, Ui, ALT, CTRL, SHIFT};
 pub const SLACK: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Drag { None, Orbit, Pan, Zoom, Press(f32, f32, i32), Box(f32, f32, i32), Tool, Paint, Sculpt, Weigh, Draft }
+pub enum Drag { None, Orbit, Pan, Zoom, Press(f32, f32, i32), Box(f32, f32, i32), Tool, Paint, Sculpt, Weigh, Draft, Rule }
 
 impl BeeModel {
     /// Where the scene is in an area.
@@ -21,7 +21,7 @@ impl BeeModel {
         if self.model.eye.id == area.id { self.area = r; self.model.focus(area.id, (r.w, r.h)); }
         self.over(ui, area.id, r);
         self.gizmo(ui, area.id, r);
-        if self.model.eye.id == area.id { self.adjust(ui, r); }
+        if self.model.eye.id == area.id { self.draw_handles(ui, r); self.adjust(ui, r); }
     }
 
     /// Whether this rendered view can't be, for want of room.
@@ -52,13 +52,14 @@ impl BeeModel {
         let weighed = if self.weighs() { self.model.weighed().ok().map(|w| w.1) } else { None };
         let s = self.model.scene();
         if self.overlays || here && self.model.transform.is_some() { for l in s.ids().iter() {
-            let o = match s.get(*l) { Some(o) if o.visible && (!o.is_mesh() || s.is_unseen(*l) || s.is_shell(*l)) => o, _ => continue };
+            let o = match s.get(*l) { Some(o) if o.visible && (!o.is_mesh() || s.is_unseen(*l) || s.is_shell(*l) || s.is_line(*l) && s.editing() != Some(*l)) => o, _ => continue };
             // From inside there is nothing to see of it.
             if eye.through == Some(*l) { continue; }
             let c = if weighed == Some(*l) { Color::hex(0xffa833) } else if s.is_selected(*l) { Color::hex(if s.active() == Some(*l) { 0xffa833 } else { 0xed5700 }) } else { Color::hex(0xd8d8d8).fade(if s.camera() == Some(*l) || o.lens().is_none() { 0.75 } else { 0.4 }) };
             let (held, bare) = s.more_lines(*l);
             for (p, q, mine) in outline(&s.flat(o), s.setup().aspect(), camera.pixel_size(s.flat(o).at, a.h) * 20.0).iter().map(|l| (l.0, l.1, true)).filter(|_| !bare).chain(held.into_iter()) { let (p, q, c) = (&p, &q, if mine { c } else { c.fade(0.4) }); if let (Some(p), Some(q)) = (camera.pixel(*p, a.w, a.h), camera.pixel(*q, a.w, a.h)) { if let Some((p, q)) = trim((p.0 + a.x, p.1 + a.y), (q.0 + a.x, q.1 + a.y), a) { ui.draw.line(p, q, 1.0, c); } } }
         } }
+        if !proposed { self.draw_curve(ui, camera, a); }
         // What the picture won't have is darker.
         if eye.through.is_some() {
             let [x, y, w, h] = eye.framed(s, (a.w, a.h));
@@ -75,7 +76,19 @@ impl BeeModel {
                 ui.draw.rect(Rect::new(a.x + x - 2.5, a.y + y - 2.5, 5.0, 5.0), 2.5, Color::hex(if s.active() == Some(*id) { 0xffa833 } else { 0xed5700 }));
             }
         } }
+        if let Some((x, y)) = self.model.cursor().filter(|_| self.overlays).and_then(|p| camera.pixel(p, a.w, a.h)) {
+            let (x, y) = (a.x + x, a.y + y);
+            let on = |i: i32| { let k = i as f32 * 6.2831853 / 16.0; (x + k.cos() * 9.0, y + k.sin() * 9.0) };
+            for i in 0..16 { ui.draw.line(on(i), on(i + 1), 1.5, Color::hex(if i % 2 == 0 { 0xff4040 } else { 0xffffff })); }
+            for (p, q) in [(5.0f32, 0.0f32), (-5.0, 0.0), (0.0, 5.0), (0.0, -5.0)].iter() { ui.draw.line((x + p, y + q), (x + p * 3.2, y + q * 3.2), 1.0, Color::hex(0x101010).fade(0.9)); }
+        }
+        if self.overlays || self.measures() { self.draw_rulers(ui, camera, a, here); }
         if let Some(t) = &self.model.transform {
+            if let Some((x, y)) = t.held.filter(|_| here).and_then(|p| camera.pixel(p, a.w, a.h)) {
+                let r = Rect::new(a.x + x - 7.0, a.y + y - 7.0, 14.0, 14.0);
+                ui.draw.border(r, 7.0, 3.0, Color::hex(0x101010).fade(0.6));
+                ui.draw.border(r, 7.0, 1.5, Color::hex(0xffd040));
+            }
             for (axis, dir) in t.lines().iter() { if let Some((p, q)) = across(camera, t.middle, *dir, a) { ui.draw.line(p, q, 1.5, axis_color(*axis)); } }
             if here { if let Some(r) = t.reach { if !camera.pixel(t.middle, a.w, a.h).is_none() {
                 let (c, wide) = (t.centre(camera, (a.w, a.h)), (r / camera.pixel_size(t.middle, a.h).max(1.0e-9)).min(1.0e5));
@@ -203,6 +216,7 @@ impl BeeModel {
             Event::Button(1, true, _) if self.drag == Drag::Paint => { self.drag = Drag::None; self.model.paint_drop(); }
             Event::Button(1, true, _) if self.drag == Drag::Sculpt => { self.drag = Drag::None; self.model.sculpt_drop(); }
             Event::Button(1, true, _) if self.drag == Drag::Weigh => { self.drag = Drag::None; self.model.weigh_drop(); }
+            Event::Button(1, true, _) if self.drag == Drag::Rule => self.ruler_end(false),
             Event::Button(1, true, _) if self.drag == Drag::Draft => { self.drag = Drag::None; self.model.draft_key("Escape", None); }
             // One thing at a time.
             Event::Button(_, true, _) if self.drag != Drag::None => {}
@@ -233,6 +247,10 @@ impl BeeModel {
             Event::Button(1, true, _) if self.sculpts() && !self.model.editing() => ui.open_popup("sculpt"),
             Event::Button(0, false, _) if self.drag == Drag::Paint => { self.drag = Drag::None; self.model.paint_end(); }
             Event::Button(1, true, _) if self.paints() => ui.open_popup("paint"),
+            Event::Button(0, true, _) if self.measures() => self.ruler_begin(),
+            Event::Button(0, false, _) if self.drag == Drag::Rule => self.ruler_end(true),
+            Event::Button(1, true, mods) if self.measures() && mods & SHIFT == 0 => ui.open_popup("measure"),
+            Event::Button(0, true, 0) if self.take_handle() => { self.ai.after = false; self.drag = Drag::Tool; }
             Event::Button(0, true, mods) => self.drag = Drag::Press(self.x, self.y, mods),
             Event::Button(0, false, _) if self.drag == Drag::Tool => { self.drag = Drag::None; self.model.settle(); self.model.finish(true); }
             Event::Button(0, false, _) => {
@@ -246,6 +264,8 @@ impl BeeModel {
                 // What was clicked is in the scene as it is, so that is what shows now.
                 self.ai.after = false;
             }
+            // As in Blender: the 3D cursor goes there.
+            Event::Button(1, true, mods) if mods & SHIFT != 0 => { self.model.pointer = self.local(); self.order(ui, "transform.cursor"); }
             Event::Button(1, true, _) => ui.open_popup(if self.model.editing() { "mesh" } else { "object" }),
             Event::Button(2, true, mods) => self.drag = if mods & CTRL != 0 { Drag::Zoom } else if mods & SHIFT != 0 { Drag::Pan } else { Drag::Orbit },
             Event::Button(2, false, _) => if self.drag == Drag::Orbit || self.drag == Drag::Pan || self.drag == Drag::Zoom { self.drag = Drag::None; },
@@ -254,6 +274,7 @@ impl BeeModel {
                 self.x = x;
                 self.y = y;
                 match self.drag {
+                    Drag::Rule => self.ruler_to(),
                     Drag::Paint => { let p = self.local(); self.model.paint_to(p); }
                     Drag::Weigh => { let p = self.local(); self.model.weigh_to(p); }
                     Drag::Sculpt => { let p = self.local(); self.model.sculpt_to(p); }
@@ -277,7 +298,7 @@ impl BeeModel {
                 if self.model.drafts() && (self.drag == Drag::None || self.drag == Drag::Draft) { self.model.draft_to(p); }
                 self.model.moved(p.0, p.1);
             }
-            Event::Leave => if self.drag == Drag::Draft { self.drag = Drag::None; self.model.draft_release(); } else if self.drag == Drag::Weigh { self.drag = Drag::None; self.model.weigh_end(); } else if self.drag == Drag::Sculpt { self.drag = Drag::None; self.model.sculpt_end(); } else if self.drag == Drag::Paint { self.drag = Drag::None; self.model.paint_end(); } else if self.drag != Drag::Tool { self.drag = Drag::None; },
+            Event::Leave => if self.drag == Drag::Rule { self.ruler_end(false); } else if self.drag == Drag::Draft { self.drag = Drag::None; self.model.draft_release(); } else if self.drag == Drag::Weigh { self.drag = Drag::None; self.model.weigh_end(); } else if self.drag == Drag::Sculpt { self.drag = Drag::None; self.model.sculpt_end(); } else if self.drag == Drag::Paint { self.drag = Drag::None; self.model.paint_end(); } else if self.drag != Drag::Tool { self.drag = Drag::None; },
             Event::Scroll(dy, _, _) => {
                 let way = self.model.transform.as_ref().map(|t| t.way);
                 if way.is_none() || way == Some(Way::Knife) { self.rolled = 0.0; self.model.eye.leave(); self.model.eye.camera.zoom(-dy / 15.0); return; }
@@ -290,7 +311,7 @@ impl BeeModel {
     }
 }
 
-fn axis_color(axis: usize) -> Color { Color::hex([0xff3352, 0x8bdc00, 0x2890ff][axis]) }
+pub fn axis_color(axis: usize) -> Color { Color::hex([0xff3352, 0x8bdc00, 0x2890ff][axis]) }
 /// How far apart the finest lines are that are well seen where the view looks, as the grid's shader has them.
 fn grid_step(pixel: f32) -> String {
     let k = (pixel * 11.3).max(1.0e-9).log10();
@@ -329,7 +350,7 @@ fn across(camera: &bee_scene::Camera, on: Vec3, dir: Vec3, a: Rect) -> Option<((
     trim(p, q, a)
 }
 /// Without what is outside the view: a line of a million pixels isn't drawn exactly.
-fn trim(p: (f32, f32), q: (f32, f32), a: Rect) -> Option<((f32, f32), (f32, f32))> {
+pub fn trim(p: (f32, f32), q: (f32, f32), a: Rect) -> Option<((f32, f32), (f32, f32))> {
     let (mut from, mut to) = (0.0f32, 1.0f32);
     let d = (q.0 - p.0, q.1 - p.1);
     for (v, w) in [(-d.0, p.0 - a.x + 2.0), (d.0, a.x + a.w + 2.0 - p.0), (-d.1, p.1 - a.y + 2.0), (d.1, a.y + a.h + 2.0 - p.1)].iter() {

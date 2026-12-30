@@ -1,0 +1,672 @@
+//! Curves: runs of knots with a handle on each side, as Blender's Bézier curves have them. They are the points of a mesh
+//! without faces, three for each knot, so that all that moves points moves these too. The modifiers Tube and Fill make a body of them.
+use crate::math::Vec3;
+use crate::mesh::Mesh;
+use crate::sketch::{tiled, Spot};
+use crate::tools::Made;
+use crate::topo::{Chosen, Level};
+use std::sync::Arc;
+
+/// What the handles of a knot do. Free: as they are put. Aligned: they stay in one line. Sharp: they point at the next knot. Auto: they make it smooth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Grip { Free, Aligned, Sharp, Auto }
+pub const GRIPS: &[&str] = &["Free", "Aligned", "Sharp", "Auto"];
+impl Grip {
+    pub fn of(name: &str) -> Option<Grip> { GRIPS.iter().position(|g| *g == name).map(|i| Grip::at(i as u32)) }
+    pub fn at(i: u32) -> Grip { match i { 0 => Grip::Free, 1 => Grip::Aligned, 2 => Grip::Sharp, _ => Grip::Auto } }
+    pub fn name(self) -> &'static str { GRIPS[self as usize] }
+}
+/// `wide`: how thick it is there, times what the modifier says. `tilt`: how far a profile is turned there, in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knot { pub at: Vec3, pub left: Vec3, pub right: Vec3, pub grip: Grip, pub wide: f32, pub tilt: f32 }
+impl Knot {
+    pub fn new(at: Vec3, grip: Grip) -> Knot { Knot { at, left: at, right: at, grip, wide: 1.0, tilt: 0.0 } }
+    fn back(self) -> Knot { Knot { left: self.right, right: self.left, tilt: -self.tilt, ..self } }
+    fn is_sound(&self) -> bool { [self.at, self.left, self.right].iter().all(|p| p.is_finite()) && self.wide >= 0.0 && self.wide <= 1.0e4 && self.tilt.abs() <= 1.0e5 }
+}
+/// `round`: the last knot goes on to the first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strand { pub knots: Vec<Knot>, pub round: bool }
+/// What a text is, that its curves were made from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Words { pub text: String, /** Its file; "" for one that is always there. */ pub font: String, /** How high its letters are, in metres; between them and between lines, times what the font says. */ pub size: f32, pub space: f32, pub lines: f32, /** 0 left, 1 middle, 2 right. */ pub align: u32 }
+/// What is known of the points of a mesh that is a curve: everything but where they are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Path { pub(crate) runs: Vec<(u32, bool)>, pub(crate) grips: Vec<Grip>, pub(crate) wide: Vec<f32>, pub(crate) tilt: Vec<f32>, pub words: Option<Arc<Words>> }
+impl Path { pub fn runs(&self) -> &[(u32, bool)] { &self.runs } pub fn grip(&self, k: usize) -> Grip { self.grips.get(k).copied().unwrap_or(Grip::Free) } }
+
+/// Handles of a knot between two others that let the curve go through it smoothly. Four knots on a circle give a circle.
+fn eased(a: Vec3, p: Vec3, b: Vec3) -> (Vec3, Vec3) {
+    let (d, e) = (p.minus(a), b.minus(p));
+    let (l, k) = (d.length(), e.length());
+    if l < 1.0e-12 || k < 1.0e-12 { return (p.plus(a.minus(p).times(1.0 / 3.0)), p.plus(b.minus(p).times(1.0 / 3.0))); }
+    let t = d.times(1.0 / l).plus(e.times(1.0 / k));
+    // There and back again: across.
+    let t = if t.length() < 1.0e-5 { Vec3::new(-d.y, d.x, 0.0) } else { t }.unit();
+    (p.minus(t.times(l * 0.390_41)), p.plus(t.times(k * 0.390_41)))
+}
+/// Handles that follow from where the knots are.
+fn settle_strand(s: &mut Strand) {
+    let n = s.knots.len();
+    for i in 0..n {
+        let k = s.knots[i];
+        if k.grip != Grip::Sharp && k.grip != Grip::Auto { continue; }
+        let a = if i > 0 { Some(s.knots[i - 1].at) } else if s.round && n > 1 { Some(s.knots[n - 1].at) } else { None };
+        let b = if i + 1 < n { Some(s.knots[i + 1].at) } else if s.round && n > 1 { Some(s.knots[0].at) } else { None };
+        // One that has nothing beyond an end goes on straight there.
+        let (a, b) = match (a, b) { (Some(a), Some(b)) => (a, b), (Some(a), None) => (a, k.at.plus(k.at.minus(a))), (None, Some(b)) => (k.at.minus(b.minus(k.at)), b), (None, None) => (k.at.minus(Vec3::axis(0)), k.at.plus(Vec3::axis(0))) };
+        let (l, r) = if k.grip == Grip::Auto { eased(a, k.at, b) } else { (k.at.plus(a.minus(k.at).times(1.0 / 3.0)), k.at.plus(b.minus(k.at).times(1.0 / 3.0))) };
+        s.knots[i].left = l;
+        s.knots[i].right = r;
+    }
+}
+fn bezier(p: Vec3, a: Vec3, b: Vec3, q: Vec3, t: f32) -> Vec3 { let u = 1.0 - t; p.times(u * u * u).plus(a.times(3.0 * u * u * t)).plus(b.times(3.0 * u * t * t)).plus(q.times(t * t * t)) }
+
+impl Strand {
+    pub fn new(knots: Vec<Knot>, round: bool) -> Strand { let mut s = Strand { knots, round }; settle_strand(&mut s); s }
+    fn pieces(&self) -> usize { let n = self.knots.len(); if self.round && n > 1 { n } else { n.saturating_sub(1) } }
+    /// Between two knots it goes straight.
+    fn is_straight(&self, i: usize) -> bool {
+        let (a, b) = (self.knots[i], self.knots[(i + 1) % self.knots.len()]);
+        let d = b.at.minus(a.at);
+        let l = d.length();
+        let off = |p: Vec3| p.minus(a.at).cross(d).length() <= l * l * 1.0e-5 && p.minus(a.at).dot(d) >= -l * l * 1.0e-5 && p.minus(b.at).dot(d) <= l * l * 1.0e-5;
+        l > 0.0 && off(a.right) && off(b.left)
+    }
+    /// In straight parts: `fine` of them between two knots, or one where that is all it needs.
+    pub fn laid(&self, fine: usize) -> Line {
+        let mut out = Line { points: Vec::new(), wide: Vec::new(), tilt: Vec::new(), round: self.round && self.knots.len() > 1 };
+        let mut add = |p: Vec3, w: f32, t: f32| { if out.points.last().map(|l| l.minus(p).length() < 1.0e-9) == Some(true) { return; } out.points.push(p); out.wide.push(w); out.tilt.push(t); };
+        for i in 0..self.pieces() {
+            let (a, b) = (self.knots[i], self.knots[(i + 1) % self.knots.len()]);
+            // What grows thicker, or turns, needs the parts too.
+            let n = if self.is_straight(i) && a.wide == b.wide && a.tilt == b.tilt { 1 } else { fine.max(1) };
+            for k in 0..n {
+                let t = k as f32 / n as f32;
+                let s = t * t * (3.0 - 2.0 * t);
+                add(bezier(a.at, a.right, b.left, b.at, t), a.wide + (b.wide - a.wide) * s, a.tilt + (b.tilt - a.tilt) * s);
+            }
+        }
+        if !self.round || self.knots.len() < 2 { if let Some(k) = self.knots.last() { add(k.at, k.wide, k.tilt); } }
+        let n = out.points.len();
+        if out.round && n > 1 && out.points[0].minus(out.points[n - 1]).length() < 1.0e-9 { out.points.pop(); out.wide.pop(); out.tilt.pop(); }
+        if out.points.len() < 3 { out.round = false; }
+        out
+    }
+}
+/// A curve in straight parts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line { pub points: Vec<Vec3>, pub wide: Vec<f32>, pub tilt: Vec<f32>, pub round: bool }
+/// Something at a place on a line: where, which way it goes there, and what is up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand { pub at: Vec3, pub way: Vec3, pub up: Vec3, pub wide: f32 }
+fn spun(v: Vec3, about: Vec3, degrees: f32) -> Vec3 { crate::math::Mat4::turned(about, degrees).direction(v) }
+impl Line {
+    fn parts(&self) -> usize { let n = self.points.len(); if self.round { n } else { n.saturating_sub(1) } }
+    fn part(&self, i: usize) -> Vec3 { let n = self.points.len(); self.points[(i + 1) % n].minus(self.points[i % n]).unit() }
+    /// At each point: the way into it and out of it, and what is up, which turns no more than it has to.
+    fn frames(&self) -> Vec<(Vec3, Vec3, Vec3)> {
+        let (n, m) = (self.points.len(), self.parts());
+        if n < 2 { return Vec::new(); }
+        let ways: Vec<Vec3> = (0..m).map(|i| self.part(i)).collect();
+        // Up at the start is as near to Z as can be.
+        let first = ways[0];
+        let z = if first.z.abs() > 0.999 { Vec3::axis(1) } else { Vec3::axis(2) };
+        let mut up = z.minus(first.times(z.dot(first))).unit();
+        let mut ups = vec![up];
+        let carry = |u: Vec3, a: Vec3, b: Vec3| { let s = a.cross(b); let l = s.length(); let r = if l < 1.0e-7 { u } else { spun(u, s.times(1.0 / l), l.atan2(a.dot(b)) * 57.29578) }; r.minus(b.times(r.dot(b))).unit() };
+        for i in 1..m { up = carry(up, ways[i - 1], ways[i]); ups.push(up); }
+        // Around a ring it has to come back to what it was: the rest is spread over all of it.
+        if self.round {
+            let back = carry(up, ways[m - 1], ways[0]);
+            let off = back.cross(ups[0]).dot(ways[0]).atan2(back.dot(ups[0])) * 57.29578;
+            for i in 1..m { ups[i] = spun(ups[i], ways[i], off * i as f32 / m as f32); }
+        }
+        (0..n).map(|i| {
+            let into = if i > 0 { ways[i - 1] } else if self.round { ways[m - 1] } else { ways[0] };
+            let out = if i < m { ways[i] } else { ways[m - 1] };
+            (into, out, spun(ups[i.min(m - 1)], out, self.tilt[i]))
+        }).collect()
+    }
+    pub fn length(&self) -> f32 { let n = self.points.len(); (0..self.parts()).map(|i| self.points[(i + 1) % n].minus(self.points[i]).length()).sum() }
+    /// What stands on it at these distances from its start, in rising order. Beyond an end it goes on straight; around a ring, around again.
+    pub fn stands(&self, at: &[f32]) -> Vec<Stand> {
+        let (n, m) = (self.points.len(), self.parts());
+        let f = self.frames();
+        if f.is_empty() { return Vec::new(); }
+        let mut sum = vec![0.0f32];
+        for i in 0..m { sum.push(sum[i] + self.points[(i + 1) % n].minus(self.points[i]).length()); }
+        let all = sum[m];
+        at.iter().map(|d| {
+            let d = if self.round && all > 0.0 { d - (d / all).floor() * all } else { *d };
+            let i = sum.partition_point(|s| *s <= d).max(1).min(m) - 1;
+            let long = sum[i + 1] - sum[i];
+            let t = if long > 0.0 { (d - sum[i]) / long } else { 0.0 };
+            let j = (i + 1) % n;
+            // The way at a point is between those before and after it, so that nothing jumps.
+            let way = |k: usize| { let v = f[k].0.plus(f[k].1); if v.length() > 1.0e-4 { v.unit() } else { f[k].1 } };
+            let k = t.max(0.0).min(1.0);
+            let w = way(i).times(1.0 - k).plus(way(j).times(k));
+            let w = if w.length() > 1.0e-4 { w.unit() } else { f[i].1 };
+            let u = f[i].2.times(1.0 - k).plus(f[j].2.times(k));
+            let u = u.minus(w.times(u.dot(w)));
+            let u = if u.length() > 1.0e-4 { u.unit() } else { f[i].2 };
+            Stand { at: self.points[i].plus(self.part(i).times(d - sum[i])), way: w, up: u, wide: self.wide[i] + (self.wide[j] - self.wide[i]) * k }
+        }).collect()
+    }
+}
+
+impl Mesh {
+    /// A mesh that is a curve; `None` if one of its numbers can't be.
+    pub fn of_strands(all: &[Strand], words: Option<Arc<Words>>) -> Option<Mesh> {
+        let (mut points, mut p) = (Vec::new(), Path { runs: Vec::new(), grips: Vec::new(), wide: Vec::new(), tilt: Vec::new(), words });
+        for s in all.iter() {
+            if s.knots.is_empty() { continue; }
+            p.runs.push((s.knots.len() as u32, s.round));
+            for k in s.knots.iter() { if !k.is_sound() { return None; } points.extend_from_slice(&[k.at, k.left, k.right]); p.grips.push(k.grip); p.wide.push(k.wide); p.tilt.push(k.tilt); }
+        }
+        if p.runs.is_empty() { return None; }
+        let mut m = Mesh::empty();
+        *m.points_mut() = points;
+        m.path = Some(Arc::new(p));
+        Some(m)
+    }
+    /// The same, from what a file says of its points; `None` if that doesn't fit them. `knots`: grip, width and tilt.
+    pub fn of_knots(points: Vec<Vec3>, runs: &[(u32, bool)], knots: &[(u32, f32, f32)], words: Option<Arc<Words>>) -> Option<Mesh> {
+        if points.len() != knots.len() * 3 || runs.iter().map(|r| r.0 as u64).sum::<u64>() != knots.len() as u64 { return None; }
+        let (mut out, mut at) = (Vec::new(), 0);
+        for (n, round) in runs.iter() {
+            let to = at + *n as usize;
+            out.push(Strand { knots: (at..to).map(|k| Knot { at: points[k * 3], left: points[k * 3 + 1], right: points[k * 3 + 2], grip: Grip::at(knots[k].0), wide: knots[k].1, tilt: knots[k].2 }).collect(), round: *round });
+            at = to;
+        }
+        Mesh::of_strands(&out, words)
+    }
+    /// What each of its knots is told, as `of_knots` wants it.
+    pub fn knots(&self) -> Vec<(u32, f32, f32)> { match &self.path { Some(p) => (0..p.grips.len()).map(|i| (p.grips[i] as u32, p.wide[i], p.tilt[i])).collect(), None => Vec::new() } }
+    /// What it is if it is a curve.
+    pub fn path(&self) -> Option<&Arc<Path>> { self.path.as_ref() }
+    pub fn strands(&self) -> Vec<Strand> {
+        let p = match &self.path { Some(p) => p, None => return Vec::new() };
+        let (mut out, mut k) = (Vec::new(), 0usize);
+        for (n, round) in p.runs.iter() {
+            let knots = (k..k + *n as usize).map(|i| Knot { at: self.points[i * 3], left: self.points[i * 3 + 1], right: self.points[i * 3 + 2], grip: p.grips[i], wide: p.wide[i], tilt: p.tilt[i] }).collect();
+            out.push(Strand { knots, round: *round });
+            k += *n as usize;
+        }
+        out
+    }
+    /// Its points were moved from where they were `before`: handles go along with their knot, and are what their kind says.
+    pub(crate) fn settle(&mut self, before: &[Vec3]) {
+        let p = match &self.path { Some(p) => p.clone(), None => return };
+        let same = |a: Vec3, b: Vec3| a == b;
+        let mut new = self.points.to_vec();
+        if before.len() == new.len() { for k in 0..p.grips.len() {
+            let (a, l, r) = (k * 3, k * 3 + 1, k * 3 + 2);
+            let by = new[a].minus(before[a]);
+            let (moved, left, right) = (!same(new[a], before[a]), !same(new[l], before[l]), !same(new[r], before[r]));
+            if moved { for h in [(l, left), (r, right)].iter() { if !h.1 { new[h.0] = new[h.0].plus(by); } } }
+            // The other one turns to stay in line.
+            if p.grips[k] == Grip::Aligned && left != right && !moved {
+                let (this, other) = if left { (l, r) } else { (r, l) };
+                let d = new[a].minus(new[this]);
+                if d.length() > 1.0e-9 { new[other] = new[a].plus(d.unit().times(new[other].minus(new[a]).length())); }
+            }
+        } }
+        let mut k = 0usize;
+        for (n, round) in p.runs.iter() {
+            let n = *n as usize;
+            let mut s = Strand { knots: (k..k + n).map(|i| Knot { at: new[i * 3], left: new[i * 3 + 1], right: new[i * 3 + 2], grip: p.grips[i], wide: 1.0, tilt: 0.0 }).collect(), round: *round };
+            settle_strand(&mut s);
+            for (i, q) in s.knots.iter().enumerate() { new[(k + i) * 3 + 1] = q.left; new[(k + i) * 3 + 2] = q.right; }
+            k += n;
+        }
+        if new != *self.points { *self.points_mut() = new; }
+    }
+}
+
+/// Which knots are chosen: those whose own point is; or, if there is none, those of a chosen handle.
+pub fn knots_on(m: &Mesh, on: &[bool]) -> Vec<bool> {
+    let n = m.path.as_ref().map(|p| p.grips.len()).unwrap_or(0);
+    let is = |i: usize| on.get(i) == Some(&true);
+    let own: Vec<bool> = (0..n).map(|k| is(k * 3)).collect();
+    if own.iter().any(|k| *k) { own } else { (0..n).map(|k| is(k * 3 + 1) || is(k * 3 + 2)).collect() }
+}
+/// What to do with the chosen knots of a curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Do { /** From an end on: a new knot at the same place. */ Extend, Delete, /** So many knots in between. */ Cut(u32), /** Open ones go round, and round ones open. */ Close, Reverse, Grip(Grip), Wide(f32), Tilt(f32), /** Two ends become one. */ Join, /** In two at each. */ Split }
+/// The curve after that, with its choice.
+pub fn worked(m: &Mesh, on: &[bool], what: Do) -> Result<Mesh, String> {
+    let picked = knots_on(m, on);
+    if !picked.iter().any(|p| *p) { return Err("select one or more points of the curve".to_string()); }
+    let mut k = 0usize;
+    // Each knot with whether it is chosen.
+    let mut all: Vec<(Vec<(Knot, bool)>, bool)> = m.strands().into_iter().map(|s| { let l: Vec<(Knot, bool)> = s.knots.iter().map(|q| { k += 1; (*q, picked[k - 1]) }).collect(); (l, s.round) }).collect();
+    let mut did = false;
+    match what {
+        Do::Extend => for (l, round) in all.iter_mut() {
+            let n = l.len();
+            if *round || n == 0 { continue; }
+            let grow = |k: (Knot, bool)| (Knot { grip: if k.0.grip == Grip::Sharp { Grip::Sharp } else { Grip::Auto }, left: k.0.at, right: k.0.at, ..k.0 }, true);
+            let (first, last) = (l[0].1 && n > 1, l[n - 1].1);
+            for q in l.iter_mut() { q.1 = false; }
+            if first { let q = grow(l[0]); l.insert(0, q); did = true; }
+            if last { if let Some(q) = l.last().copied() { l.push(grow(q)); } did = true; }
+        },
+        Do::Delete => { did = true; for (l, round) in all.iter_mut() { l.retain(|q| !q.1); if l.len() < 2 { *round = false; } } all.retain(|a| !a.0.is_empty()); }
+        Do::Cut(cuts) => for (l, round) in all.iter_mut() {
+            let n = l.len();
+            let mut new: Vec<(Knot, bool)> = Vec::new();
+            let mut first_left = None;
+            for i in 0..n {
+                let j = (i + 1) % n;
+                if let Some((left, grip)) = first_left.take() { if let Some(q) = l.get_mut(i) { q.0.left = left; q.0.grip = grip; } }
+                new.push(l[i]);
+                if i + 1 == n && !(*round && n > 1) || !(l[i].1 && l[j].1) { continue; }
+                did = true;
+                let (a, b) = (l[i].0, l[j].0);
+                let (mut p0, mut p1, mut p2, p3) = (a.at, a.right, b.left, b.at);
+                // What followed from its neighbours would change with a new one there.
+                let kept = |g: Grip| if g == Grip::Auto { Grip::Aligned } else { g };
+                for c in 0..cuts {
+                    let t = 1.0 / (cuts + 1 - c) as f32;
+                    let mix = |a: Vec3, b: Vec3| a.plus(b.minus(a).times(t));
+                    let (q0, q1, q2) = (mix(p0, p1), mix(p1, p2), mix(p2, p3));
+                    let (r0, r1) = (mix(q0, q1), mix(q1, q2));
+                    let s = mix(r0, r1);
+                    if let Some(l) = new.last_mut() { l.0.right = q0; l.0.grip = kept(l.0.grip); }
+                    let w = (c + 1) as f32 / (cuts + 1) as f32;
+                    new.push((Knot { at: s, left: r0, right: r1, grip: Grip::Aligned, wide: a.wide + (b.wide - a.wide) * w, tilt: a.tilt + (b.tilt - a.tilt) * w }, true));
+                    p0 = s; p1 = r1; p2 = q2;
+                }
+                if j == 0 { if let Some(q) = new.first_mut() { q.0.left = p2; q.0.grip = kept(q.0.grip); } } else { first_left = Some((p2, kept(b.grip))); }
+            }
+            *l = new;
+        },
+        Do::Close => for (l, round) in all.iter_mut() { if l.iter().any(|q| q.1) && l.len() > 1 { *round = !*round; did = true; } },
+        Do::Reverse => for (l, _) in all.iter_mut() { if l.iter().any(|q| q.1) { l.reverse(); for q in l.iter_mut() { q.0 = q.0.back(); } did = true; } },
+        Do::Grip(_) | Do::Wide(_) | Do::Tilt(_) => { did = true; for (l, _) in all.iter_mut() { for q in l.iter_mut() { if !q.1 { continue; } match what {
+            Do::Grip(g) => { q.0.grip = g; if g == Grip::Aligned { let (a, b) = (q.0.left.minus(q.0.at), q.0.right.minus(q.0.at)); let d = b.unit().minus(a.unit()); if d.length() > 1.0e-6 { let d = d.unit(); q.0.left = q.0.at.minus(d.times(a.length())); q.0.right = q.0.at.plus(d.times(b.length())); } } }
+            Do::Wide(w) => q.0.wide = w, Do::Tilt(t) => q.0.tilt = t, _ => {}
+        } } } }
+        Do::Split => {
+            let mut new = Vec::new();
+            for (l, round) in all.into_iter() {
+                let n = l.len();
+                let at: Vec<usize> = (0..n).filter(|i| l[*i].1 && (round || *i > 0 && *i + 1 < n)).collect();
+                if at.is_empty() { new.push((l, round)); continue; }
+                did = true;
+                // A ring opens at the first of them.
+                let l: Vec<(Knot, bool)> = if round { let s = at[0]; (0..n + 1).map(|i| l[(s + i) % n]).collect() } else { l };
+                let at: Vec<usize> = if round { at.iter().skip(1).map(|i| i - at[0]).collect() } else { at };
+                let mut from = 0;
+                for i in at.iter() { new.push((l[from..*i + 1].to_vec(), false)); from = *i; }
+                new.push((l[from..].to_vec(), false));
+            }
+            all = new;
+        }
+        Do::Join => {
+            let ends: Vec<(usize, bool)> = all.iter().enumerate().flat_map(|(i, (l, round))| { let mut o = Vec::new(); if !*round && !l.is_empty() { if l[0].1 { o.push((i, false)); } if l.len() > 1 && l[l.len() - 1].1 { o.push((i, true)); } } o }).collect();
+            if let [a, b] = ends[..] {
+                did = true;
+                if a.0 == b.0 { all[a.0].1 = true; } else {
+                    let (mut second, _) = all.remove(b.0.max(a.0));
+                    let (lo, hi) = if a.0 < b.0 { (a, b) } else { (b, a) };
+                    if hi.1 { second.reverse(); for q in second.iter_mut() { q.0 = q.0.back(); } }
+                    let first = &mut all[lo.0].0;
+                    if !lo.1 { first.reverse(); for q in first.iter_mut() { q.0 = q.0.back(); } }
+                    first.extend(second);
+                }
+            } else { return Err("select two ends of curves".to_string()); }
+        }
+    }
+    if !did { return Err(match what { Do::Extend => "select an end of the curve", Do::Cut(_) => "select points that follow each other", Do::Split => "select points between two others", _ => "that needs two points or more" }.to_string()); }
+    let strands: Vec<Strand> = all.iter().map(|(l, round)| Strand::new(l.iter().map(|q| q.0).collect(), *round)).collect();
+    let mut out = Mesh::of_strands(&strands, None).ok_or("nothing would be left: delete the object instead, in object mode".to_string())?;
+    let on: Vec<u32> = all.iter().flat_map(|a| a.0.iter()).enumerate().filter(|(_, q)| q.1).map(|(i, _)| i as u32 * 3).collect();
+    out.chosen = Some(Arc::new(Chosen { level: Level::Vertex, on }));
+    Ok(out)
+}
+
+/// A curve as a pipe, a bar or a band. `flat`: how high it is for its width.
+pub(crate) fn tube(m: &Mesh, radius: f32, sides: usize, flat: f32, fine: usize, caps: bool) -> Result<Mesh, String> {
+    if m.path.is_none() { return Err(NO_CURVE.to_string()); }
+    if !(radius > 0.0) { return Err("the radius is 0".to_string()); }
+    let n = sides.max(3);
+    let mut made = Made::of(&Mesh::empty());
+    let mut map: Vec<[f32; 2]> = Vec::new();
+    let pi = std::f32::consts::PI;
+    // A bar with four sides lies on one of them.
+    let turn = if n % 2 == 0 { pi / n as f32 } else { pi * 0.5 };
+    // So that a square of radius 1 is 2 wide.
+    let size = if n == 4 { radius * std::f32::consts::SQRT_2 } else { radius };
+    let high = if flat > 0.0 { flat } else { 0.0 };
+    for s in m.strands().iter() {
+        let l = s.laid(fine);
+        let k = l.points.len();
+        if k < 2 { continue; }
+        let mut rings: Vec<Vec<u32>> = Vec::new();
+        for (i, (into, out, up)) in l.frames().into_iter().enumerate() {
+            let side = out.cross(up);
+            // Around a corner it is cut along the line between the two ways, unless that is very sharp.
+            let b = into.plus(out);
+            let b = if b.length() > 1.0e-4 { b.unit() } else { out };
+            let c = out.dot(b);
+            let r = size * l.wide[i];
+            rings.push((0..n).map(|j| {
+                let (s, q) = (2.0 * pi * j as f32 / n as f32 + turn).sin_cos();
+                let v = side.times(q * r).plus(up.times(s * r * high));
+                let v = if c > 0.35 { v.minus(out.times(v.dot(b) / c)) } else { v };
+                made.point(l.points[i].plus(v))
+            }).collect());
+        }
+        let around = 2.0 * pi * size;
+        let mut far = 0.0f32;
+        for i in 0..l.parts() {
+            let (a, b) = (&rings[i], &rings[(i + 1) % k]);
+            let next = far + l.points[(i + 1) % k].minus(l.points[i]).length() / around;
+            for j in 0..n {
+                let h = (j + 1) % n;
+                if made.face(&[a[j], b[j], b[h], a[h]]).is_some() { let (u, v) = (j as f32 / n as f32, (j + 1) as f32 / n as f32); map.extend_from_slice(&[[u, far], [u, next], [v, next], [v, far]]); }
+            }
+            far = next;
+        }
+        if caps && !l.round && high > 0.0 {
+            let mut cap = |c: Vec<u32>| if made.face(&c).is_some() { for j in 0..c.len() { let (s, q) = (2.0 * pi * j as f32 / n as f32).sin_cos(); map.push([0.5 + q * 0.5, 0.5 + s * 0.5]); } };
+            cap(rings[0].clone());
+            let mut e = rings[k - 1].clone();
+            e.reverse();
+            cap(e);
+        }
+    }
+    if made.count() == 0 { return Err("a curve needs two points or more, at different places".to_string()); }
+    let out = made.done().0;
+    Ok(if map.len() == out.corners() { out.with_map(Some(map)) } else { out })
+}
+const NO_CURVE: &str = "this is for curves and texts: Add > Curve";
+
+fn area(r: &[Spot]) -> f64 { let n = r.len(); (0..n).map(|i| { let (a, b) = (r[i], r[(i + 1) % n]); a[0] * b[1] - a[1] * b[0] }).sum::<f64>() * 0.5 }
+pub(crate) fn holds(r: &[Spot], p: Spot) -> bool {
+    let mut is = false;
+    for i in 0..r.len() { let (a, b) = (r[i], r[(i + 1) % r.len()]); if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { is = !is; } }
+    is
+}
+/// Closed outlines on the XY plane as solids: what lies in another one is a hole in it, and what lies in a hole is solid again.
+/// `edge`: how far their edges are rounded, in so many steps; `grow`: how much farther out they are than the curve.
+pub(crate) fn filled(m: &Mesh, deep: f32, edge: f32, steps: usize, grow: f32, fine: usize) -> Result<Mesh, String> {
+    if m.path.is_none() { return Err(NO_CURVE.to_string()); }
+    let mut rings: Vec<Vec<Spot>> = Vec::new();
+    for s in m.strands().iter() {
+        let mut r: Vec<Spot> = s.laid(fine).points.iter().map(|p| [p.x as f64, p.y as f64]).collect();
+        r.dedup_by(|a, b| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1.0e-9);
+        while r.len() > 1 && { let (a, b) = (r[0], r[r.len() - 1]); (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1.0e-9 } { r.pop(); }
+        if r.len() < 3 || area(&r).abs() < 1.0e-14 { continue; }
+        rings.push(r);
+    }
+    if rings.is_empty() { return Err("no part of the curve goes around something flat, seen from above".to_string()); }
+    // Boxes first: a page of text has thousands of outlines.
+    let boxes: Vec<[f64; 4]> = rings.iter().map(|r| r.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])).collect();
+    let n = rings.len();
+    let sizes: Vec<f64> = rings.iter().map(|r| area(r).abs()).collect();
+    let mut within: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n { for j in 0..n {
+        let (a, b) = (&boxes[i], &boxes[j]);
+        if i == j || sizes[j] <= sizes[i] || a[0] < b[0] || a[1] < b[1] || a[2] > b[2] || a[3] > b[3] { continue; }
+        // Strokes that only cross each other aren't holes.
+        if rings[i].iter().all(|p| holds(&rings[j], *p)) { within[i].push(j); }
+    } }
+    let mut made = Made::of(&Mesh::empty());
+    let flat = !(deep > 0.0);
+    let edge = if flat { 0.0 } else { edge.max(0.0).min(deep * 0.5) };
+    for i in 0..n {
+        if within[i].len() % 2 == 1 { continue; }
+        let mut part: Vec<Vec<Spot>> = vec![rings[i].clone()];
+        for j in 0..n { if within[j].len() == within[i].len() + 1 && within[j].contains(&i) { part.push(rings[j].clone()); } }
+        for (k, r) in part.iter_mut().enumerate() { if (area(r) > 0.0) != (k == 0) { r.reverse(); } }
+        // Which way each corner goes if all sides go out by 1.
+        let outs: Vec<Vec<Spot>> = part.iter().map(|r| { let n = r.len(); (0..n).map(|i| {
+            let (p, a, b) = (r[i], r[(i + n - 1) % n], r[(i + 1) % n]);
+            let unit = |x: f64, y: f64| { let l = (x * x + y * y).sqrt().max(1.0e-300); [x / l, y / l] };
+            let (d, e) = (unit(p[0] - a[0], p[1] - a[1]), unit(b[0] - p[0], b[1] - p[1]));
+            let (u, v) = ([d[1], -d[0]], [e[1], -e[0]]);
+            let k = (1.0 + u[0] * v[0] + u[1] * v[1]).max(0.35);
+            [(u[0] + v[0]) / k, (u[1] + v[1]) / k]
+        }).collect() }).collect();
+        let level = |by: f64| -> Vec<Vec<Spot>> { part.iter().zip(outs.iter()).map(|(r, o)| r.iter().zip(o.iter()).map(|(p, o)| [p[0] + o[0] * by, p[1] + o[1] * by]).collect()).collect() };
+        let front = level(grow as f64);
+        let faces = tiled(&front);
+        if faces.is_empty() { return Err("an outline of the curve crosses itself".to_string()); }
+        let steps = if edge > 0.0 { steps.max(1) } else { 0 };
+        // From behind to the front: how high, and how far out.
+        let mut levels: Vec<(f64, f64)> = Vec::new();
+        let (d, e) = (deep as f64 * 0.5, edge as f64);
+        if flat { levels.push((0.0, 0.0)); } else {
+            for k in 0..steps + 1 { let (s, c) = (std::f64::consts::FRAC_PI_2 * k as f64 / steps.max(1) as f64).sin_cos(); levels.push((-d + e * (1.0 - c), e * s)); }
+            let up: Vec<(f64, f64)> = levels.iter().rev().map(|l| (-l.0, l.1)).collect();
+            for l in up { if levels.last().map(|k| (k.0 - l.0).abs() < 1.0e-12) != Some(true) { levels.push(l); } }
+        }
+        let rows: Vec<Vec<Vec<u32>>> = levels.iter().map(|(z, by)| level(grow as f64 + by).iter().map(|r| r.iter().map(|p| made.point(Vec3::new(p[0] as f32, p[1] as f32, *z as f32))).collect()).collect()).collect();
+        let whole = |row: &Vec<Vec<u32>>| -> Vec<u32> { row.iter().flat_map(|r| r.iter().copied()).collect() };
+        let (low, high) = (whole(&rows[0]), whole(&rows[rows.len() - 1]));
+        for f in faces.iter() {
+            if !flat { let mut c: Vec<u32> = f.iter().map(|i| low[*i as usize]).collect(); c.reverse(); made.face(&c); }
+            let c: Vec<u32> = f.iter().map(|i| high[*i as usize]).collect();
+            made.face(&c);
+        }
+        for w in rows.windows(2) { for (a, b) in w[0].iter().zip(w[1].iter()) { let n = a.len(); for i in 0..n { let j = (i + 1) % n; made.face(&[a[i], a[j], b[j], b[i]]); } } }
+    }
+    if made.count() == 0 { return Err("nothing is inside the curve".to_string()); }
+    Ok(made.done().0)
+}
+/// Bends a mesh so that its X axis lies along a curve. `fit`: all of it is spread over the curve; or else it keeps its length, and begins `from` metres on.
+pub(crate) fn along(m: &Mesh, line: &Line, axis: usize, fit: bool, from: f32) -> Result<Mesh, String> {
+    if line.points.len() < 2 { return Err("the curve has no length".to_string()); }
+    let axis = axis.min(2);
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for p in m.points().iter() { low = low.min(p.get(axis)); high = high.max(p.get(axis)); }
+    let all = line.length();
+    let k = if fit && high > low { all / (high - low) } else { 1.0 };
+    let at: Vec<f32> = m.points().iter().map(|p| (p.get(axis) - low) * k + from).collect();
+    let on = line.stands(&at);
+    let mut out = m.clone();
+    // The other two axes: sideways and up.
+    let (side, up) = match axis { 0 => (1, 2), 1 => (0, 2), _ => (0, 1) };
+    let sign = if axis == 0 { -1.0 } else { 1.0 };
+    for (p, s) in out.points_mut().iter_mut().zip(on.iter()) { let across = s.way.cross(s.up); *p = s.at.plus(across.times(p.get(side) * sign * s.wide)).plus(s.up.times(p.get(up) * s.wide)); }
+    Ok(if axis == 2 { crate::topo::flip(&out, &vec![true; out.count()]) } else { out })
+}
+
+/// Copies of a mesh on lines: so many on each, or one every `each` metres. `most`: corners of faces that there may be.
+pub(crate) fn copies(m: &Mesh, lines: &[Line], count: Option<usize>, each: f32, turn: bool, from: f32, most: usize) -> Result<Mesh, String> {
+    let mut all: Vec<Stand> = Vec::new();
+    for l in lines.iter() {
+        let long = l.length();
+        if !(long > 0.0) { continue; }
+        let at: Vec<f32> = match count {
+            Some(1) => vec![from],
+            Some(n) => { let step = if l.round { long / n as f32 } else { long / (n - 1) as f32 }; (0..n).map(|i| from + step * i as f32).collect() }
+            None => { let room = if l.round { long * (1.0 - 1.0e-5) } else { long * (1.0 + 1.0e-5) } - from; if room < 0.0 { continue; } let n = (room / each.max(1.0e-4)).floor(); if n * m.corners() as f32 > most as f32 { return Err("the result would be too large".to_string()); } (0..n as usize + 1).map(|i| from + each * i as f32).collect() }
+        };
+        if (all.len() + at.len()).saturating_mul(m.corners()) > most { return Err("the result would be too large".to_string()); }
+        all.extend(l.stands(&at));
+    }
+    let first = match all.first() { Some(f) => *f, None => return Err("the curve has no length".to_string()) };
+    let mut made = Made::of(m);
+    let n = m.points().len() as u32;
+    for (i, s) in all.iter().enumerate() {
+        let (x, z) = if turn { (s.way, s.up) } else { (first.way, first.up) };
+        let y = z.cross(x);
+        for (k, p) in m.points().iter().enumerate() {
+            let q = s.at.plus(x.times(p.x * s.wide)).plus(y.times(p.y * s.wide)).plus(z.times(p.z * s.wide));
+            if i == 0 { made.points[k] = q; } else { made.point(q); }
+        }
+    }
+    let mut c: Vec<u32> = Vec::new();
+    for i in 0..all.len() as u32 { for f in 0..m.count() { made.like(m, f); c.clear(); c.extend(m.face(f).iter().map(|k| k + i * n)); made.face(&c); } }
+    Ok(made.done().0)
+}
+
+/// Curves that are ready to change.
+pub const LINES: &[&str] = &["Curve", "Circle", "Line", "Spiral", "Rectangle"];
+pub fn ready_line(kind: &str) -> Vec<Strand> {
+    let v = Vec3::new;
+    match kind {
+        "Circle" => vec![Strand::new([v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0), v(0.0, -1.0, 0.0)].iter().map(|p| Knot::new(*p, Grip::Auto)).collect(), true)],
+        "Line" => vec![Strand::new([v(-1.0, 0.0, 0.0), v(1.0, 0.0, 0.0)].iter().map(|p| Knot::new(*p, Grip::Sharp)).collect(), false)],
+        "Rectangle" => vec![Strand::new([v(-1.0, -1.0, 0.0), v(1.0, -1.0, 0.0), v(1.0, 1.0, 0.0), v(-1.0, 1.0, 0.0)].iter().map(|p| Knot::new(*p, Grip::Sharp)).collect(), true)],
+        // Three times around, with a knot at every eighth.
+        "Spiral" => vec![Strand::new((0..25).map(|i| { let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos(); Knot::new(v(c, s, i as f32 / 12.0), Grip::Auto) }).collect(), false)],
+        _ => vec![Strand::new(vec![Knot { left: v(-1.5, -0.5, 0.0), right: v(-0.5, 0.5, 0.0), ..Knot::new(v(-1.0, 0.0, 0.0), Grip::Aligned) }, Knot { left: v(0.0, 0.0, 0.0), right: v(2.0, 0.0, 0.0), ..Knot::new(v(1.0, 0.0, 0.0), Grip::Aligned) }], false)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn line(kind: &str) -> Mesh { Mesh::of_strands(&ready_line(kind), None).unwrap() }
+    fn near(a: Vec3, b: Vec3) -> bool { a.minus(b).length() < 1.0e-4 }
+    fn on(m: &Mesh, knots: &[usize]) -> Vec<bool> { (0..m.points().len()).map(|i| i % 3 == 0 && knots.contains(&(i / 3))).collect() }
+    #[test]
+    fn four_knots_are_a_circle() {
+        let m = line("Circle");
+        assert!(m.strands()[0].laid(24).points.iter().all(|p| (p.length() - 1.0).abs() < 4.0e-4));
+        assert!((m.strands()[0].laid(48).length() - 6.2832).abs() < 0.005);
+        assert_eq!(Mesh::of_strands(&m.strands(), None).unwrap(), m);
+    }
+    #[test]
+    fn tubes_are_closed_and_as_large_as_they_should_be() {
+        let pi = std::f32::consts::PI;
+        let r = tube(&line("Circle"), 0.1, 32, 1.0, 32, true).unwrap();
+        assert!(r.is_closed() && (r.volume() - 2.0 * pi * pi * 0.01).abs() < 0.004, "{}", r.volume());
+        let r = tube(&line("Line"), 0.1, 32, 1.0, 12, true).unwrap();
+        assert!(r.is_closed() && r.count() == 34 && (r.volume() - 2.0 * pi * 0.01).abs() < 0.001, "{} {}", r.count(), r.volume());
+        // Four sides: a bar of 20 cm; around the corners of a square it keeps its width.
+        let r = tube(&line("Rectangle"), 0.1, 4, 1.0, 12, true).unwrap();
+        assert!(r.is_closed() && r.count() == 16 && (r.volume() - 8.0 * 0.04).abs() < 1.0e-4, "{} {}", r.count(), r.volume());
+        let s = tube(&line("Spiral"), 0.05, 12, 1.0, 12, true).unwrap();
+        assert!(s.is_closed() && s.volume() > 0.13 && s.map().is_some(), "{}", s.volume());
+        assert!(!tube(&line("Line"), 0.1, 8, 1.0, 12, false).unwrap().is_closed());
+        assert!(tube(&Mesh::cube(1.0), 0.1, 8, 1.0, 12, true).is_err());
+    }
+    #[test]
+    fn outlines_are_filled_with_their_holes() {
+        let pi = std::f32::consts::PI;
+        let m = line("Circle");
+        let r = filled(&m, 0.5, 0.0, 4, 0.0, 64).unwrap();
+        assert!(r.is_closed() && (r.volume() - pi * 0.5).abs() < 0.003, "{}", r.volume());
+        let f = filled(&m, 0.0, 0.0, 4, 0.0, 8).unwrap();
+        assert!(!f.is_closed() && f.points().iter().all(|p| p.z == 0.0) && f.normal(0).z > 0.9);
+        // A square with a hole, and something in that, whichever way they go round.
+        let ring = |r: f32, back: bool| { let mut s = ready_line("Rectangle").remove(0); for k in s.knots.iter_mut() { k.at = k.at.times(r); } if back { s.knots.reverse(); } Strand::new(s.knots, true) };
+        for back in [false, true].iter() {
+            let m = Mesh::of_strands(&[ring(0.5, *back), ring(2.0, false), ring(1.0, *back)], None).unwrap();
+            let r = filled(&m, 1.0, 0.0, 1, 0.0, 4).unwrap();
+            assert!(r.is_closed() && (r.volume() - (16.0 - 4.0 + 1.0)).abs() < 1.0e-3, "{}", r.volume());
+            // Rounded it is a little more: the edges go outward.
+            let e = filled(&m, 1.0, 0.1, 6, 0.0, 4).unwrap();
+            assert!(e.is_closed() && e.volume() > r.volume() && e.volume() < r.volume() + 3.0);
+            assert!((filled(&m, 1.0, 0.0, 1, 0.1, 4).unwrap().volume() - (4.2 * 4.2 - 1.8 * 1.8 + 1.2 * 1.2)).abs() < 1.0e-3);
+        }
+        assert!(filled(&line("Line"), 1.0, 0.0, 1, 0.0, 4).is_err());
+    }
+    #[test]
+    fn handles_follow() {
+        let mut m = line("Curve");
+        let was = m.points().to_vec();
+        // The knot alone: its handles come along.
+        m.points_mut()[0] = was[0].plus(Vec3::axis(2));
+        m.settle(&was);
+        assert!(near(m.points()[1], was[1].plus(Vec3::axis(2))) && near(m.points()[2], was[2].plus(Vec3::axis(2))) && near(m.points()[4], was[4]));
+        // A handle alone: the other one turns, as long as it was.
+        let was = m.points().to_vec();
+        m.points_mut()[2] = was[0].plus(Vec3::new(0.0, 0.0, 3.0));
+        m.settle(&was);
+        assert!(near(m.points()[1], was[0].minus(Vec3::new(0.0, 0.0, 0.70711))), "{:?}", m.points()[1]);
+        // Smooth ones follow their neighbours.
+        let mut c = line("Circle");
+        let was = c.points().to_vec();
+        for i in 0..12 { if i % 3 == 0 { let p = was[i].times(2.0); c.points_mut()[i] = p; } }
+        c.settle(&was);
+        assert!(c.strands()[0].laid(24).points.iter().all(|p| (p.length() - 2.0).abs() < 1.0e-3));
+    }
+    #[test]
+    fn knots_are_worked_on() {
+        let c = line("Circle");
+        let shape = |m: &Mesh| m.strands()[0].laid(64);
+        // Cut finer it keeps its shape.
+        let f = worked(&c, &on(&c, &[0, 1, 2, 3]), Do::Cut(2)).unwrap();
+        assert!(f.path().unwrap().runs() == &[(12, true)] && shape(&f).points.iter().all(|p| (p.length() - 1.0).abs() < 4.0e-4));
+        assert!(worked(&c, &on(&c, &[0, 2]), Do::Cut(1)).is_err());
+        let open = worked(&c, &on(&c, &[1]), Do::Split).unwrap();
+        assert!(open.path().unwrap().runs() == &[(5, false)] && near(open.strands()[0].knots[0].at, Vec3::axis(1)) && near(open.strands()[0].knots[4].at, Vec3::axis(1)));
+        let l = line("Line");
+        let e = worked(&l, &on(&l, &[1]), Do::Extend).unwrap();
+        assert!(e.strands()[0].knots.len() == 3 && e.chosen().unwrap().on.len() == 1 && near(e.strands()[0].knots[2].at, Vec3::axis(0)));
+        let e = worked(&l, &on(&l, &[0]), Do::Extend).unwrap();
+        assert!(near(e.strands()[0].knots[0].at, e.strands()[0].knots[1].at) && e.strands()[0].knots.len() == 3);
+        assert!(worked(&c, &on(&c, &[0]), Do::Extend).is_err());
+        assert!(worked(&l, &on(&l, &[0, 1]), Do::Delete).is_err() && worked(&c, &on(&c, &[2]), Do::Delete).unwrap().strands()[0].knots.len() == 3);
+        let r = worked(&l, &on(&l, &[0]), Do::Reverse).unwrap();
+        assert!(near(r.strands()[0].knots[0].at, Vec3::axis(0)) && r.strands()[0].knots[0].grip == Grip::Sharp);
+        assert!(worked(&l, &on(&l, &[0]), Do::Close).unwrap().strands()[0].round);
+        // Two lines become one, whichever ends they are.
+        let mut far = ready_line("Line").remove(0);
+        for k in far.knots.iter_mut() { k.at = k.at.plus(Vec3::new(5.0, 0.0, 0.0)); }
+        let two = Mesh::of_strands(&[ready_line("Line").remove(0), Strand::new(far.knots, false)], None).unwrap();
+        for ends in [[0usize, 2], [0, 3], [1, 2], [1, 3]].iter() { let j = worked(&two, &on(&two, ends), Do::Join).unwrap(); let s = j.strands(); assert!(s.len() == 1 && s[0].knots.len() == 4 && near(s[0].knots[1].at, two.strands()[ends[0] / 2].knots[ends[0] % 2].at)); }
+        assert!(worked(&two, &on(&two, &[0]), Do::Join).is_err());
+    }
+    #[test]
+    fn things_lie_along_a_curve() {
+        let c = line("Circle").strands()[0].laid(64);
+        let s = c.stands(&[0.0, c.length() * 0.25, c.length() * 1.25]);
+        assert!(near(s[0].at, Vec3::axis(0)) && s[1].at.minus(Vec3::axis(1)).length() < 0.01 && s[2].at.minus(Vec3::axis(1)).length() < 0.01);
+        assert!(s.iter().all(|s| near(s.up, Vec3::axis(2))) && s[1].way.x < -0.99);
+        // A bar around it is as large as a tube would be.
+        let mut bar = Mesh::cube(2.0);
+        for p in bar.points_mut().iter_mut() { *p = Vec3::new(p.x, p.y * 0.1, p.z * 0.1); }
+        let l = ready_line("Line").remove(0).laid(1);
+        for axis in 0..3 {
+            let mut b = Mesh::cube(2.0);
+            for p in b.points_mut().iter_mut() { let k = |i: usize| if i == axis { 1.0 } else { 0.1 }; *p = Vec3::new(p.x * k(0), p.y * k(1), p.z * k(2)); }
+            let r = along(&b, &l, axis, true, 0.0).unwrap();
+            assert!((r.volume() - 0.08).abs() < 1.0e-4, "{} {}", axis, r.volume());
+            assert!(r.points().iter().all(|p| p.x.abs() < 1.0001 && p.y.abs() < 0.1001));
+        }
+        let on = copies(&bar, &[l.clone()], Some(5), 0.0, true, 0.0, 1_000_000).unwrap();
+        assert!(on.is_closed() && on.count() == 30 && (on.bounds().0.x).abs() < 1.0e-4);
+        assert!(copies(&bar, &[l.clone(), c.clone()], None, 0.5, true, 0.0, 1_000_000).unwrap().count() == (5 + 13) * 6);
+        let r = copies(&bar, &[c.clone()], Some(4), 0.0, true, 0.0, 1_000_000).unwrap();
+        // The second one lies along Y, at X = 0.
+        assert!(r.points()[8..16].iter().all(|p| p.x.abs() < 1.01 && (p.y - 1.0).abs() < 0.12), "{:?}", &r.points()[8..16]);
+        assert!((along(&bar, &l, 0, false, 1.0).unwrap().bounds().0.x - 1.0).abs() < 1.0e-3);
+    }
+}
+
+#[cfg(test)]
+mod in_scene {
+    use crate::*;
+    fn run(s: &mut Scene) { for _ in 0..4 { for w in s.work() { let r = w.run(); s.take(r); } } }
+    #[test]
+    fn a_curve_shows_its_body_and_others_follow_it() {
+        let mut s = Scene::new();
+        let c = s.add_mesh(Mesh::of_strands(&ready_line("Circle"), None).unwrap());
+        let mut o = Object::new("Ring", c);
+        o.modify().push(Modifier::new("Tube").unwrap());
+        let ring = s.add(o);
+        let b = s.add_mesh(Mesh::cube(0.2));
+        let mut o = Object::new("Bead", b);
+        let mut m = Modifier::new("Copies on a curve").unwrap();
+        m.object = Some(ring);
+        o.modify().push(m);
+        let bead = s.add(o);
+        run(&mut s);
+        assert!(s.said(ring) == vec![None] && s.said(bead) == vec![None], "{:?} {:?}", s.said(ring), s.said(bead));
+        assert!(s.shown(ring).is_closed() && s.shown(ring).count() == 4 * 12 * 12 && s.shown(bead).count() == 60);
+        // Points that are moved take their handles along, and the beads.
+        s.edit_mesh(c, |m| { let p = m.points_mut(); for k in 0..4 { p[k * 3] = p[k * 3].times(3.0); } });
+        run(&mut s);
+        assert!(s.shown(bead).points().iter().all(|p| (Vec3::new(p.x, p.y, 0.0).length() - 3.0).abs() < 0.2));
+        assert!(s.shown(ring).points().iter().all(|p| (Vec3::new(p.x, p.y, 0.0).length() - 3.0).abs() < 0.06));
+    }
+}

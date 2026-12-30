@@ -1,6 +1,6 @@
 //! Moving, turning and scaling that follows the pointer, with Blender's keys.
 use bee_calc::work_out;
-use bee_scene::{distances, falloff, Camera, Mat4, MeshId, Object, ObjectId, Ray, Scene, Slid, Vec3};
+use bee_scene::{distances, falloff, Camera, Holds, Mat4, MeshId, Moving, Object, ObjectId, Onto, Ray, Scene, Slid, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way { Move, Rotate, Scale, /** Along ways of their own: how far, and how high. */ Inset, /** How wide, along ways of their own. */ Bevel, /** From one side to the other, -1 to 1. */ Slide, /** The pointer chooses an edge to cut across. */ Ring, /** The pointer draws a line that cuts. */ Knife }
@@ -24,6 +24,18 @@ pub struct Transform {
     /// Along each object's own axes, not the scene's.
     pub own: bool,
     pub middle: Vec3,
+    /// The middle of what moves; and what is turned and scaled around, if that is somewhere else.
+    heart: Vec3,
+    about: Option<Vec3>,
+    /// Each object turns and scales around its own origin.
+    each: bool,
+    /// What a move holds on to instead of whole steps, and where it does now.
+    onto: Option<Onto>,
+    pub held: Option<Vec3>,
+    /// What of it gets there: the vertex that the pointer began at, or else the middle.
+    grip: Option<Vec3>,
+    /// What is there to hold on to, sorted once for the view.
+    there: Option<Holds>,
     pub shift: bool,
     /** It snaps by itself, and Ctrl leaves it free. */ pub snaps: bool, pub ctrl: bool,
     /// It belongs with the change before it: they are undone as one.
@@ -133,6 +145,7 @@ impl Transform {
             }
         } else { return None; }
         self.reach = if on { Some(reach) } else { None };
+        self.there = None;
         Some(on)
     }
     pub fn centre_it(&mut self) { self.start = self.real; self.slow = self.real; self.typed = [String::new(), String::new(), String::new()]; }
@@ -152,7 +165,7 @@ impl Transform {
     }
     fn with(way: Way, body: Body, lead: usize, does: &'static str, middle: Vec3, pointer: (f32, f32)) -> Transform {
         Transform {
-            way, lock: Lock::None, own: false, middle, shift: false, ctrl: false, snaps: false, joins: false, name: way.name(), does: Some(does), count: 1, edge: None, reach: None, line: None, frame: None, flat: None, body, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
+            way, lock: Lock::None, own: false, middle, heart: middle, about: None, each: false, onto: None, held: None, grip: None, there: None, shift: false, ctrl: false, snaps: false, joins: false, name: way.name(), does: Some(does), count: 1, edge: None, reach: None, line: None, frame: None, flat: None, body, lead, start: pointer, real: pointer, slow: pointer, swept: 0.0,
             typed: [String::new(), String::new(), String::new()], field: 0, value: rest(way),
         }
     }
@@ -170,6 +183,8 @@ impl Transform {
         if self.name == self.way.name() { self.name = way.name(); }
         self.frame = None;
         self.way = way;
+        self.centred();
+        self.grip = None;
         self.lock = Lock::None;
         self.own = false;
         self.start = self.real;
@@ -178,6 +193,49 @@ impl Transform {
         self.typed = [String::new(), String::new(), String::new()];
         self.field = 0;
         self.value = rest(way);
+    }
+    /// Turns and scales go around another place than the middle, or `each` around its own origin.
+    pub fn around(&mut self, about: Option<Vec3>, each: bool) { self.about = about; self.each = each; self.centred(); }
+    fn centred(&mut self) { if self.way.is_free() { self.middle = match self.about { Some(p) if self.way != Way::Move => p, _ => self.heart }; } }
+    /// Whether a move holds on to things now.
+    fn holds(&self) -> bool { self.onto.is_some() && self.way == Way::Move && self.flat.is_none() && self.ctrl != self.snaps && !self.is_typed() }
+    /// Finds what is near the pointer to hold on to. `far`: in pixels.
+    pub fn look_for(&mut self, scene: &Scene, camera: &Camera, size: (f32, f32), onto: Option<Onto>, far: f32, through: bool) {
+        self.onto = onto;
+        self.held = None;
+        if onto.is_none() || self.way != Way::Move || self.flat.is_some() { return; }
+        // Before anything has moved: where the pointer began.
+        if self.grip.is_none() { self.grip = Some(self.grabbed(scene, camera, size, far)); }
+        if !self.holds() { return; }
+        if self.there.as_ref().map(|h| h.fits(camera, size)) != Some(true) {
+            let moving = match &self.body {
+                Body::Objects(i) => { let ids: Vec<ObjectId> = i.iter().map(|i| i.id).collect(); Moving { objects: scene.with_children(&ids).iter().map(|i| i.number()).collect(), points: None } }
+                // With what goes along: all of it, however far that reaches.
+                Body::Points { mesh, was, .. } => Moving { objects: std::collections::HashSet::new(), points: Some((*mesh, was.iter().map(|w| w.0).collect())) },
+                _ => return,
+            };
+            self.there = Some(Holds::new(scene, camera, size, &moving));
+        }
+        if let (Some(h), Some(w)) = (&self.there, onto) { self.held = h.hold(self.real, far, w, through); }
+    }
+    fn grabbed(&self, scene: &Scene, camera: &Camera, size: (f32, f32), far: f32) -> Vec3 {
+        let mut best = (far, self.heart);
+        let mut see = |p: Vec3| if let Some(q) = camera.pixel(p, size.0, size.1) { let d = ((q.0 - self.start.0) * (q.0 - self.start.0) + (q.1 - self.start.1) * (q.1 - self.start.1)).sqrt(); if d < best.0 { best = (d, p); } };
+        match &self.body {
+            Body::Objects(items) => for i in items.iter() { if let Some(o) = scene.get(i.id) { see(i.at); if o.is_mesh() { let to = scene.place(o); for p in scene.shown(i.id).points().iter() { see(to.point(*p)); } } } },
+            Body::Points { to, was, .. } => for p in was.iter() { if p.2 == 0.0 { see(to.point(p.1)); } },
+            _ => {}
+        }
+        best.1
+    }
+    /// As far as it takes to get there, along what it is locked to.
+    fn toward(&self, p: Vec3) -> Vec3 {
+        let d = p.minus(self.grip.unwrap_or(self.heart));
+        match self.lock {
+            Lock::None => d,
+            Lock::Axis(a) => Vec3::zero().with(a, d.dot(self.axis(self.lead, a))),
+            Lock::Plane(a) => { let mut out = Vec3::zero(); for i in 0..3 { if i != a { out = out.with(i, d.dot(self.axis(self.lead, i))); } } out }
+        }
     }
     fn is_typed(&self) -> bool { self.typed.iter().any(|t| !t.is_empty()) }
     /// Which of X, Y and Z the first, second and third number are.
@@ -337,8 +395,9 @@ impl Transform {
             if self.way == Way::Scale && self.typed[1].is_empty() && self.typed[2].is_empty() { if let Some(v) = number(&self.typed[0]) { for i in f.iter() { out = out.with(*i, v); } } }
             return out;
         }
+        if let Some(p) = self.held { return self.toward(p); }
         let v = match self.pointed(camera, size) { Some(v) if v.is_finite() && v.length() < 1.0e6 => v, _ => return self.value };
-        if self.ctrl == self.snaps { return v; }
+        if self.ctrl == self.snaps || self.holds() { return v; }
         let step = match self.way { Way::Move if self.flat.is_some() => 0.125, Way::Move => 1.0, Way::Rotate => 5.0, _ => 0.1 } * if self.shift { if self.way == Way::Rotate { 0.2 } else { 0.1 } } else { 1.0 };
         let snap = |x: f32| (x / step).round() * step;
         Vec3::new(snap(v.x), snap(v.y), snap(v.z))
@@ -355,14 +414,15 @@ impl Transform {
             Body::Objects(items) => for (k, i) in items.iter().enumerate() {
                 // From where it was, each time.
                 if let Some(o) = scene.edit(i.id) { (o.at, o.turn, o.scale) = i.own; }
+                let middle = if self.each { i.at } else { self.middle };
                 scene.moving(i.id, |o| match self.way {
                     Way::Move => o.at = i.at.plus(self.by(k)),
-                    Way::Rotate => turn(o, &Mat4::turned(self.about(k, camera), v.x), self.middle, i.at, i.turn),
-                    _ => scale(o, v, if self.own { Some(i.turn) } else { None }, self.middle, i.at, i.scale),
+                    Way::Rotate => turn(o, &Mat4::turned(self.spin(k, camera), v.x), middle, i.at, i.turn),
+                    _ => scale(o, v, if self.own { Some(i.turn) } else { None }, middle, i.at, i.scale),
                 });
             },
             Body::Points { mesh, to, back, was } => {
-                let (by, about, middle) = (back.direction(self.by(0)), self.about(0, camera), self.middle);
+                let (by, about, middle) = (back.direction(self.by(0)), self.spin(0, camera), self.middle);
                 let (way, axes, still) = (self.way, [self.axis(0, 0), self.axis(0, 1), self.axis(0, 2)], v == rest(self.way) || (self.way == Way::Scale && v == one));
                 let r = Mat4::turned(about, v.x);
                 scene.edit_mesh(*mesh, |m| {
@@ -403,7 +463,7 @@ impl Transform {
         for a in 0..3 { by = by.plus(self.axis(k, a).times(self.value.get(a))); }
         by
     }
-    fn about(&self, k: usize, camera: &Camera) -> Vec3 { match self.lock { Lock::Axis(a) => self.axis(k, a), _ => camera.axes().2.times(-1.0) } }
+    fn spin(&self, k: usize, camera: &Camera) -> Vec3 { match self.lock { Lock::Axis(a) => self.axis(k, a), _ => camera.axes().2.times(-1.0) } }
     /// The command that does the same, with its numbers.
     pub fn order(&self, camera: &Camera) -> Option<String> {
         let (does, v) = (self.does?, self.value);
@@ -412,17 +472,21 @@ impl Transform {
         if self.own && match &self.body { Body::Objects(i) => i.len() > 1, _ => false } { return None; }
         if let Body::Places { wide, .. } = &self.body { return match self.way { Way::Move => { let by = self.by(0); Some(format!("{} x={} y={}", does, by.x / wide, by.y)) } Way::Rotate => Some(format!("{} degrees={}", does, -v.x)), _ => Some(format!("{} x={} y={}", does, v.x, v.y)) }; }
         let more = match self.reach { Some(r) => format!(" reach={}", r), None => String::new() };
+        let more = match self.about { _ if self.way == Way::Move => more, _ if self.each => more + " each=true", Some(p) => format!("{} about={}", more, three(p)), None => more };
         match self.way {
             Way::Ring | Way::Knife => None,
             Way::Bevel => Some(format!("{} width={} segments={}", does, v.x, self.count)),
+            Way::Slide if self.edge.is_none() => Some(format!("{} slide={}", does, v.x)),
             Way::Slide => Some(format!("{} edge={} cuts={} slide={}", does, self.edge?, self.count, v.x)),
             Way::Inset => Some(format!("{} thickness={} depth={} each=false", does, v.x, v.y)),
             Way::Move if self.frame.is_some() && self.lock == Lock::Axis(2) => Some(format!("{} along={}", does, v.z)),
             Way::Move => Some(format!("{} by={}{}", does, three(self.by(0)), more)),
-            Way::Rotate => Some(format!("{} axis={} degrees={}{}", does, three(self.about(0, camera)), v.x, more)),
+            Way::Rotate => Some(format!("{} axis={} degrees={}{}", does, three(self.spin(0, camera)), v.x, more)),
             Way::Scale => if self.own { None } else { Some(format!("{} by={}{}", does, three(v), more)) },
         }
     }
+    /// Whether it is a loop cut that slides, and not edges that were there already.
+    pub fn cuts(&self) -> bool { self.edge.is_some() }
     /// What it does now, in words.
     pub fn says(&self) -> String {
         let mut out = self.name.to_string();
@@ -431,10 +495,10 @@ impl Transform {
             Way::Ring => return format!("{}, {}", out, many(self.count, "cut")),
             Way::Knife => return out,
             Way::Bevel => out.push_str(&format!(", {}", many(self.count, "segment"))),
-            Way::Slide => out.push_str(&format!(", {}", many(self.count, "cut"))),
+            Way::Slide if self.edge.is_some() => out.push_str(&format!(", {}", many(self.count, "cut"))),
             _ => {}
         }
-        if self.name != self.way.name() && self.way != Way::Move { out.push_str(&format!(", {}", self.way.name().to_lowercase())); }
+        if self.name != self.way.name() && self.way != Way::Move && self.way != Way::Slide { out.push_str(&format!(", {}", self.way.name().to_lowercase())); }
         if self.way == Way::Rotate {
             out.push_str(&if self.typed[0].is_empty() { format!("  {:.2}°", plain(self.value.x, 0.005)) } else { format!("  [{}|]°", self.typed[0]) });
         } else {
@@ -449,6 +513,8 @@ impl Transform {
         if let Some(r) = self.reach { out.push_str(&format!("   reach {:.2}", r)); }
         if self.frame.is_some() { if self.way == Way::Move { out.push_str("   out of the surface; X, Y or Z: another way"); } return out; }
         if self.flat.is_some() { if let Lock::Axis(a) = self.lock { out.push_str(&format!("   along {}", ["X", "Y", "Z"][a])); } return out; }
+        if self.held.is_some() { out.push_str(match self.onto { Some(Onto::Vertex) => "   on a vertex", Some(Onto::Edge) => "   on an edge", _ => "   on a face" }); }
+        if self.each && self.way != Way::Move { out.push_str("   each around its own origin"); }
         let whose = if self.own { "own" } else { "the scene's" };
         match self.lock {
             Lock::None => {}

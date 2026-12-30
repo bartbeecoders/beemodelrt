@@ -1,0 +1,278 @@
+//! What is wrong with a mesh, for one who wants to print it or to cut with it, and what can be done about that.
+use crate::math::{Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::tools::{merge, Made, Merge};
+use crate::topo::{Chosen, Level, Sets, Topo};
+use crate::sketch::{tiled, Spot};
+use crate::whole::{outward, pieces};
+use std::collections::{HashMap, HashSet};
+
+/// By their numbers in the mesh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trouble {
+    /// Edges with a face on one side only: what is around a hole; with three faces or more; and with two that look different ways.
+    pub open: Vec<u32>,
+    pub crowded: Vec<u32>,
+    pub turned: Vec<u32>,
+    /// Points that no face has; that are in the same place as another one; and faces without any width.
+    pub loose: Vec<u32>,
+    pub double: Vec<u32>,
+    pub thin: Vec<u32>,
+    /// How many holes there are.
+    pub holes: usize,
+    pub inside_out: bool,
+}
+impl Trouble { pub fn is_none(&self) -> bool { *self == Trouble::default() } }
+
+/// Points closer to each other than `within`, in the scene, are at the same place.
+pub fn trouble(m: &Mesh, t: &Topo, to: &Mat4, within: f32) -> Trouble {
+    let mut out = Trouble::default();
+    for e in 0..t.edges.len() as u32 {
+        let u = t.uses(e);
+        match u.len() { 1 => out.open.push(e), 2 => if t.ends(u[0]).0 == t.ends(u[1]).0 { out.turned.push(e); }, _ => out.crowded.push(e) }
+    }
+    let mut used = vec![false; m.points.len()];
+    for c in m.faces.corners.iter() { used[*c as usize] = true; }
+    for i in 0..used.len() { if !used[i] { out.loose.push(i as u32); } }
+    let at: Vec<Vec3> = m.points.iter().map(|p| to.point(*p)).collect();
+    out.double = same(&at, within);
+    for f in 0..m.count() {
+        let c = m.face(f);
+        let (mut n, mut long) = (Vec3::zero(), 0.0f32);
+        for i in 1..c.len() { let v = at[c[i] as usize].minus(at[c[0] as usize]); long = long.max(v.length()); if i > 1 { n = n.plus(at[c[i - 1] as usize].minus(at[c[0] as usize]).cross(v)); } }
+        // Its area by its length is about how wide it is.
+        if !(n.length() > within * long) { out.thin.push(f as u32); }
+    }
+    out.holes = rings(t, &out.open).len();
+    // Each piece for itself; but the wall of a room inside another one looks into that.
+    if out.open.is_empty() && out.crowded.is_empty() && out.turned.is_empty() && m.count() > 0 {
+        let (of, within) = pieces(m, t);
+        let mut volume = vec![0.0f64; within.len()];
+        let mut first = vec![None; within.len()];
+        for f in 0..m.count() {
+            let (c, k) = (m.face(f), of[f] as usize);
+            let o = *first[k].get_or_insert(m.points[c[0] as usize]);
+            let at = |i: usize| m.points[c[i] as usize].minus(o);
+            for i in 2..c.len() { volume[k] += at(0).dot(at(i - 1).cross(at(i))) as f64; }
+        }
+        out.inside_out = (0..within.len()).any(|k| !within[k] && volume[k] < 0.0);
+    }
+    out
+}
+/// The second and later ones of points that are this close to an earlier one.
+fn same(at: &[Vec3], within: f32) -> Vec<u32> {
+    let k = 1.0 / within.max(1.0e-9);
+    let cell = |v: Vec3| ((v.x * k).floor() as i64, (v.y * k).floor() as i64, (v.z * k).floor() as i64);
+    let mut there: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    let mut out = Vec::new();
+    for (i, p) in at.iter().enumerate() {
+        let c = cell(*p);
+        let mut found = false;
+        for x in -1..2 { for y in -1..2 { for z in -1..2 { if let Some(l) = there.get(&(c.0 + x, c.1 + y, c.2 + z)) { if l.iter().any(|q| at[*q as usize].minus(*p).length() <= within) { found = true; } } } } }
+        if found { out.push(i as u32); } else { there.entry(c).or_insert(Vec::new()).push(i as u32); }
+    }
+    out
+}
+/// The holes that these edges go around, in the direction that a face in them would have.
+pub(crate) fn rings(t: &Topo, open: &[u32]) -> Vec<Vec<u32>> {
+    let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
+    for e in open.iter() { let (b, a) = t.ends(t.uses(*e)[0]); next.entry(a).or_insert(Vec::new()).push(b); }
+    let mut from: Vec<u32> = next.keys().copied().collect();
+    from.sort_unstable();
+    let mut out = Vec::new();
+    for a in from.iter() { while let Some(b) = next.get_mut(a).and_then(|l| l.pop()) {
+        let (mut path, mut p) = (vec![*a], b);
+        loop {
+            // Through a corner twice: that part is a ring of its own.
+            if let Some(i) = path.iter().position(|q| *q == p) { let ring = path.split_off(i); if ring.len() > 2 { out.push(ring); } if path.is_empty() { break; } }
+            path.push(p);
+            match next.get_mut(&p).and_then(|l| l.pop()) { Some(q) => p = q, None => break }
+        }
+    } }
+    out
+}
+/// Faces that close rings: one that lies in another one, on the same plane and the other way round, is a hole in that one's face.
+pub(crate) fn lids(points: &[Vec3], rings: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    struct Ring { n: Vec3, o: Vec3, wide: f32 }
+    let all: Vec<Ring> = rings.iter().map(|r| { let c: Vec<Vec3> = r.iter().map(|p| points[*p as usize]).collect(); let wide = c.iter().fold(0.0f32, |w, p| w.max(p.minus(c[0]).length())); Ring { n: crate::topo::normal(&c).unit(), o: c[0], wide } }).collect();
+    let flat = |i: usize, axes: &(Vec3, Vec3), o: Vec3| -> Vec<Spot> { rings[i].iter().map(|p| { let v = points[*p as usize].minus(o); [v.dot(axes.0) as f64, v.dot(axes.1) as f64] }).collect() };
+    let axes = |i: usize| { let n = all[i].n; let x = crate::topo::way(if n.z.abs() < 0.9 { Vec3::axis(2).cross(n) } else { Vec3::axis(1).cross(n) }); (x, n.cross(x)) };
+    let mut hole_of: Vec<Option<usize>> = vec![None; rings.len()];
+    for i in 0..rings.len() {
+        let mut best = f32::INFINITY;
+        for j in 0..rings.len() {
+            let (a, b) = (&all[i], &all[j]);
+            if i == j || a.n.dot(b.n) > -0.999 || a.wide >= b.wide || b.wide >= best { continue; }
+            if rings[i].iter().any(|p| points[*p as usize].minus(b.o).dot(b.n).abs() > b.wide * 1.0e-3) { continue; }
+            let x = axes(j);
+            let outer = flat(j, &x, b.o);
+            if flat(i, &x, b.o).iter().all(|p| crate::path::holds(&outer, *p)) { hole_of[i] = Some(j); best = b.wide; }
+        }
+    }
+    let mut out = Vec::new();
+    for j in 0..rings.len() {
+        if hole_of[j].is_some() { continue; }
+        let holes: Vec<usize> = (0..rings.len()).filter(|i| hole_of[*i] == Some(j)).collect();
+        if holes.is_empty() { out.push(rings[j].clone()); continue; }
+        let x = axes(j);
+        let ids: Vec<u32> = [j].iter().chain(holes.iter()).flat_map(|i| rings[*i].iter().copied()).collect();
+        let faces = tiled(&[j].iter().chain(holes.iter()).map(|i| flat(*i, &x, all[j].o)).collect::<Vec<Vec<Spot>>>());
+        if faces.is_empty() { out.push(rings[j].clone()); for i in holes.iter() { out.push(rings[*i].clone()); } } else { for f in faces.iter() { out.push(f.iter().map(|k| ids[*k as usize]).collect()); } }
+    }
+    out
+}
+/// Faces steeper than this over nothing, which need something under them while they are printed. `degrees`: from upright.
+pub fn overhangs(m: &Mesh, to: &Mat4, degrees: f32) -> Vec<u32> {
+    let low = m.points.iter().map(|p| to.point(*p).z).fold(f32::INFINITY, |a, b| a.min(b));
+    let high = m.points.iter().map(|p| to.point(*p).z).fold(f32::NEG_INFINITY, |a, b| a.max(b));
+    let looks = crate::topo::looks(m, to);
+    let least = (degrees * 0.017453292).sin();
+    // What it stands on needs nothing.
+    (0..m.count()).filter(|f| -looks[*f].z > least + 1.0e-5 && m.face(*f).iter().any(|c| to.point(m.points[*c as usize]).z > low + (high - low) * 1.0e-4)).map(|f| f as u32).collect()
+}
+
+/// What was done.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mended { pub joined: usize, pub dropped: usize, pub filled: usize, pub turned: bool }
+/// Makes points one that are at the same place, takes away what has no width and what is there twice, closes holes and
+/// turns all faces outward. A flat sheet has no hole: it would get a second side.
+pub fn mend(m: &Mesh, to: &Mat4, within: f32, holes: bool) -> (Mesh, Mended) {
+    let mut out = Mended::default();
+    let t = Topo::of(m);
+    let (new, gone) = merge(m, &t, &Chosen::all(Level::Vertex, m, &t), to, Merge::Near(within));
+    out.joined = gone;
+    // The map, the slots and what else there is stay.
+    let mut new = if gone == 0 { m.clone() } else { new.mapped_as(m) };
+    // Faces with the same corners, in any order; and points without a face.
+    let mut seen: HashSet<Vec<u32>> = HashSet::new();
+    let mut made = Made::of(&new);
+    for f in 0..new.count() { let mut c = new.face(f).to_vec(); c.sort_unstable(); if seen.insert(c) { made.like(&new, f); made.face(new.face(f)); } }
+    let (count, points) = (new.count(), new.points().len());
+    if made.count() < count || Topo::of(&new).edges.iter().flat_map(|e| e.iter().copied()).collect::<HashSet<u32>>().len() < points { let n = made.count(); new = made.done().0.mapped_as(&new); out.dropped = count - n + points - new.points().len(); }
+    // First, as a hole is seen by the way that the faces around it look.
+    if let Some(o) = outward(&new, &Topo::of(&new), &vec![true; new.count()]) { new = o.mapped_as(&new); out.turned = true; }
+    if holes {
+        let t = Topo::of(&new);
+        let open: Vec<u32> = (0..t.edges.len() as u32).filter(|e| t.uses(*e).len() == 1).collect();
+        let r = rings(&t, &open);
+        if !r.is_empty() {
+            // How thick what hangs together is, seen from the hole.
+            let mut sets = Sets::new(new.points().len());
+            for f in 0..new.count() { let c = new.face(f); for i in 1..c.len() { sets.join(c[0], c[i]); } }
+            let mut parts: HashMap<u32, Vec<Vec3>> = HashMap::new();
+            for i in 0..new.points().len() { parts.entry(sets.of(i as u32)).or_insert(Vec::new()).push(new.points()[i]); }
+            let mut made = Made::of(&new);
+            for f in 0..new.count() { made.like(&new, f); made.face(new.face(f)); }
+            let mut good: Vec<Vec<u32>> = Vec::new();
+            for ring in r.iter() {
+                let c: Vec<Vec3> = ring.iter().map(|p| new.points()[*p as usize]).collect();
+                let n = crate::topo::normal(&c).unit();
+                let wide = c.iter().fold(0.0f32, |w, p| w.max(p.minus(c[0]).length()));
+                let thick = parts.get(&sets.of(ring[0])).map(|p| p.iter().fold(0.0f32, |w, p| w.max(p.minus(c[0]).dot(n).abs()))).unwrap_or(0.0);
+                if thick < wide * 1.0e-3 { continue; }
+                good.push(ring.clone());
+            }
+            out.filled = good.len();
+            for l in lids(new.points(), &good).iter() { made.face(l); }
+            if out.filled > 0 { new = made.whole().mapped_as(&new); }
+        }
+    }
+    if out.filled > 0 { if let Some(o) = outward(&new, &Topo::of(&new), &vec![true; new.count()]) { new = o.mapped_as(&new); out.turned = true; } }
+    (new.bare(), out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn look(m: &Mesh) -> Trouble { trouble(m, &Topo::of(m), &Mat4::identity(), 1.0e-4) }
+    /// Without these faces.
+    fn lacking(m: &Mesh, gone: &[usize]) -> Mesh { let f: Vec<bool> = (0..m.count()).map(|f| gone.contains(&f)).collect(); crate::topo::without(m, &f, &vec![false; m.points.len()]) }
+    fn mended(m: &Mesh) -> (Mesh, Mended) { mend(m, &Mat4::identity(), 1.0e-4, true) }
+    #[test]
+    fn a_good_one_has_no_trouble_and_stays_as_it_is() {
+        for m in [Mesh::cube(2.0), Mesh::uv_sphere(1.0, 32, 16), Mesh::torus(2.0, 0.5, 32, 16), Mesh::cylinder(16, 0.0)].iter() {
+            assert!(look(m).is_none(), "{:?}", look(m));
+            let (n, d) = mended(m);
+            assert!(d == Mended::default() && n.count() == m.count() && n.points() == m.points(), "{:?}", d);
+        }
+    }
+    #[test]
+    fn holes_are_found_and_closed() {
+        let m = lacking(&Mesh::uv_sphere(1.0, 32, 16), &[40, 41, 200]);
+        let t = look(&m);
+        assert!(t.holes == 2 && t.open.len() == 6 + 4 && !t.inside_out, "{:?}", t);
+        let (n, d) = mended(&m);
+        assert!(d.filled == 2 && n.is_closed() && look(&n).is_none());
+        // Two that touch at a corner of a cube.
+        let c = Mesh::cube(2.0);
+        let opposite = (1..6).find(|f| c.face(0).iter().filter(|p| c.face(*f).contains(p)).count() == 0).unwrap();
+        assert_eq!(look(&lacking(&c, &[0, opposite])).holes, 2);
+        assert!(mended(&lacking(&c, &[0, opposite])).0.is_closed());
+        // A sheet stays a sheet.
+        let (n, d) = mended(&Mesh::plane(2.0));
+        assert!(d.filled == 0 && n.count() == 1);
+    }
+    #[test]
+    fn loose_faces_grow_together() {
+        // Each face with corners of its own, as STL has them; and one of them turned over.
+        let c = Mesh::cube(2.0);
+        let (mut p, mut s, mut k) = (Vec::new(), vec![0u32], Vec::new());
+        for f in 0..6 { let mut l: Vec<u32> = c.face(f).to_vec(); if f == 2 { l.reverse(); } for i in l.iter() { k.push(p.len() as u32); p.push(c.points[*i as usize]); } s.push(k.len() as u32); }
+        // The last one twice, and a point of nobody.
+        for i in 0..4 { k.push(20 + i); }
+        s.push(k.len() as u32);
+        p.push(Vec3::new(9.0, 9.0, 9.0));
+        let m = Mesh::from_parts(p, s, k).unwrap();
+        let t = look(&m);
+        assert!(t.loose == vec![24] && t.double.len() == 16 && !t.open.is_empty(), "{:?}", t);
+        let (n, d) = mended(&m);
+        assert!(n.is_closed() && n.points().len() == 8 && n.count() == 6 && (n.volume() - 8.0).abs() < 1.0e-4 && d.turned && d.joined == 16, "{:?} {}", d, n.points().len());
+        assert!(look(&n).is_none());
+    }
+    #[test]
+    fn rooms_inside_stay_and_so_do_slots() {
+        let put = |m: Mesh, at: Vec3| m.moved_by(&Mat4::placed(at, Vec3::zero(), Vec3::new(1.0, 1.0, 1.0)));
+        let turned = |m: Mesh| crate::topo::flip(&m, &vec![true; m.count()]);
+        let both = |a: Mesh, b: Mesh| Mesh::joined(&[(a, Vec::new()), (b, Vec::new())]).unwrap().bare();
+        // A hollow ball is right; one beside another that is inside out isn't.
+        let hollow = both(Mesh::uv_sphere(1.0, 32, 16), turned(Mesh::uv_sphere(0.9, 32, 16)));
+        assert!(look(&hollow).is_none() && mended(&hollow).1 == Mended::default() && outward(&hollow, &Topo::of(&hollow), &vec![true; hollow.count()]).is_none());
+        let two = both(Mesh::cube(1.0), turned(put(Mesh::cube(1.0), Vec3::new(3.0, 0.0, 0.0))));
+        assert!(look(&two).inside_out && (mended(&two).0.volume() - 2.0).abs() < 1.0e-4);
+        // The hole in the end of a pipe is a ring, and stays open inside.
+        let ring = |r: f32, z: f32| (0..16).map(move |i| { let (s, c) = (i as f32 * 6.2831853 / 16.0).sin_cos(); Vec3::new(r * c, r * s, z) });
+        let p: Vec<Vec3> = ring(1.0, 0.0).chain(ring(1.0, 1.0)).chain(ring(0.5, 0.0)).chain(ring(0.5, 1.0)).collect();
+        let (mut s, mut k) = (vec![0u32], Vec::new());
+        for i in 0..16u32 { let j = (i + 1) % 16; for f in [[i, j, 16 + j, 16 + i], [32 + j, 32 + i, 48 + i, 48 + j], [j, i, 32 + i, 32 + j]].iter() { k.extend_from_slice(f); s.push(k.len() as u32); } }
+        let (n, d) = mended(&Mesh::from_parts(p, s, k).unwrap());
+        assert!(d.filled == 2 && n.is_closed() && (0..n.count()).all(|f| n.face(f).len() < 16), "{:?}", d);
+        assert!((0..n.count()).filter(|f| n.normal(*f).z > 0.9).map(|f| n.area(f)).sum::<f32>() < 2.4);
+        // One face beside a hole is turned over: once is enough. And each face stays of its slot.
+        let c = Mesh::cube(2.0);
+        let m = lacking(&c.clone().with_parts(Some((0..6).map(|f| f as u16 % 3).collect())).with_map(Some(vec![[0.25, 0.5]; 24])), &[1]);
+        let m = crate::topo::flip(&m, &[false, true, false, false, false]);
+        let (n, d) = mended(&m);
+        assert!(d.filled == 1 && d.turned && n.is_closed() && look(&n).is_none() && n.map().is_some() && (0..5).all(|f| n.part(f) == m.part(f)), "{:?}", d);
+    }
+    #[test]
+    fn what_looks_wrong_is_told() {
+        let c = Mesh::cube(2.0);
+        let mut on = vec![false; 6];
+        on[1] = true;
+        assert_eq!(look(&crate::topo::flip(&c, &on)).turned.len(), 4);
+        assert!(look(&crate::topo::flip(&c, &[true; 6])).inside_out);
+        // A wall that begins at an edge which has two faces.
+        let e = c.face(0);
+        let mut p = c.points.to_vec();
+        p.push(Vec3::new(5.0, 5.0, 5.0));
+        let (mut s, mut k) = (c.faces.starts.clone(), c.faces.corners.clone());
+        k.extend_from_slice(&[e[0], e[1], 8]);
+        s.push(k.len() as u32);
+        assert_eq!(look(&Mesh::from_parts(p, s, k).unwrap()).crowded.len(), 1);
+        // On its foot nothing hangs over; in the air only the lower side of a T does.
+        assert!(overhangs(&c, &Mat4::identity(), 45.0).is_empty());
+        assert!(!overhangs(&Mesh::uv_sphere(1.0, 32, 16), &Mat4::identity(), 45.0).is_empty());
+        let cone = Mesh::cylinder(32, 0.0);
+        assert!(overhangs(&cone, &Mat4::identity(), 45.0).is_empty() && overhangs(&cone, &Mat4::placed(Vec3::zero(), Vec3::new(180.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)), 20.0).len() == 32);
+    }
+}

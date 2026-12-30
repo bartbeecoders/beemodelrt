@@ -1,0 +1,222 @@
+//! The commands of edit mode for bridges, spins, cuts by a plane and edges that slide; and those that find what is wrong
+//! with a mesh and repair it.
+use crate::command::Run;
+use crate::mesh::{on_mesh, squashed, Edited};
+use crate::model::{Doc, Eye, Model};
+use crate::table::{many, some};
+use crate::transform::{across, Transform, Way};
+use bee_commands::Given;
+use bee_scene::{bisect, bridge, mend, overhangs, slide_edges, spin, trouble, Chosen, Half, Level, Mat4, Mesh, Slid, Topo, Vec3};
+
+const NO_SLIDE: &str = "select one or more edges with a face beside them";
+pub(crate) const KEEPS: &[&str] = &["Both", "Behind", "Front"];
+pub(crate) const WRONG: &[&str] = &["Holes", "Crowded", "Turned", "Loose", "Double", "Thin", "Overhangs"];
+/// So close, in metres, is the same place.
+const SAME: f32 = 1.0e-4;
+fn vector(g: &Given, name: &str) -> Option<Vec3> { g.vector(name).map(|v| Vec3::new(v[0], v[1], v[2])) }
+fn three(v: Vec3) -> String { format!("{},{},{}", v.x, v.y, v.z) }
+
+pub(crate) const BRIDGE: Run = on_mesh(bridged);
+pub(crate) const SPIN: Run = on_mesh(spun);
+pub(crate) const BISECT: Run = on_mesh(cut);
+pub(crate) const SLIDE: Run = on_mesh(slid);
+pub(crate) const FIND: Run = on_mesh(find);
+
+fn bridged(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let new = bridge(d.mesh_of(&e)?, &e.topo, &e.chosen, g.whole("cuts").unwrap_or(0).max(0).min(256) as usize, g.whole("twist").unwrap_or(0) as i32)?;
+    d.reshape(&e, new);
+    d.filled = String::new();
+    if g.whole("cuts").is_none() { d.filled.push_str(" cuts=0"); }
+    if g.whole("twist").is_none() { d.filled.push_str(" twist=0"); }
+    Ok(String::new())
+}
+fn spun(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let axis = vector(g, "axis").unwrap_or(Vec3::axis(2));
+    if !(axis.length() > 1.0e-6) { return Err("the axis has no direction".to_string()); }
+    let (degrees, steps) = (g.number("degrees").unwrap_or(90.0), g.whole("steps").unwrap_or(12));
+    if !(degrees.abs() >= 0.01 && degrees.abs() <= 360.0) { return Err("up to 360 degrees, either way".to_string()); }
+    if steps < 1 || steps > 1000 { return Err("1 to 1000 steps".to_string()); }
+    let about = vector(g, "about").or(d.cursor).unwrap_or(e.to.point(Vec3::zero()));
+    let (to, back, axis) = (e.to, squashed(&e.to)?, axis.unit());
+    let turn = |k: f32, p: Vec3| back.point(about.plus(Mat4::turned(axis, degrees * k).direction(to.point(p).minus(about))));
+    let new = spin(d.mesh_of(&e)?, &e.topo, &e.chosen, steps as usize, degrees.abs() > 359.99, &turn)?;
+    d.reshape(&e, new);
+    d.filled = String::new();
+    if g.vector("axis").is_none() { d.filled.push_str(" axis=0,0,1"); }
+    if g.number("degrees").is_none() { d.filled.push_str(" degrees=90"); }
+    if g.whole("steps").is_none() { d.filled.push_str(" steps=12"); }
+    if g.vector("about").is_none() { d.filled.push_str(&format!(" about={}", three(about))); }
+    Ok(String::new())
+}
+fn cut(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let normal = vector(g, "normal").unwrap_or(Vec3::axis(0));
+    if !(normal.length() > 1.0e-6) { return Err("the plane looks nowhere".to_string()); }
+    let at = match vector(g, "at").or(d.cursor) { Some(p) => p, None => { let m = d.mesh_of(&e)?; let (c, _) = m.bounds(); e.to.point(c) } };
+    let n = normal.unit();
+    let m = d.mesh_of(&e)?;
+    let mut on = e.chosen.faces(m, &e.topo);
+    if !on.iter().any(|f| *f) { for f in on.iter_mut() { *f = true; } }
+    let far: Vec<f32> = m.points().iter().map(|p| e.to.point(*p).minus(at).dot(n)).collect();
+    let gone = match g.text("keep") { Some("Behind") => Half::Front, Some("Front") => Half::Back, _ => Half::None };
+    let (new, whole) = bisect(m, &e.topo, &on, &far, gone, g.flag("fill") == Some(true))?;
+    d.reshape(&e, new);
+    d.filled = String::new();
+    if g.vector("at").is_none() { d.filled.push_str(&format!(" at={}", three(at))); }
+    if g.vector("normal").is_none() { d.filled.push_str(" normal=1,0,0"); }
+    if g.text("keep").is_none() { d.filled.push_str(" keep=Both"); }
+    Ok(if whole { String::new() } else { "The cut doesn't go all the way round, so it couldn't be closed: select all that it goes through".to_string() })
+}
+impl Doc {
+    fn ways(&mut self) -> Result<(Edited, Vec<Slid>), String> {
+        let e = self.edited()?;
+        let m = self.mesh_of(&e)?;
+        let on = e.chosen.edges(m, &e.topo);
+        let mut s = slide_edges(m, &e.topo, &e.to, &on).ok_or(NO_SLIDE.to_string())?;
+        // The pointer follows the one with the most room.
+        let room = |s: &Slid| s.along.length().min(s.up.length()) * 1000.0 + s.along.length().max(s.up.length());
+        if let Some(k) = (0..s.len()).max_by(|a, b| room(&s[*a]).total_cmp(&room(&s[*b]))) { s.swap(0, k); }
+        Ok((e, s))
+    }
+}
+fn slid(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let (e, s) = d.ways()?;
+    let (by, back) = (g.number("slide").unwrap_or(0.0), squashed(&e.to)?);
+    if !(by.abs() <= 1.0) { return Err("from -1, all the way to the one side, to 1".to_string()); }
+    d.scene.edit_mesh(e.mesh, |m| across(m.points_mut(), &s, &back, by));
+    Ok(String::new())
+}
+impl Model {
+    /// The chosen edges follow the pointer, along the faces beside them.
+    pub(crate) fn start_slide(&mut self) -> Result<String, String> {
+        self.begin(|m| {
+            let (e, s) = m.doc.ways()?;
+            let mut t = Transform::along_edges(Way::Slide, e.mesh, &e.to, s, 1, "mesh.edge_slide", m.pointer).ok_or("the object is scaled to 0, so its mesh can't be edited".to_string())?;
+            t.name = "Slide edges";
+            Ok(t)
+        })
+    }
+}
+
+fn find(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let e = d.edited()?;
+    let m = d.mesh_of(&e)?;
+    let what = g.text("what").unwrap_or("Holes");
+    let (level, on, none) = if what == "Overhangs" { (Level::Face, overhangs(m, &e.to, g.number("angle").unwrap_or(45.0)), "nothing hangs over") } else {
+        let t = trouble(m, &e.topo, &e.to, SAME);
+        match what { "Crowded" => (Level::Edge, t.crowded, "no edge has more than two faces"), "Turned" => (Level::Edge, t.turned, "all faces look the same way as those beside them"), "Loose" => (Level::Vertex, t.loose, "every vertex has a face"), "Double" => (Level::Vertex, t.double, "no two vertices are at the same place"), "Thin" => (Level::Face, t.thin, "no face is without width"), _ => (Level::Edge, t.open, "it has no holes") }
+    };
+    if on.is_empty() { return Err(none.to_string()); }
+    let n = on.len();
+    d.scene.choose(e.mesh, Chosen { level, on });
+    Ok(format!("{} {}", n, match (level, n) { (Level::Vertex, 1) => "vertex", (Level::Vertex, _) => "vertices", (Level::Edge, 1) => "edge", (Level::Edge, _) => "edges", (_, 1) => "face", _ => "faces" }))
+}
+
+/// Of the triangles, in the scene.
+fn area(m: &Mesh, to: &Mat4) -> f64 {
+    let at: Vec<Vec3> = m.points().iter().map(|p| to.point(*p)).collect();
+    let mut a = 0.0f64;
+    for f in 0..m.count() { let c = m.face(f); let mut n = Vec3::zero(); for i in 2..c.len() { let o = at[c[0] as usize]; n = n.plus(at[c[i - 1] as usize].minus(o).cross(at[c[i] as usize].minus(o))); } a += n.length() as f64 * 0.5; }
+    a
+}
+fn short(v: f64) -> String { let s = if v.abs() >= 100.0 { format!("{:.1}", v) } else if v.abs() >= 0.1 { format!("{:.3}", v) } else { format!("{:.6}", v) }; if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s } }
+/// How large, how much surface, and how much is in it, with all that modifiers do.
+pub(crate) fn measured(m: &Model, _: &Given) -> Result<String, String> {
+    let s = m.scene();
+    let mut out = Vec::new();
+    for id in some(s)?.iter() {
+        let o = match s.get(*id) { Some(o) if o.is_mesh() => o, _ => continue };
+        let (mesh, to) = (s.shown(*id), s.place(o));
+        let (mut low, mut high) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY), Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+        for p in mesh.points().iter() { let p = to.point(*p); low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)); high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)); }
+        if mesh.count() == 0 { continue; }
+        let wide = high.minus(low);
+        let inside = if mesh.is_closed() { format!("{} m³ inside", short((mesh.volume() as f64 * to.volume() as f64).abs())) } else { "not closed, so nothing is inside".to_string() };
+        out.push(format!("{}: {} × {} × {} m, {} m² of surface, {}", o.name, short(wide.x as f64), short(wide.y as f64), short(wide.z as f64), short(area(mesh, &to)), inside));
+    }
+    if out.is_empty() { return Err("select an object with a mesh".to_string()); }
+    Ok(out.join("\n"))
+}
+/// What is wrong with it, for one who wants to print it.
+pub(crate) fn checked(m: &Model, _: &Given) -> Result<String, String> {
+    let s = m.scene();
+    let mut out = Vec::new();
+    for id in some(s)?.iter() {
+        let o = match s.get(*id) { Some(o) if o.is_mesh() => o, _ => continue };
+        let mesh = s.shown(*id);
+        if mesh.count() == 0 { continue; }
+        let t = trouble(mesh, &Topo::of(mesh), &s.place(o), SAME);
+        let mut l: Vec<String> = Vec::new();
+        let mut say = |n: usize, one: &str, more: &str| if n > 0 { l.push(format!("{} {}", n, if n == 1 { one } else { more })); };
+        say(t.holes, "hole", "holes");
+        say(t.crowded.len(), "edge with more than two faces", "edges with more than two faces");
+        say(t.turned.len(), "edge between faces that look different ways", "edges between faces that look different ways");
+        say(t.loose.len(), "vertex without a face", "vertices without a face");
+        say(t.double.len(), "vertex on another one", "vertices on another one");
+        say(t.thin.len(), "face without width", "faces without width");
+        if t.inside_out { l.push("it is inside out".to_string()); }
+        out.push(format!("{}: {}", o.name, if l.is_empty() { "nothing is wrong, it is closed".to_string() } else { l.join(", ") }));
+    }
+    if out.is_empty() { return Err("select an object with a mesh".to_string()); }
+    Ok(out.join("\n"))
+}
+pub(crate) fn repaired(d: &mut Doc, _: &Eye, g: &Given) -> Result<String, String> {
+    let ids = some(&d.scene)?;
+    let within = g.number("within").unwrap_or(SAME);
+    if !(within >= 0.0 && within <= 1000.0) { return Err("0 to 1000 metres".to_string()); }
+    let (mut all, mut n, mut seen) = (bee_scene::Mended::default(), 0, Vec::new());
+    let (mut meshes, mut left) = (0, 0);
+    for id in ids.iter() {
+        let (mesh, to) = match d.scene.get(*id) { Some(o) if o.is_mesh() => (o.mesh(), d.scene.place(o)), _ => continue };
+        meshes += 1;
+        if seen.contains(&mesh) { continue; }
+        seen.push(mesh);
+        let m = match d.scene.shared(mesh) { Some(m) => m, None => continue };
+        let (new, done) = mend(m, &to, within, g.flag("holes") != Some(false));
+        let t = trouble(&new, &Topo::of(&new), &to, SAME);
+        left += (t.crowded.len() + t.turned.len() > 0) as usize;
+        if done == bee_scene::Mended::default() { continue; }
+        n += 1;
+        (all.joined, all.dropped, all.filled, all.turned) = (all.joined + done.joined, all.dropped + done.dropped, all.filled + done.filled, all.turned || done.turned);
+        d.scene.edit_mesh(mesh, |m| *m = new);
+    }
+    if meshes == 0 { return Err("select an object with a mesh".to_string()); }
+    let rest = if left > 0 { format!("{} still {} edges with more than two faces: Check says which", many(left), if left == 1 { "has" } else { "have" }) } else { String::new() };
+    if n == 0 { return if left > 0 { Err(rest) } else { Err("there is nothing to repair".to_string()) }; }
+    let mut l: Vec<String> = Vec::new();
+    if all.joined > 0 { l.push(format!("{} vertices less", all.joined)); }
+    if all.dropped > 0 { l.push(format!("{} useless parts gone", all.dropped)); }
+    if all.filled > 0 { l.push(format!("{} hole{} closed", all.filled, if all.filled == 1 { "" } else { "s" })); }
+    if all.turned { l.push("faces turned outward".to_string()); }
+    Ok(format!("Repaired {}: {}{}{}", many(n), l.join(", "), if rest.is_empty() { "" } else { ". " }, rest))
+}
+
+/// A measuring line in the scene, from one place to another. It isn't part of the document.
+pub type Ruler = [Vec3; 2];
+impl Model {
+    /// Where the pointer is, for measuring: on a vertex or an edge if one is near, or else on a face or in the plane that the view looks at.
+    pub fn measures_at(&mut self, there: &mut Option<bee_scene::Holds>) -> Option<(Vec3, bool)> {
+        use bee_scene::Onto;
+        if there.as_ref().map(|h| h.fits(&self.eye.camera, self.size)) != Some(true) { *there = Some(bee_scene::Holds::new(self.scene(), &self.eye.camera, self.size, &bee_scene::Moving::nothing())); }
+        let h = there.as_ref()?;
+        for w in [Onto::Vertex, Onto::Edge, Onto::Face].iter() { if let Some(p) = h.hold(self.pointer, self.near(), *w, self.sees_through()) { return Some((p, *w != Onto::Face)); } }
+        // On the ground, if that is what is there and not too far away; or else as far away as what the view looks at.
+        let c = &self.eye.camera;
+        let ray = c.ray(self.pointer.0, self.pointer.1, self.size.0, self.size.1);
+        let far = -ray.from.z / ray.dir.z;
+        if ray.dir.z.abs() > 0.02 && far > 0.0 && far < c.target.minus(ray.from).length() * 20.0 { let p = ray.at(far); return Some((Vec3::new(p.x, p.y, 0.0), false)); }
+        self.in_plane().map(|p| (p, false))
+    }
+    pub(crate) fn ruler(&mut self, g: &Given) -> Result<String, String> {
+        let (a, b) = match (vector(g, "from"), vector(g, "to")) { (Some(a), Some(b)) => (a, b), _ => return Err("from where to where".to_string()) };
+        if a.minus(b).length() == 0.0 { return Err("that is one place, not two".to_string()); }
+        if self.rulers.len() >= 100 { return Err("100 lines are enough: clear them first".to_string()); }
+        self.rulers.push([a, b]);
+        Ok(told([a, b]))
+    }
+}
+/// How long, in the unit that suits it.
+pub fn length_told(m: f32) -> String { let a = m.abs(); if a >= 1000.0 { format!("{} km", short(m as f64 / 1000.0)) } else if a >= 0.999995 || a == 0.0 { format!("{} m", short(m as f64)) } else if a >= 0.00999995 { format!("{} cm", short(m as f64 * 100.0)) } else { format!("{} mm", short(m as f64 * 1000.0)) } }
+pub fn told(r: Ruler) -> String { let v = r[1].minus(r[0]); format!("{}, that is {} along X, {} along Y and {} along Z", length_told(v.length()), length_told(v.x.abs()), length_told(v.y.abs()), length_told(v.z.abs())) }

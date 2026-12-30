@@ -1,0 +1,128 @@
+//! Handles on what is selected: arrows to move it, rings to turn it and boxes to scale it, each along or about one axis.
+use crate::transform::{Lock, Way};
+use bee_scene::{Camera, Vec3};
+
+/// How long an arrow is, how far a ring is from the middle, and how near the pointer has to be, in points of the screen.
+const LONG: f32 = 80.0;
+const NEAR: f32 = 7.0;
+type Dot = (f32, f32);
+/// One of them: what it locks to, its lines in the view, and what it ends in.
+pub struct Handle { pub lock: Lock, pub lines: Vec<[Dot; 2]>, pub end: End }
+#[derive(Clone, Copy, PartialEq)]
+pub enum End { None, /** With the way it points. */ Arrow(Dot, Dot), Box(Dot), /** Four corners to press between. */ Field([Dot; 4]), Ball(Dot) }
+
+/// All that a tool has, around `at`. `size` is the view's.
+pub fn handles(way: Way, camera: &Camera, at: Vec3, size: (f32, f32)) -> Vec<Handle> {
+    let c = match camera.pixel(at, size.0, size.1) { Some(c) => c, None => return Vec::new() };
+    let (k, back) = (camera.pixel_size(at, size.1), camera.axes().2);
+    if !(k > 0.0) { return Vec::new(); }
+    let see = |p: Vec3| camera.pixel(p, size.0, size.1);
+    let mut out = Vec::new();
+    // What points at the eye can't be pulled, and what is seen from its edge can't either.
+    let toward = |a: usize| Vec3::axis(a).dot(back).abs();
+    match way {
+        Way::Move | Way::Scale => {
+            for a in 0..3usize {
+                if toward(a) > 0.98 { continue; }
+                let (p, q) = match (see(at.plus(Vec3::axis(a).times(k * 14.0))), see(at.plus(Vec3::axis(a).times(k * LONG)))) { (Some(p), Some(q)) => (p, q), _ => continue };
+                let (dx, dy) = (q.0 - c.0, q.1 - c.1);
+                let long = (dx * dx + dy * dy).sqrt().max(1.0e-3);
+                out.push(Handle { lock: Lock::Axis(a), lines: vec![[p, q]], end: if way == Way::Move { End::Arrow(q, (dx / long, dy / long)) } else { End::Box(q) } });
+            }
+            for a in 0..3usize {
+                if toward(a) < 0.2 { continue; }
+                let (u, v) = (Vec3::axis((a + 1) % 3).times(k), Vec3::axis((a + 2) % 3).times(k));
+                let corner = |x: f32, y: f32| see(at.plus(u.times(x)).plus(v.times(y)));
+                if let (Some(p), Some(q), Some(r), Some(s)) = (corner(26.0, 26.0), corner(40.0, 26.0), corner(40.0, 40.0), corner(26.0, 40.0)) { out.push(Handle { lock: Lock::Plane(a), lines: vec![[p, q], [q, r], [r, s], [s, p]], end: End::Field([p, q, r, s]) }); }
+            }
+            out.push(Handle { lock: Lock::None, lines: Vec::new(), end: End::Ball(c) });
+        }
+        Way::Rotate => {
+            for a in 0..3usize {
+                // From its edge it would be a line, on which no turn can be seen.
+                if toward(a) < 0.12 { continue; }
+                let (u, v) = (Vec3::axis((a + 1) % 3), Vec3::axis((a + 2) % 3));
+                let on = |i: i32| { let t = i as f32 * 6.2831853 / 64.0; u.times(t.cos()).plus(v.times(t.sin())) };
+                let mut lines = Vec::new();
+                // Only the half that is before the middle: the other would be in its way.
+                for i in 0..64 { let (p, q) = (on(i), on(i + 1)); if p.plus(q).dot(back) > -0.02 { if let (Some(p), Some(q)) = (see(at.plus(p.times(k * LONG))), see(at.plus(q.times(k * LONG)))) { lines.push([p, q]); } } }
+                out.push(Handle { lock: Lock::Axis(a), lines, end: End::None });
+            }
+            let on = |i: i32| { let t = i as f32 * 6.2831853 / 64.0; (c.0 + t.cos() * LONG * 1.18, c.1 + t.sin() * LONG * 1.18) };
+            out.push(Handle { lock: Lock::None, lines: (0..64).map(|i| [on(i), on(i + 1)]).collect(), end: End::None });
+        }
+        _ => {}
+    }
+    out
+}
+fn apart(p: Dot, q: Dot) -> f32 { ((p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1)).sqrt() }
+fn off_line(l: &[Dot; 2], p: Dot) -> f32 {
+    let (d, e) = ((l[1].0 - l[0].0, l[1].1 - l[0].1), (p.0 - l[0].0, p.1 - l[0].1));
+    let long = d.0 * d.0 + d.1 * d.1;
+    let t = if long > 0.0 { ((d.0 * e.0 + d.1 * e.1) / long).max(0.0).min(1.0) } else { 0.0 };
+    apart((l[0].0 + d.0 * t, l[0].1 + d.1 * t), p)
+}
+impl Handle {
+    fn off(&self, p: Dot) -> f32 {
+        let lines = self.lines.iter().map(|l| off_line(l, p)).fold(f32::INFINITY, |a, b| a.min(b));
+        lines.min(match self.end {
+            End::None => f32::INFINITY,
+            End::Arrow(q, _) | End::Box(q) => (apart(q, p) - 4.0).max(0.0),
+            End::Ball(q) => (apart(q, p) - 3.0).max(0.0),
+            // On the same side of all four.
+            End::Field(f) => { let mut signs = [false; 4]; for i in 0..4 { let (a, b) = (f[i], f[(i + 1) % 4]); signs[i] = (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) > 0.0; } if signs.iter().all(|s| *s == signs[0]) { 0.0 } else { f32::INFINITY } }
+        })
+    }
+}
+/// The one that the pointer is on.
+pub fn hit(all: &[Handle], p: Dot) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, h) in all.iter().enumerate() { let d = h.off(p); if d < NEAR && best.map(|b| d < b.1) != Some(false) { best = Some((i, d)); } }
+    best.map(|b| b.0)
+}
+
+impl crate::Model {
+    /// Where the handles are: in the middle of what is selected, or where it turns and scales around.
+    pub fn handle(&mut self, way: Way) -> Option<Vec3> {
+        let key = (self.scene().version(), self.opened());
+        if self.hearts.0 != key {
+            let at = if self.editing() { self.doc.edited().and_then(|e| self.doc.points(&e)).ok().map(|p| p.1) } else { let ids = self.scene().selected(); if ids.is_empty() { None } else { Some(self.doc.middle(&ids)) } };
+            self.hearts = (key, at);
+        }
+        let heart = self.hearts.1?;
+        Some(if way == Way::Move { heart } else { self.doc.around().0.unwrap_or(heart) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn camera(yaw: f32, pitch: f32, flat: bool) -> Camera { let mut c = Camera::new(); c.yaw = yaw; c.pitch = pitch; c.flat = flat; c.target = Vec3::zero(); c }
+    #[test]
+    fn each_is_found_where_it_is_drawn() {
+        let size = (800.0, 600.0);
+        for flat in [false, true].iter() {
+            let c = camera(-50.0, 25.0, *flat);
+            for way in [Way::Move, Way::Rotate, Way::Scale].iter() {
+                let all = handles(*way, &c, Vec3::zero(), size);
+                assert_eq!(all.len(), if *way == Way::Rotate { 4 } else { 7 });
+                for h in all.iter() {
+                    let p = match h.end { End::Arrow(q, _) | End::Box(q) | End::Ball(q) => q, End::Field(f) => ((f[0].0 + f[2].0) * 0.5, (f[0].1 + f[2].1) * 0.5), End::None => { let l = h.lines[h.lines.len() / 3]; ((l[0].0 + l[1].0) * 0.5, (l[0].1 + l[1].1) * 0.5) } };
+                    let i = hit(&all, p).unwrap();
+                    assert!(all[i].lock == h.lock, "{:?} {:?}", way, h.lock);
+                }
+                assert!(hit(&all, (20.0, 20.0)).is_none());
+            }
+        }
+    }
+    #[test]
+    fn what_points_at_the_eye_is_left_out() {
+        let locks = |c: &Camera| handles(Way::Move, c, Vec3::zero(), (800.0, 600.0)).iter().map(|h| h.lock).collect::<Vec<Lock>>();
+        let front = locks(&camera(-90.0, 0.0, true));
+        assert!(!front.contains(&Lock::Axis(1)) && front.contains(&Lock::Axis(0)) && front.contains(&Lock::Plane(1)) && !front.contains(&Lock::Plane(0)));
+        // Behind the eye there are none.
+        let mut c = camera(-90.0, 0.0, false);
+        c.target = Vec3::new(0.0, 100.0, 0.0);
+        assert!(locks(&c).is_empty());
+    }
+}
